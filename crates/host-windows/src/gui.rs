@@ -55,12 +55,7 @@ thread_local! {static BUTTON_PROC:Cell<WNDPROC>=const{Cell::new(None)};}
 thread_local! {static HOVER_BUTTON:Cell<HWND>=const{Cell::new(ptr::null_mut())};}
 thread_local! {static MENU_OPEN:Cell<bool>=const{Cell::new(false)};}
 
-unsafe extern "system" fn button_wndproc(
-    w: HWND,
-    msg: u32,
-    wp: WPARAM,
-    lp: LPARAM,
-) -> LRESULT {
+unsafe extern "system" fn button_wndproc(w: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     match msg {
         // IsDialogMessageW sends BM_SETSTYLE on focus changes; ignore it so BS_OWNERDRAW stays intact.
         BM_SETSTYLE => {
@@ -231,11 +226,9 @@ fn button_spec(id: usize) -> (ButtonKind, u32) {
         RETRY | desktop_menu::PRIVACY => (ButtonKind::Primary, WHITE),
         FIREWALL => (ButtonKind::Tinted, WHITE),
         NO | desktop_menu::HOST_MENU => (ButtonKind::Secondary, PAPER),
-        desktop_menu::DEVICES
-        | desktop_menu::REPORT
-        | LOG
-        | LICENSES
-        | desktop_menu::UPDATE => (ButtonKind::Sidebar, RAIL),
+        desktop_menu::DEVICES | desktop_menu::REPORT | LOG | LICENSES | desktop_menu::UPDATE => {
+            (ButtonKind::Sidebar, RAIL)
+        }
         _ => (ButtonKind::Secondary, PAPER),
     }
 }
@@ -424,13 +417,7 @@ unsafe fn tile(dc: HDC, color: u32, rect: (i32, i32, i32, i32), radius: i32) {
     RoundRect(dc, left, top, right, bottom, radius, radius);
 }
 
-unsafe fn bordered_tile(
-    dc: HDC,
-    fill: u32,
-    border: u32,
-    rect: (i32, i32, i32, i32),
-    radius: i32,
-) {
+unsafe fn bordered_tile(dc: HDC, fill: u32, border: u32, rect: (i32, i32, i32, i32), radius: i32) {
     let pen = CreatePen(PS_SOLID as i32, 1, border);
     let prev_pen = SelectObject(dc, pen);
     SetDCBrushColor(dc, fill);
@@ -457,11 +444,23 @@ unsafe fn paint_window(window: HWND, dc: HDC) {
         tile(dc, BLUE, (20, 127, 43, 143), 4);
         tile(dc, WHITE, (22, 129, 41, 140), 2);
         tile(dc, BLUE, (27, 144, 36, 146), 2);
-        bordered_tile(dc, WHITE, CARD_BORDER, (198, 96, bounds.right - 18, 288), 16);
+        bordered_tile(
+            dc,
+            WHITE,
+            CARD_BORDER,
+            (198, 96, bounds.right - 18, 288),
+            16,
+        );
         tile(dc, SELECTION, (214, 110, 247, 143), 10);
         SetDCBrushColor(dc, BLUE);
         Ellipse(dc, 225, 121, 236, 132);
-        bordered_tile(dc, WHITE, CARD_BORDER, (198, 300, bounds.right - 18, 455), 16);
+        bordered_tile(
+            dc,
+            WHITE,
+            CARD_BORDER,
+            (198, 300, bounds.right - 18, 455),
+            16,
+        );
     } else {
         bordered_tile(dc, WHITE, CARD_BORDER, (14, 14, bounds.right - 14, 232), 14);
         tile(dc, SELECTION, (28, 162, bounds.right - 28, 219), 12);
