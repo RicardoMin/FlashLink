@@ -37,8 +37,12 @@ import java.util.function.Supplier;
 
 /** Edits a copy of the active stream settings until the user applies them. */
 final class FlashLinkQualityDialog {
-    private static final int BACKGROUND = 0xff192635, SURFACE = 0xff2b3b4d, SELECTED = 0xff284f70;
-    private static final int TEXT = 0xffedf4fa, MUTED = 0xffbdcddc, ACCENT = 0xffa5d9ff;
+    // The dialog floats over video, so it always uses the dark palette.
+    private static final FlashLinkDesign.Palette P = FlashLinkDesign.DARK;
+    private static final int BACKGROUND = P.surface;
+    private static final int SURFACE = FlashLinkDesign.mix(P.surface, P.blue, 0.10f);
+    private static final int SELECTED = P.blueSoft;
+    private static final int TEXT = P.ink, MUTED = P.muted, ACCENT = P.blue;
     private final FlashLinkGame game;
     private final FlashLinkQuality active;
     private final AlertDialog.Builder builder;
@@ -78,6 +82,8 @@ final class FlashLinkQualityDialog {
         custom.setImeOptions(EditorInfo.IME_ACTION_DONE | EditorInfo.IME_FLAG_NO_EXTRACT_UI);
         custom.setHint("0.5–150 Mbps");
         custom.setContentDescription("自定义码率，单位 Mbps");
+        custom.setTextColor(TEXT);
+        custom.setHintTextColor(MUTED);
         custom.setText(FlashLinkQuality.mbps(active.bitrateKbps));
         custom.setSelectAllOnFocus(true);
         LinearLayout customRow = row("码率 (Mbps)", custom);
@@ -114,12 +120,12 @@ final class FlashLinkQualityDialog {
         dialog.getWindow().setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_STATE_ALWAYS_HIDDEN |
                 WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE);
         dialog.show();
-        dialog.getWindow().setBackgroundDrawable(shape(BACKGROUND, 18));
+        dialog.getWindow().setBackgroundDrawable(shape(BACKGROUND, (int) FlashLinkDesign.RADIUS_LG));
         int width = Math.min(dp(408), game.getWindow().getDecorView().getWidth() - dp(24));
         if (width > 0) dialog.getWindow().setLayout(width, WindowManager.LayoutParams.WRAP_CONTENT);
         dialog.getButton(AlertDialog.BUTTON_NEGATIVE).setTextColor(MUTED);
         dialog.getButton(AlertDialog.BUTTON_POSITIVE).setTextColor(new ColorStateList(
-                new int[][]{{-android.R.attr.state_enabled}, {}}, new int[]{0xff8493a0, ACCENT}));
+                new int[][]{{-android.R.attr.state_enabled}, {}}, new int[]{P.offline, ACCENT}));
         Supplier<FlashLinkQuality> selection = () -> {
             RadioButton checked = quality.findViewById(quality.getCheckedRadioButtonId());
             FlashLinkQuality.Preset preset = (FlashLinkQuality.Preset) checked.getTag();
@@ -182,8 +188,9 @@ final class FlashLinkQualityDialog {
         Context context = builder.getContext();
         TextView title = new TextView(context);
         title.setText("画质");
-        title.setTextColor(MUTED);
+        title.setTextColor(P.pink);
         title.setTextSize(14);
+        title.setTypeface(android.graphics.Typeface.DEFAULT_BOLD);
         form.addView(title);
         RadioGroup choices = new RadioGroup(context);
         choices.setId(View.generateViewId());
@@ -204,11 +211,12 @@ final class FlashLinkQualityDialog {
             chip.setTextColor(TEXT);
             chip.setTextSize(15);
             StateListDrawable background = new StateListDrawable();
-            GradientDrawable selected = shape(SELECTED, 10);
+            GradientDrawable selected = shape(SELECTED, (int) FlashLinkDesign.RADIUS_SM);
             selected.setStroke(dp(1), ACCENT);
             background.addState(new int[]{android.R.attr.state_checked}, selected);
-            background.addState(new int[]{}, shape(SURFACE, 10));
-            chip.setBackground(new RippleDrawable(ColorStateList.valueOf(0x308ecfff), background, null));
+            background.addState(new int[]{}, shape(SURFACE, (int) FlashLinkDesign.RADIUS_SM));
+            chip.setBackground(new RippleDrawable(
+                    ColorStateList.valueOf(FlashLinkDesign.alpha(P.blue, 0.20f)), background, null));
             RadioGroup.LayoutParams params = new RadioGroup.LayoutParams(0, -2, 1);
             if (choices.getChildCount() > 0) params.setMarginStart(dp(4));
             choices.addView(chip, params);
@@ -218,10 +226,7 @@ final class FlashLinkQualityDialog {
     }
 
     private GradientDrawable shape(int color, int radius) {
-        GradientDrawable shape = new GradientDrawable();
-        shape.setColor(color);
-        shape.setCornerRadius(dp(radius));
-        return shape;
+        return FlashLinkDesign.shape(color, radius, game);
     }
 
     private LinearLayout row(String name, View control) {

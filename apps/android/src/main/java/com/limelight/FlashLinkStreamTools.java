@@ -28,8 +28,14 @@ import com.limelight.binding.input.evdev.EvdevListener;
 /** In-session controls, opened from a single docked button. */
 final class FlashLinkStreamTools {
     private static final int WRAP = -2, MATCH = -1;
-    private static final int INK = 0xfff2f6fd, MUTED = 0xffbfcee0, ACCENT = 0xffa6cdff;
-    private static final int TILE = 0xff293749;
+    // The control sheet floats over video, so it always uses the dark palette.
+    private static final FlashLinkDesign.Palette P = FlashLinkDesign.DARK;
+    private static final int INK = P.ink, MUTED = P.muted, ACCENT = P.blue;
+    private static final int TILE = P.surface;
+    private static final int BLUE_SOFT = P.blueSoft;
+    private static final int OUTLINE = P.outline;
+    private static final int DANGER = P.danger;
+    private static final int SHEET = FlashLinkDesign.alpha(P.surface, 0.96f);
     private enum Page { HOME, MOUSE, KEYS }
     private final FlashLinkGame game;
     private final FlashLinkControlDock layer;
@@ -51,9 +57,10 @@ final class FlashLinkStreamTools {
         panel.setOrientation(LinearLayout.VERTICAL);
         panel.setPadding(dp(12), dp(6), dp(12), dp(6));
         sheet = new ScrollView(game);
-        sheet.setBackground(shape(0xf51a2433, 18));
+        sheet.setBackground(shape(SHEET, (int) FlashLinkDesign.RADIUS_LG));
         sheet.setClipToOutline(true);
         sheet.setFillViewport(false);
+        sheet.setElevation(dp(8));
         sheet.setClickable(true);
         sheet.addView(panel);
         layer = new FlashLinkControlDock(game, sheet, () -> {
@@ -95,7 +102,14 @@ final class FlashLinkStreamTools {
         if (page == Page.HOME) homePanel();
         else if (page == Page.MOUSE) mousePanel();
         else keyPanel();
+        boolean fresh = sheet.getVisibility() != View.VISIBLE;
         layer.setPanelOpen(true);
+        if (fresh) animateOpen();
+        else {
+            sheet.setAlpha(1f);
+            sheet.setScaleX(1f);
+            sheet.setScaleY(1f);
+        }
         game.refreshCursor();
         if (cursorSwitch != null) game.cursor().inspect();
         game.privacyMenuChanged();
@@ -104,6 +118,17 @@ final class FlashLinkStreamTools {
 
     boolean mousePanelOpen() { return page == Page.MOUSE; }
     boolean homeOpen() { return page == Page.HOME; }
+
+    private void animateOpen() {
+        if (FlashLinkDesign.reduced(game)) return;
+        sheet.setAlpha(0f);
+        sheet.setScaleX(0.96f);
+        sheet.setScaleY(0.96f);
+        sheet.animate().alpha(1f).scaleX(1f).scaleY(1f)
+                .setDuration(FlashLinkDesign.MEDIUM)
+                .setInterpolator(new android.view.animation.DecelerateInterpolator(1.6f))
+                .start();
+    }
 
     boolean collapse() {
         if (sheet.getVisibility() != View.VISIBLE) return false;
@@ -155,7 +180,7 @@ final class FlashLinkStreamTools {
         showViewReset(zoomed);
 
         View divider = new View(game);
-        divider.setBackgroundColor(0xff3b495a);
+        divider.setBackgroundColor(OUTLINE);
         LinearLayout.LayoutParams rule = new LinearLayout.LayoutParams(MATCH, dp(1));
         rule.setMargins(dp(3), dp(7), dp(3), 0);
         panel.addView(divider, rule);
@@ -187,8 +212,10 @@ final class FlashLinkStreamTools {
         status.setOnCheckedChangeListener((v, enabled) -> game.setStatusOverlayEnabled(enabled));
         footer.addView(status, new LinearLayout.LayoutParams(0, dp(48), 1f));
         TextView leave = button("断开连接", game::leaveStream);
-        leave.setTextColor(0xffffb7b2);
-        leave.setBackground(new RippleDrawable(ColorStateList.valueOf(0x33445566), null, shape(Color.WHITE, 8)));
+        leave.setTextColor(DANGER);
+        leave.setBackground(FlashLinkDesign.pressable(FlashLinkDesign.alpha(P.surface, 0.4f),
+                OUTLINE, FlashLinkDesign.RADIUS_SM,
+                FlashLinkDesign.alpha(DANGER, 0.20f), game));
         footer.addView(leave, new LinearLayout.LayoutParams(dp(76), dp(48)));
     }
 
@@ -229,7 +256,7 @@ final class FlashLinkStreamTools {
         tile.setOrientation(LinearLayout.VERTICAL);
         tile.setGravity(Gravity.CENTER_VERTICAL);
         tile.setPadding(dp(10), dp(6), dp(6), dp(6));
-        tile.setBackground(tileBackground(0xff304861));
+        tile.setBackground(tileBackground(BLUE_SOFT));
         tile.setFocusable(true);
         tile.setContentDescription(title + "，" + value);
         tile.setOnClickListener(v -> action.run());
@@ -237,7 +264,7 @@ final class FlashLinkStreamTools {
         name.setCompoundDrawablesRelative(icon(icon, 16, ACCENT), null, null, null);
         name.setCompoundDrawablePadding(dp(5));
         tile.addView(name);
-        TextView selection = label(value, 16, INK);
+        TextView selection = label(value, 16, ACCENT);
         selection.setTypeface(Typeface.DEFAULT, Typeface.BOLD);
         tile.addView(selection);
         addCell(row, tile, 62);
@@ -247,7 +274,7 @@ final class FlashLinkStreamTools {
         TextView view = button(title, action);
         view.setTextSize(12);
         view.setPadding(0, dp(7), 0, dp(5));
-        view.setCompoundDrawables(null, icon(icon, 20, MUTED), null, null);
+        view.setCompoundDrawables(null, icon(icon, 20, ACCENT), null, null);
         view.setCompoundDrawablePadding(dp(2));
         addCell(row, view, 52);
         return view;
@@ -263,7 +290,7 @@ final class FlashLinkStreamTools {
     private void mousePanel() {
         TextView pad = button("触控板", () -> click(EvdevListener.BUTTON_LEFT));
         pad.setContentDescription("滑动以移动指针，轻点以单击");
-        pad.setBackground(shape(0xff344556, 12));
+        pad.setBackground(shape(BLUE_SOFT, (int) FlashLinkDesign.RADIUS_SM));
         pad.setOnTouchListener(new View.OnTouchListener() {
             private float startX, startY;
             private boolean moved;
@@ -337,6 +364,8 @@ final class FlashLinkStreamTools {
         collapse();
         EditText entry = new EditText(game);
         entry.setHint("发送到电脑");
+        entry.setTextColor(INK);
+        entry.setHintTextColor(MUTED);
         entry.setSingleLine(true);
         entry.setImeOptions(EditorInfo.IME_ACTION_SEND);
         entry.setFilters(new android.text.InputFilter[]{new android.text.InputFilter.LengthFilter(1024)});
@@ -357,6 +386,8 @@ final class FlashLinkStreamTools {
         dialog.getWindow().addFlags(WindowManager.LayoutParams.FLAG_SECURE);
         dialog.getWindow().setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_STATE_ALWAYS_VISIBLE);
         dialog.show();
+        FlashLinkDesign.styleDialog(dialog, game, P.surface, FlashLinkDesign.RADIUS_LG, 408);
+        FlashLinkDesign.tintDialogButtons(dialog, P.blue, P.muted);
         entry.requestFocus();
     }
 
@@ -398,14 +429,12 @@ final class FlashLinkStreamTools {
     }
 
     private RippleDrawable tileBackground(int color) {
-        return new RippleDrawable(ColorStateList.valueOf(0x448cc2ff), shape(color, 10), null);
+        return FlashLinkDesign.pressable(color, OUTLINE, FlashLinkDesign.RADIUS_SM,
+                FlashLinkDesign.alpha(P.blue, 0.26f), game);
     }
 
     private GradientDrawable shape(int color, int radius) {
-        GradientDrawable shape = new GradientDrawable();
-        shape.setColor(color);
-        shape.setCornerRadius(dp(radius));
-        return shape;
+        return FlashLinkDesign.shape(color, radius, game);
     }
 
     private int dp(int size) {

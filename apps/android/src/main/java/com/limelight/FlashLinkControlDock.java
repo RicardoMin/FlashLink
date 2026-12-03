@@ -58,17 +58,28 @@ final class FlashLinkControlDock extends FrameLayout {
         orb.setScaleType(ImageButton.ScaleType.CENTER);
         orb.setPadding(0, 0, 0, 0);
         orb.setImageResource(R.drawable.fl_bolt);
-        GradientDrawable disc = new GradientDrawable();
+        GradientDrawable disc = new GradientDrawable(GradientDrawable.Orientation.TL_BR,
+                new int[]{0xffff7eb3, 0xff2f6cf2});
         disc.setShape(GradientDrawable.OVAL);
-        disc.setColor(0xff25354c);
-        disc.setStroke(dp(1), 0xffa9cfff);
-        RippleDrawable ripple = new RippleDrawable(ColorStateList.valueOf(0x557ab3ff), disc, null);
+        disc.setStroke(dp(1), 0x66ffffff);
+        RippleDrawable ripple = new RippleDrawable(ColorStateList.valueOf(0x40ffffff), disc, null);
         orb.setBackground(new InsetDrawable(ripple, dp(7)));
+        orb.setElevation(dp(3));
         orb.setOnClickListener(v -> toggle.run());
         orb.setOnTouchListener((v, event) -> touchOrb(event));
         addView(orb, new LayoutParams(dp(48), dp(48), Gravity.TOP | Gravity.LEFT));
-        fade = () -> orb.animate().alpha(0.40f).setDuration(240).start();
+        fade = () -> fadeOrb(0.40f);
         scheduleFade();
+    }
+
+    private void fadeOrb(float alpha) {
+        orb.removeCallbacks(fade);
+        orb.animate().cancel();
+        if (FlashLinkDesign.reduced(getContext())) {
+            orb.setAlpha(alpha);
+            return;
+        }
+        orb.animate().alpha(alpha).setDuration(FlashLinkDesign.MEDIUM).start();
     }
 
     void setPanelOpen(boolean open) {

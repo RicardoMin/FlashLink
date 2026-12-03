@@ -1,0 +1,27 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Mirrors FlPalette.dark from apps/flashlink/lib/design/tokens.dart. -->
+    <color name="fl_ink">#FFEEF0F8</color>
+    <color name="fl_ink_disabled">#FF6C7287</color>
+    <color name="fl_muted">#FFA6ACC2</color>
+    <color name="fl_muted_disabled">#FF6C7287</color>
+    <color name="fl_paper">#FF11131B</color>
+    <color name="fl_surface">#FF1B1E2A</color>
+    <color name="fl_outline">#29C8D0FF</color>
+    <color name="fl_blue">#FF8FB0FF</color>
+    <color name="fl_on_blue">#FF0B1A3F</color>
+    <color name="fl_blue_soft">#FF23315A</color>
+    <color name="fl_pink">#FFFF9FC7</color>
+    <color name="fl_pink_soft">#FF4A2236</color>
+    <color name="fl_ripple">#298FB0FF</color>
+    <color name="fl_danger">#FFFF8A9A</color>
+
+    <color name="fl_checkbox_checked">#FF8FB0FF</color>
+    <color name="fl_checkbox_checked_mark">#FF0B1A3F</color>
+    <color name="fl_checkbox_unchecked">#FF1B1E2A</color>
+    <color name="fl_checkbox_border">#FF6C7287</color>
+    <color name="fl_checkbox_disabled_checked">#FF23315A</color>
+    <color name="fl_checkbox_disabled_unchecked">#FF15171F</color>
+    <color name="fl_checkbox_disabled_border">#FF3A3F52</color>
+    <color name="fl_chevron">#FFA6ACC2</color>
+</resources>

@@ -1,0 +1,27 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <style name="FlashLinkSessionTheme" parent="android:Theme.Material.Light.NoActionBar">
+        <item name="android:colorPrimary">@color/fl_blue</item>
+        <item name="android:colorPrimaryDark">@color/fl_paper</item>
+        <item name="android:colorAccent">@color/fl_blue</item>
+        <item name="android:colorControlActivated">@color/fl_blue</item>
+        <item name="android:colorControlHighlight">@color/fl_ripple</item>
+        <item name="android:windowBackground">@color/fl_paper</item>
+        <item name="android:statusBarColor">@color/fl_paper</item>
+        <item name="android:windowLightStatusBar">true</item>
+        <item name="android:navigationBarColor">@color/fl_paper</item>
+        <item name="android:textColorPrimary">@color/fl_ink</item>
+        <item name="android:textColorSecondary">@color/fl_muted</item>
+        <item name="android:alertDialogTheme">@style/FlashLinkSessionDialogTheme</item>
+        <item name="android:dialogTheme">@style/FlashLinkSessionDialogTheme</item>
+    </style>
+
+    <style name="FlashLinkSessionDialogTheme" parent="android:Theme.Material.Light.Dialog.Alert">
+        <item name="android:colorPrimary">@color/fl_blue</item>
+        <item name="android:colorAccent">@color/fl_blue</item>
+        <item name="android:colorControlActivated">@color/fl_blue</item>
+        <item name="android:colorControlHighlight">@color/fl_ripple</item>
+        <item name="android:textColorPrimary">@color/fl_ink</item>
+        <item name="android:textColorSecondary">@color/fl_muted</item>
+    </style>
+</resources>
