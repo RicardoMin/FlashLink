@@ -15,6 +15,9 @@ import zipfile
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 ASSETS = pathlib.Path(__file__).resolve().parent / "assets"
+DEFAULT_UI_DIR = ROOT / "apps/flashlink_host/build/windows/x64/runner/Release"
+UI_REQUIRED = ("flashlink_host.exe", "flutter_windows.dll", "data/",
+               "data/icudtl.dat", "data/flutter_assets/")
 DIGEST = "233008e46f4c0e501a586cbfd6c4fd4a4c0d414a0b5fc7f13c070eb92ec3824b"
 ENGINE_COMMIT = "63d35f702ee9e362e43263742981836ec0710384"
 ENGINE_PATCH = ROOT / "integrations/sunshine/live-settings.patch"
@@ -24,6 +27,36 @@ VDD_DIGESTS = {
     "mttvdd.cat": "08a0093fc9b2e32b287a6f8a77ca4de0a31830d29fc33d2b13a918dc859468f6",
     "vdd_settings.xml": "edb2501d6d5da17f66d15d4b97a6f4a3f0d8963165ac4a6a6259d95118288020",
 }
+
+
+def ui_files(release_dir):
+    """Map archive names to files for the Flutter Desktop host UI under `ui/`."""
+    release_dir = pathlib.Path(release_dir)
+    if not release_dir.is_dir():
+        raise ValueError(
+            f"Flutter Desktop UI build not found at {release_dir}. Run "
+            "`flutter build windows --release` in apps/flashlink_host or pass --ui-dir.")
+    missing = []
+    for name in UI_REQUIRED:
+        path = release_dir / name.rstrip("/")
+        if not (path.is_dir() if name.endswith("/") else path.is_file()):
+            missing.append(name)
+    if missing:
+        raise ValueError(
+            f"Flutter Desktop UI build is incomplete at {release_dir}: missing {', '.join(missing)}")
+    files = {}
+    for path in sorted(release_dir.rglob("*")):
+        relative = path.relative_to(release_dir)
+        if path.is_symlink():
+            raise ValueError(f"The Flutter Desktop UI build contains a symbolic link: {relative}")
+        if path.is_file():
+            files[f"ui/{relative.as_posix()}"] = path
+    return files
+
+
+def write_ui(archive, files):
+    for name, path in sorted(files.items()):
+        archive.write(path, name)
 
 
 def build_patched_host(original, engine_dir, target):
@@ -71,6 +104,9 @@ def main():
     parser.add_argument("--target", default="x86_64-pc-windows-msvc")
     parser.add_argument("--rust-sysroot", type=pathlib.Path)
     parser.add_argument("--llvm-mingw", type=pathlib.Path)
+    parser.add_argument("--ui-dir", type=pathlib.Path, default=DEFAULT_UI_DIR,
+                        help="Flutter Desktop Release directory installed as ui/ "
+                             f"(default: {DEFAULT_UI_DIR.relative_to(ROOT)})")
     parser.add_argument("--output", type=pathlib.Path,
                         help="Write a separate EXE/ZIP pair here. By default update dist/ and install/.")
     args = parser.parse_args()
@@ -79,6 +115,10 @@ def main():
         args.output = ROOT / "dist" / "FlashLink-Windows-x64.zip"
     if args.output.suffix.lower() != ".zip":
         parser.error("--output must name the portable .zip archive")
+    try:
+        ui = ui_files(args.ui_dir)
+    except ValueError as error:
+        parser.error(str(error))
     original = args.sunshine_zip.read_bytes()
     if hashlib.sha256(original).hexdigest() != DIGEST:
         parser.error("Sunshine ZIP digest differs from the pinned upstream release")
@@ -115,11 +155,13 @@ def main():
             out.writestr("NOTICE.txt", notice)
             out.writestr("使用说明.txt", (ASSETS/"使用说明.txt").read_text(encoding="utf-8").replace("\n", "\r\n").encode("utf-8-sig"))
             out.write(ASSETS/"mttvdd/LICENSE", "licenses/MttVDD-LICENSE")
+            out.write(ASSETS/"Flutter-LICENSE.txt", "licenses/Flutter-LICENSE.txt")
             out.write(args.sunshine_license, "licenses/Sunshine-LICENSE")
             with zipfile.ZipFile(io.BytesIO(original)) as engine:
                 for item in engine.infolist():
                     if not item.is_dir():
                         out.writestr(item.filename, engine.read(item))
+            write_ui(out, ui)
             for license_ in sorted((rust/"licenses").glob("*.txt")):
                 out.write(license_, f"licenses/rust/{license_.name}")
             if (rust/"COPYRIGHT-library.html").exists():

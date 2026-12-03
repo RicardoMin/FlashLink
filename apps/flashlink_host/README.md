@@ -37,6 +37,16 @@ build/windows/x64/runner/Release/
 └── data/            # flutter_assets、app.so、icudtl.dat
 ```
 
-M4 打包时需将上述**整个目录**平铺到主机可执行文件旁的 `ui/` 中，
-即 `ui/flashlink_host.exe`、`ui/flutter_windows.dll`、`ui/data/`。
-Rust 端会以 `ui/` 为工作目录启动界面（也支持 `FLASHLINK_HOST_UI_EXE` 覆盖）。
+打包脚本 `crates/host-windows/bundle.py` 会把上述**整个目录**平铺到主机可执行文件旁的
+`ui/` 中，即 `ui/flashlink_host.exe`、`ui/flutter_windows.dll`、`ui/data/`。默认读取
+`build/windows/x64/runner/Release`，也可以显式指定：
+
+```powershell
+python crates/host-windows/bundle.py --engine-dir target/sunshine/engine `
+  --sunshine-zip target/sunshine/upstream.zip --sunshine-license target/sunshine/engine/Sunshine-LICENSE `
+  --ui-dir apps/flashlink_host/build/windows/x64/runner/Release
+```
+
+缺少 `flashlink_host.exe`、`flutter_windows.dll` 或 `data/` 时，打包脚本会报错并提示先运行
+`flutter build windows --release`。Rust 端以 `ui/` 为工作目录启动界面（也支持
+`FLASHLINK_HOST_UI_EXE` 覆盖）；没有 `ui/` 时回退到 Win32 界面。

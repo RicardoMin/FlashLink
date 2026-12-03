@@ -122,13 +122,21 @@ pacman -S --needed git curl mingw-w64-ucrt-x86_64-{gcc,cmake,ninja,cppwinrt,curl
 bash crates/host-windows/build-sunshine.sh
 ```
 
-下载基线版本的 `Sunshine-Windows-AMD64-lite.zip` 到 Downloads。回到 PowerShell，使用编译好的引擎与官方资源一起打包。[Sunshine 发行包](https://github.com/SunshineStream/Sunshine/releases/tag/v2026.914.233613)
+下载基线版本的 `Sunshine-Windows-AMD64-lite.zip` 到 Downloads。先构建 Flutter 主机界面，再用编译好的引擎与官方资源一起打包。
 
 ```powershell
-python crates/host-windows/bundle.py --engine-dir target/sunshine/engine --sunshine-zip "$env:USERPROFILE\Downloads\Sunshine-Windows-AMD64-lite.zip" --sunshine-license target/sunshine/engine/Sunshine-LICENSE
+cd apps/flashlink_host
+flutter build windows --release
+cd ../..
 ```
 
-打包脚本核验 Sunshine 的 SHA-256 后生成单文件 EXE 和便携 ZIP，默认同步到 `install/`，并保留 `dist/` 中的构建副本。
+构建产物位于 `apps/flashlink_host/build/windows/x64/runner/Release`。打包脚本会把它复制为压缩包内的 `ui/`，也可以用 `--ui-dir` 指定其他构建目录；缺少 `flashlink_host.exe`、`flutter_windows.dll` 或 `data/` 时会直接报错。[Sunshine 发行包](https://github.com/SunshineStream/Sunshine/releases/tag/v2026.914.233613)
+
+```powershell
+python crates/host-windows/bundle.py --engine-dir target/sunshine/engine --sunshine-zip "$env:USERPROFILE\Downloads\Sunshine-Windows-AMD64-lite.zip" --sunshine-license target/sunshine/engine/Sunshine-LICENSE --ui-dir apps/flashlink_host/build/windows/x64/runner/Release
+```
+
+打包脚本核验 Sunshine 的 SHA-256 后生成单文件 EXE 和便携 ZIP，默认同步到 `install/`，并保留 `dist/` 中的构建副本。便携 ZIP 中的 `ui/` 是 Flutter 主机界面，升级时会随其余发行文件一起替换并清理旧资源。
 
 ### Android 控制端
 

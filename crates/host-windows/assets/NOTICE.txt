@@ -7,6 +7,14 @@ FlashLink host and launcher
   FlashLink source and build instructions are in the same repository revision
   as the Windows package in install/ at https://github.com/RicardoMin/FlashLink.
 
+Flutter desktop control panel
+  The ui/ folder contains the FlashLink Windows control panel built with Flutter
+  3.38.9 from https://github.com/flutter/flutter. Flutter and the Flutter engine
+  are Copyright 2013 The Flutter Authors and licensed under the BSD 3-Clause
+  license reproduced in licenses/Flutter-LICENSE.txt. The Dart AOT snapshot and
+  engine binaries are built from the same pinned Flutter revision as the rest of
+  the FlashLink release.
+
 Sunshine
   Developed by the Sunshine authors and contributors.
   Release: v2026.914.233613
