@@ -3,7 +3,7 @@
     android:shape="rectangle">
     <gradient
         android:angle="0"
-        android:endColor="@color/fl_blue"
-        android:startColor="@color/fl_pink" />
+        android:endColor="?attr/flAccentColor"
+        android:startColor="?attr/flAccentText" />
     <corners android:radius="1dp" />
 </shape>

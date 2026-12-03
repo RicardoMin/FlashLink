@@ -28,7 +28,6 @@ import android.view.WindowInsets;
 import android.view.WindowInsetsController;
 import android.view.WindowManager;
 import android.view.animation.AccelerateDecelerateInterpolator;
-import android.view.animation.AccelerateInterpolator;
 import android.view.animation.OvershootInterpolator;
 import android.view.animation.PathInterpolator;
 import android.widget.FrameLayout;
@@ -77,11 +76,12 @@ public final class FlashLinkSessionActivity extends Activity {
     private final Runnable timeout = () -> fail("配对已超时，请在两端重新发起连接。");
 
     @Override protected void onCreate(Bundle state) {
+        FlashLinkDesign.applyAccent(this);
         super.onCreate(state);
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_SECURE);
-        applyChrome();
         buildInterface();
         setContentView(root);
+        applyChrome();
         gameOpen = state != null && state.getBoolean("player");
         if (gameOpen) return; // Android will deliver the result of the existing child.
         if (state != null && state.getBoolean("recovering")) {
@@ -194,8 +194,9 @@ public final class FlashLinkSessionActivity extends Activity {
 
         ImageView mark = new ImageView(this);
         mark.setImageResource(R.drawable.fl_bolt);
+        mark.setColorFilter(palette.onAccent);
         GradientDrawable badge = new GradientDrawable(GradientDrawable.Orientation.TL_BR,
-                new int[]{0xffff7eb3, palette.blue});
+                new int[]{FlashLinkDesign.mix(palette.accent, palette.surface, 0.15f), palette.accent});
         badge.setCornerRadius(dp(18));
         mark.setBackground(badge);
         mark.setPadding(dp(15), dp(15), dp(15), dp(15));
@@ -234,7 +235,7 @@ public final class FlashLinkSessionActivity extends Activity {
 
         FrameLayout dotHolder = new FrameLayout(this);
         phaseDot = new View(this);
-        phaseDot.setBackground(FlashLinkDesign.circle(palette.blue));
+        phaseDot.setBackground(FlashLinkDesign.circle(palette.accent));
         dotHolder.addView(phaseDot, new FrameLayout.LayoutParams(dp(9), dp(9), Gravity.CENTER));
         row.addView(dotHolder, new LinearLayout.LayoutParams(dp(18), dp(18)));
 
@@ -269,11 +270,11 @@ public final class FlashLinkSessionActivity extends Activity {
     private View buildPinCard(FlashLinkDesign.Palette palette) {
         LinearLayout pin = new LinearLayout(this);
         pin.setOrientation(LinearLayout.VERTICAL);
-        pin.setBackground(FlashLinkDesign.shape(palette.pinkSoft, FlashLinkDesign.RADIUS_MD, this));
+        pin.setBackground(FlashLinkDesign.shape(palette.soft, FlashLinkDesign.RADIUS_MD, this));
         pin.setPadding(dp(16), dp(14), dp(16), dp(14));
         pin.setVisibility(View.GONE);
 
-        TextView label = text("在电脑上核对验证码", 13, palette.pink, Typeface.BOLD);
+        TextView label = text("在电脑上核对验证码", 13, palette.accentText, Typeface.BOLD);
         pin.addView(label);
 
         pinText = text("", 34, palette.ink, Typeface.BOLD);
@@ -322,7 +323,7 @@ public final class FlashLinkSessionActivity extends Activity {
     }
 
     private TextView action(String label, boolean filled, FlashLinkDesign.Palette palette) {
-        TextView view = text(label, 15, filled ? palette.onBlue : palette.blue,
+        TextView view = text(label, 15, filled ? palette.onAccent : palette.accentText,
                 Typeface.BOLD);
         view.setGravity(Gravity.CENTER);
         view.setMinHeight(dp(48));
@@ -330,10 +331,10 @@ public final class FlashLinkSessionActivity extends Activity {
         view.setClickable(true);
         view.setFocusable(true);
         view.setBackground(filled
-                ? FlashLinkDesign.pressable(palette.blue, Color.TRANSPARENT,
-                        FlashLinkDesign.RADIUS_SM, FlashLinkDesign.alpha(palette.onBlue, 0.22f), this)
+                ? FlashLinkDesign.pressable(palette.accent, Color.TRANSPARENT,
+                        FlashLinkDesign.RADIUS_SM, FlashLinkDesign.alpha(palette.onAccent, 0.22f), this)
                 : FlashLinkDesign.pressable(palette.surface, palette.outline,
-                        FlashLinkDesign.RADIUS_SM, FlashLinkDesign.alpha(palette.blue, 0.16f), this));
+                        FlashLinkDesign.RADIUS_SM, FlashLinkDesign.alpha(palette.accent, 0.16f), this));
         return view;
     }
 
@@ -393,22 +394,15 @@ public final class FlashLinkSessionActivity extends Activity {
     private void setStatus(CharSequence value) {
         if (status == null || value == null) return;
         String next = value.toString();
-        if (status.getText().toString().equals(next)) return;
+        if (next.contentEquals(status.getText())) return;
         status.animate().cancel();
+        status.setText(next);
         if (FlashLinkDesign.reduced(this)) {
-            status.setText(next);
             status.setAlpha(1f);
-            return;
+        } else {
+            status.setAlpha(0.35f);
+            status.animate().alpha(1f).setDuration(FlashLinkDesign.MEDIUM).start();
         }
-        status.animate()
-                .alpha(0f)
-                .setDuration(FlashLinkDesign.QUICK)
-                .setInterpolator(new AccelerateInterpolator())
-                .withEndAction(() -> {
-                    status.setText(next);
-                    status.animate().alpha(1f).setDuration(FlashLinkDesign.MEDIUM).start();
-                })
-                .start();
     }
 
     private void setDetail(CharSequence value) {
@@ -466,8 +460,7 @@ public final class FlashLinkSessionActivity extends Activity {
         if (phaseDot != null) {
             FlashLinkDesign.Palette palette = FlashLinkDesign.of(this);
             int color = next == Phase.ERROR ? palette.danger
-                    : next == Phase.PAIRING ? palette.pink
-                    : palette.blue;
+                    : palette.accent;
             phaseDot.setBackground(FlashLinkDesign.circle(color));
         }
         if (resumed) applyMotion();
@@ -508,16 +501,11 @@ public final class FlashLinkSessionActivity extends Activity {
 
     private void retryConnect() {
         if (!resumed || isFinishing() || isDestroyed()) return;
-        stopped = false;
-        consent = null;
-        current = null;
-        hideRetry();
-        hidePin();
-        updatePhase(Phase.CONNECTING);
-        setStatus("正在重新连接…");
-        setDetail("正在准备安全连接…");
-        closeButton.setText("取消连接");
-        new Thread(this::connect, "FlashLink retry").start();
+        // Keep Flutter's activity-result recipient and isolate callbacks still
+        // unwinding from the failed attempt, including its expired deadline.
+        Intent retry = new Intent(getIntent()).addFlags(Intent.FLAG_ACTIVITY_FORWARD_RESULT);
+        startActivity(retry);
+        finish();
     }
 
     // ---- Connection flow --------------------------------------------------
@@ -694,7 +682,7 @@ public final class FlashLinkSessionActivity extends Activity {
         android.app.AlertDialog dialog = builder.create();
         dialog.setOnShowListener(d -> {
             FlashLinkDesign.Palette palette = FlashLinkDesign.of(this);
-            FlashLinkDesign.tintDialogButtons(dialog, palette.blue, palette.muted);
+            FlashLinkDesign.tintDialogButtons(dialog, palette.accentText, palette.muted);
         });
         dialog.show();
     }
@@ -827,8 +815,8 @@ public final class FlashLinkSessionActivity extends Activity {
 
         ShimmerBar(Context context, FlashLinkDesign.Palette palette) {
             super(context);
-            pink = palette.pink;
-            blue = palette.blue;
+            pink = FlashLinkDesign.mix(palette.accent, palette.surface, 0.26f);
+            blue = palette.accent;
             animator.setDuration(1500);
             animator.setRepeatCount(ValueAnimator.INFINITE);
             animator.setInterpolator(new android.view.animation.LinearInterpolator());

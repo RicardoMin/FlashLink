@@ -145,12 +145,15 @@ void main() {
     bridge.emit(const NavigateMessage(page: HostPage.devices));
     await pumpEventQueue();
     expect(controller.page, HostPage.devices);
+    expect(bridge.commands.where((c) => c.type == 'list_devices'), hasLength(1));
     bridge.emit(const NavigateMessage(page: HostPage.update));
     await pumpEventQueue();
     expect(controller.page, HostPage.update);
 
     controller.selectPage(HostPage.logs);
     expect(controller.page, HostPage.logs);
+    controller.selectPage(HostPage.devices);
+    expect(bridge.commands.where((c) => c.type == 'list_devices'), hasLength(2));
   });
 
   test('devices, logs and licenses update the model', () async {

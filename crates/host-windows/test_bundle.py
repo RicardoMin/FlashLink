@@ -1,6 +1,9 @@
 """Unit tests for staging the Flutter Desktop host UI in bundle.py (no Cargo or network)."""
 
 import importlib.util
+import hashlib
+import io
+import struct
 from pathlib import Path
 import shutil
 import tempfile
@@ -15,6 +18,9 @@ SPEC.loader.exec_module(bundle)
 RELEASE_FILES = {
     "flashlink_host.exe": b"host ui",
     "flutter_windows.dll": b"flutter engine",
+    "msvcp140.dll": b"crt",
+    "vcruntime140.dll": b"crt",
+    "vcruntime140_1.dll": b"crt",
     "native_assets.json": b"{}",
     "data/app.so": b"dart aot",
     "data/icudtl.dat": b"icu",
@@ -37,37 +43,31 @@ class UiStaging(unittest.TestCase):
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_bytes(body)
 
-    def test_maps_every_release_file_under_ui(self):
+    def test_includes_every_release_file(self):
         staged = bundle.ui_files(self.release)
-        self.assertEqual(sorted(staged), sorted("ui/" + name for name in RELEASE_FILES))
+        self.assertEqual(sorted(staged), sorted(RELEASE_FILES))
         for name, path in staged.items():
             self.assertTrue(path.is_file(), name)
 
-    def test_writes_ui_entries_into_the_archive(self):
+    def test_gui_overlay_has_valid_bounds_digest_and_files(self):
         staged = bundle.ui_files(self.release)
-        archive = self.root / "package.zip"
-        with zipfile.ZipFile(archive, "w") as out:
-            bundle.write_ui(out, staged)
-        with zipfile.ZipFile(archive) as package:
-            names = package.namelist()
-            self.assertEqual(package.read("ui/data/icudtl.dat"), b"icu")
-        self.assertIn("ui/flashlink_host.exe", names)
-        self.assertIn("ui/flutter_windows.dll", names)
-        self.assertIn("ui/data/flutter_assets/AssetManifest.bin", names)
+        host = b"MZ" + bundle.UI_MAGIC
+        image = bundle.embed_ui(host, bundle.ui_archive(staged))
+        digest, size, magic = struct.unpack("<32sQ16s", image[-56:])
+        self.assertEqual(magic, bundle.UI_MAGIC)
+        self.assertEqual(len(host) + size + 56, len(image))
+        payload = image[len(host):-56]
+        self.assertEqual(hashlib.sha256(payload).digest(), digest)
+        with zipfile.ZipFile(io.BytesIO(payload)) as package:
+            for name, data in RELEASE_FILES.items():
+                self.assertEqual(package.read(name), data)
 
     def test_missing_build_directory_explains_how_to_build(self):
         with self.assertRaisesRegex(ValueError, r"flutter build windows --release"):
             bundle.ui_files(self.root / "missing")
 
     def test_missing_required_entries_are_named(self):
-        cases = {
-            "flashlink_host.exe": "flashlink_host.exe",
-            "flutter_windows.dll": "flutter_windows.dll",
-            "data": "data/",
-            "data/icudtl.dat": "data/icudtl.dat",
-            "data/flutter_assets": "data/flutter_assets",
-        }
-        for relative, label in cases.items():
+        for relative in bundle.UI_REQUIRED:
             with self.subTest(missing=relative):
                 shutil.rmtree(self.release)
                 self.release.mkdir()
@@ -79,7 +79,7 @@ class UiStaging(unittest.TestCase):
                     target.unlink()
                 with self.assertRaises(ValueError) as caught:
                     bundle.ui_files(self.release)
-                self.assertIn(label, str(caught.exception))
+                self.assertIn(relative, str(caught.exception))
 
     def test_rejects_a_symlink_inside_the_build(self):
         target = self.release / "data/app.so"

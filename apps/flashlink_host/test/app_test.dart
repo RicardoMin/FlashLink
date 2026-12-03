@@ -3,6 +3,7 @@ import 'package:flashlink_host/app.dart';
 import 'package:flashlink_host/controller.dart';
 import 'package:flashlink_host/protocol.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 import 'fakes.dart';
@@ -104,17 +105,72 @@ void main() {
     await tester.pumpWidget(const SizedBox());
   });
 
-  testWidgets('devices can be listed and revoked', (tester) async {
+  testWidgets('pairing Enter follows focus and defaults to deny',
+      (tester) async {
+    final (_, bridge) = await _pumpConnected(tester, sampleSnapshot());
+    for (final allow in [false, true]) {
+      final id = 'pair-$allow';
+      bridge.emit(SnapshotMessage(
+        snapshot: sampleSnapshot(
+          consent: ConsentRequest(
+            id: id,
+            address: '192.168.1.4',
+            name: 'Pixel',
+            code: '123456',
+          ),
+        ),
+      ));
+      await tester.pumpAndSettle();
+      final deny = Focus.of(tester.element(find.text('拒绝')));
+      expect(deny.hasPrimaryFocus, isTrue);
+      if (allow) {
+        Focus.of(tester.element(find.text('允许连接'))).requestFocus();
+        await tester.pump();
+      }
+      await tester.sendKeyEvent(LogicalKeyboardKey.enter);
+      await tester.pumpAndSettle();
+      expect(bridge.commands.last.toJson(),
+          {'type': 'respond_consent', 'id': id, 'allow': allow});
+    }
+    await tester.pumpWidget(const SizedBox());
+  });
+
+  testWidgets('restoring the physical display requires confirmation',
+      (tester) async {
     final (_, bridge) = await _pumpConnected(
       tester,
-      sampleSnapshot(
-        devices: const [
-          DeviceInfo(id: 'dev-1', name: 'Pixel 9', enabled: true),
-        ],
-      ),
+      sampleSnapshot(engine: EngineState.stopped),
+    );
+    for (final choice in ['取消', '确认恢复']) {
+      final restore = find.text('恢复实体屏');
+      await tester.ensureVisible(restore);
+      await tester.tap(restore);
+      await tester.pumpAndSettle();
+      expect(bridge.commands.where((c) => c.type == 'restore_display'), isEmpty);
+      await tester.tap(find.text(choice));
+      await tester.pumpAndSettle();
+    }
+    expect(bridge.commands.where((c) => c.type == 'restore_display'), hasLength(1));
+    await tester.pumpWidget(const SizedBox());
+  });
+
+  testWidgets('devices can be listed and revoked when the host becomes ready',
+      (tester) async {
+    final (_, bridge) = await _pumpConnected(
+      tester,
+      sampleSnapshot(engine: EngineState.stopped),
     );
 
     await tester.tap(find.byKey(const ValueKey<String>('nav-devices')));
+    await tester.pumpAndSettle();
+    expect(find.text('等待主机就绪'), findsOneWidget);
+    expect(bridge.commands.where((c) => c.type == 'list_devices'), isEmpty);
+    bridge.emit(SnapshotMessage(snapshot: sampleSnapshot()));
+    await tester.pumpAndSettle();
+    expect(bridge.commands.where((c) => c.type == 'list_devices'), hasLength(1));
+    bridge.emit(const DevicesMessage(devices: [
+      DeviceInfo(id: 'dev-1', name: 'Pixel 9', enabled: true),
+    ]));
     await tester.pumpAndSettle();
     expect(find.text('Pixel 9'), findsOneWidget);
     expect(find.text('已启用'), findsOneWidget);

@@ -75,6 +75,6 @@ Windows Desktop Duplication 在静止桌面上也会用缓存的画面重新合�
 
 ## 构建
 
-Windows 构建脚本从 Sunshine `v2026.914.233613` 的固定提交编译带会话内画质调整补丁的引擎。打包工具校验官方资源包和引擎构建记录，将新引擎及归档的 SHA-256 编入 Rust 主程序，再生成离线单文件 EXE 和便携 ZIP。单文件版按引擎归档摘要缓存运行时，升级后会解包对应版本。便携 ZIP 同时包含 Flutter 3.38.9 构建的 `ui/` 控制面板；包清单会让升级替换新增文件并删除旧界面资源，界面缺失时主机回退到 Win32 窗口。[Sunshine 构建](../crates/host-windows/build-sunshine.sh) · [Windows 打包](../crates/host-windows/bundle.py)
+Windows 构建脚本从 Sunshine `v2026.914.233613` 的固定提交编译带会话内画质调整补丁的引擎。打包工具校验官方资源包和引擎构建记录，将新引擎及归档的 SHA-256 编入 Rust 主程序，再生成离线单文件 EXE 和便携 ZIP。单文件版按引擎归档摘要缓存运行时，升级后会解包对应版本。两种发行格式的 FlashLink.exe 都内置同一套 Flutter 控制面板。主机在当前用户的本地目录按资源 SHA-256 解包，旧版便携更新器可继续通过原有文件清单升级。[Sunshine 构建](../crates/host-windows/build-sunshine.sh) · [Windows 打包](../crates/host-windows/bundle.py)
 
 Android 构建脚本从固定提交的 Moonlight Android `v12.1` 应用补丁，将 Flutter AAR、Rust 动态库和 Moonlight 原生库打进同一个 APK。[Android 构建](../apps/android/build.py)

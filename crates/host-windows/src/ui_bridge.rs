@@ -444,8 +444,20 @@ impl State {
     }
 }
 
-/// Flutter host UI: `FLASHLINK_HOST_UI_EXE` wins, otherwise `ui/flashlink_host.exe` beside this exe.
+/// Prefer the developer override, then the bundled release UI, then a loose developer build.
 pub fn frontend_path() -> Option<PathBuf> {
+    if env::var_os(ENV_FRONTEND).is_none_or(|p| p.is_empty()) {
+        match crate::bundle::prepare_ui() {
+            Ok(Some(runner)) => return Some(runner),
+            Ok(None) => {}
+            Err(error) => {
+                crate::gui::notice(&format!(
+                    "无法准备 Flutter 控制面板，将使用基础界面。\n{error}"
+                ));
+                return None;
+            }
+        }
+    }
     resolve_frontend(
         env::var_os(ENV_FRONTEND),
         env::current_exe().ok().as_deref(),
@@ -745,7 +757,7 @@ impl Prompt for UiPrompt {
     }
 }
 
-/// Everything the host loop owns while the Flutter UI is attached.
+/// The host owns its engine and update state independently of the optional control panel.
 pub struct Session {
     options: Options,
     state: State,
@@ -772,15 +784,30 @@ pub struct Session {
 
 impl Session {
     pub fn new(options: Options, state: State, bridge: Bridge, frontend: Frontend) -> Self {
+        Self {
+            bridge: Some(bridge),
+            frontend: Some(frontend),
+            ..Self::start_host(options, state, crate::gui::start)
+        }
+    }
+
+    fn start_host(
+        options: Options,
+        state: State,
+        start: impl FnOnce(
+            Options,
+            mpsc::Sender<Event>,
+        ) -> (mpsc::Sender<Action>, thread::JoinHandle<()>),
+    ) -> Self {
         let (event_tx, events) = mpsc::channel();
-        let (commands, worker) = crate::gui::start(options.clone(), event_tx.clone());
+        let (commands, worker) = start(options.clone(), event_tx.clone());
         let (fw_tx, fw_rx) = mpsc::channel();
         let (report_tx, report_rx) = mpsc::channel();
         Self {
             options,
             state,
-            bridge: Some(bridge),
-            frontend: Some(frontend),
+            bridge: None,
+            frontend: None,
             commands,
             worker,
             event_tx,
@@ -809,6 +836,21 @@ impl Session {
 
     fn ui_attached(&self) -> bool {
         self.bridge.as_ref().is_some_and(|b| !b.closed())
+    }
+
+    pub fn needs_launcher(&self, tray_available: bool) -> bool {
+        (!self.ui_attached() && self.ui_visible)
+            || (!tray_available && (!self.ui_attached() || !self.ui_visible))
+    }
+
+    pub fn open_ui(&mut self, exe: &Path) -> Result<(), String> {
+        if self.bridge.is_none() {
+            self.ui_visible = true;
+            let (bridge, frontend) = Bridge::start(exe, self.state.snapshot())?;
+            self.bridge = Some(bridge);
+            self.frontend = Some(frontend);
+        }
+        Ok(())
     }
 
     fn acknowledge_startup(&mut self) {
@@ -841,6 +883,9 @@ impl Session {
                 _ => {}
             }
             for msg in self.state.apply(&event) {
+                if matches!(msg, ServerMsg::ShowWindow) {
+                    self.ui_visible = true;
+                }
                 self.send(&msg);
             }
         }
@@ -1112,10 +1157,7 @@ impl Session {
                 self.ui_visible = true;
                 self.send(&ServerMsg::ShowWindow);
             }
-            TrayAction::Devices => {
-                self.navigate("devices");
-                self.list_devices();
-            }
+            TrayAction::Devices => self.navigate("devices"),
             TrayAction::Report => self.export_report(),
             TrayAction::Update => {
                 self.navigate("update");
@@ -1131,6 +1173,9 @@ impl Session {
         self.drain_events();
         self.drain_results();
         self.poll_update();
+        // The reader marks EOF only after enqueuing the final command (possibly quit_host).
+        // Observe that flag before draining, so a close racing this tick is handled next time.
+        let disconnected = self.bridge.as_ref().is_some_and(Bridge::closed);
         let messages = self.bridge.as_ref().map(Bridge::recv).unwrap_or_default();
         for msg in messages {
             self.handle(msg);
@@ -1140,9 +1185,9 @@ impl Session {
                 snapshot: Box::new(snapshot),
             });
         }
-        // Without its UI process the host would be invisible, so the UI going away ends the session.
-        if !self.ui_attached() || self.frontend.as_mut().is_some_and(Frontend::exited) {
-            self.quit = true;
+        if disconnected {
+            self.bridge.take();
+            self.frontend.take();
         }
         self.quit
     }
@@ -1189,6 +1234,43 @@ mod tests {
 
     fn hello(token: &str, protocol: u32) -> String {
         serde_json::json!({"type": "hello", "token": token, "protocol": protocol}).to_string()
+    }
+
+    #[test]
+    fn a_lost_panel_keeps_the_worker_until_an_explicit_quit() {
+        let mut session =
+            Session::start_host(Options::default(), State::new("pc".into()), |_, events| {
+                let (commands, rx) = mpsc::channel();
+                let worker = thread::spawn(move || {
+                    events.send(online()).unwrap();
+                    while let Ok(command) = rx.recv() {
+                        if matches!(command, Action::Stop) {
+                            break;
+                        }
+                    }
+                });
+                (commands, worker)
+            });
+        // Simulate EOF with the final incoming messages already in the reader's queue.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let _peer = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (writer, _) = listener.accept().unwrap();
+        let (tx, inbox) = mpsc::channel();
+        tx.send(ClientMsg::WindowVisibility { visible: false })
+            .unwrap();
+        session.bridge = Some(Bridge {
+            writer,
+            inbox,
+            closed: Arc::new(AtomicBool::new(true)),
+        });
+        assert!(!session.tick());
+        assert!(session.bridge.is_none());
+        assert!(!session.worker.is_finished());
+        assert!(!session.needs_launcher(true));
+        assert!(session.needs_launcher(false));
+        session.tray(TrayAction::Exit);
+        assert!(session.tick());
+        session.finish().unwrap();
     }
 
     #[test]

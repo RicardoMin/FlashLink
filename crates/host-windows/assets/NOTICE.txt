@@ -8,7 +8,7 @@ FlashLink host and launcher
   as the Windows package in install/ at https://github.com/RicardoMin/FlashLink.
 
 Flutter desktop control panel
-  The ui/ folder contains the FlashLink Windows control panel built with Flutter
+  The Windows executable includes the FlashLink Windows control panel built with Flutter
   3.38.9 from https://github.com/flutter/flutter. Flutter and the Flutter engine
   are Copyright 2013 The Flutter Authors and licensed under the BSD 3-Clause
   license reproduced in licenses/Flutter-LICENSE.txt. The Dart AOT snapshot and

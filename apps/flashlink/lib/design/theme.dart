@@ -165,13 +165,13 @@ abstract final class FlTheme {
       outlinedButtonTheme: OutlinedButtonThemeData(
           style: OutlinedButton.styleFrom(
               minimumSize: const Size(64, 44),
-              foregroundColor: p.blue,
+              foregroundColor: p.actionText,
               side: BorderSide(color: p.outline),
               shape: RoundedRectangleBorder(
                   borderRadius: BorderRadius.circular(FlRadius.sm)))),
       textButtonTheme: TextButtonThemeData(
           style: TextButton.styleFrom(
-              foregroundColor: p.blue, minimumSize: const Size(48, 44))),
+              foregroundColor: p.actionText, minimumSize: const Size(48, 44))),
       segmentedButtonTheme: SegmentedButtonThemeData(
           style: ButtonStyle(
               backgroundColor: WidgetStateProperty.resolveWith((s) =>

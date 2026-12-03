@@ -6,6 +6,7 @@ import android.app.AlertDialog;
 import android.content.Context;
 import android.content.res.ColorStateList;
 import android.content.res.Configuration;
+import android.content.res.TypedArray;
 import android.graphics.Color;
 import android.graphics.Insets;
 import android.graphics.drawable.GradientDrawable;
@@ -18,11 +19,7 @@ import android.view.WindowInsets;
 import android.view.WindowManager;
 import android.widget.Button;
 
-/**
- * The pink-blue design tokens and motion rules shared with
- * apps/flashlink/lib/design on the native Android surfaces. Text pairs keep a
- * WCAG AA contrast ratio of at least 4.5:1 in both palettes.
- */
+/** Appearance and motion of the Android connection and streaming UI. */
 public final class FlashLinkDesign {
     public static final int QUICK = 140;
     public static final int MEDIUM = 240;
@@ -36,50 +33,75 @@ public final class FlashLinkDesign {
     public static final class Palette {
         public final boolean dark;
         public final int ink, muted, paper, surface, outline;
-        public final int blue, onBlue, blueSoft, pink, onPink, pinkSoft;
-        public final int online, offline, danger;
+        public final int accent, onAccent, accentText, soft;
+        public final int offline, danger;
         public final int[] cover;
 
-        private Palette(boolean dark, int ink, int muted, int paper, int surface, int outline,
-                        int blue, int onBlue, int blueSoft, int pink, int onPink, int pinkSoft,
-                        int online, int offline, int danger, int[] cover) {
-            this.dark = dark;
-            this.ink = ink;
-            this.muted = muted;
-            this.paper = paper;
-            this.surface = surface;
-            this.outline = outline;
-            this.blue = blue;
-            this.onBlue = onBlue;
-            this.blueSoft = blueSoft;
-            this.pink = pink;
-            this.onPink = onPink;
-            this.pinkSoft = pinkSoft;
-            this.online = online;
-            this.offline = offline;
-            this.danger = danger;
-            this.cover = cover;
+        private Palette(Context context) {
+            dark = isDark(context);
+            ink = context.getColor(R.color.fl_ink);
+            muted = context.getColor(R.color.fl_muted);
+            paper = context.getColor(R.color.fl_paper);
+            surface = context.getColor(R.color.fl_surface);
+            outline = context.getColor(R.color.fl_outline);
+            offline = context.getColor(R.color.fl_offline);
+            danger = context.getColor(R.color.fl_danger);
+            TypedArray colors = context.obtainStyledAttributes(accentStyle(context),
+                    R.styleable.FlashLinkPalette);
+            try {
+                accent = colors.getColor(R.styleable.FlashLinkPalette_flAccentColor, ink);
+                onAccent = colors.getColor(R.styleable.FlashLinkPalette_flOnAccent, surface);
+                accentText = colors.getColor(R.styleable.FlashLinkPalette_flAccentText, ink);
+            } finally {
+                colors.recycle();
+            }
+            soft = mix(surface, accent, dark ? 0.14f : 0.09f);
+            cover = new int[]{mix(paper, accent, 0.06f), soft, mix(paper, accent, 0.25f)};
         }
     }
 
-    public static final Palette LIGHT = new Palette(false,
-            0xff2c2228, 0xff7d6d76, 0xfffdf9fb, 0xffffffff, 0x1873445a,
-            0xffe47ea8, 0xffffffff, 0xfffdf1f6, 0xffe885ad, 0xffffffff, 0xfffef0f5,
-            0xff72c6a1, 0xffc7b8c0, 0xffd95b73,
-            new int[]{0xfffff6fa, 0xfffee6f0, 0xfff8cde0});
-
-    public static final Palette DARK = new Palette(true,
-            0xfff5eef2, 0xffb5a5ae, 0xff161217, 0xff211b22, 0x26f2cddc,
-            0xffee99bc, 0xff421629, 0xff301f29, 0xfff2a2c3, 0xff421629, 0xff38222e,
-            0xff82d3b0, 0xff7c6e76, 0xfff28a9d,
-            new int[]{0xff3b2331, 0xff522e43, 0xff6e3d59});
-
     private FlashLinkDesign() {}
 
+    static String accentKey(Context context) {
+        return context.getSharedPreferences("flashlink_appearance", Context.MODE_PRIVATE)
+                .getString("accent", "pink");
+    }
+
+    static void setAccent(Context context, String key) {
+        context.getSharedPreferences("flashlink_appearance", Context.MODE_PRIVATE)
+                .edit().putString("accent", key).apply();
+    }
+
+    private static int accentStyle(Context context) {
+        switch (accentKey(context)) {
+            case "blue": return R.style.FlashLinkAccentBlue;
+            case "yellow": return R.style.FlashLinkAccentYellow;
+            case "green": return R.style.FlashLinkAccentGreen;
+            case "mono": return R.style.FlashLinkAccentMono;
+            default: return R.style.FlashLinkAccentPink;
+        }
+    }
+
+    public static void applyAccent(Context context) {
+        context.getTheme().applyStyle(accentStyle(context), true);
+    }
+
+    private static boolean isDark(Context context) {
+        return (context.getResources().getConfiguration().uiMode & Configuration.UI_MODE_NIGHT_MASK)
+                == Configuration.UI_MODE_NIGHT_YES;
+    }
+
     public static Palette of(Context context) {
-        int mode = context.getResources().getConfiguration().uiMode
-                & Configuration.UI_MODE_NIGHT_MASK;
-        return mode == Configuration.UI_MODE_NIGHT_YES ? DARK : LIGHT;
+        return new Palette(context);
+    }
+
+    // Controls over streamed video use dark surfaces even when the phone uses light mode.
+    public static Palette overVideo(Context context) {
+        if (isDark(context)) return of(context);
+        Configuration config = new Configuration(context.getResources().getConfiguration());
+        config.uiMode = (config.uiMode & ~Configuration.UI_MODE_NIGHT_MASK)
+                | Configuration.UI_MODE_NIGHT_YES;
+        return of(context.createConfigurationContext(config));
     }
 
     public static int dp(Context context, float value) {

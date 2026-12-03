@@ -256,32 +256,39 @@ class _HostHomeState extends State<HostHome> {
           return Stack(
             children: [
               Positioned.fill(
-                child: Row(
-                  children: [
-                    _HostRail(
-                      controller: controller,
-                      extended: extended,
-                      onSelectSection: _selectSection,
-                    ),
-                    Expanded(
-                      child: SafeArea(
-                        child: Column(
-                          crossAxisAlignment: CrossAxisAlignment.stretch,
-                          children: [
-                            _HostHeaderBar(
-                              controller: controller,
-                              layout: layout,
-                            ),
-                            Expanded(child: _page(controller, layout)),
-                          ],
+                child: ExcludeFocus(
+                  excluding: consent != null || offer != null,
+                  child: Row(
+                    children: [
+                      _HostRail(
+                        controller: controller,
+                        extended: extended,
+                        onSelectSection: _selectSection,
+                      ),
+                      Expanded(
+                        child: SafeArea(
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.stretch,
+                            children: [
+                              _HostHeaderBar(
+                                controller: controller,
+                                layout: layout,
+                              ),
+                              Expanded(child: _page(controller, layout)),
+                            ],
+                          ),
                         ),
                       ),
-                    ),
-                  ],
+                    ],
+                  ),
                 ),
               ),
               if (consent != null)
-                ConsentOverlay(controller: controller, consent: consent)
+                ConsentOverlay(
+                  key: ValueKey(consent.id),
+                  controller: controller,
+                  consent: consent,
+                )
               else if (offer != null)
                 OfferOverlay(controller: controller, offer: offer),
             ],
@@ -778,8 +785,6 @@ class ConsentOverlay extends StatelessWidget {
                 constraints: const BoxConstraints(maxWidth: 470),
                 child: CallbackShortcuts(
                   bindings: <ShortcutActivator, VoidCallback>{
-                    const SingleActivator(LogicalKeyboardKey.enter): allow,
-                    const SingleActivator(LogicalKeyboardKey.numpadEnter): allow,
                     const SingleActivator(LogicalKeyboardKey.escape): deny,
                   },
                   child: FocusScope(
@@ -875,6 +880,7 @@ class ConsentOverlay extends StatelessWidget {
                                         child: OutlinedButton(
                                           key: const ValueKey<String>(
                                               'consent-deny'),
+                                          autofocus: true,
                                           onPressed: busy ? null : deny,
                                           child: const Text('拒绝'),
                                         ),

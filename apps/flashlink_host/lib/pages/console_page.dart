@@ -353,6 +353,28 @@ class _PrivacyCard extends StatelessWidget {
   final HostUiController controller;
   final Snapshot snapshot;
 
+  Future<void> _confirmRestore(BuildContext context) async {
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (dialogContext) => AlertDialog(
+        title: const Text('恢复实体屏？'),
+        content: const Text('继续后，旁人将能在这台电脑的实体屏上看到 Windows 桌面。'),
+        actions: [
+          TextButton(
+            autofocus: true,
+            onPressed: () => Navigator.pop(dialogContext, false),
+            child: const Text('取消'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(dialogContext, true),
+            child: const Text('确认恢复'),
+          ),
+        ],
+      ),
+    );
+    if (confirmed == true) await controller.restoreDisplay();
+  }
+
   @override
   Widget build(BuildContext context) {
     final palette = FlPalette.of(context);
@@ -426,7 +448,9 @@ class _PrivacyCard extends StatelessWidget {
               child: Tooltip(
                 message: '先在主机上恢复物理显示；引擎在线时会被拒绝',
                 child: TextButton.icon(
-                  onPressed: () => unawaited(controller.restoreDisplay()),
+                  onPressed: snapshot.engine.state == EngineState.online
+                      ? null
+                      : () => _confirmRestore(context),
                   icon: const Icon(Icons.monitor_rounded, size: 18),
                   label: const Text('恢复实体屏'),
                 ),

@@ -83,6 +83,9 @@ class HostUiController extends ChangeNotifier {
 
   bool get devicesLoaded => _devicesLoaded;
 
+  bool get canListDevices =>
+      _snapshot?.engine.state == EngineState.online && consent == null;
+
   String? get logs => _logs;
 
   bool get logsTruncated => _logsTruncated;
@@ -201,6 +204,7 @@ class HostUiController extends ChangeNotifier {
   Future<void> quitHost() => send(HostCommand.quitHost);
 
   void selectPage(HostPage page) {
+    if (page == HostPage.devices && canListDevices) unawaited(listDevices());
     if (_page == page) return;
     _page = page;
     _notify();
@@ -259,8 +263,7 @@ class HostUiController extends ChangeNotifier {
       case final UpdateNoticeMessage notice:
         _announce(notice.message);
       case final NavigateMessage navigation:
-        _page = navigation.page;
-        _notify();
+        selectPage(navigation.page);
       case final ErrorMessage error:
         if (error.code == 'stale_consent') {
           _consentAnswering = false;
@@ -276,7 +279,11 @@ class HostUiController extends ChangeNotifier {
   }
 
   void _applySnapshot(Snapshot snapshot) {
+    final couldListDevices = canListDevices;
     _snapshot = snapshot;
+    if (_page == HostPage.devices && canListDevices && !couldListDevices) {
+      unawaited(listDevices());
+    }
     final devices = snapshot.devices;
     if (devices != null) {
       _devices = List<DeviceInfo>.unmodifiable(devices);

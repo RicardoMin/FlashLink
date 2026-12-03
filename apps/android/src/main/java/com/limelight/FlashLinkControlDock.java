@@ -37,7 +37,7 @@ final class FlashLinkControlDock extends FrameLayout {
     private boolean dragging;
     private final Runnable fade;
 
-    FlashLinkControlDock(Context context, ScrollView sheet, Runnable toggle, Runnable dismiss) {
+    FlashLinkControlDock(Context context, FlashLinkDesign.Palette palette, ScrollView sheet, Runnable toggle, Runnable dismiss) {
         super(context);
         this.sheet = sheet;
         slop = ViewConfiguration.get(context).getScaledTouchSlop();
@@ -58,8 +58,9 @@ final class FlashLinkControlDock extends FrameLayout {
         orb.setScaleType(ImageButton.ScaleType.CENTER);
         orb.setPadding(0, 0, 0, 0);
         orb.setImageResource(R.drawable.fl_bolt);
+        orb.setColorFilter(palette.onAccent);
         GradientDrawable disc = new GradientDrawable(GradientDrawable.Orientation.TL_BR,
-                new int[]{0xffff7eb3, 0xff2f6cf2});
+                new int[]{FlashLinkDesign.mix(palette.accent, palette.surface, 0.15f), palette.accent});
         disc.setShape(GradientDrawable.OVAL);
         disc.setStroke(dp(1), 0x66ffffff);
         RippleDrawable ripple = new RippleDrawable(ColorStateList.valueOf(0x40ffffff), disc, null);

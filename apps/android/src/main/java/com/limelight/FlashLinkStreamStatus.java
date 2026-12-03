@@ -21,7 +21,7 @@ final class FlashLinkStreamStatus extends TextView {
 
     FlashLinkStreamStatus(Activity activity) {
         super(activity);
-        FlashLinkDesign.Palette palette = FlashLinkDesign.DARK;
+        FlashLinkDesign.Palette palette = FlashLinkDesign.overVideo(activity);
         setVisibility(GONE);
         setTextSize(12);
         setTextColor(palette.ink);

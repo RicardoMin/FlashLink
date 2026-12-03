@@ -64,7 +64,13 @@ class DevicesPage extends StatelessWidget {
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
-              if (!controller.devicesLoaded && devices.isEmpty)
+              if (!controller.devicesLoaded && !controller.canListDevices)
+                const FlEmptyState(
+                  icon: Icons.devices_other_rounded,
+                  title: '等待主机就绪',
+                  message: '主机就绪并处理完当前连接请求后，将自动读取已授权设备。',
+                )
+              else if (!controller.devicesLoaded && devices.isEmpty)
                 const FlEntrance(
                   index: 0,
                   child: FlEmptyState(

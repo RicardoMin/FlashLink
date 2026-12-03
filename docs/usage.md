@@ -130,13 +130,13 @@ flutter build windows --release
 cd ../..
 ```
 
-构建产物位于 `apps/flashlink_host/build/windows/x64/runner/Release`。打包脚本会把它复制为压缩包内的 `ui/`，也可以用 `--ui-dir` 指定其他构建目录；缺少 `flashlink_host.exe`、`flutter_windows.dll` 或 `data/` 时会直接报错。[Sunshine 发行包](https://github.com/SunshineStream/Sunshine/releases/tag/v2026.914.233613)
+构建产物位于 `apps/flashlink_host/build/windows/x64/runner/Release`。打包脚本会将它嵌入两种发行格式的主程序，也可以用 `--ui-dir` 指定其他构建目录；缺少 `flashlink_host.exe`、`data/app.so`、Flutter 资源或 VC++ 运行库 时会直接报错。[Sunshine 发行包](https://github.com/SunshineStream/Sunshine/releases/tag/v2026.914.233613)
 
 ```powershell
 python crates/host-windows/bundle.py --engine-dir target/sunshine/engine --sunshine-zip "$env:USERPROFILE\Downloads\Sunshine-Windows-AMD64-lite.zip" --sunshine-license target/sunshine/engine/Sunshine-LICENSE --ui-dir apps/flashlink_host/build/windows/x64/runner/Release
 ```
 
-打包脚本核验 Sunshine 的 SHA-256 后生成单文件 EXE 和便携 ZIP，默认同步到 `install/`，并保留 `dist/` 中的构建副本。便携 ZIP 中的 `ui/` 是 Flutter 主机界面，升级时会随其余发行文件一起替换并清理旧资源。
+打包脚本核验 Sunshine 的 SHA-256 后生成单文件 EXE 和便携 ZIP，默认同步到 `install/`，并保留 `dist/` 中的构建副本。两种发行格式首次启动时均自动准备内置控制面板，便携版更新沿用原有安装清单。
 
 ### Android 控制端
 

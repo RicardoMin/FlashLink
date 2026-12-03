@@ -1,6 +1,8 @@
+import 'dart:async';
 import 'dart:io';
 
 import 'package:flutter/foundation.dart';
+import 'package:flutter/services.dart';
 
 import 'tokens.dart';
 
@@ -8,6 +10,7 @@ import 'tokens.dart';
 class FlAccentController extends ValueNotifier<FlAccent> {
   FlAccentController([super.value = FlAccent.pink, this._persist = false]);
 
+  static const _channel = MethodChannel('dev.flashlink/player');
   final bool _persist;
 
   /// App-wide shared accent controller used by default.
@@ -19,14 +22,19 @@ class FlAccentController extends ValueNotifier<FlAccent> {
     if (value == accent) return;
     value = accent;
     if (_persist) {
-      _saveQuietly(accent);
+      unawaited(_saveQuietly(accent));
     }
   }
 
   /// Loads any previously saved accent from local config storage.
-  void load() {
+  Future<void> load() async {
     if (!_persist) return;
     try {
+      if (!kIsWeb && defaultTargetPlatform == TargetPlatform.android) {
+        value =
+            FlAccent.fromKey(await _channel.invokeMethod<String>('getAccent'));
+        return;
+      }
       final file = _configFile();
       if (file == null || !file.existsSync()) return;
       value = FlAccent.fromKey(file.readAsStringSync());
@@ -35,8 +43,12 @@ class FlAccentController extends ValueNotifier<FlAccent> {
     }
   }
 
-  void _saveQuietly(FlAccent accent) {
+  Future<void> _saveQuietly(FlAccent accent) async {
     try {
+      if (!kIsWeb && defaultTargetPlatform == TargetPlatform.android) {
+        await _channel.invokeMethod<void>('setAccent', accent.storageKey);
+        return;
+      }
       final file = _configFile();
       if (file == null) return;
       file.parent.createSync(recursive: true);

@@ -1203,7 +1203,15 @@ diff --git a/app/src/main/java/com/limelight/preferences/StreamSettings.java b/a
 index f5bd203..23987b4 100644
 --- a/app/src/main/java/com/limelight/preferences/StreamSettings.java
 +++ b/app/src/main/java/com/limelight/preferences/StreamSettings.java
-@@ -64,7 +64,7 @@ public class StreamSettings extends Activity {
+@@ -57,6 +57,7 @@ public class StreamSettings extends Activity {
+     @Override
+     protected void onCreate(Bundle savedInstanceState) {
++        com.limelight.FlashLinkDesign.applyAccent(this);
+         super.onCreate(savedInstanceState);
+ 
+         previousPrefs = PreferenceConfiguration.readPreferences(this);
+ 
+@@ -64,7 +65,7 @@ public class StreamSettings extends Activity {
  
          setContentView(R.layout.activity_stream_settings);
  

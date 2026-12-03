@@ -9,9 +9,9 @@ import 'device_cover.dart';
 import 'player.dart';
 import 'session.dart';
 
-void main() {
+Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
-  flAccent.load();
+  await flAccent.load();
   runApp(const FlashLinkApp());
 }
 
@@ -205,7 +205,7 @@ class _HomeState extends State<_Home> with WidgetsBindingObserver {
             Icon(Icons.lock_outline_rounded, size: 18, color: p.blue),
             const SizedBox(width: 10),
             Expanded(
-                child: Text('桌面仅在已授权设备上显示。首次连接需要在电脑上核对确认码并允许。',
+                child: Text('首次连接时，请在电脑上核对确认码并允许。电脑屏幕默认显示桌面。需要隐藏时，请在连接后开启防窥模式。',
                     style: TextStyle(color: p.ink, height: 1.45))),
           ]),
         ),
@@ -458,9 +458,7 @@ class _ConnectLabel extends StatelessWidget {
   Widget build(BuildContext context) {
     final p = FlPalette.of(context);
     final dark = Theme.of(context).brightness == Brightness.dark;
-    final fg = online
-        ? (dark ? p.onPink : Color.lerp(p.pink, p.ink, .22)!)
-        : p.muted;
+    final fg = online ? (dark ? p.onPink : p.actionText) : p.muted;
     return DecoratedBox(
       decoration: BoxDecoration(
           color: online

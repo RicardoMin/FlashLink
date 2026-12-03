@@ -57,6 +57,29 @@ void main() {
     expect(FlLayout.medium.twoPane, isTrue);
   });
 
+  test('action labels have at least 4.5:1 contrast across all themes', () {
+    double contrast(Color a, Color b) {
+      final luminances = [a.computeLuminance(), b.computeLuminance()]..sort();
+      return (luminances.last + .05) / (luminances.first + .05);
+    }
+
+    for (final accent in FlAccent.values) {
+      for (final brightness in Brightness.values) {
+        final p = FlPalette.forAccent(accent, brightness);
+        for (final (label, background) in [
+          (p.buttonFg, p.buttonBg),
+          (p.onBlue, p.blue),
+          (p.onPink, p.pink),
+          (p.actionText, p.paper),
+          (p.actionText, p.surface),
+        ]) {
+          expect(contrast(label, background), greaterThanOrEqualTo(4.5),
+              reason: '${accent.label} / ${brightness.name}');
+        }
+      }
+    }
+  });
+
   testWidgets('entrance is instant when animations are disabled',
       (tester) async {
     await tester.pumpWidget(const MediaQuery(

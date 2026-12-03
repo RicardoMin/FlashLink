@@ -114,7 +114,9 @@ unsafe extern "system" fn wndproc(w: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
         return 0;
     }
     match msg {
-        WM_ERASEBKGND if standard_palette() => {
+        WM_ERASEBKGND
+            if standard_palette() && GetDlgItem(w, desktop_menu::OPEN as i32).is_null() =>
+        {
             paint_window(w, wp as HDC);
             1
         }
@@ -637,7 +639,7 @@ pub fn window(options: Options) -> Result<(), String> {
     if let Some(exe) = ui_bridge::frontend_path() {
         let state = ui_bridge::State::new(ui_bridge::host_name());
         if let Ok((bridge, frontend)) = ui_bridge::Bridge::start(&exe, state.snapshot()) {
-            return bridge_loop(main, options, state, bridge, frontend);
+            return bridge_loop(main, options, state, bridge, frontend, &exe);
         }
     }
     let normal = Font::new(16, false);
@@ -1187,12 +1189,49 @@ fn bridge_loop(
     state: ui_bridge::State,
     bridge: ui_bridge::Bridge,
     frontend: ui_bridge::Frontend,
+    frontend_exe: &Path,
 ) -> Result<(), String> {
     use ui_bridge::TrayAction;
     let mut tray = desktop_menu::Tray::install(main);
     SHELL_RESTARTED.with(|id| id.set(tray.shell_restarted));
     let mut session = ui_bridge::Session::new(options, state, bridge, frontend);
+    // This taskbar window is only shown if the panel is lost or cannot be reached via the tray.
+    let font = Font::new(16, false);
+    child(
+        main,
+        "STATIC",
+        "主机仍在运行。可以重新打开控制面板。",
+        0,
+        (16, 16, 356, 28),
+        &font,
+    );
+    child(
+        main,
+        "BUTTON",
+        "打开控制面板",
+        desktop_menu::OPEN,
+        (16, 56, 152, 36),
+        &font,
+    );
+    child(
+        main,
+        "BUTTON",
+        "退出主机",
+        desktop_menu::EXIT,
+        (182, 56, 128, 36),
+        &font,
+    );
+    let mut launcher_needed = Some(false);
     unsafe {
+        SetWindowPos(
+            main,
+            ptr::null_mut(),
+            0,
+            0,
+            400,
+            155,
+            SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
+        );
         SetTimer(main, 1, 150, None);
     }
     let mut msg = MSG::default();
@@ -1201,27 +1240,57 @@ fn bridge_loop(
             TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
-        let inputs = INPUT.with(|q| std::mem::take(&mut *q.borrow_mut()));
-        for input in inputs {
-            match input {
-                Input::RestoreTray => {
-                    tray.restore_icon();
-                    // Without a tray icon restore_icon shows this empty window; surface the Flutter UI instead.
-                    if !tray.available {
-                        visible(main, false);
-                        session.tray(TrayAction::Open);
-                    }
-                }
-                Input::Button(desktop_menu::OPEN) => session.tray(TrayAction::Open),
-                Input::Button(desktop_menu::DEVICES) => session.tray(TrayAction::Devices),
-                Input::Button(desktop_menu::REPORT) => session.tray(TrayAction::Report),
-                Input::Button(desktop_menu::UPDATE) => session.tray(TrayAction::Update),
-                Input::Button(desktop_menu::EXIT) => session.tray(TrayAction::Exit),
-                _ => {}
-            }
-        }
         if session.tick() {
             break;
+        }
+        let inputs = INPUT.with(|q| std::mem::take(&mut *q.borrow_mut()));
+        for input in inputs {
+            let action = match input {
+                Input::RestoreTray => {
+                    tray.restore_icon();
+                    launcher_needed = None;
+                    continue;
+                }
+                Input::Close(_) if tray.available => {
+                    visible(main, false);
+                    continue;
+                }
+                Input::Button(desktop_menu::OPEN) => TrayAction::Open,
+                Input::Button(desktop_menu::DEVICES) => TrayAction::Devices,
+                Input::Button(desktop_menu::REPORT) => TrayAction::Report,
+                Input::Button(desktop_menu::UPDATE) => TrayAction::Update,
+                Input::Button(desktop_menu::EXIT) | Input::Close(_) => TrayAction::Exit,
+                _ => continue,
+            };
+            if action != TrayAction::Exit {
+                if let Err(error) = session.open_ui(frontend_exe) {
+                    notice(&error);
+                    continue;
+                }
+            }
+            session.tray(action);
+        }
+        let needed = session.needs_launcher(tray.available);
+        if launcher_needed != Some(needed) {
+            // A host started with STARTF_USESHOWWINDOW/SW_HIDE would ignore its first
+            // ShowWindow(SW_SHOW). Reveal the recovery window without stealing focus.
+            let visibility = if needed {
+                SWP_SHOWWINDOW
+            } else {
+                SWP_HIDEWINDOW
+            };
+            unsafe {
+                SetWindowPos(
+                    main,
+                    ptr::null_mut(),
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | visibility,
+                );
+            }
+            launcher_needed = Some(needed);
         }
     }
     drop(tray);
