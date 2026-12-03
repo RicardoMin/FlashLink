@@ -1,6 +1,6 @@
 use super::{
     service::{self, Action, Event, PrivacyControl},
-    Options,
+    ui_bridge, Options,
 };
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use std::os::windows::process::CommandExt;
@@ -600,7 +600,7 @@ fn privacy_control(window: HWND, button: HWND, control: PrivacyControl) {
     enable(button, enabled);
     desktop_menu::set_privacy(window, label, enabled);
 }
-fn start(
+pub(crate) fn start(
     options: Options,
     events: mpsc::Sender<Event>,
 ) -> (mpsc::Sender<Action>, thread::JoinHandle<()>) {
@@ -633,6 +633,12 @@ pub fn window(options: Options) -> Result<(), String> {
             "无法打开 Windows 窗口：{}",
             io::Error::last_os_error()
         ));
+    }
+    if let Some(exe) = ui_bridge::frontend_path() {
+        let state = ui_bridge::State::new(ui_bridge::host_name());
+        if let Ok((bridge, frontend)) = ui_bridge::Bridge::start(&exe, state.snapshot()) {
+            return bridge_loop(main, options, state, bridge, frontend);
+        }
     }
     let normal = Font::new(16, false);
     let button_font = Font::new(15, false);
@@ -1174,7 +1180,58 @@ pub fn window(options: Options) -> Result<(), String> {
     Ok(())
 }
 
-fn export_report(directory: &Path) -> Result<String, String> {
+/// Hosts the tray icon and message pump while the Flutter UI process owns every visible window.
+fn bridge_loop(
+    main: HWND,
+    options: Options,
+    state: ui_bridge::State,
+    bridge: ui_bridge::Bridge,
+    frontend: ui_bridge::Frontend,
+) -> Result<(), String> {
+    use ui_bridge::TrayAction;
+    let mut tray = desktop_menu::Tray::install(main);
+    SHELL_RESTARTED.with(|id| id.set(tray.shell_restarted));
+    let mut session = ui_bridge::Session::new(options, state, bridge, frontend);
+    unsafe {
+        SetTimer(main, 1, 150, None);
+    }
+    let mut msg = MSG::default();
+    while unsafe { GetMessageW(&mut msg, ptr::null_mut(), 0, 0) } > 0 {
+        unsafe {
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+        let inputs = INPUT.with(|q| std::mem::take(&mut *q.borrow_mut()));
+        for input in inputs {
+            match input {
+                Input::RestoreTray => {
+                    tray.restore_icon();
+                    // Without a tray icon restore_icon shows this empty window; surface the Flutter UI instead.
+                    if !tray.available {
+                        visible(main, false);
+                        session.tray(TrayAction::Open);
+                    }
+                }
+                Input::Button(desktop_menu::OPEN) => session.tray(TrayAction::Open),
+                Input::Button(desktop_menu::DEVICES) => session.tray(TrayAction::Devices),
+                Input::Button(desktop_menu::REPORT) => session.tray(TrayAction::Report),
+                Input::Button(desktop_menu::UPDATE) => session.tray(TrayAction::Update),
+                Input::Button(desktop_menu::EXIT) => session.tray(TrayAction::Exit),
+                _ => {}
+            }
+        }
+        if session.tick() {
+            break;
+        }
+    }
+    drop(tray);
+    unsafe {
+        DestroyWindow(main);
+    }
+    session.finish()
+}
+
+pub(crate) fn export_report(directory: &Path) -> Result<String, String> {
     match export_report_to(directory, None) {
         Ok(path) => Ok(path),
         Err(_) => Err("请检查文稿文件夹写入权限及 PowerShell 的执行状态。".into()),
@@ -1220,7 +1277,7 @@ fn export_report_to(directory: &Path, output_dir: Option<&Path>) -> Result<Strin
     Ok(String::from_utf8_lossy(&result.stdout).trim().to_owned())
 }
 
-fn firewall_setup(engine: &Path, base: u16) -> Result<String, String> {
+pub(crate) fn firewall_setup(engine: &Path, base: u16) -> Result<String, String> {
     let gui = std::env::current_exe().map_err(|e| e.to_string())?;
     // Pass paths as quoted PowerShell literals (apostrophes doubled). Only the firewall
     // helper elevates. The GUI and desktop streaming engine retain the user's token.
