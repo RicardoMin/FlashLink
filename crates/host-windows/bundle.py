@@ -156,6 +156,7 @@ def main():
             out.writestr("使用说明.txt", (ASSETS/"使用说明.txt").read_text(encoding="utf-8").replace("\n", "\r\n").encode("utf-8-sig"))
             out.write(ASSETS/"mttvdd/LICENSE", "licenses/MttVDD-LICENSE")
             out.write(ASSETS/"Flutter-LICENSE.txt", "licenses/Flutter-LICENSE.txt")
+            out.write(ROOT/"LICENSES/IBM-Plex-OFL-1.1.txt", "licenses/IBM-Plex-OFL-1.1.txt")
             out.write(args.sunshine_license, "licenses/Sunshine-LICENSE")
             with zipfile.ZipFile(io.BytesIO(original)) as engine:
                 for item in engine.infolist():

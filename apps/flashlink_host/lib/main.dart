@@ -1,5 +1,6 @@
 import 'dart:io';
 
+import 'package:flashlink/design.dart';
 import 'package:flutter/material.dart';
 
 import 'app.dart';
@@ -9,6 +10,7 @@ import 'window_channel.dart';
 
 void main() {
   WidgetsFlutterBinding.ensureInitialized();
+  flAccent.load();
   final controller = _createController();
   runApp(
     FlashLinkHostApp(

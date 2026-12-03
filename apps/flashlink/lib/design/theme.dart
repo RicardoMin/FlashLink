@@ -1,13 +1,49 @@
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 
 import 'motion.dart';
 import 'tokens.dart';
 
 abstract final class FlTheme {
-  static ThemeData light() => _build(FlPalette.light, Brightness.light);
-  static ThemeData dark() => _build(FlPalette.dark, Brightness.dark);
+  static ThemeData light({FlAccent accent = FlAccent.pink}) =>
+      _build(FlPalette.forAccent(accent, Brightness.light), Brightness.light);
+  static ThemeData dark({FlAccent accent = FlAccent.pink}) =>
+      _build(FlPalette.forAccent(accent, Brightness.dark), Brightness.dark);
+
+  /// Primary UI font family bundled under SIL OFL 1.1 (`IBM Plex Sans SC`).
+  static const String fontFamily = 'IBMPlexSansSC';
+
+  /// Includes the `packages/flashlink/` qualified name so dependent apps
+  /// (such as `apps/flashlink_host`) resolve the exact bundled weights without
+  /// duplicating font assets, followed by crisp CJK system fallbacks for rare
+  /// glyphs.
+  static const List<String> fontFamilyFallback = <String>[
+    'packages/flashlink/IBMPlexSansSC',
+    'Microsoft YaHei UI',
+    'Noto Sans CJK SC',
+    'PingFang SC',
+    'sans-serif',
+  ];
+
+  /// Monospace font family bundled under SIL OFL 1.1 (`IBM Plex Mono`).
+  static const String monoFontFamily = 'IBMPlexMono';
+
+  /// Monospace fallback chain so embedded Chinese text uses IBM Plex Sans SC
+  /// instead of falling back to blurry system serif fonts.
+  static const List<String> monoFontFamilyFallback = <String>[
+    'packages/flashlink/IBMPlexMono',
+    'IBMPlexSansSC',
+    'packages/flashlink/IBMPlexSansSC',
+    'Consolas',
+    'Microsoft YaHei UI',
+    'Noto Sans CJK SC',
+    'monospace',
+  ];
 
   static ThemeData _build(FlPalette p, Brightness brightness) {
+    final platform = defaultTargetPlatform;
+    const family = fontFamily;
+    const fallback = fontFamilyFallback;
     final scheme = ColorScheme.fromSeed(
             seedColor: p.blue, brightness: brightness)
         .copyWith(
@@ -24,10 +60,16 @@ abstract final class FlTheme {
       outlineVariant: p.outline,
       error: p.danger,
     );
+    final baseTypography = Typography.material2021(platform: platform);
     final text = (brightness == Brightness.light
-            ? Typography.material2021().black
-            : Typography.material2021().white)
-        .apply(bodyColor: p.ink, displayColor: p.ink);
+            ? baseTypography.black
+            : baseTypography.white)
+        .apply(
+      fontFamily: family,
+      fontFamilyFallback: fallback,
+      bodyColor: p.ink,
+      displayColor: p.ink,
+    );
     final shape = RoundedRectangleBorder(borderRadius: FlRadius.card);
     const pageTransitions = PageTransitionsTheme(builders: {
       TargetPlatform.android: FlPageTransitions(),
@@ -39,6 +81,8 @@ abstract final class FlTheme {
     return ThemeData(
       useMaterial3: true,
       brightness: brightness,
+      fontFamily: family,
+      fontFamilyFallback: fallback,
       colorScheme: scheme,
       scaffoldBackgroundColor: p.paper,
       canvasColor: p.paper,
@@ -69,7 +113,11 @@ abstract final class FlTheme {
       listTileTheme: ListTileThemeData(
           iconColor: p.blue,
           textColor: p.ink,
-          subtitleTextStyle: TextStyle(color: p.muted, height: 1.45),
+          subtitleTextStyle: TextStyle(
+              fontFamily: family,
+              fontFamilyFallback: fallback,
+              color: p.muted,
+              height: 1.45),
           shape: shape),
       dividerTheme: DividerThemeData(color: p.outline, space: 1),
       navigationBarTheme: NavigationBarThemeData(
@@ -79,6 +127,8 @@ abstract final class FlTheme {
         elevation: 0,
         height: 68,
         labelTextStyle: WidgetStateProperty.resolveWith((states) => TextStyle(
+            fontFamily: family,
+            fontFamilyFallback: fallback,
             fontSize: 12,
             fontWeight: states.contains(WidgetState.selected)
                 ? FontWeight.w700
@@ -92,13 +142,24 @@ abstract final class FlTheme {
         indicatorColor: p.pinkSoft,
         selectedIconTheme: IconThemeData(color: p.pink),
         unselectedIconTheme: IconThemeData(color: p.muted),
-        selectedLabelTextStyle:
-            TextStyle(color: p.ink, fontWeight: FontWeight.w700),
-        unselectedLabelTextStyle: TextStyle(color: p.muted),
+        selectedLabelTextStyle: TextStyle(
+            fontFamily: family,
+            fontFamilyFallback: fallback,
+            color: p.ink,
+            fontWeight: FontWeight.w700),
+        unselectedLabelTextStyle: TextStyle(
+            fontFamily: family,
+            fontFamilyFallback: fallback,
+            color: p.muted),
       ),
       filledButtonTheme: FilledButtonThemeData(
           style: FilledButton.styleFrom(
               minimumSize: const Size(64, 44),
+              backgroundColor: p.buttonBg,
+              foregroundColor: p.buttonFg,
+              side: p.buttonBordered
+                  ? BorderSide(color: p.outline)
+                  : BorderSide.none,
               shape: RoundedRectangleBorder(
                   borderRadius: BorderRadius.circular(FlRadius.sm)))),
       outlinedButtonTheme: OutlinedButtonThemeData(
@@ -111,10 +172,25 @@ abstract final class FlTheme {
       textButtonTheme: TextButtonThemeData(
           style: TextButton.styleFrom(
               foregroundColor: p.blue, minimumSize: const Size(48, 44))),
+      segmentedButtonTheme: SegmentedButtonThemeData(
+          style: ButtonStyle(
+              backgroundColor: WidgetStateProperty.resolveWith((s) =>
+                  s.contains(WidgetState.selected) ? p.pinkSoft : p.surface),
+              foregroundColor: WidgetStateProperty.resolveWith((s) =>
+                  s.contains(WidgetState.selected) ? p.ink : p.muted),
+              side: WidgetStatePropertyAll(BorderSide(color: p.outline)),
+              textStyle: WidgetStatePropertyAll(TextStyle(
+                  fontFamily: family,
+                  fontFamilyFallback: fallback,
+                  fontSize: 13.5,
+                  fontWeight: FontWeight.w600)))),
       snackBarTheme: SnackBarThemeData(
           behavior: SnackBarBehavior.floating,
           backgroundColor: p.ink,
-          contentTextStyle: TextStyle(color: p.paper),
+          contentTextStyle: TextStyle(
+              fontFamily: family,
+              fontFamilyFallback: fallback,
+              color: p.paper),
           shape: RoundedRectangleBorder(
               borderRadius: BorderRadius.circular(FlRadius.sm))),
       dialogTheme: DialogThemeData(
@@ -137,7 +213,11 @@ abstract final class FlTheme {
           waitDuration: const Duration(milliseconds: 500),
           decoration: BoxDecoration(
               color: p.ink, borderRadius: BorderRadius.circular(6)),
-          textStyle: TextStyle(color: p.paper, fontSize: 12)),
+          textStyle: TextStyle(
+              fontFamily: family,
+              fontFamilyFallback: fallback,
+              color: p.paper,
+              fontSize: 12)),
     );
   }
 }

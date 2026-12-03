@@ -15,6 +15,11 @@ Flutter desktop control panel
   engine binaries are built from the same pinned Flutter revision as the rest of
   the FlashLink release.
 
+IBM Plex Sans SC & IBM Plex Mono fonts
+  Copyright © 2017–2025 IBM Corp. Licensed under the SIL Open Font License,
+  Version 1.1 (OFL-1.1), reproduced in licenses/IBM-Plex-OFL-1.1.txt.
+  Upstream source: https://github.com/IBM/plex.
+
 Sunshine
   Developed by the Sunshine authors and contributors.
   Release: v2026.914.233613

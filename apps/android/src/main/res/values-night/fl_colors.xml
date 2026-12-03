@@ -1,27 +1,27 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <!-- Mirrors FlPalette.dark from apps/flashlink/lib/design/tokens.dart. -->
-    <color name="fl_ink">#FFEEF0F8</color>
-    <color name="fl_ink_disabled">#FF6C7287</color>
-    <color name="fl_muted">#FFA6ACC2</color>
-    <color name="fl_muted_disabled">#FF6C7287</color>
-    <color name="fl_paper">#FF11131B</color>
-    <color name="fl_surface">#FF1B1E2A</color>
-    <color name="fl_outline">#29C8D0FF</color>
-    <color name="fl_blue">#FF8FB0FF</color>
-    <color name="fl_on_blue">#FF0B1A3F</color>
-    <color name="fl_blue_soft">#FF23315A</color>
-    <color name="fl_pink">#FFFF9FC7</color>
-    <color name="fl_pink_soft">#FF4A2236</color>
-    <color name="fl_ripple">#298FB0FF</color>
-    <color name="fl_danger">#FFFF8A9A</color>
+    <color name="fl_ink">#FFF5EEF2</color>
+    <color name="fl_ink_disabled">#FF7C6E76</color>
+    <color name="fl_muted">#FFB5A5AE</color>
+    <color name="fl_muted_disabled">#FF7C6E76</color>
+    <color name="fl_paper">#FF161217</color>
+    <color name="fl_surface">#FF211B22</color>
+    <color name="fl_outline">#26F2CDDC</color>
+    <color name="fl_blue">#FFEE99BC</color>
+    <color name="fl_on_blue">#FF421629</color>
+    <color name="fl_blue_soft">#FF301F29</color>
+    <color name="fl_pink">#FFF2A2C3</color>
+    <color name="fl_pink_soft">#FF38222E</color>
+    <color name="fl_ripple">#29F2A2C3</color>
+    <color name="fl_danger">#FFF28A9D</color>
 
-    <color name="fl_checkbox_checked">#FF8FB0FF</color>
-    <color name="fl_checkbox_checked_mark">#FF0B1A3F</color>
-    <color name="fl_checkbox_unchecked">#FF1B1E2A</color>
-    <color name="fl_checkbox_border">#FF6C7287</color>
-    <color name="fl_checkbox_disabled_checked">#FF23315A</color>
-    <color name="fl_checkbox_disabled_unchecked">#FF15171F</color>
-    <color name="fl_checkbox_disabled_border">#FF3A3F52</color>
-    <color name="fl_chevron">#FFA6ACC2</color>
+    <color name="fl_checkbox_checked">#FFEE99BC</color>
+    <color name="fl_checkbox_checked_mark">#FF421629</color>
+    <color name="fl_checkbox_unchecked">#FF211B22</color>
+    <color name="fl_checkbox_border">#FF7C6E76</color>
+    <color name="fl_checkbox_disabled_checked">#FF38222E</color>
+    <color name="fl_checkbox_disabled_unchecked">#FF1B151D</color>
+    <color name="fl_checkbox_disabled_border">#FF4A3A44</color>
+    <color name="fl_chevron">#FFB5A5AE</color>
 </resources>

@@ -9,20 +9,31 @@ import 'device_cover.dart';
 import 'player.dart';
 import 'session.dart';
 
-void main() => runApp(const FlashLinkApp());
+void main() {
+  WidgetsFlutterBinding.ensureInitialized();
+  flAccent.load();
+  runApp(const FlashLinkApp());
+}
 
 class FlashLinkApp extends StatelessWidget {
-  const FlashLinkApp({super.key, this.controller});
+  const FlashLinkApp({super.key, this.controller, this.accent});
   final ConnectionController? controller;
+  final FlAccentController? accent;
 
   @override
-  Widget build(BuildContext context) => MaterialApp(
+  Widget build(BuildContext context) {
+    final accentController = accent ?? flAccent;
+    return ValueListenableBuilder<FlAccent>(
+      valueListenable: accentController,
+      builder: (context, selected, _) => MaterialApp(
         title: 'FlashLink',
         debugShowCheckedModeBanner: false,
-        theme: FlTheme.light(),
-        darkTheme: FlTheme.dark(),
-        home: _Home(controller: controller),
-      );
+        theme: FlTheme.light(accent: selected),
+        darkTheme: FlTheme.dark(accent: selected),
+        home: _Home(controller: controller, accent: accentController),
+      ),
+    );
+  }
 }
 
 enum _Tab { devices, help, settings }
@@ -36,8 +47,9 @@ const _destinations = [
 ];
 
 class _Home extends StatefulWidget {
-  const _Home({this.controller});
+  const _Home({this.controller, this.accent});
   final ConnectionController? controller;
+  final FlAccentController? accent;
   @override
   State<_Home> createState() => _HomeState();
 }
@@ -142,12 +154,15 @@ class _HomeState extends State<_Home> with WidgetsBindingObserver {
               aspectRatio: 16 / 9,
               child: Stack(fit: StackFit.expand, children: [
                 DeviceCover(available: online != null),
-                const DecoratedBox(
+                DecoratedBox(
                     decoration: BoxDecoration(
                         gradient: LinearGradient(
                             begin: Alignment.center,
                             end: Alignment.bottomCenter,
-                            colors: [Colors.transparent, Color(0xb033245a)]))),
+                            colors: [
+                      Colors.transparent,
+                      p.ink.withValues(alpha: .14),
+                    ]))),
                 Material(
                     type: MaterialType.transparency,
                     child: InkWell(
@@ -156,8 +171,8 @@ class _HomeState extends State<_Home> with WidgetsBindingObserver {
                             : () => _showResult(controller.connect(online)),
                         child: Align(
                             alignment: const Alignment(0, .8),
-                            child: AnimatedSwitcher(
-                              duration: FlMotion.of(context, FlMotion.medium),
+                            child: FlPageSwitcher(
+                              offset: 4,
                               child: _ConnectLabel(
                                   key: ValueKey((opening, online != null)),
                                   opening: opening,
@@ -282,6 +297,7 @@ class _HomeState extends State<_Home> with WidgetsBindingObserver {
           padding: padding,
           children: const [_Help()]);
     } else if (_tab == _Tab.settings) {
+      final accentController = widget.accent ?? flAccent;
       page = ListView(
           key: const ValueKey(_Tab.settings),
           padding: padding,
@@ -301,17 +317,40 @@ class _HomeState extends State<_Home> with WidgetsBindingObserver {
             ),
             const SizedBox(height: 12),
             FlEntrance(
-                index: 1,
+              index: 1,
+              child: FlCard(
+                padding: const EdgeInsets.all(16),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Row(children: [
+                      const FlIconBadge(Icons.palette_outlined, pink: true),
+                      const SizedBox(width: 12),
+                      Text('主题色',
+                          style: Theme.of(context).textTheme.titleMedium),
+                    ]),
+                    const SizedBox(height: 14),
+                    ValueListenableBuilder<FlAccent>(
+                      valueListenable: accentController,
+                      builder: (context, selected, _) => FlAccentPicker(
+                        selected: selected,
+                        onSelected: accentController.select,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+            const SizedBox(height: 12),
+            FlEntrance(
+                index: 2,
                 child: _UpdateEntry(
                     enabled: controller.phase == SessionPhase.idle)),
           ]);
     } else {
       page = _devices(p, wide, padding);
     }
-    return AnimatedSwitcher(
-        duration: FlMotion.of(context, FlMotion.medium),
-        switchInCurve: FlMotion.standard,
-        child: page);
+    return FlPageSwitcher(child: page);
   }
 
   Widget _devices(FlPalette p, bool wide, EdgeInsets padding) {
@@ -418,10 +457,26 @@ class _ConnectLabel extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final p = FlPalette.of(context);
+    final dark = Theme.of(context).brightness == Brightness.dark;
+    final fg = online
+        ? (dark ? p.onPink : Color.lerp(p.pink, p.ink, .22)!)
+        : p.muted;
     return DecoratedBox(
       decoration: BoxDecoration(
-          color: online ? p.pink : const Color(0x661c2033),
-          borderRadius: BorderRadius.circular(FlRadius.pill)),
+          color: online
+              ? (dark ? p.pink : p.surface.withValues(alpha: .95))
+              : p.surface.withValues(alpha: dark ? .72 : .85),
+          borderRadius: BorderRadius.circular(FlRadius.pill),
+          border: Border.all(color: p.outline),
+          boxShadow: online
+              ? [
+                  BoxShadow(
+                    color: p.pink.withValues(alpha: dark ? .2 : .18),
+                    blurRadius: 14,
+                    offset: const Offset(0, 4),
+                  )
+                ]
+              : null),
       child: Padding(
         padding: const EdgeInsets.fromLTRB(18, 8, 12, 8),
         child: Row(mainAxisSize: MainAxisSize.min, children: [
@@ -432,11 +487,11 @@ class _ConnectLabel extends StatelessWidget {
                       ? '进入桌面'
                       : '设备不可用',
               style: TextStyle(
-                  color: online ? p.onPink : Colors.white,
-                  fontSize: 17,
+                  color: fg,
+                  fontSize: 16,
                   fontWeight: FontWeight.w600)),
           if (online)
-            Icon(Icons.chevron_right, color: p.onPink)
+            Icon(Icons.chevron_right, color: fg)
           else
             const SizedBox(width: 6),
         ]),
@@ -546,7 +601,9 @@ class _DeviceRow extends StatelessWidget {
                 borderRadius: FlRadius.card,
                 border: Border.all(
                     width: 1.5,
-                    color: selected ? p.pink : Colors.transparent)),
+                    color: selected
+                        ? p.pink.withValues(alpha: .65)
+                        : Colors.transparent)),
             child: FlCard(
                 child: Row(children: [
               Expanded(

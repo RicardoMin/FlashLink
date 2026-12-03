@@ -31,11 +31,19 @@ class _Core implements SessionCore {
 }
 
 void main() {
-  test('themes carry the pink-blue palette', () {
-    expect(FlTheme.light().extension<FlPalette>(), same(FlPalette.light));
-    expect(FlTheme.dark().extension<FlPalette>(), same(FlPalette.dark));
-    expect(FlTheme.light().colorScheme.primary, FlPalette.light.blue);
-    expect(FlTheme.light().colorScheme.secondary, FlPalette.light.pink);
+  test('themes carry the pink-blue palette and bundled IBM Plex fonts', () {
+    final light = FlTheme.light();
+    final dark = FlTheme.dark();
+    expect(light.extension<FlPalette>(), same(FlPalette.light));
+    expect(dark.extension<FlPalette>(), same(FlPalette.dark));
+    expect(light.colorScheme.primary, FlPalette.light.blue);
+    expect(light.colorScheme.secondary, FlPalette.light.pink);
+    expect(light.textTheme.bodyMedium?.fontFamily, 'IBMPlexSansSC');
+    expect(light.textTheme.bodyMedium?.fontFamilyFallback,
+        contains('packages/flashlink/IBMPlexSansSC'));
+    expect(FlTheme.monoFontFamily, 'IBMPlexMono');
+    expect(FlTheme.monoFontFamilyFallback,
+        contains('packages/flashlink/IBMPlexSansSC'));
     final mid = FlPalette.light.lerp(FlPalette.dark, .5);
     expect(mid.cover, hasLength(FlPalette.light.cover.length));
   });
@@ -56,8 +64,8 @@ void main() {
         child: Directionality(
             textDirection: TextDirection.ltr,
             child: FlEntrance(index: 3, child: Text('ready')))));
-    final opacity = tester.widget<Opacity>(find.byType(Opacity));
-    expect(opacity.opacity, 1);
+    final fade = tester.widget<FadeTransition>(find.byType(FadeTransition));
+    expect(fade.opacity.value, 1);
   });
 
   testWidgets('entrance settles with motion enabled', (tester) async {
@@ -65,7 +73,9 @@ void main() {
         textDirection: TextDirection.ltr,
         child: FlEntrance(index: 9, child: Text('ready'))));
     await tester.pumpAndSettle();
-    expect(tester.widget<Opacity>(find.byType(Opacity)).opacity, 1);
+    expect(
+        tester.widget<FadeTransition>(find.byType(FadeTransition)).opacity.value,
+        1);
   });
 
   testWidgets('status pill labels', (tester) async {
@@ -92,6 +102,48 @@ void main() {
         Brightness.dark);
     expect(find.text('书房电脑'), findsWidgets);
     expect(tester.takeException(), isNull);
+    await tester.pumpWidget(const SizedBox());
+  });
+
+  test('all five accents provide distinct light and dark palettes', () {
+    expect(FlAccent.values, hasLength(5));
+    for (final accent in FlAccent.values) {
+      expect(FlAccent.fromKey(accent.storageKey), accent);
+      final light = FlTheme.light(accent: accent).extension<FlPalette>()!;
+      final dark = FlTheme.dark(accent: accent).extension<FlPalette>()!;
+      expect(light.accent, accent);
+      expect(dark.accent, accent);
+      expect(light.cover, hasLength(3));
+      expect(dark.cover, hasLength(3));
+      expect(light.brandGradient, hasLength(2));
+      expect(dark.brandGradient, hasLength(2));
+    }
+    expect(FlAccent.fromKey('black'), FlAccent.mono);
+    expect(FlAccent.fromKey('white'), FlAccent.mono);
+    expect(FlAccent.fromKey('unknown'), FlAccent.pink);
+  });
+
+  testWidgets('client settings switches theme accent live', (tester) async {
+    final controller = ConnectionController(_Core.new, _Player());
+    final accent = FlAccentController();
+    addTearDown(controller.dispose);
+    addTearDown(accent.dispose);
+
+    await tester.pumpWidget(
+      FlashLinkApp(controller: controller, accent: accent),
+    );
+    await tester.pumpAndSettle();
+
+    await tester.tap(find.text('设置'));
+    await tester.pumpAndSettle();
+    expect(find.text('主题色'), findsOneWidget);
+
+    await tester.tap(find.byKey(const ValueKey<String>('accent-green')));
+    await tester.pumpAndSettle();
+    expect(accent.value, FlAccent.green);
+    final palette = FlPalette.of(tester.element(find.text('主题色')));
+    expect(palette.accent, FlAccent.green);
+
     await tester.pumpWidget(const SizedBox());
   });
 }

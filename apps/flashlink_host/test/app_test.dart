@@ -1,3 +1,4 @@
+import 'package:flashlink/design.dart';
 import 'package:flashlink_host/app.dart';
 import 'package:flashlink_host/controller.dart';
 import 'package:flashlink_host/protocol.dart';
@@ -9,8 +10,9 @@ import 'fakes.dart';
 /// Pumps the app at desktop size with a connected fake host.
 Future<(HostUiController, FakeHostBridge)> _pumpConnected(
   WidgetTester tester,
-  Snapshot snapshot,
-) async {
+  Snapshot snapshot, {
+  FlAccentController? accent,
+}) async {
   tester.view.physicalSize = const Size(1400, 900);
   tester.view.devicePixelRatio = 1;
   addTearDown(tester.view.reset);
@@ -24,30 +26,40 @@ Future<(HostUiController, FakeHostBridge)> _pumpConnected(
   // without a frame; flush the stream microtasks directly instead.
   await tester.idle();
 
-  await tester.pumpWidget(FlashLinkHostApp(controller: controller));
+  await tester.pumpWidget(
+    FlashLinkHostApp(
+      controller: controller,
+      accent: accent ?? FlAccentController(),
+    ),
+  );
   await tester.pumpAndSettle();
   return (controller, bridge);
 }
 
 void main() {
-  testWidgets('console shows host, endpoint and quick tools', (tester) async {
+  testWidgets('console shows host, endpoint and privacy card without quick tools',
+      (tester) async {
     final (_, bridge) = await _pumpConnected(tester, sampleSnapshot());
 
     expect(find.text('主机控制台'), findsWidgets);
     expect(find.text('DESKTOP-TEST'), findsOneWidget);
     expect(find.text('192.168.1.5:47989'), findsOneWidget);
     expect(find.text('防窥虚拟屏'), findsOneWidget);
-    expect(find.text('快捷工具'), findsOneWidget);
+    expect(find.text('快捷工具'), findsNothing);
     expect(find.text('已授权设备'), findsOneWidget);
+    expect(find.text('设置'), findsOneWidget);
     expect(find.text('已就绪'), findsWidgets);
 
-    await tester.ensureVisible(find.text('检查更新'));
-    await tester.tap(find.text('检查更新'));
+    await tester.tap(find.byKey(const ValueKey<String>('nav-settings')));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const ValueKey<String>('check-update')));
     await tester.pump();
     expect(
       bridge.commands.where((command) => command.type == 'check_update'),
       hasLength(1),
     );
+    expect(find.text('防火墙规则'), findsOneWidget);
+    expect(find.text('导出测试报告'), findsOneWidget);
 
     await tester.pumpWidget(const SizedBox());
   });
@@ -157,7 +169,7 @@ void main() {
     await tester.pumpWidget(const SizedBox());
   });
 
-  testWidgets('update center renders download progress', (tester) async {
+  testWidgets('settings renders update download progress', (tester) async {
     await _pumpConnected(
       tester,
       sampleSnapshot(
@@ -169,7 +181,7 @@ void main() {
       ),
     );
 
-    await tester.tap(find.byKey(const ValueKey<String>('nav-update')));
+    await tester.tap(find.byKey(const ValueKey<String>('nav-settings')));
     await tester.pumpAndSettle();
     expect(find.text('25%'), findsOneWidget);
     expect(find.text('50 B / 200 B'), findsOneWidget);
@@ -178,7 +190,7 @@ void main() {
     await tester.pumpWidget(const SizedBox());
   });
 
-  testWidgets('logs and licenses render in their tabs', (tester) async {
+  testWidgets('logs and licenses render inside settings tabs', (tester) async {
     final (_, bridge) = await _pumpConnected(tester, sampleSnapshot());
     bridge.emit(
       const LogsMessage(text: 'sunshine ready\nlistening on 47989', truncated: true),
@@ -186,7 +198,8 @@ void main() {
     bridge.emit(const LicensesMessage(text: 'GPL-3.0-only\nMIT'));
     await tester.idle();
 
-    await tester.tap(find.byKey(const ValueKey<String>('nav-logs')));
+    bridge.emit(const NavigateMessage(page: HostPage.logs));
+    await tester.idle();
     await tester.pumpAndSettle();
     expect(find.textContaining('sunshine ready'), findsOneWidget);
     expect(find.text('仅显示最近 256 KiB'), findsOneWidget);
@@ -206,10 +219,11 @@ void main() {
 
     await _pumpConnected(tester, sampleSnapshot());
 
-    final opacities = tester.widgetList<Opacity>(find.byType(Opacity));
-    expect(opacities, isNotEmpty);
-    for (final opacity in opacities) {
-      expect(opacity.opacity, 1);
+    final fades =
+        tester.widgetList<FadeTransition>(find.byType(FadeTransition));
+    expect(fades, isNotEmpty);
+    for (final fade in fades) {
+      expect(fade.opacity.value, 1);
     }
     expect(tester.takeException(), isNull);
 
@@ -225,6 +239,29 @@ void main() {
 
     final heading = find.text('主机控制台').first;
     expect(Theme.of(tester.element(heading)).brightness, Brightness.dark);
+
+    await tester.pumpWidget(const SizedBox());
+  });
+
+  testWidgets('settings switches theme accent across all five themes',
+      (tester) async {
+    final accent = FlAccentController();
+    addTearDown(accent.dispose);
+    await _pumpConnected(tester, sampleSnapshot(), accent: accent);
+
+    await tester.tap(find.byKey(const ValueKey<String>('nav-settings')));
+    await tester.pumpAndSettle();
+    expect(find.text('主题色'), findsOneWidget);
+
+    for (final option in FlAccent.values) {
+      await tester.tap(
+        find.byKey(ValueKey<String>('accent-${option.storageKey}')),
+      );
+      await tester.pumpAndSettle();
+      expect(accent.value, option);
+      final palette = FlPalette.of(tester.element(find.text('主题色')));
+      expect(palette.accent, option);
+    }
 
     await tester.pumpWidget(const SizedBox());
   });

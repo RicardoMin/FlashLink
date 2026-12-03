@@ -23,47 +23,15 @@ IconData engineIcon(EngineState state) => switch (state) {
       EngineState.stopped => Icons.power_settings_new_rounded,
     };
 
-/// Accent color for an engine state.
+/// Accent color for an engine state: soft sakura pink for active states,
+/// neutral greys for idle, and muted crimson strictly for failures.
 Color engineColor(EngineState state, FlPalette palette) => switch (state) {
-      EngineState.starting => palette.blue,
-      EngineState.online => palette.online,
-      EngineState.paused => palette.pink,
+      EngineState.starting => palette.pink.withValues(alpha: .78),
+      EngineState.online => palette.pink,
+      EngineState.paused => palette.muted,
       EngineState.failed => palette.danger,
       EngineState.stopped => palette.offline,
     };
-
-/// Page heading with a gradient accent bar, subtitle and trailing actions.
-class HostPageHeader extends StatelessWidget {
-  const HostPageHeader({
-    super.key,
-    required this.title,
-    required this.subtitle,
-    this.trailing = const <Widget>[],
-  });
-
-  final String title;
-  final String subtitle;
-  final List<Widget> trailing;
-
-  @override
-  Widget build(BuildContext context) {
-    final palette = FlPalette.of(context);
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
-      children: [
-        FlHeading(title, trailing: trailing),
-        const SizedBox(height: 6),
-        Padding(
-          padding: const EdgeInsets.only(left: 15),
-          child: Text(
-            subtitle,
-            style: TextStyle(color: palette.muted, height: 1.5),
-          ),
-        ),
-      ],
-    );
-  }
-}
 
 /// Compact pill describing the loopback link state.
 class HostLinkChip extends StatelessWidget {
@@ -76,7 +44,7 @@ class HostLinkChip extends StatelessWidget {
     final palette = FlPalette.of(context);
     final (label, color) = switch (state) {
       HostLinkState.online => ('已连接', palette.online),
-      HostLinkState.connecting => ('正在连接', palette.blue),
+      HostLinkState.connecting => ('正在连接', palette.pink),
       HostLinkState.offline => ('未连接', palette.offline),
     };
     return Semantics(
@@ -168,7 +136,7 @@ class HostEnabledPill extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final palette = FlPalette.of(context);
-    final color = enabled ? palette.online : palette.offline;
+    final color = enabled ? palette.pink : palette.offline;
     return Semantics(
       label: enabled ? '设备已启用' : '设备已暂停',
       child: DecoratedBox(
@@ -217,8 +185,10 @@ class HostToolTile extends StatelessWidget {
     final enabled = onTap != null && !busy;
     return Tooltip(
       message: title,
-      child: FlCard(
-        child: InkWell(
+      child: FlPressable(
+        enabled: enabled,
+        child: FlCard(
+          child: InkWell(
           onTap: enabled ? onTap : null,
           child: Semantics(
             button: true,
@@ -274,6 +244,7 @@ class HostToolTile extends StatelessWidget {
             ),
           ),
         ),
+      ),
       ),
     );
   }

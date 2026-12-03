@@ -23,34 +23,58 @@ class FlCard extends StatelessWidget {
   }
 }
 
-/// Page heading with an optional pink-blue accent bar and trailing actions.
+/// Page heading with a fixed pink-blue accent bar and gently animated title.
+///
+/// The gradient bar stays anchored at a consistent vertical alignment across
+/// pages (even when some pages have trailing buttons and others do not) while
+/// the title text and trailing controls glide in softly beside it.
 class FlHeading extends StatelessWidget {
-  const FlHeading(this.text, {super.key, this.trailing = const []});
+  const FlHeading(
+    this.text, {
+    super.key,
+    this.trailing = const [],
+    this.animate = true,
+  });
   final String text;
   final List<Widget> trailing;
+  final bool animate;
 
   @override
   Widget build(BuildContext context) {
     final p = FlPalette.of(context);
-    return Row(children: [
-      Container(
-        width: 5,
-        height: 24,
-        margin: const EdgeInsets.only(right: 10),
-        decoration: BoxDecoration(
-            borderRadius: BorderRadius.circular(3),
-            gradient: LinearGradient(
-                begin: Alignment.topCenter,
-                end: Alignment.bottomCenter,
-                colors: [p.pink, p.blue])),
-      ),
-      Expanded(
-          child: Semantics(
-              header: true,
-              child: Text(text,
-                  style: Theme.of(context).textTheme.headlineSmall))),
-      ...trailing,
-    ]);
+    final title = Semantics(
+      header: true,
+      child: Text(text, style: Theme.of(context).textTheme.headlineSmall),
+    );
+    return ConstrainedBox(
+      constraints: const BoxConstraints(minHeight: 48),
+      child: Row(children: [
+        Container(
+          width: 5,
+          height: 24,
+          margin: const EdgeInsets.only(right: 10),
+          decoration: BoxDecoration(
+              borderRadius: BorderRadius.circular(3),
+              gradient: LinearGradient(
+                  begin: Alignment.topCenter,
+                  end: Alignment.bottomCenter,
+                  colors: [p.pink.withValues(alpha: 0.45), p.pink])),
+        ),
+        Expanded(
+          child: animate
+              ? FlEntrance(bouncy: false, offset: 6, child: title)
+              : title,
+        ),
+        if (trailing.isNotEmpty)
+          animate
+              ? FlEntrance(
+                  bouncy: false,
+                  offset: 6,
+                  child: Row(mainAxisSize: MainAxisSize.min, children: trailing),
+                )
+              : Row(mainAxisSize: MainAxisSize.min, children: trailing),
+      ]),
+    );
   }
 }
 
@@ -65,12 +89,14 @@ class FlStatusPill extends StatelessWidget {
   Widget build(BuildContext context) {
     final p = FlPalette.of(context);
     final online = status == FlStatus.online;
+    final dark = Theme.of(context).brightness == Brightness.dark;
     return DecoratedBox(
       decoration: BoxDecoration(
-          color: const Color(0xd81c2033),
-          borderRadius: BorderRadius.circular(FlRadius.pill)),
+          color: p.surface.withValues(alpha: dark ? .86 : .92),
+          borderRadius: BorderRadius.circular(FlRadius.pill),
+          border: Border.all(color: p.outline)),
       child: Padding(
-        padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 2),
+        padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2.5),
         child: Row(mainAxisSize: MainAxisSize.min, children: [
           AnimatedContainer(
             duration: FlMotion.of(context, FlMotion.medium),
@@ -78,7 +104,7 @@ class FlStatusPill extends StatelessWidget {
             height: 7,
             decoration: BoxDecoration(
                 shape: BoxShape.circle,
-                color: online ? p.online : const Color(0xffc5cad8)),
+                color: online ? p.online : p.offline),
           ),
           const SizedBox(width: 4),
           Text(
@@ -87,8 +113,11 @@ class FlStatusPill extends StatelessWidget {
                 FlStatus.uncertain => '待确认',
                 FlStatus.offline => '未发现',
               },
-              style: const TextStyle(
-                  color: Colors.white, fontSize: 11, height: 1.2)),
+              style: TextStyle(
+                  color: online ? p.ink : p.muted,
+                  fontSize: 11,
+                  fontWeight: FontWeight.w500,
+                  height: 1.2)),
         ]),
       ),
     );
@@ -143,27 +172,154 @@ class FlIconBadge extends StatelessWidget {
   }
 }
 
-/// Brand mark: a rounded square with the pink-blue gradient and a bolt.
+/// Brand mark: a rounded square with the active theme gradient and a bolt.
 class FlBrandMark extends StatelessWidget {
   const FlBrandMark({super.key, this.size = 36});
   final double size;
 
   @override
-  Widget build(BuildContext context) => ExcludeSemantics(
-        child: Container(
-          width: size,
-          height: size,
-          decoration: BoxDecoration(
-            borderRadius: BorderRadius.circular(size * .3),
-            gradient: const LinearGradient(
-                begin: Alignment.topLeft,
-                end: Alignment.bottomRight,
-                colors: [Color(0xffff7eb3), Color(0xff2f6cf2)]),
-          ),
-          child: Icon(Icons.bolt_rounded,
-              color: Colors.white, size: size * .66),
+  Widget build(BuildContext context) {
+    final p = FlPalette.of(context);
+    return ExcludeSemantics(
+      child: Container(
+        width: size,
+        height: size,
+        decoration: BoxDecoration(
+          borderRadius: BorderRadius.circular(size * .3),
+          border: p.buttonBordered ? Border.all(color: p.outline) : null,
+          gradient: LinearGradient(
+              begin: Alignment.topLeft,
+              end: Alignment.bottomRight,
+              colors: p.brandGradient),
         ),
-      );
+        child: Icon(Icons.bolt_rounded, color: p.buttonFg, size: size * .66),
+      ),
+    );
+  }
+}
+
+/// Interactive 5-option theme accent selector (粉/蓝/黄/绿/黑白) placed inside Settings.
+class FlAccentPicker extends StatelessWidget {
+  const FlAccentPicker({
+    super.key,
+    required this.selected,
+    required this.onSelected,
+  });
+
+  final FlAccent selected;
+  final ValueChanged<FlAccent> onSelected;
+
+  @override
+  Widget build(BuildContext context) {
+    final p = FlPalette.of(context);
+    return Wrap(
+      spacing: 10,
+      runSpacing: 10,
+      children: [
+        for (final accent in FlAccent.values)
+          _AccentOption(
+            accent: accent,
+            selected: accent == selected,
+            palette: p,
+            onTap: () => onSelected(accent),
+          ),
+      ],
+    );
+  }
+}
+
+class _AccentOption extends StatelessWidget {
+  const _AccentOption({
+    required this.accent,
+    required this.selected,
+    required this.palette,
+    required this.onTap,
+  });
+
+  final FlAccent accent;
+  final bool selected;
+  final FlPalette palette;
+  final VoidCallback onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    final isMono = accent == FlAccent.mono;
+    final swatchBorder = isMono
+        ? const Color(0xff8e929c)
+        : accent.swatch.withValues(alpha: .28);
+    return Semantics(
+      button: true,
+      selected: selected,
+      label: '主题色：${accent.label}',
+      child: FlPressable(
+        child: Material(
+          color: selected ? palette.pinkSoft : palette.paper,
+          shape: RoundedRectangleBorder(
+            borderRadius: BorderRadius.circular(FlRadius.pill),
+            side: BorderSide(
+              color: selected ? palette.pink : palette.outline,
+              width: selected ? 1.5 : 1,
+            ),
+          ),
+          clipBehavior: Clip.antiAlias,
+          child: InkWell(
+            key: ValueKey<String>('accent-${accent.storageKey}'),
+            onTap: onTap,
+            child: Padding(
+              padding: const EdgeInsets.fromLTRB(7, 6, 13, 6),
+              child: Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  AnimatedContainer(
+                    duration: FlMotion.of(context, FlMotion.quick),
+                    width: 22,
+                    height: 22,
+                    decoration: BoxDecoration(
+                      shape: BoxShape.circle,
+                      color: isMono ? null : accent.swatch,
+                      gradient: isMono
+                          ? const LinearGradient(
+                              begin: Alignment.topLeft,
+                              end: Alignment.bottomRight,
+                              stops: [0.5, 0.5],
+                              colors: [Color(0xffffffff), Color(0xff222226)],
+                            )
+                          : null,
+                      border: Border.all(color: swatchBorder, width: 1.2),
+                    ),
+                    child: selected
+                        ? Icon(
+                            Icons.check_rounded,
+                            size: 14,
+                            color: isMono ? const Color(0xff222226) : Colors.white,
+                            shadows: isMono
+                                ? const [
+                                    Shadow(
+                                      color: Colors.white,
+                                      blurRadius: 3,
+                                    ),
+                                  ]
+                                : null,
+                          )
+                        : null,
+                  ),
+                  const SizedBox(width: 7),
+                  Text(
+                    accent.label,
+                    style: TextStyle(
+                      fontSize: 13.5,
+                      fontWeight: selected ? FontWeight.w700 : FontWeight.w500,
+                      color: selected ? palette.ink : palette.muted,
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
 }
 
 /// Centered message for empty, loading or failed states.
@@ -186,8 +342,8 @@ class FlEmptyState extends StatelessWidget {
     return FlCard(
       padding: const EdgeInsets.symmetric(horizontal: 22, vertical: 26),
       child: Column(children: [
-        AnimatedSwitcher(
-          duration: FlMotion.of(context, FlMotion.medium),
+        FlPageSwitcher(
+          offset: 4,
           child: FlIconBadge(busy ? Icons.radar_rounded : icon,
               key: ValueKey(busy), size: 56, pink: busy),
         ),

@@ -18,7 +18,7 @@ class DevicesPage extends StatelessWidget {
   final HostUiController controller;
   final FlLayout layout;
 
-  static const double _maxWidth = 980;
+  static const double _maxWidth = 1180;
 
   Future<void> _revoke(BuildContext context, DeviceInfo device) async {
     final palette = FlPalette.of(context);
@@ -55,40 +55,18 @@ class DevicesPage extends StatelessWidget {
   Widget build(BuildContext context) {
     final palette = FlPalette.of(context);
     final devices = controller.devices;
+    final pad = layout.pagePadding;
     return SingleChildScrollView(
-      padding: layout.pagePadding,
+      padding: EdgeInsets.fromLTRB(pad.left, 4, pad.right, pad.bottom),
       child: Center(
         child: ConstrainedBox(
           constraints: const BoxConstraints(maxWidth: _maxWidth),
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
-              FlEntrance(
-                index: 0,
-                child: HostPageHeader(
-                  title: '已授权设备',
-                  subtitle: '查看哪些设备可以直接连接这台电脑，并随时撤销授权。',
-                  trailing: [
-                    FlChip(
-                      label: '${devices.length} 台设备',
-                      icon: Icons.devices_rounded,
-                    ),
-                    const SizedBox(width: 8),
-                    Tooltip(
-                      message: '刷新设备列表',
-                      child: IconButton(
-                        key: const ValueKey<String>('refresh-devices'),
-                        onPressed: () => unawaited(controller.listDevices()),
-                        icon: const Icon(Icons.refresh_rounded),
-                      ),
-                    ),
-                  ],
-                ),
-              ),
-              const SizedBox(height: FlSpace.xl),
               if (!controller.devicesLoaded && devices.isEmpty)
                 const FlEntrance(
-                  index: 1,
+                  index: 0,
                   child: FlEmptyState(
                     icon: Icons.devices_other_rounded,
                     title: '正在读取已授权设备…',
@@ -98,7 +76,7 @@ class DevicesPage extends StatelessWidget {
                 )
               else if (devices.isEmpty)
                 FlEntrance(
-                  index: 1,
+                  index: 0,
                   child: FlEmptyState(
                     icon: Icons.phonelink_lock_rounded,
                     title: '暂无已授权设备',
@@ -115,7 +93,7 @@ class DevicesPage extends StatelessWidget {
                   Padding(
                     padding: const EdgeInsets.only(bottom: 12),
                     child: FlEntrance(
-                      index: index + 1,
+                      index: index,
                       child: _DeviceRow(
                         device: devices[index],
                         onRevoke: () => _revoke(context, devices[index]),
@@ -180,7 +158,8 @@ class _DeviceRow extends StatelessWidget {
                     maxLines: 1,
                     overflow: TextOverflow.ellipsis,
                     style: TextStyle(
-                      fontFamily: 'Consolas',
+                      fontFamily: FlTheme.monoFontFamily,
+                      fontFamilyFallback: FlTheme.monoFontFamilyFallback,
                       fontSize: 11.5,
                       color: palette.muted,
                     ),

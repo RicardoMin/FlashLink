@@ -41,48 +41,106 @@ class _Landscape extends CustomPainter {
     canvas.translate(
         (size.width - 400 * scale) / 2, (size.height - 218 * scale) / 2);
     canvas.scale(scale);
-    final layers = [
-      (
-        Path()
-          ..moveTo(-28, 144)
-          ..cubicTo(53, 130, 127, 33, 171, 42)
-          ..cubicTo(224, 52, 239, 148, 322, 144)
-          ..lineTo(416, 168),
-        const [Color(0xffffc2dc), Color(0xffb68cf0), Color(0xff6a6fd8)]
-      ),
-      (
-        Path()
-          ..moveTo(-24, 158)
-          ..cubicTo(65, 129, 144, 114, 221, 67)
-          ..cubicTo(282, 29, 297, 25, 323, 42)
-          ..cubicTo(361, 64, 380, 104, 420, 94),
-        const [Color(0xffffe4f0), Color(0xff9fb8ff), Color(0xff3f6fe6)]
-      ),
-      (
-        Path()
-          ..moveTo(-24, 164)
-          ..cubicTo(93, 134, 131, 62, 185, 60)
-          ..cubicTo(230, 60, 258, 125, 320, 137)
-          ..cubicTo(351, 144, 399, 127, 420, 106),
-        const [Color(0xffff8fbf), Color(0xff6b7ff0), Color(0xff2c44b8)]
-      ),
-      (
-        Path()
-          ..moveTo(-24, 189)
-          ..cubicTo(83, 221, 151, 136, 206, 115)
-          ..cubicTo(263, 94, 283, 118, 340, 104)
-          ..cubicTo(382, 93, 404, 69, 420, 67),
-        const [Color(0xffa9c4ff), Color(0xff4f7cf0), Color(0xff2a3fa6)]
-      ),
-      (
-        Path()
-          ..moveTo(-24, 157)
-          ..cubicTo(66, 142, 99, 187, 186, 183)
-          ..cubicTo(269, 179, 303, 138, 363, 133)
-          ..cubicTo(390, 130, 402, 135, 420, 128),
-        const [Color(0xffe873a8), Color(0xff4a58cf), Color(0xff1c2a7a)]
-      ),
-    ];
+
+    final c0 = palette.cover[0];
+    final c1 = palette.cover[1];
+    final c2 = palette.cover[2];
+    final dark = palette.paper.computeLuminance() < 0.2;
+    final isMonochrome = palette.accent == FlAccent.mono;
+    final tint = isMonochrome
+        ? (dark ? const Color(0xff5a5e6c) : const Color(0xffaeb3bf))
+        : palette.pink;
+    Color mix(Color base, double amount) => Color.lerp(base, tint, amount)!;
+
+    final layers = dark
+        ? [
+            (
+              Path()
+                ..moveTo(-28, 144)
+                ..cubicTo(53, 130, 127, 33, 171, 42)
+                ..cubicTo(224, 52, 239, 148, 322, 144)
+                ..lineTo(416, 168),
+              [mix(c0, .10), mix(c1, .14), mix(c2, .16)]
+            ),
+            (
+              Path()
+                ..moveTo(-24, 158)
+                ..cubicTo(65, 129, 144, 114, 221, 67)
+                ..cubicTo(282, 29, 297, 25, 323, 42)
+                ..cubicTo(361, 64, 380, 104, 420, 94),
+              [mix(c0, .18), mix(c1, .22), mix(c2, .25)]
+            ),
+            (
+              Path()
+                ..moveTo(-24, 164)
+                ..cubicTo(93, 134, 131, 62, 185, 60)
+                ..cubicTo(230, 60, 258, 125, 320, 137)
+                ..cubicTo(351, 144, 399, 127, 420, 106),
+              [mix(c1, .22), mix(c2, .28), mix(c2, .36)]
+            ),
+            (
+              Path()
+                ..moveTo(-24, 189)
+                ..cubicTo(83, 221, 151, 136, 206, 115)
+                ..cubicTo(263, 94, 283, 118, 340, 104)
+                ..cubicTo(382, 93, 404, 69, 420, 67),
+              [mix(c0, .06), mix(c1, .10), mix(c2, .14)]
+            ),
+            (
+              Path()
+                ..moveTo(-24, 157)
+                ..cubicTo(66, 142, 99, 187, 186, 183)
+                ..cubicTo(269, 179, 303, 138, 363, 133)
+                ..cubicTo(390, 130, 402, 135, 420, 128),
+              [
+                Color.lerp(palette.paper, c0, .75)!,
+                Color.lerp(palette.paper, c1, .82)!,
+                Color.lerp(palette.paper, c2, .85)!,
+              ]
+            ),
+          ]
+        : [
+            (
+              Path()
+                ..moveTo(-28, 144)
+                ..cubicTo(53, 130, 127, 33, 171, 42)
+                ..cubicTo(224, 52, 239, 148, 322, 144)
+                ..lineTo(416, 168),
+              [mix(c0, .06), mix(c1, .10), mix(c2, .14)]
+            ),
+            (
+              Path()
+                ..moveTo(-24, 158)
+                ..cubicTo(65, 129, 144, 114, 221, 67)
+                ..cubicTo(282, 29, 297, 25, 323, 42)
+                ..cubicTo(361, 64, 380, 104, 420, 94),
+              [mix(c0, .03), mix(c1, .12), mix(c2, .20)]
+            ),
+            (
+              Path()
+                ..moveTo(-24, 164)
+                ..cubicTo(93, 134, 131, 62, 185, 60)
+                ..cubicTo(230, 60, 258, 125, 320, 137)
+                ..cubicTo(351, 144, 399, 127, 420, 106),
+              [mix(c1, .16), mix(c2, .28), mix(c2, .42)]
+            ),
+            (
+              Path()
+                ..moveTo(-24, 189)
+                ..cubicTo(83, 221, 151, 136, 206, 115)
+                ..cubicTo(263, 94, 283, 118, 340, 104)
+                ..cubicTo(382, 93, 404, 69, 420, 67),
+              [mix(c1, .12), mix(c2, .32), mix(c2, .48)]
+            ),
+            (
+              Path()
+                ..moveTo(-24, 157)
+                ..cubicTo(66, 142, 99, 187, 186, 183)
+                ..cubicTo(269, 179, 303, 138, 363, 133)
+                ..cubicTo(390, 130, 402, 135, 420, 128),
+              [mix(c2, .22), mix(c2, .42), mix(c2, .56)]
+            ),
+          ];
     for (final (path, colors) in layers) {
       path.lineTo(425, 240);
       path.lineTo(-30, 240);

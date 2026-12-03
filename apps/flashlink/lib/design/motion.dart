@@ -1,14 +1,19 @@
 import 'package:flutter/material.dart';
 
-/// Short, finite motion. Every animation collapses to zero duration when the
+/// Short, springy motion. Every animation collapses to zero duration when the
 /// platform asks for reduced motion (Android "Remove animations", Windows
 /// "Animation effects" off).
 abstract final class FlMotion {
-  static const quick = Duration(milliseconds: 140);
-  static const medium = Duration(milliseconds: 240);
-  static const slow = Duration(milliseconds: 380);
-  static const standard = Curves.easeOutCubic;
-  static const emphasized = Curves.easeOutBack;
+  static const quick = Duration(milliseconds: 160);
+  static const medium = Duration(milliseconds: 280);
+  static const slow = Duration(milliseconds: 340);
+
+  /// Smooth fast-out deceleration with a relaxed, natural landing.
+  static const Curve standard = Cubic(0.22, 0.9, 0.3, 1.0);
+
+  /// Supple Q-bounce spring curve: lively lift with a soft, cushioned settle.
+  static const Curve emphasized = Cubic(0.18, 1.18, 0.32, 1.0);
+  static const Curve spring = emphasized;
 
   static bool reduced(BuildContext context) =>
       MediaQuery.maybeDisableAnimationsOf(context) ?? false;
@@ -18,14 +23,26 @@ abstract final class FlMotion {
 }
 
 /// Fades and lifts its child once when it first appears.
+///
+/// Cards use [bouncy] = true for a staggered Q-bounce spring entrance; page
+/// headers pass [bouncy] = false for a calm, non-scaling settle so the title
+/// never feels glued to the cards below it.
 class FlEntrance extends StatefulWidget {
-  const FlEntrance(
-      {super.key, required this.child, this.index = 0, this.offset = 14});
+  const FlEntrance({
+    super.key,
+    required this.child,
+    this.index = 0,
+    this.offset = 16,
+    this.bouncy = true,
+  });
   final Widget child;
 
-  /// Staggers siblings; capped so long lists still settle quickly.
+  /// Staggers siblings into a gentle, breathable wave.
   final int index;
   final double offset;
+
+  /// Whether to use elastic Q-bounce scale + spring overshoot.
+  final bool bouncy;
 
   @override
   State<FlEntrance> createState() => _FlEntranceState();
@@ -34,8 +51,10 @@ class FlEntrance extends StatefulWidget {
 class _FlEntranceState extends State<FlEntrance>
     with SingleTickerProviderStateMixin {
   late final _controller = AnimationController(vsync: this);
-  late final _curve =
-      CurvedAnimation(parent: _controller, curve: FlMotion.standard);
+  late final _motion =
+      CurvedAnimation(parent: _controller, curve: FlMotion.spring);
+  late final _fade =
+      CurvedAnimation(parent: _controller, curve: Curves.easeOutCubic);
   var _started = false;
 
   @override
@@ -47,35 +66,115 @@ class _FlEntranceState extends State<FlEntrance>
       _controller.value = 1;
       return;
     }
-    final delay = Duration(milliseconds: 40 * widget.index.clamp(0, 6));
-    _controller.duration = FlMotion.slow + delay;
-    _curve.curve = Interval(
-        delay.inMilliseconds / _controller.duration!.inMilliseconds, 1,
-        curve: FlMotion.standard);
+    final delayMs = widget.bouncy ? 42 * widget.index.clamp(0, 4) : 0;
+    final baseMs =
+        widget.bouncy ? FlMotion.slow.inMilliseconds : 220;
+    final totalMs = baseMs + delayMs;
+    _controller.duration = Duration(milliseconds: totalMs);
+    final start = delayMs / totalMs;
+    final fadeEnd = (start + (1 - start) * 0.62).clamp(start, 1.0);
+    _motion.curve = Interval(
+      start,
+      1,
+      curve: widget.bouncy ? FlMotion.spring : FlMotion.standard,
+    );
+    _fade.curve = Interval(start, fadeEnd, curve: Curves.easeOutCubic);
     _controller.forward();
   }
 
   @override
   void dispose() {
-    _curve.dispose();
+    _motion.dispose();
+    _fade.dispose();
     _controller.dispose();
     super.dispose();
   }
 
   @override
-  Widget build(BuildContext context) => AnimatedBuilder(
-        animation: _curve,
-        child: widget.child,
-        builder: (context, child) => Opacity(
-          opacity: _curve.value,
-          child: Transform.translate(
-              offset: Offset(0, widget.offset * (1 - _curve.value)),
-              child: child),
+  Widget build(BuildContext context) => RepaintBoundary(
+        child: FadeTransition(
+          opacity: _fade,
+          child: AnimatedBuilder(
+            animation: _motion,
+            child: widget.child,
+            builder: (context, child) {
+              final t = _motion.value;
+              final dy = widget.offset * (1 - t);
+              if (!widget.bouncy) {
+                return Transform.translate(
+                  offset: Offset(0, dy),
+                  child: child,
+                );
+              }
+              final scale = 0.968 + 0.032 * t;
+              return Transform.translate(
+                offset: Offset(0, dy),
+                child: Transform.scale(scale: scale, child: child),
+              );
+            },
+          ),
         ),
       );
 }
 
-/// Gently shrinks while pressed, giving touch and mouse feedback.
+/// Zero-ghosting switcher for tabs and pages.
+///
+/// When [offset] is 0 (full page switches), the outer frame swaps cleanly
+/// without fading anchored chrome (such as the fixed pink-blue heading bar),
+/// letting inner title text and cards play their own layered entrances.
+/// When [offset] > 0 (compact inline labels/icons), the incoming child springs
+/// in with zero outgoing afterimage.
+class FlPageSwitcher extends StatelessWidget {
+  const FlPageSwitcher({
+    super.key,
+    required this.child,
+    this.offset = 0,
+  });
+
+  final Widget child;
+  final double offset;
+
+  @override
+  Widget build(BuildContext context) {
+    final reduced = FlMotion.reduced(context);
+    if (reduced || offset == 0) {
+      return child;
+    }
+    return AnimatedSwitcher(
+      duration: FlMotion.medium,
+      reverseDuration: Duration.zero,
+      layoutBuilder: (currentChild, previousChildren) =>
+          currentChild ?? const SizedBox.shrink(),
+      transitionBuilder: (child, animation) {
+        if (animation.status == AnimationStatus.reverse) {
+          return child;
+        }
+        final spring =
+            CurvedAnimation(parent: animation, curve: FlMotion.spring);
+        final fade = CurvedAnimation(
+          parent: animation,
+          curve: const Interval(0, 0.58, curve: Curves.easeOutCubic),
+        );
+        return RepaintBoundary(
+          child: FadeTransition(
+            opacity: fade,
+            child: AnimatedBuilder(
+              animation: spring,
+              child: child,
+              builder: (context, inner) => Transform.translate(
+                offset: Offset(0, offset * (1 - spring.value)),
+                child: inner,
+              ),
+            ),
+          ),
+        );
+      },
+      child: child,
+    );
+  }
+}
+
+/// Tactile press-and-bounce feedback for cards, tiles, and navigation items.
 class FlPressable extends StatefulWidget {
   const FlPressable({super.key, required this.child, this.enabled = true});
   final Widget child;
@@ -98,18 +197,20 @@ class _FlPressableState extends State<FlPressable> {
         onPointerUp: (_) => _set(false),
         onPointerCancel: (_) => _set(false),
         child: AnimatedScale(
-          scale: _down ? .975 : 1,
-          duration: FlMotion.of(context, FlMotion.quick),
-          curve: FlMotion.standard,
+          scale: _down ? .96 : 1,
+          duration: FlMotion.of(
+            context,
+            _down ? const Duration(milliseconds: 110) : FlMotion.slow,
+          ),
+          curve: _down ? Curves.easeOutCubic : FlMotion.spring,
           child: widget.child,
         ),
       );
 }
 
-/// Page transition that respects reduced motion.
+/// Crisp, ghost-free page transition that respects reduced motion.
 class FlPageTransitions extends PageTransitionsBuilder {
   const FlPageTransitions();
-  static const _motion = ZoomPageTransitionsBuilder();
 
   @override
   Widget buildTransitions<T>(
@@ -119,7 +220,20 @@ class FlPageTransitions extends PageTransitionsBuilder {
       Animation<double> secondaryAnimation,
       Widget child) {
     if (FlMotion.reduced(context)) return child;
-    return _motion.buildTransitions(
-        route, context, animation, secondaryAnimation, child);
+    final spring = CurvedAnimation(parent: animation, curve: FlMotion.spring);
+    final fade = CurvedAnimation(
+      parent: animation,
+      curve: const Interval(0, 0.5, curve: Curves.easeOut),
+    );
+    return FadeTransition(
+      opacity: fade,
+      child: SlideTransition(
+        position: Tween<Offset>(
+          begin: const Offset(0, 0.03),
+          end: Offset.zero,
+        ).animate(spring),
+        child: child,
+      ),
+    );
   }
 }

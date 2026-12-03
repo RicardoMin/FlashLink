@@ -7,8 +7,7 @@ import 'package:flutter/services.dart';
 import 'controller.dart';
 import 'pages/console_page.dart';
 import 'pages/devices_page.dart';
-import 'pages/logs_page.dart';
-import 'pages/update_page.dart';
+import 'pages/settings_page.dart';
 import 'protocol.dart';
 import 'widgets/common.dart';
 
@@ -18,12 +17,16 @@ class FlashLinkHostApp extends StatefulWidget {
     super.key,
     required this.controller,
     this.autoConnect = false,
+    this.accent,
   });
 
   final HostUiController controller;
 
   /// Whether to open the bridge as soon as the app starts.
   final bool autoConnect;
+
+  /// Optional accent controller for tests; defaults to [flAccent].
+  final FlAccentController? accent;
 
   @override
   State<FlashLinkHostApp> createState() => _FlashLinkHostAppState();
@@ -39,21 +42,46 @@ class _FlashLinkHostAppState extends State<FlashLinkHostApp> {
   }
 
   @override
-  Widget build(BuildContext context) => MaterialApp(
+  Widget build(BuildContext context) {
+    final accentController = widget.accent ?? flAccent;
+    return ValueListenableBuilder<FlAccent>(
+      valueListenable: accentController,
+      builder: (context, accent, _) => MaterialApp(
         title: 'FlashLink 主机',
         debugShowCheckedModeBanner: false,
-        theme: FlTheme.light(),
-        darkTheme: FlTheme.dark(),
+        theme: FlTheme.light(accent: accent),
+        darkTheme: FlTheme.dark(accent: accent),
         themeMode: ThemeMode.system,
-        home: HostHome(controller: widget.controller),
-      );
+        home: HostHome(
+          controller: widget.controller,
+          accent: accentController,
+        ),
+      ),
+    );
+  }
 }
+
+/// Visual top-level destinations shown in the left rail.
+enum _HostSection { console, devices, settings }
+
+_HostSection _sectionOf(HostPage page) => switch (page) {
+      HostPage.console => _HostSection.console,
+      HostPage.devices => _HostSection.devices,
+      HostPage.update || HostPage.logs => _HostSection.settings,
+    };
 
 /// Navigation destinations shown in the left rail.
 class _RailItem {
-  const _RailItem(this.page, this.icon, this.selectedIcon, this.label);
+  const _RailItem(
+    this.section,
+    this.targetPage,
+    this.icon,
+    this.selectedIcon,
+    this.label,
+  );
 
-  final HostPage page;
+  final _HostSection section;
+  final HostPage targetPage;
   final IconData icon;
   final IconData selectedIcon;
   final String label;
@@ -61,36 +89,38 @@ class _RailItem {
 
 const List<_RailItem> _railItems = [
   _RailItem(
+    _HostSection.console,
     HostPage.console,
     Icons.dashboard_outlined,
     Icons.dashboard_rounded,
     '主控台',
   ),
   _RailItem(
+    _HostSection.devices,
     HostPage.devices,
     Icons.devices_outlined,
     Icons.devices_rounded,
     '已授权设备',
   ),
   _RailItem(
+    _HostSection.settings,
     HostPage.update,
-    Icons.system_update_alt_outlined,
-    Icons.system_update_alt_rounded,
-    '更新中心',
-  ),
-  _RailItem(
-    HostPage.logs,
-    Icons.article_outlined,
-    Icons.article_rounded,
-    '日志与许可',
+    Icons.settings_outlined,
+    Icons.settings_rounded,
+    '设置',
   ),
 ];
 
 /// The window shell: navigation rail, active page, consent and offer modals.
 class HostHome extends StatefulWidget {
-  const HostHome({super.key, required this.controller});
+  const HostHome({
+    super.key,
+    required this.controller,
+    this.accent,
+  });
 
   final HostUiController controller;
+  final FlAccentController? accent;
 
   @override
   State<HostHome> createState() => _HostHomeState();
@@ -98,11 +128,15 @@ class HostHome extends StatefulWidget {
 
 class _HostHomeState extends State<HostHome> {
   var _seenNotice = 0;
+  late HostPage _lastPage;
+  var _settingsTab = HostSettingsTab.general;
 
   @override
   void initState() {
     super.initState();
     _seenNotice = widget.controller.notice?.seq ?? 0;
+    _lastPage = widget.controller.page;
+    _syncSettingsTabForPage(_lastPage);
     widget.controller.addListener(_handleControllerChange);
   }
 
@@ -112,6 +146,8 @@ class _HostHomeState extends State<HostHome> {
     if (oldWidget.controller != widget.controller) {
       oldWidget.controller.removeListener(_handleControllerChange);
       _seenNotice = widget.controller.notice?.seq ?? 0;
+      _lastPage = widget.controller.page;
+      _syncSettingsTabForPage(_lastPage);
       widget.controller.addListener(_handleControllerChange);
     }
   }
@@ -122,7 +158,26 @@ class _HostHomeState extends State<HostHome> {
     super.dispose();
   }
 
+  void _syncSettingsTabForPage(HostPage page) {
+    if (page == HostPage.logs) {
+      _settingsTab = HostSettingsTab.logs;
+    } else if (page == HostPage.update &&
+        _settingsTab != HostSettingsTab.licenses) {
+      _settingsTab = HostSettingsTab.general;
+    }
+  }
+
   void _handleControllerChange() {
+    final page = widget.controller.page;
+    if (page != _lastPage) {
+      _lastPage = page;
+      if (page == HostPage.logs) {
+        _settingsTab = HostSettingsTab.logs;
+      } else if (page == HostPage.update) {
+        _settingsTab = HostSettingsTab.general;
+      }
+    }
+
     final notice = widget.controller.notice;
     if (!mounted || notice == null || notice.seq == _seenNotice) return;
     _seenNotice = notice.seq;
@@ -142,24 +197,44 @@ class _HostHomeState extends State<HostHome> {
     });
   }
 
-  Widget _page(HostUiController controller, FlLayout layout) =>
-      AnimatedSwitcher(
-        duration: FlMotion.of(context, FlMotion.medium),
-        switchInCurve: FlMotion.standard,
-        switchOutCurve: FlMotion.standard,
-        child: KeyedSubtree(
-          key: ValueKey<HostPage>(controller.page),
-          child: switch (controller.page) {
-            HostPage.console =>
-              ConsolePage(controller: controller, layout: layout),
-            HostPage.devices =>
-              DevicesPage(controller: controller, layout: layout),
-            HostPage.update =>
-              UpdatePage(controller: controller, layout: layout),
-            HostPage.logs => LogsPage(controller: controller, layout: layout),
-          },
-        ),
-      );
+  void _selectSection(_HostSection section) {
+    final controller = widget.controller;
+    switch (section) {
+      case _HostSection.console:
+        controller.selectPage(HostPage.console);
+      case _HostSection.devices:
+        controller.selectPage(HostPage.devices);
+      case _HostSection.settings:
+        if (_sectionOf(controller.page) == _HostSection.settings) return;
+        controller.selectPage(
+          _settingsTab == HostSettingsTab.logs
+              ? HostPage.logs
+              : HostPage.update,
+        );
+    }
+  }
+
+  Widget _page(HostUiController controller, FlLayout layout) {
+    final section = _sectionOf(controller.page);
+    return FlPageSwitcher(
+      child: KeyedSubtree(
+        key: ValueKey<_HostSection>(section),
+        child: switch (section) {
+          _HostSection.console =>
+            ConsolePage(controller: controller, layout: layout),
+          _HostSection.devices =>
+            DevicesPage(controller: controller, layout: layout),
+          _HostSection.settings => SettingsPage(
+              controller: controller,
+              layout: layout,
+              accent: widget.accent ?? flAccent,
+              tab: _settingsTab,
+              onTabChanged: (tab) => setState(() => _settingsTab = tab),
+            ),
+        },
+      ),
+    );
+  }
 
   @override
   Widget build(BuildContext context) => ListenableBuilder(
@@ -186,10 +261,20 @@ class _HostHomeState extends State<HostHome> {
                     _HostRail(
                       controller: controller,
                       extended: extended,
+                      onSelectSection: _selectSection,
                     ),
                     Expanded(
                       child: SafeArea(
-                        child: _page(controller, layout),
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.stretch,
+                          children: [
+                            _HostHeaderBar(
+                              controller: controller,
+                              layout: layout,
+                            ),
+                            Expanded(child: _page(controller, layout)),
+                          ],
+                        ),
                       ),
                     ),
                   ],
@@ -207,15 +292,142 @@ class _HostHomeState extends State<HostHome> {
   }
 }
 
-class _HostRail extends StatelessWidget {
-  const _HostRail({required this.controller, required this.extended});
+/// Fixed top header shared by all Windows host pages so the pink accent bar
+/// stays pixel-anchored at the exact same spot regardless of tab or scrollbars.
+class _HostHeaderBar extends StatelessWidget {
+  const _HostHeaderBar({
+    required this.controller,
+    required this.layout,
+  });
 
   final HostUiController controller;
-  final bool extended;
+  final FlLayout layout;
 
   @override
   Widget build(BuildContext context) {
     final palette = FlPalette.of(context);
+    final snapshot = controller.snapshot;
+    final section = _sectionOf(controller.page);
+    final pad = layout.pagePadding;
+
+    final String title;
+    final List<Widget> trailing;
+
+    switch (section) {
+      case _HostSection.console:
+        title = '主机控制台';
+        trailing = [
+          if (snapshot != null) ...[
+            FlChip(
+              label: snapshot.hostName.isEmpty ? '本机' : snapshot.hostName,
+              icon: Icons.computer_rounded,
+            ),
+            const SizedBox(width: 8),
+          ],
+          HostLinkChip(state: controller.link),
+        ];
+      case _HostSection.devices:
+        final devices = controller.devices;
+        title = '已授权设备';
+        trailing = [
+          FlChip(
+            label: '${devices.length} 台设备',
+            icon: Icons.devices_rounded,
+          ),
+          const SizedBox(width: 8),
+          Tooltip(
+            message: '刷新设备列表',
+            child: IconButton(
+              key: const ValueKey<String>('refresh-devices'),
+              onPressed: () => unawaited(controller.listDevices()),
+              icon: const Icon(Icons.refresh_rounded),
+            ),
+          ),
+        ];
+      case _HostSection.settings:
+        title = '设置';
+        trailing = [
+          if (snapshot != null)
+            FlChip(
+              label: '当前版本 ${snapshot.hostVersion}',
+              icon: Icons.info_outline_rounded,
+            ),
+        ];
+    }
+
+    return Padding(
+      padding: EdgeInsets.fromLTRB(pad.left, pad.top, pad.right, 14),
+      child: Center(
+        child: ConstrainedBox(
+          constraints: const BoxConstraints(maxWidth: 1180),
+          child: ConstrainedBox(
+            constraints: const BoxConstraints(minHeight: 48),
+            child: Row(
+              children: [
+                Container(
+                  width: 5,
+                  height: 24,
+                  margin: const EdgeInsets.only(right: 10),
+                  decoration: BoxDecoration(
+                    borderRadius: BorderRadius.circular(3),
+                    gradient: LinearGradient(
+                      begin: Alignment.topCenter,
+                      end: Alignment.bottomCenter,
+                      colors: [
+                        palette.pink.withValues(alpha: 0.45),
+                        palette.pink,
+                      ],
+                    ),
+                  ),
+                ),
+                Expanded(
+                  child: FlEntrance(
+                    key: ValueKey<_HostSection>(section),
+                    bouncy: false,
+                    offset: 6,
+                    child: Semantics(
+                      header: true,
+                      child: Text(
+                        title,
+                        style: Theme.of(context).textTheme.headlineSmall,
+                      ),
+                    ),
+                  ),
+                ),
+                if (trailing.isNotEmpty)
+                  FlEntrance(
+                    key: ValueKey<String>('trailing-${section.name}'),
+                    bouncy: false,
+                    offset: 6,
+                    child: Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: trailing,
+                    ),
+                  ),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class _HostRail extends StatelessWidget {
+  const _HostRail({
+    required this.controller,
+    required this.extended,
+    required this.onSelectSection,
+  });
+
+  final HostUiController controller;
+  final bool extended;
+  final ValueChanged<_HostSection> onSelectSection;
+
+  @override
+  Widget build(BuildContext context) {
+    final palette = FlPalette.of(context);
+    final activeSection = _sectionOf(controller.page);
     return Container(
       width: extended ? 236 : 76,
       decoration: BoxDecoration(
@@ -270,9 +482,9 @@ class _HostRail extends StatelessWidget {
               padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 3),
               child: _RailButton(
                 item: item,
-                selected: controller.page == item.page,
+                selected: activeSection == item.section,
                 extended: extended,
-                onTap: () => controller.selectPage(item.page),
+                onTap: () => onSelectSection(item.section),
               ),
             ),
           const Spacer(),
@@ -336,46 +548,53 @@ class _RailButton extends StatelessWidget {
       label: item.label,
       child: Tooltip(
         message: item.label,
-        child: Material(
-          color: selected ? palette.pinkSoft : Colors.transparent,
-          animationDuration: FlMotion.of(context, FlMotion.quick),
-          borderRadius: BorderRadius.circular(FlRadius.sm),
-          child: InkWell(
-            key: ValueKey<String>('nav-${item.page.name}'),
+        child: FlPressable(
+          child: Material(
+            color: selected ? palette.pinkSoft : Colors.transparent,
+            animationDuration: FlMotion.of(context, FlMotion.quick),
             borderRadius: BorderRadius.circular(FlRadius.sm),
-            onTap: onTap,
-            child: Padding(
-              padding: EdgeInsets.symmetric(
-                horizontal: extended ? 12 : 0,
-                vertical: 11,
-              ),
-              child: Row(
-                mainAxisAlignment: extended
-                    ? MainAxisAlignment.start
-                    : MainAxisAlignment.center,
-                children: [
-                  Icon(
-                    selected ? item.selectedIcon : item.icon,
-                    size: 21,
-                    color: selected ? palette.pink : palette.muted,
-                  ),
-                  if (extended) ...[
-                    const SizedBox(width: 11),
-                    Expanded(
-                      child: Text(
-                        item.label,
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: TextStyle(
-                          fontSize: 14,
-                          fontWeight:
-                              selected ? FontWeight.w700 : FontWeight.w500,
-                          color: selected ? palette.ink : palette.muted,
-                        ),
+            child: InkWell(
+              key: ValueKey<String>('nav-${item.section.name}'),
+              borderRadius: BorderRadius.circular(FlRadius.sm),
+              onTap: onTap,
+              child: Padding(
+                padding: EdgeInsets.symmetric(
+                  horizontal: extended ? 12 : 0,
+                  vertical: 11,
+                ),
+                child: Row(
+                  mainAxisAlignment: extended
+                      ? MainAxisAlignment.start
+                      : MainAxisAlignment.center,
+                  children: [
+                    AnimatedScale(
+                      scale: selected ? 1.08 : 1.0,
+                      duration: FlMotion.of(context, FlMotion.medium),
+                      curve: FlMotion.spring,
+                      child: Icon(
+                        selected ? item.selectedIcon : item.icon,
+                        size: 21,
+                        color: selected ? palette.pink : palette.muted,
                       ),
                     ),
+                    if (extended) ...[
+                      const SizedBox(width: 11),
+                      Expanded(
+                        child: Text(
+                          item.label,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: TextStyle(
+                            fontSize: 14,
+                            fontWeight:
+                                selected ? FontWeight.w700 : FontWeight.w500,
+                            color: selected ? palette.ink : palette.muted,
+                          ),
+                        ),
+                      ),
+                    ],
                   ],
-                ],
+                ),
               ),
             ),
           ),
@@ -399,8 +618,12 @@ class _RailStatus extends StatelessWidget {
         ? controller.link == HostLinkState.connecting
             ? ('正在连接', palette.blue)
             : ('未连接', palette.offline)
-        : (engineLabel(snapshot.engine.state),
-            engineColor(snapshot.engine.state, palette));
+        : (
+            engineLabel(snapshot.engine.state),
+            snapshot.engine.state == EngineState.online
+                ? palette.online
+                : engineColor(snapshot.engine.state, palette),
+          );
     return Tooltip(
       message: '引擎状态：$label',
       child: Container(
@@ -461,6 +684,7 @@ class _OverlayHeader extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final palette = FlPalette.of(context);
+    final fg = palette.buttonFg;
     return Container(
       width: double.infinity,
       padding: const EdgeInsets.fromLTRB(22, 20, 22, 18),
@@ -468,8 +692,11 @@ class _OverlayHeader extends StatelessWidget {
         gradient: LinearGradient(
           begin: Alignment.topLeft,
           end: Alignment.bottomRight,
-          colors: [palette.pink, palette.blue],
+          colors: palette.brandGradient,
         ),
+        border: palette.buttonBordered
+            ? Border(bottom: BorderSide(color: palette.outline))
+            : null,
       ),
       child: Row(
         children: [
@@ -478,9 +705,9 @@ class _OverlayHeader extends StatelessWidget {
             height: 44,
             decoration: BoxDecoration(
               shape: BoxShape.circle,
-              color: Colors.white.withValues(alpha: .22),
+              color: fg.withValues(alpha: .16),
             ),
-            child: Icon(icon, color: Colors.white, size: 24),
+            child: Icon(icon, color: fg, size: 24),
           ),
           const SizedBox(width: 13),
           Expanded(
@@ -490,8 +717,8 @@ class _OverlayHeader extends StatelessWidget {
               children: [
                 Text(
                   title,
-                  style: const TextStyle(
-                    color: Colors.white,
+                  style: TextStyle(
+                    color: fg,
                     fontSize: 19,
                     fontWeight: FontWeight.w700,
                   ),
@@ -500,7 +727,7 @@ class _OverlayHeader extends StatelessWidget {
                 Text(
                   subtitle,
                   style: TextStyle(
-                    color: Colors.white.withValues(alpha: .88),
+                    color: fg.withValues(alpha: .84),
                     fontSize: 12.5,
                   ),
                 ),
@@ -629,7 +856,9 @@ class ConsentOverlay extends StatelessWidget {
                                           consent.code,
                                           textAlign: TextAlign.center,
                                           style: TextStyle(
-                                            fontFamily: 'Consolas',
+                                            fontFamily: FlTheme.monoFontFamily,
+                                            fontFamilyFallback:
+                                                FlTheme.monoFontFamilyFallback,
                                             fontSize: 30,
                                             letterSpacing: 7,
                                             fontWeight: FontWeight.w700,

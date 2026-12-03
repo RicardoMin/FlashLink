@@ -7,7 +7,7 @@ import '../controller.dart';
 import '../protocol.dart';
 import '../widgets/common.dart';
 
-/// The main dashboard: engine, privacy screen, address and quick tools.
+/// The main dashboard: engine control, LAN address and privacy screen.
 class ConsolePage extends StatelessWidget {
   const ConsolePage({
     super.key,
@@ -23,36 +23,17 @@ class ConsolePage extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final snapshot = controller.snapshot;
+    final pad = layout.pagePadding;
     return SingleChildScrollView(
-      padding: layout.pagePadding,
+      padding: EdgeInsets.fromLTRB(pad.left, 4, pad.right, pad.bottom),
       child: Center(
         child: ConstrainedBox(
           constraints: const BoxConstraints(maxWidth: _maxWidth),
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
-              FlEntrance(
-                index: 0,
-                child: HostPageHeader(
-                  title: '主机控制台',
-                  subtitle: '管理串流引擎、防窥虚拟屏与局域网连接。',
-                  trailing: [
-                    if (snapshot != null) ...[
-                      FlChip(
-                        label: snapshot.hostName.isEmpty
-                            ? '本机'
-                            : snapshot.hostName,
-                        icon: Icons.computer_rounded,
-                      ),
-                      const SizedBox(width: 8),
-                    ],
-                    HostLinkChip(state: controller.link),
-                  ],
-                ),
-              ),
-              const SizedBox(height: FlSpace.xl),
               if (snapshot == null)
-                FlEntrance(index: 1, child: _ConnectionCard(controller: controller))
+                FlEntrance(index: 0, child: _ConnectionCard(controller: controller))
               else
                 _Dashboard(
                   controller: controller,
@@ -81,59 +62,43 @@ class _Dashboard extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final engine = FlEntrance(
-      index: 1,
+      index: 0,
       child: _EngineCard(controller: controller, snapshot: snapshot),
     );
     final privacy = FlEntrance(
-      index: 3,
+      index: 1,
       child: _PrivacyCard(controller: controller, snapshot: snapshot),
     );
     final address = FlEntrance(
       index: 2,
       child: _AddressCard(snapshot: snapshot),
     );
-    final tools = FlEntrance(
-      index: 4,
-      child: _ToolsCard(controller: controller, snapshot: snapshot),
-    );
 
-    if (layout != FlLayout.expanded) {
+    if (layout == FlLayout.compact) {
       return Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
           engine,
           const SizedBox(height: FlSpace.lg),
-          address,
-          const SizedBox(height: FlSpace.lg),
           privacy,
           const SizedBox(height: FlSpace.lg),
-          tools,
+          address,
         ],
       );
     }
-    return Row(
-      crossAxisAlignment: CrossAxisAlignment.start,
+
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
-        Expanded(
-          flex: 3,
-          child: Column(
+        engine,
+        const SizedBox(height: FlSpace.lg),
+        IntrinsicHeight(
+          child: Row(
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
-              engine,
-              const SizedBox(height: FlSpace.lg),
-              privacy,
-            ],
-          ),
-        ),
-        const SizedBox(width: FlSpace.lg),
-        Expanded(
-          flex: 2,
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.stretch,
-            children: [
-              address,
-              const SizedBox(height: FlSpace.lg),
-              tools,
+              Expanded(child: privacy),
+              const SizedBox(width: FlSpace.lg),
+              Expanded(child: address),
             ],
           ),
         ),
@@ -323,48 +288,57 @@ class _AddressCard extends StatelessWidget {
       padding: const EdgeInsets.all(20),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
+        mainAxisAlignment: MainAxisAlignment.spaceBetween,
         children: [
-          Row(
+          Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
             children: [
-              const FlIconBadge(Icons.lan_rounded, pink: true),
-              const SizedBox(width: 12),
-              Expanded(
-                child: Text(
-                  '局域网地址',
-                  style: Theme.of(context).textTheme.titleMedium,
-                ),
+              Row(
+                children: [
+                  const FlIconBadge(Icons.lan_rounded, pink: true),
+                  const SizedBox(width: 12),
+                  Expanded(
+                    child: Text(
+                      '局域网地址',
+                      style: Theme.of(context).textTheme.titleMedium,
+                    ),
+                  ),
+                  if (endpoint != null)
+                    HostCopyButton(
+                      text: endpoint,
+                      tooltip: '复制地址与端口',
+                    ),
+                ],
               ),
-              if (endpoint != null)
-                HostCopyButton(
-                  text: endpoint,
-                  tooltip: '复制地址与端口',
+              const SizedBox(height: 16),
+              if (endpoint == null)
+                Text(
+                  '主机上线后显示连接地址。',
+                  style: TextStyle(color: palette.muted, height: 1.5),
+                )
+              else
+                SelectableText(
+                  endpoint,
+                  style: TextStyle(
+                    fontFamily: FlTheme.monoFontFamily,
+                    fontFamilyFallback: FlTheme.monoFontFamilyFallback,
+                    fontSize: 24,
+                    fontWeight: FontWeight.w700,
+                    letterSpacing: .4,
+                    color: palette.ink,
+                  ),
                 ),
             ],
           ),
-          const SizedBox(height: 14),
-          if (endpoint == null)
-            Text(
-              '主机上线后显示连接地址。',
-              style: TextStyle(color: palette.muted, height: 1.5),
-            )
-          else
-            SelectableText(
-              endpoint,
+          Padding(
+            padding: const EdgeInsets.only(top: 14),
+            child: Text(
+              '让手机或平板连接同一网络后，在设备列表中选择这台电脑。',
               style: TextStyle(
-                fontFamily: 'Consolas',
-                fontSize: 23,
-                fontWeight: FontWeight.w700,
-                letterSpacing: .4,
-                color: palette.ink,
+                fontSize: 12.5,
+                color: palette.muted,
+                height: 1.5,
               ),
-            ),
-          const SizedBox(height: 10),
-          Text(
-            '让手机或平板连接同一网络后，在设备列表中选择这台电脑。',
-            style: TextStyle(
-              fontSize: 12.5,
-              color: palette.muted,
-              height: 1.5,
             ),
           ),
         ],
@@ -388,151 +362,76 @@ class _PrivacyCard extends StatelessWidget {
       padding: const EdgeInsets.all(20),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
+        mainAxisAlignment: MainAxisAlignment.spaceBetween,
         children: [
-          Row(
+          Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
             children: [
-              FlIconBadge(
-                Icons.visibility_off_rounded,
-                pink: privacy.active,
-              ),
-              const SizedBox(width: 12),
-              Expanded(
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Text(
-                      '防窥虚拟屏',
-                      style: Theme.of(context).textTheme.titleMedium,
-                    ),
-                    const SizedBox(height: 3),
-                    Text(
-                      privacy.active ? '已开启 · 桌面仅推送到远程设备' : '未开启',
-                      style: TextStyle(fontSize: 12.5, color: palette.muted),
-                    ),
-                  ],
-                ),
-              ),
-              Tooltip(
-                message: canToggle
-                    ? '开启或关闭防窥虚拟屏'
-                    : '串流引擎就绪后才能切换防窥模式',
-                child: Semantics(
-                  label: '防窥虚拟屏开关',
-                  child: Switch(
-                    value: privacy.active,
-                    onChanged: canToggle
-                        ? (value) {
-                            if (value != privacy.active) {
-                              unawaited(controller.togglePrivacy());
-                            }
-                          }
-                        : null,
-                  ),
-                ),
-              ),
-            ],
-          ),
-          const SizedBox(height: 12),
-          Text(
-            privacy.message.isEmpty
-                ? '开启后，桌面只显示在已连接的远程设备上。'
-                : privacy.message,
-            style: TextStyle(color: palette.muted, height: 1.5),
-          ),
-          const SizedBox(height: 8),
-          Align(
-            alignment: Alignment.centerLeft,
-            child: Tooltip(
-              message: '先在主机上恢复物理显示；引擎在线时会被拒绝',
-              child: TextButton.icon(
-                onPressed: () => unawaited(controller.restoreDisplay()),
-                icon: const Icon(Icons.monitor_rounded, size: 18),
-                label: const Text('恢复实体屏'),
-              ),
-            ),
-          ),
-        ],
-      ),
-    );
-  }
-}
-
-class _ToolsCard extends StatelessWidget {
-  const _ToolsCard({required this.controller, required this.snapshot});
-
-  final HostUiController controller;
-  final Snapshot snapshot;
-
-  @override
-  Widget build(BuildContext context) {
-    return FlCard(
-      padding: const EdgeInsets.all(17),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          Padding(
-            padding: const EdgeInsets.only(left: 2, bottom: 11),
-            child: Text(
-              '快捷工具',
-              style: Theme.of(context).textTheme.titleMedium,
-            ),
-          ),
-          LayoutBuilder(
-            builder: (context, constraints) {
-              const gap = 10.0;
-              final width = (constraints.maxWidth - gap) / 2;
-              return Wrap(
-                spacing: gap,
-                runSpacing: gap,
+              Row(
                 children: [
-                  SizedBox(
-                    width: width,
-                    child: HostToolTile(
-                      icon: Icons.shield_outlined,
-                      title: '防火墙规则',
-                      subtitle: snapshot.firewallAvailable
-                          ? '放行专用网络与串流端口'
-                          : '主机就绪后可配置',
-                      busy: snapshot.firewallBusy,
-                      onTap: snapshot.firewallAvailable && !snapshot.firewallBusy
-                          ? () => unawaited(controller.configureFirewall())
-                          : null,
+                  FlIconBadge(
+                    Icons.visibility_off_rounded,
+                    pink: privacy.active,
+                  ),
+                  const SizedBox(width: 12),
+                  Expanded(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Text(
+                          '防窥虚拟屏',
+                          style: Theme.of(context).textTheme.titleMedium,
+                        ),
+                        const SizedBox(height: 3),
+                        Text(
+                          privacy.active ? '已开启 · 桌面仅推送到远程设备' : '未开启',
+                          style: TextStyle(fontSize: 12.5, color: palette.muted),
+                        ),
+                      ],
                     ),
                   ),
-                  SizedBox(
-                    width: width,
-                    child: HostToolTile(
-                      icon: Icons.description_outlined,
-                      title: '导出测试报告',
-                      subtitle: snapshot.reportBusy ? '正在收集信息' : '收集日志与系统信息',
-                      busy: snapshot.reportBusy,
-                      onTap: snapshot.reportBusy
-                          ? null
-                          : () => unawaited(controller.exportReport()),
-                    ),
-                  ),
-                  SizedBox(
-                    width: width,
-                    child: HostToolTile(
-                      icon: Icons.system_update_alt_rounded,
-                      title: '检查更新',
-                      subtitle: '获取最新主机版本',
-                      onTap: () => unawaited(controller.checkUpdate()),
-                    ),
-                  ),
-                  SizedBox(
-                    width: width,
-                    child: HostToolTile(
-                      icon: Icons.article_outlined,
-                      title: '日志与许可',
-                      subtitle: '运行日志与开源声明',
-                      pink: true,
-                      onTap: () => controller.selectPage(HostPage.logs),
+                  Tooltip(
+                    message: canToggle
+                        ? '开启或关闭防窥虚拟屏'
+                        : '串流引擎就绪后才能切换防窥模式',
+                    child: Semantics(
+                      label: '防窥虚拟屏开关',
+                      child: Switch(
+                        value: privacy.active,
+                        onChanged: canToggle
+                            ? (value) {
+                                if (value != privacy.active) {
+                                  unawaited(controller.togglePrivacy());
+                                }
+                              }
+                            : null,
+                      ),
                     ),
                   ),
                 ],
-              );
-            },
+              ),
+              const SizedBox(height: 12),
+              Text(
+                privacy.message.isEmpty
+                    ? '开启后，桌面只显示在已连接的远程设备上。'
+                    : privacy.message,
+                style: TextStyle(color: palette.muted, height: 1.5),
+              ),
+            ],
+          ),
+          Padding(
+            padding: const EdgeInsets.only(top: 10),
+            child: Align(
+              alignment: Alignment.centerLeft,
+              child: Tooltip(
+                message: '先在主机上恢复物理显示；引擎在线时会被拒绝',
+                child: TextButton.icon(
+                  onPressed: () => unawaited(controller.restoreDisplay()),
+                  icon: const Icon(Icons.monitor_rounded, size: 18),
+                  label: const Text('恢复实体屏'),
+                ),
+              ),
+            ),
           ),
         ],
       ),
