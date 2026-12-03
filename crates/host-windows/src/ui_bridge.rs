@@ -69,19 +69,38 @@ pub enum ServerMsg {
     Snapshot {
         snapshot: Box<Snapshot>,
     },
-    Devices { devices: Vec<DeviceInfo> },
-    Logs { text: String, truncated: bool },
-    Licenses { text: String },
-    ReportResult { ok: bool, message: String },
-    FirewallResult { message: String },
+    Devices {
+        devices: Vec<DeviceInfo>,
+    },
+    Logs {
+        text: String,
+        truncated: bool,
+    },
+    Licenses {
+        text: String,
+    },
+    ReportResult {
+        ok: bool,
+        message: String,
+    },
+    FirewallResult {
+        message: String,
+    },
     UpdateOffer {
         from: String,
         version: String,
         notes: String,
     },
-    UpdateNotice { message: String },
-    Navigate { page: String },
-    Error { code: String, message: String },
+    UpdateNotice {
+        message: String,
+    },
+    Navigate {
+        page: String,
+    },
+    Error {
+        code: String,
+        message: String,
+    },
     ShowWindow,
     HideWindow,
     Quit,
@@ -427,7 +446,10 @@ impl State {
 
 /// Flutter host UI: `FLASHLINK_HOST_UI_EXE` wins, otherwise `ui/flashlink_host.exe` beside this exe.
 pub fn frontend_path() -> Option<PathBuf> {
-    resolve_frontend(env::var_os(ENV_FRONTEND), env::current_exe().ok().as_deref())
+    resolve_frontend(
+        env::var_os(ENV_FRONTEND),
+        env::current_exe().ok().as_deref(),
+    )
 }
 
 fn resolve_frontend(over: Option<OsString>, exe: Option<&Path>) -> Option<PathBuf> {
@@ -1339,7 +1361,12 @@ mod tests {
             name: "Pixel".into(),
             enabled: true,
         }];
-        assert_eq!(out, vec![ServerMsg::Devices { devices: expected.clone() }]);
+        assert_eq!(
+            out,
+            vec![ServerMsg::Devices {
+                devices: expected.clone()
+            }]
+        );
         assert_eq!(state.snapshot().devices, Some(expected));
         let out = state.apply(&Event::Devices(Err("boom".into())));
         let error = ServerMsg::Error {
@@ -1358,7 +1385,10 @@ mod tests {
         fs::create_dir_all(dir.join("ui")).unwrap();
         let ui = dir.join("ui").join("flashlink_host.exe");
         fs::write(&ui, b"").unwrap();
-        assert_eq!(resolve_frontend(None, Some(exe.as_path())), Some(ui.clone()));
+        assert_eq!(
+            resolve_frontend(None, Some(exe.as_path())),
+            Some(ui.clone())
+        );
         let empty = Some(OsString::new());
         assert_eq!(resolve_frontend(empty, Some(exe.as_path())), Some(ui));
         let custom = dir.join("custom.exe");

@@ -305,8 +305,12 @@ impl Client {
 
     /// Bytes downloaded and expected size while a package download is running.
     pub fn progress(&self) -> Option<(u64, u64)> {
-        (self.activity == Activity::Downloading)
-            .then(|| (self.done.load(Ordering::Relaxed).min(self.total), self.total))
+        (self.activity == Activity::Downloading).then(|| {
+            (
+                self.done.load(Ordering::Relaxed).min(self.total),
+                self.total,
+            )
+        })
     }
 
     pub fn cancel_handoff(&mut self) {
@@ -325,7 +329,9 @@ impl Client {
 
     /// Answer an offer previously deferred by a `Prompt`.
     pub fn decide(&mut self, accept: bool) {
-        let Some(offer) = self.asking.take() else { return };
+        let Some(offer) = self.asking.take() else {
+            return;
+        };
         if accept {
             self.start_download(offer);
         }
