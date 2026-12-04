@@ -487,8 +487,7 @@ const FIRST_LAUNCH_MESSAGE: &str = concat!(
     "FlashLink 串流引擎已随应用提供。点击“确定”后，FlashLink 会校验引擎并准备局域网连接。\r\n\r\n",
     "如果 Windows 防火墙询问是否允许 FlashLink 或 FlashLink 串流引擎（FlashLinkStream.exe）访问网络，",
     "请允许专用网络，以便手机和平板发现这台电脑。\r\n\r\n",
-    "首次准备防窥虚拟屏时，Windows 可能会请求 FlashLink 的管理员权限，",
-    "用于配置显示驱动和服务。取消该授权仍可普通串流。"
+    "首次需要防窥时，请在主机上点击“开启防窥模式”。Windows 可能会请求管理员权限来安装显示驱动和服务。"
 );
 
 fn confirm_first_launch(
