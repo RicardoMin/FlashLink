@@ -327,6 +327,16 @@ fn run_engine(
     let nearby = Nearby::start(base, &name, &cert, &key).map_err(|e| {
         format!("无法开启附近发现或安全配对。请关闭另一个 FlashLink 后重试。\r\n{e}")
     })?;
+    let mut audio = crate::audio::Playback::new(
+        &nearby,
+        &api,
+        ui,
+        child.id(),
+        base,
+        dir,
+        options.capture_all_outputs,
+    )
+    .map_err(|e| format!("无法初始化串流声音路由：{e}"))?;
     let _ = ui.send(Event::Online {
         base,
         exe: engine.path.clone(),
@@ -334,7 +344,6 @@ fn run_engine(
     });
     setup.show(ui);
     let mut active: Option<(String, super::lan::Approval, Instant)> = None;
-    let mut audio = crate::audio::Playback::new(&nearby, &api, ui, child.id(), base);
     let mut next_poll = Instant::now();
     let mut next_deferred = Instant::now();
     let mut failures = 0;

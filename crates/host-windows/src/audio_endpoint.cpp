@@ -3,7 +3,6 @@
 #include <mmdeviceapi.h>
 #include <endpointvolume.h>
 #include <wrl/client.h>
-#include <cmath>
 #include <cwchar>
 
 using Microsoft::WRL::ComPtr;
@@ -69,25 +68,4 @@ extern "C" HRESULT flashlink_audio_set(const wchar_t* id, int percent, BOOL mute
         if (FAILED(hr)) return hr;
     }
     return muted ? S_OK : volume->SetMute(FALSE, nullptr);
-}
-
-extern "C" HRESULT flashlink_audio_get_volume(const wchar_t* id, int* percent) {
-    AudioApartment apartment;
-    ComPtr<IAudioEndpointVolume> volume;
-    HRESULT hr = apartment.volume(id, volume);
-    if (FAILED(hr)) return hr;
-    float scalar = 0.0f;
-    hr = volume->GetMasterVolumeLevelScalar(&scalar);
-    if (FAILED(hr)) return hr;
-    *percent = static_cast<int>(std::lround(scalar * 100.0f));
-    return S_OK;
-}
-
-// Move only the slider: a mute FlashLink did not create has to survive a release.
-extern "C" HRESULT flashlink_audio_set_level(const wchar_t* id, int percent) {
-    AudioApartment apartment;
-    ComPtr<IAudioEndpointVolume> volume;
-    HRESULT hr = apartment.volume(id, volume);
-    if (FAILED(hr)) return hr;
-    return volume->SetMasterVolumeLevelScalar(static_cast<float>(percent) / 100.0f, nullptr);
 }
