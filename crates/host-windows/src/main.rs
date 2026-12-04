@@ -57,20 +57,18 @@ use std::{
     net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream, UdpSocket},
     time::Duration,
 };
-const HELP: &str = "FlashLink.exe [--sunshine PATH] [--state-dir DIR] [--port PORT] [--capture-all-outputs]
+const HELP: &str = "FlashLink.exe [--sunshine PATH] [--state-dir DIR] [--port PORT]
 
 打开 Windows 主机窗口，允许同一局域网内的手机或平板连接这台电脑。
 --sunshine PATH  手动指定兼容的串流引擎（开发调试）
 --state-dir DIR  指定 FlashLink 配对和日志目录
---port PORT      首选串流端口（默认 47989）
---capture-all-outputs  仅手机或平板播放时，允许采集所有输出设备的应用声音，包括单独分配给耳机的声音（默认仅采集默认播放设备）";
+--port PORT      首选串流端口（默认 47989）";
 #[cfg_attr(not(windows), allow(dead_code))]
 #[derive(Clone, Debug, Default)]
 struct Options {
     sunshine: Option<PathBuf>,
     state_dir: Option<PathBuf>,
     port: Option<u16>,
-    capture_all_outputs: bool,
 }
 
 fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<Option<Options>, String> {
@@ -80,7 +78,6 @@ fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<Option<Options
         let key = key.to_str().ok_or("invalid argument")?;
         match key {
             "-h" | "--help" => return Ok(None),
-            "--capture-all-outputs" => options.capture_all_outputs = true,
             "--sunshine" | "--state-dir" | "--port" => {
                 let value = args
                     .next()
@@ -317,17 +314,6 @@ mod tests {
         for port in AUTOMATIC_PORTS {
             assert!(message.contains(&format!("TCP {port}")));
         }
-    }
-
-    #[test]
-    fn capturing_apps_on_other_audio_outputs_requires_opt_in() {
-        let defaults = parse_args([]).unwrap().unwrap();
-        assert!(!defaults.capture_all_outputs);
-        let opts = parse_args(["--capture-all-outputs", "--port", "49000"].map(OsString::from))
-            .unwrap()
-            .unwrap();
-        assert!(opts.capture_all_outputs);
-        assert_eq!(opts.port, Some(49000));
     }
 
     #[test]

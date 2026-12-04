@@ -45,16 +45,15 @@ impl<E: Clone + Eq + Serialize + DeserializeOwned> PendingUnmutes<E> {
         Ok(())
     }
 
-    pub(super) fn save<M: Mixer<Endpoint = E>>(
+    pub(super) fn save(
         &mut self,
-        policy: &PlaybackPolicy<M>,
+        silenced: &[(E, Option<Instant>)],
+        except: &[E],
     ) -> io::Result<()> {
-        // Only a failed release is owed across restarts. In particular, a still-live
-        // route or successful "keep muted" disconnect must not schedule an unmute.
-        let pending = policy
-            .silenced
+        let pending = silenced
             .iter()
-            .filter_map(|(id, retry_at)| retry_at.map(|_| id));
+            .map(|(id, _)| id)
+            .filter(|id| !except.contains(id));
         if self.saved.iter().eq(pending.clone()) {
             return Ok(());
         }
