@@ -10,6 +10,7 @@ import android.os.Handler;
 import android.os.SystemClock;
 import android.preference.PreferenceManager;
 import android.util.Log;
+import android.view.Gravity;
 import android.view.MotionEvent;
 import android.view.SurfaceHolder;
 import android.view.View;
@@ -361,7 +362,7 @@ public final class FlashLinkGame extends Game {
         refreshStatusOverlay();
         virtualKeyboard = new FlashLinkVirtualKeyboard(this, this::sendVirtualKey);
         addContentView(virtualKeyboard, new FrameLayout.LayoutParams(
-                FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT));
+                FrameLayout.LayoutParams.WRAP_CONTENT, FrameLayout.LayoutParams.WRAP_CONTENT, Gravity.TOP | Gravity.LEFT));
         virtualKeyboard.setLayerVisible(!isInPictureInPictureMode());
         tools = new FlashLinkStreamTools(this);
         tools.attach();
@@ -599,6 +600,9 @@ public final class FlashLinkGame extends Game {
     @Override protected boolean handleStreamFingerTouch(View source, View video, MotionEvent event,
                                                         NvConnection connection) {
         if (tools == null || !foreground || !hasWindowFocus() || isFinishing()) return true;
+        if (event.getActionMasked() == MotionEvent.ACTION_DOWN && virtualKeyboard != null) {
+            virtualKeyboard.desktopPointerDown();
+        }
         if (streamTouch == null) streamTouch = new FlashLinkStreamTouch(this, video, connection);
         return streamTouch.onTouch(source, event, isTouchscreenTrackpad());
     }
@@ -699,7 +703,7 @@ public final class FlashLinkGame extends Game {
         if (startedAt == 0 || isDestroyed()) return;
         short keyMap = (short) (0x8000 | (vk & 0xFF));
         byte action = down ? KeyboardPacket.KEY_DOWN : KeyboardPacket.KEY_UP;
-        MoonBridge.sendKeyboardInput(keyMap, action, modifiers, (byte) 0);
+        sendStreamKey(keyMap, action, modifiers);
     }
 
     @Override public void toggleKeyboard() {

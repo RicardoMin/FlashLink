@@ -7,15 +7,12 @@ import com.limelight.FlashLinkVirtualKeyboardState.LatchState;
 
 import java.util.ArrayList;
 import java.util.Arrays;
-import java.util.LinkedHashMap;
 import java.util.List;
-import java.util.Map;
 
 public final class FlashLinkVirtualKeyboardTest {
     private static final class Fixture implements FlashLinkVirtualKeyboardState.Output,
-            FlashLinkVirtualKeyboardState.Timer {
+            FlashLinkVirtualKeyboardState.Clock {
         final List<String> events = new ArrayList<>();
-        final Map<Runnable, Long> pending = new LinkedHashMap<>();
         final FlashLinkVirtualKeyboardState state = new FlashLinkVirtualKeyboardState(this, this);
         long clock;
         int dockRequests;
@@ -27,24 +24,6 @@ public final class FlashLinkVirtualKeyboardTest {
         @Override public void dockRequested() { dockRequests++; }
         @Override public void stateChanged() { stateChanges++; }
         @Override public long now() { return clock; }
-        @Override public void at(long uptimeMs, Runnable task) { pending.put(task, uptimeMs); }
-        @Override public void remove(Runnable task) { pending.remove(task); }
-
-        void advance(long target) {
-            while (!pending.isEmpty()) {
-                Map.Entry<Runnable, Long> next = null;
-                for (Map.Entry<Runnable, Long> entry : pending.entrySet()) {
-                    if (next == null || entry.getValue() < next.getValue()) next = entry;
-                }
-                if (next.getValue() > target) break;
-                clock = next.getValue();
-                Runnable task = next.getKey();
-                pending.remove(task);
-                task.run();
-            }
-            clock = target;
-        }
-
         void tap(int pointerId, int keyIndex) {
             state.pointerDown(pointerId, keyIndex);
             clock += 20;
@@ -290,33 +269,85 @@ public final class FlashLinkVirtualKeyboardTest {
         if (f.state.isFnActive()) throw new AssertionError("Fn should unlock");
     }
 
-    private static void keyRepeat() {
+    private static void hostKeyRepeatAndRollover() {
         Fixture f = new Fixture();
         int ctrl = findKey("Ctrl");
-        int bs = findKey("Backspace");
-        int esc = findKey("Esc");
-
-        // Sticky Ctrl + hold Backspace repeats with MOD_CTRL held and releases Ctrl on lift.
+        int back = findKey("Backspace");
         f.tap(1, ctrl);
-        f.state.pointerDown(1, bs);
+        f.state.pointerDown(1, back);
         f.expect("0xA2 down m=2", "0x08 down m=2");
-        f.advance(f.clock + FlashLinkVirtualKeyboardState.REPEAT_INITIAL_DELAY_MS - 1);
+        f.clock += 2000;
         f.expect();
-        f.advance(f.clock + 1);
-        f.expect("0x08 up m=2", "0x08 down m=2");
-        f.advance(f.clock + FlashLinkVirtualKeyboardState.REPEAT_INTERVAL_MS);
-        f.expect("0x08 up m=2", "0x08 down m=2");
-        f.state.pointerUp(1, bs);
+        f.state.pointerUp(1, back);
         f.expect("0x08 up m=2", "0xA2 up m=0");
-        if (!f.pending.isEmpty()) throw new AssertionError("Repeat timer should be cancelled on lift");
 
-        // Non-repeatable key (Esc) does not repeat when held.
-        f.state.pointerDown(1, esc);
-        f.expect("0x1B down m=0");
-        f.advance(f.clock + 1000);
-        f.expect();
-        f.state.pointerUp(1, esc);
-        f.expect("0x1B up m=0");
+        int shift = findKey("Shift");
+        int a = findKey("A"), b = findKey("B");
+        f.tap(0, shift);
+        f.state.pointerDown(1, a);
+        f.state.pointerDown(2, b);
+        f.state.pointerUp(1, a);
+        f.state.pointerUp(2, b);
+        f.expect("0xA0 down m=1", "0x41 down m=1", "0xA0 up m=0", "0x42 down m=0",
+                "0x41 up m=0", "0x42 up m=0");
+
+        // Canceling the key that claimed a one-shot modifier ends that chord.
+        f.tap(0, ctrl);
+        f.state.pointerDown(1, a);
+        f.state.pointerCancel(1);
+        f.tap(1, b);
+        f.expect("0xA2 down m=2", "0x41 down m=2", "0x41 up m=2", "0xA2 up m=0",
+                "0x42 down m=0", "0x42 up m=0");
+
+        // A new modifier latched during another key's hold belongs to the next key.
+        f.state.pointerDown(1, a);
+        f.tap(0, ctrl);
+        f.state.pointerCancel(1);
+        f.tap(2, b);
+        f.expect("0x41 down m=0", "0xA2 down m=2", "0x41 up m=2",
+                "0x42 down m=2", "0x42 up m=2", "0xA2 up m=0");
+
+        // Resolve an Fn alternate once, even if another finger lands before its UP.
+        int fn = findKey("Fn"), left = findKey("←"), right = findKey("→");
+        f.tap(0, fn);
+        f.state.pointerDown(1, left);
+        f.state.pointerDown(2, right);
+        f.state.pointerCancel(1);
+        f.state.pointerUp(2, right);
+        f.expect("0x24 down m=0", "0x27 down m=0", "0x24 up m=0", "0x27 up m=0");
+    }
+
+    private static void desktopChordAndAccessibleLock() {
+        Fixture f = new Fixture();
+        int ctrl = findKey("Ctrl"), fn = findKey("Fn"), a = findKey("A");
+        f.state.pointerDown(0, ctrl);
+        f.state.desktopPointerDown();
+        f.state.pointerUp(0, ctrl);
+        f.tap(0, a);
+        f.expect("0xA2 down m=2", "0xA2 up m=0", "0x41 down m=0", "0x41 up m=0");
+
+        f.state.toggleModifierLock(ctrl);
+        f.tap(1, a);
+        f.tap(1, a);
+        f.state.toggleModifierLock(ctrl);
+        f.expect("0xA2 down m=2", "0x41 down m=2", "0x41 up m=2", "0x41 down m=2",
+                "0x41 up m=2", "0xA2 up m=0");
+
+        // Turning a lock off cannot release a modifier still held by a finger.
+        f.state.pointerDown(1, ctrl);
+        f.state.toggleModifierLock(ctrl);
+        f.state.toggleModifierLock(ctrl);
+        f.expect("0xA2 down m=2");
+        f.state.pointerUp(1, ctrl);
+        f.expect("0xA2 up m=0");
+
+        f.state.toggleModifierLock(fn);
+        f.tap(1, findKey("←"));
+        f.tap(1, findKey("←"));
+        f.state.toggleModifierLock(fn);
+        f.tap(1, findKey("←"));
+        f.expect("0x24 down m=0", "0x24 up m=0", "0x24 down m=0", "0x24 up m=0",
+                "0x25 down m=0", "0x25 up m=0");
     }
 
     private static void dockAndReleaseAll() {
@@ -327,7 +358,7 @@ public final class FlashLinkVirtualKeyboardTest {
         int dock = findKey("收起");
         int fn = findKey("Fn");
 
-        // Sticky Ctrl + locked Shift + sticky Fn + held repeating Left (Fn->Home 0x24) -> releaseAll clears everything.
+        // Sticky Ctrl + locked Shift + sticky Fn + held Left (Fn->Home 0x24) -> releaseAll clears everything.
         f.tap(1, ctrl);
         f.tap(1, shift);
         f.clock += 100;
@@ -338,7 +369,6 @@ public final class FlashLinkVirtualKeyboardTest {
 
         f.state.releaseAll();
         f.expect("0x24 up m=3", "0xA2 up m=1", "0xA0 up m=0");
-        if (!f.pending.isEmpty()) throw new AssertionError("releaseAll must cancel repeat timers");
         if (f.state.activeModifierMask() != 0 || f.state.isFnActive()) {
             throw new AssertionError("releaseAll must clear all modifiers and Fn");
         }
@@ -409,7 +439,8 @@ public final class FlashLinkVirtualKeyboardTest {
         doubleTapLock();
         twoHandedChordingAndDualShift();
         fnLayer();
-        keyRepeat();
+        hostKeyRepeatAndRollover();
+        desktopChordAndAccessibleLock();
         dockAndReleaseAll();
         geometryChecks();
         System.out.println("Virtual keyboard tests passed");

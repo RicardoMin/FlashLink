@@ -9,8 +9,6 @@ import android.graphics.Typeface;
 import android.graphics.drawable.Drawable;
 import android.graphics.drawable.GradientDrawable;
 import android.os.Build;
-import android.os.Handler;
-import android.os.Looper;
 import android.os.SystemClock;
 import android.view.DisplayCutout;
 import android.view.Gravity;
@@ -44,10 +42,8 @@ final class FlashLinkVirtualKeyboard extends FrameLayout {
         void sendVirtualKey(int vk, boolean down, byte modifiers);
     }
 
-    private final KeySink sink;
     private final FlashLinkDesign.Palette palette;
     private final SharedPreferences preferences;
-    private final Handler handler = new Handler(Looper.getMainLooper());
     private final FlashLinkVirtualKeyboardState state;
     private final Rect safe = new Rect();
     private final int[] location = new int[2];
@@ -90,7 +86,6 @@ final class FlashLinkVirtualKeyboard extends FrameLayout {
 
     FlashLinkVirtualKeyboard(Context context, KeySink sink) {
         super(context);
-        this.sink = sink;
         this.palette = FlashLinkDesign.overVideo(context);
         this.preferences = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
         this.slop = ViewConfiguration.get(context).getScaledTouchSlop();
@@ -120,11 +115,7 @@ final class FlashLinkVirtualKeyboard extends FrameLayout {
             @Override public void stateChanged() {
                 refreshKeyboardVisuals();
             }
-        }, new FlashLinkVirtualKeyboardState.Timer() {
-            @Override public long now() { return SystemClock.uptimeMillis(); }
-            @Override public void at(long uptimeMs, Runnable task) { handler.postAtTime(task, uptimeMs); }
-            @Override public void remove(Runnable task) { handler.removeCallbacks(task); }
-        });
+        }, SystemClock::uptimeMillis);
 
         card = new LinearLayout(context);
         card.setOrientation(LinearLayout.VERTICAL);
@@ -268,9 +259,9 @@ final class FlashLinkVirtualKeyboard extends FrameLayout {
         if (card.getWidth() > 0 && safe.width() > 0) {
             int handleH = dockHandle.getMeasuredHeight() > 0 ? dockHandle.getMeasuredHeight() : dp(58);
             dockRight = FlashLinkVirtualKeyboardGeometry.chooseDockSide(
-                    card.getLeft(), card.getWidth(), safe.left, safe.width(), dockRight);
+                    Math.round(getX()), card.getWidth(), safe.left, safe.width(), dockRight);
             dockYFraction = FlashLinkVirtualKeyboardGeometry.fraction(
-                    card.getTop() + card.getHeight() / 2 - handleH / 2,
+                    Math.round(getY()) + card.getHeight() / 2 - handleH / 2,
                     safe.top, safe.height(), handleH, dockYFraction);
             savePreferences();
         }
@@ -310,6 +301,10 @@ final class FlashLinkVirtualKeyboard extends FrameLayout {
 
     void releaseAll() {
         state.releaseAll();
+    }
+
+    void desktopPointerDown() {
+        state.desktopPointerDown();
     }
 
     void setLayerVisible(boolean visible) {
@@ -357,11 +352,11 @@ final class FlashLinkVirtualKeyboard extends FrameLayout {
     private void syncSlidersFromState() {
         int opacityProgress = Math.round((opacity - FlashLinkVirtualKeyboardGeometry.MIN_OPACITY) * 100f);
         opacityBar.setProgress(Math.max(0, Math.min(opacityBar.getMax(), opacityProgress)));
-        opacityValue.setText(Math.round(opacity * 100f) + "%");
+        setSliderValue(opacityBar, opacityValue, opacity);
 
         int scaleProgress = Math.round((scale - FlashLinkVirtualKeyboardGeometry.MIN_SCALE) * 100f);
         scaleBar.setProgress(Math.max(0, Math.min(scaleBar.getMax(), scaleProgress)));
-        scaleValue.setText(Math.round(scale * 100f) + "%");
+        setSliderValue(scaleBar, scaleValue, scale);
     }
 
     private void wireSliders() {
@@ -370,11 +365,12 @@ final class FlashLinkVirtualKeyboard extends FrameLayout {
                 if (!fromUser) return;
                 opacity = FlashLinkVirtualKeyboardGeometry.clampOpacity(
                         FlashLinkVirtualKeyboardGeometry.MIN_OPACITY + progress / 100f);
-                opacityValue.setText(Math.round(opacity * 100f) + "%");
+                setSliderValue(opacityBar, opacityValue, opacity);
                 applyOpacity();
+                preferences.edit().putFloat(KEY_OPACITY, opacity).apply();
             }
             @Override public void onStartTrackingTouch(SeekBar bar) {}
-            @Override public void onStopTrackingTouch(SeekBar bar) { savePreferences(); }
+            @Override public void onStopTrackingTouch(SeekBar bar) {}
         });
 
         scaleBar.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
@@ -382,11 +378,12 @@ final class FlashLinkVirtualKeyboard extends FrameLayout {
                 if (!fromUser) return;
                 scale = FlashLinkVirtualKeyboardGeometry.clampScale(
                         FlashLinkVirtualKeyboardGeometry.MIN_SCALE + progress / 100f);
-                scaleValue.setText(Math.round(scale * 100f) + "%");
+                setSliderValue(scaleBar, scaleValue, scale);
                 requestLayout();
+                preferences.edit().putFloat(KEY_SCALE, scale).apply();
             }
             @Override public void onStartTrackingTouch(SeekBar bar) {}
-            @Override public void onStopTrackingTouch(SeekBar bar) { savePreferences(); }
+            @Override public void onStopTrackingTouch(SeekBar bar) {}
         });
     }
 
@@ -401,8 +398,14 @@ final class FlashLinkVirtualKeyboard extends FrameLayout {
         card.invalidate();
     }
 
+    private static void setSliderValue(SeekBar bar, TextView value, float fraction) {
+        String percent = Math.round(fraction * 100f) + "%";
+        value.setText(percent);
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) bar.setStateDescription(percent);
+    }
+
     private void refreshKeyboardVisuals() {
-        keyGrid.invalidate();
+        keyGrid.refreshKeys();
         String summary = state.activeModifierSummary();
         if (summary.isEmpty()) {
             statusLabel.setText("拖动移动");
@@ -478,7 +481,9 @@ final class FlashLinkVirtualKeyboard extends FrameLayout {
     }
 
     private void updateSafeArea(int width, int height) {
-        safe.set(0, 0, width, height);
+        View parent = (View) getParent();
+        int left = parent.getPaddingLeft(), top = parent.getPaddingTop();
+        safe.set(left, top, left + width, top + height);
         WindowInsets insets = getRootWindowInsets();
         if (insets != null) {
             int l = insets.getSystemWindowInsetLeft(), r = insets.getSystemWindowInsetRight();
@@ -494,7 +499,7 @@ final class FlashLinkVirtualKeyboard extends FrameLayout {
             }
             View root = getRootView();
             root.getLocationInWindow(rootLocation);
-            getLocationInWindow(location);
+            parent.getLocationInWindow(location);
             int x = location[0] - rootLocation[0], y = location[1] - rootLocation[1];
             if (root.getWidth() > 0 && root.getHeight() > 0) {
                 safe.intersect(l - x, t - y, root.getWidth() - r - x, root.getHeight() - b - y);
@@ -506,16 +511,20 @@ final class FlashLinkVirtualKeyboard extends FrameLayout {
     @Override protected void onMeasure(int widthSpec, int heightSpec) {
         int measuredW = MeasureSpec.getSize(widthSpec);
         int measuredH = MeasureSpec.getSize(heightSpec);
-        setMeasuredDimension(measuredW, measuredH);
         updateSafeArea(measuredW, measuredH);
 
         if (dockHandle.getVisibility() == VISIBLE) {
             dockHandle.measure(
                     MeasureSpec.makeMeasureSpec(dp(38), MeasureSpec.EXACTLY),
                     MeasureSpec.makeMeasureSpec(dp(58), MeasureSpec.EXACTLY));
+            setMeasuredDimension(dockHandle.getMeasuredWidth(), dockHandle.getMeasuredHeight());
+            return;
         }
 
-        if (card.getVisibility() != VISIBLE) return;
+        if (card.getVisibility() != VISIBLE) {
+            setMeasuredDimension(0, 0);
+            return;
+        }
 
         int paddingH = card.getPaddingLeft() + card.getPaddingRight();
         int paddingV = card.getPaddingTop() + card.getPaddingBottom();
@@ -543,35 +552,30 @@ final class FlashLinkVirtualKeyboard extends FrameLayout {
         card.measure(
                 MeasureSpec.makeMeasureSpec(size.cardWidth, MeasureSpec.EXACTLY),
                 MeasureSpec.makeMeasureSpec(Math.max(1, safe.height()), MeasureSpec.AT_MOST));
+        setMeasuredDimension(card.getMeasuredWidth(), card.getMeasuredHeight());
     }
 
     @Override protected void onLayout(boolean changed, int l, int t, int r, int b) {
-        int oldCardLeft = card.getLeft(), oldCardTop = card.getTop();
-        int oldHandleLeft = dockHandle.getLeft(), oldHandleTop = dockHandle.getTop();
-        updateSafeArea(r - l, b - t);
+        // During rotation the root can still have its previous dimensions during measurement.
+        View parent = (View) getParent();
+        int measuredSafeWidth = safe.width(), measuredSafeHeight = safe.height();
+        updateSafeArea(parent.getWidth() - parent.getPaddingLeft() - parent.getPaddingRight(),
+                parent.getHeight() - parent.getPaddingTop() - parent.getPaddingBottom());
+        if (safe.width() != measuredSafeWidth || safe.height() != measuredSafeHeight) post(this::requestLayout);
 
-        if (card.getVisibility() == VISIBLE) {
-            int w = card.getMeasuredWidth();
-            int h = card.getMeasuredHeight();
-            int x = draggingCard
-                    ? FlashLinkVirtualKeyboardGeometry.clampPosition(oldCardLeft, safe.left, safe.right, w)
-                    : FlashLinkVirtualKeyboardGeometry.coordinate(safe.left, safe.width(), w, posXFraction);
-            int y = draggingCard
-                    ? FlashLinkVirtualKeyboardGeometry.clampPosition(oldCardTop, safe.top, safe.bottom, h)
-                    : FlashLinkVirtualKeyboardGeometry.coordinate(safe.top, safe.height(), h, posYFraction);
-            card.layout(x, y, x + w, y + h);
-        }
-
-        if (dockHandle.getVisibility() == VISIBLE) {
-            int w = dockHandle.getMeasuredWidth();
-            int h = dockHandle.getMeasuredHeight();
-            int x = draggingHandle
-                    ? FlashLinkVirtualKeyboardGeometry.clampPosition(oldHandleLeft, safe.left, safe.right, w)
-                    : (dockRight ? safe.right - w : safe.left);
-            int y = draggingHandle
-                    ? FlashLinkVirtualKeyboardGeometry.clampPosition(oldHandleTop, safe.top, safe.bottom, h)
-                    : FlashLinkVirtualKeyboardGeometry.coordinate(safe.top, safe.height(), h, dockYFraction);
-            dockHandle.layout(x, y, x + w, y + h);
+        // Android assigns each new pointer to a hit child of the stream's content frame.
+        // Keep our hit bounds on the visible keyboard (or handle) even while another key is held.
+        boolean docked = mode == Mode.DOCKED;
+        View visible = docked ? dockHandle : card;
+        int w = r - l, h = b - t;
+        visible.layout(0, 0, w, h);
+        if (draggingCard || draggingHandle) {
+            setX(FlashLinkVirtualKeyboardGeometry.clampPosition(Math.round(getX()), safe.left, safe.right, w));
+            setY(FlashLinkVirtualKeyboardGeometry.clampPosition(Math.round(getY()), safe.top, safe.bottom, h));
+        } else {
+            float horizontal = docked ? (dockRight ? 1f : 0f) : posXFraction;
+            setX(FlashLinkVirtualKeyboardGeometry.coordinate(safe.left, safe.width(), w, horizontal));
+            setY(FlashLinkVirtualKeyboardGeometry.coordinate(safe.top, safe.height(), h, docked ? dockYFraction : posYFraction));
         }
     }
 
@@ -581,8 +585,8 @@ final class FlashLinkVirtualKeyboard extends FrameLayout {
                 dragPointer = event.getPointerId(0);
                 dragDownX = event.getRawX();
                 dragDownY = event.getRawY();
-                dragInitialLeft = card.getLeft();
-                dragInitialTop = card.getTop();
+                dragInitialLeft = Math.round(getX());
+                dragInitialTop = Math.round(getY());
                 draggingCard = false;
                 return true;
             case MotionEvent.ACTION_MOVE: {
@@ -599,7 +603,8 @@ final class FlashLinkVirtualKeyboard extends FrameLayout {
                             dragInitialLeft + Math.round(dx), safe.left, safe.right, w);
                     int y = FlashLinkVirtualKeyboardGeometry.clampPosition(
                             dragInitialTop + Math.round(dy), safe.top, safe.bottom, h);
-                    card.layout(x, y, x + w, y + h);
+                    setX(x);
+                    setY(y);
                 }
                 return true;
             }
@@ -608,9 +613,9 @@ final class FlashLinkVirtualKeyboard extends FrameLayout {
                 if (event.getPointerId(event.getActionIndex()) != dragPointer) return true;
                 if (draggingCard) {
                     posXFraction = FlashLinkVirtualKeyboardGeometry.fraction(
-                            card.getLeft(), safe.left, safe.width(), card.getWidth(), posXFraction);
+                            Math.round(getX()), safe.left, safe.width(), card.getWidth(), posXFraction);
                     posYFraction = FlashLinkVirtualKeyboardGeometry.fraction(
-                            card.getTop(), safe.top, safe.height(), card.getHeight(), posYFraction);
+                            Math.round(getY()), safe.top, safe.height(), card.getHeight(), posYFraction);
                     savePreferences();
                 }
                 // fall through
@@ -630,8 +635,8 @@ final class FlashLinkVirtualKeyboard extends FrameLayout {
                 dragPointer = event.getPointerId(0);
                 dragDownX = event.getRawX();
                 dragDownY = event.getRawY();
-                dragInitialLeft = dockHandle.getLeft();
-                dragInitialTop = dockHandle.getTop();
+                dragInitialLeft = Math.round(getX());
+                dragInitialTop = Math.round(getY());
                 draggingHandle = false;
                 wakeDockHandle();
                 dockHandle.setPressed(true);
@@ -651,7 +656,8 @@ final class FlashLinkVirtualKeyboard extends FrameLayout {
                             dragInitialLeft + Math.round(dx), safe.left, safe.right, w);
                     int y = FlashLinkVirtualKeyboardGeometry.clampPosition(
                             dragInitialTop + Math.round(dy), safe.top, safe.bottom, h);
-                    dockHandle.layout(x, y, x + w, y + h);
+                    setX(x);
+                    setY(y);
                 }
                 return true;
             }
@@ -659,9 +665,9 @@ final class FlashLinkVirtualKeyboard extends FrameLayout {
             case MotionEvent.ACTION_POINTER_UP:
                 if (event.getPointerId(event.getActionIndex()) != dragPointer) return true;
                 if (draggingHandle) {
-                    dockRight = dockHandle.getLeft() + dockHandle.getWidth() / 2 >= safe.centerX();
+                    dockRight = Math.round(getX()) + dockHandle.getWidth() / 2 >= safe.centerX();
                     dockYFraction = FlashLinkVirtualKeyboardGeometry.fraction(
-                            dockHandle.getTop(), safe.top, safe.height(), dockHandle.getHeight(), dockYFraction);
+                            Math.round(getY()), safe.top, safe.height(), dockHandle.getHeight(), dockYFraction);
                     updateDockHandleShape();
                     savePreferences();
                 } else {
@@ -716,6 +722,8 @@ final class FlashLinkVirtualKeyboard extends FrameLayout {
 
         TextView label = new TextView(getContext());
         label.setText(title);
+        bar.setId(View.generateViewId());
+        label.setLabelFor(bar.getId());
         label.setTextSize(12);
         label.setTextColor(palette.muted);
         row.addView(label, new LinearLayout.LayoutParams(dp(44), LayoutParams.WRAP_CONTENT));

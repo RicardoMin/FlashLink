@@ -62,7 +62,7 @@ final class FlashLinkVirtualKeyboardLayout {
 
     enum Style { PRIMARY, SECONDARY, ACCENT, UTILITY }
 
-    enum Action { KEY, MODIFIER, FN, CAPS_LOCK, DOCK }
+    enum Action { KEY, MODIFIER, FN, DOCK }
 
     static final class Key {
         final int index;
@@ -77,12 +77,9 @@ final class FlashLinkVirtualKeyboardLayout {
         final byte modifierMask;
         final Style style;
         final Action action;
-        final boolean repeatable;
-        final boolean homing;
 
         Key(int index, int row, float xU, float widthU, String label, String shiftLabel,
-            String fnLabel, int vk, int fnVk, byte modifierMask, Style style, Action action,
-            boolean repeatable, boolean homing) {
+            String fnLabel, int vk, int fnVk, byte modifierMask, Style style, Action action) {
             this.index = index;
             this.row = row;
             this.xU = xU;
@@ -95,12 +92,6 @@ final class FlashLinkVirtualKeyboardLayout {
             this.modifierMask = modifierMask;
             this.style = style;
             this.action = action;
-            this.repeatable = repeatable;
-            this.homing = homing;
-        }
-
-        boolean isLetter() {
-            return action == Action.KEY && vk >= 'A' && vk <= 'Z';
         }
 
         boolean hasFnAlternate() {
@@ -130,22 +121,22 @@ final class FlashLinkVirtualKeyboardLayout {
     private static List<Key> buildKeys() {
         List<Key> keys = new ArrayList<>(82);
         RowBuilder r0 = new RowBuilder(keys, 0);
-        r0.add("Esc", null, null, VK_ESCAPE, VK_NONE, MOD_NONE, Style.ACCENT, Action.KEY, false, false, 1.0f);
+        r0.add("Esc", null, null, VK_ESCAPE, VK_NONE, MOD_NONE, Style.ACCENT, Action.KEY, 1.0f);
         r0.gap(0.25f);
         for (int i = 0; i < 4; i++) {
-            r0.add("F" + (i + 1), null, null, VK_F1 + i, VK_NONE, MOD_NONE, Style.PRIMARY, Action.KEY, false, false, 1.0f);
+            r0.add("F" + (i + 1), null, null, VK_F1 + i, VK_NONE, MOD_NONE, Style.PRIMARY, Action.KEY, 1.0f);
         }
         r0.gap(0.25f);
         for (int i = 4; i < 8; i++) {
-            r0.add("F" + (i + 1), null, null, VK_F1 + i, VK_NONE, MOD_NONE, Style.SECONDARY, Action.KEY, false, false, 1.0f);
+            r0.add("F" + (i + 1), null, null, VK_F1 + i, VK_NONE, MOD_NONE, Style.SECONDARY, Action.KEY, 1.0f);
         }
         r0.gap(0.25f);
         for (int i = 8; i < 12; i++) {
-            r0.add("F" + (i + 1), null, null, VK_F1 + i, VK_NONE, MOD_NONE, Style.PRIMARY, Action.KEY, false, false, 1.0f);
+            r0.add("F" + (i + 1), null, null, VK_F1 + i, VK_NONE, MOD_NONE, Style.PRIMARY, Action.KEY, 1.0f);
         }
         r0.gap(0.25f);
-        r0.add("Del", null, "Ins", VK_DELETE, VK_INSERT, MOD_NONE, Style.SECONDARY, Action.KEY, true, false, 1.0f);
-        r0.add("收起", null, null, VK_NONE, VK_NONE, MOD_NONE, Style.UTILITY, Action.DOCK, false, false, 1.0f);
+        r0.add("Del", null, "Ins", VK_DELETE, VK_INSERT, MOD_NONE, Style.SECONDARY, Action.KEY, 1.0f);
+        r0.add("收起", null, null, VK_NONE, VK_NONE, MOD_NONE, Style.UTILITY, Action.DOCK, 1.0f);
 
         RowBuilder r1 = new RowBuilder(keys, 1);
         r1.dual("`", "~", VK_OEM_3, 1.0f);
@@ -157,51 +148,51 @@ final class FlashLinkVirtualKeyboardLayout {
         }
         r1.dual("-", "_", VK_OEM_MINUS, 1.0f);
         r1.dual("=", "+", VK_OEM_PLUS, 1.0f);
-        r1.add("Backspace", null, null, VK_BACK, VK_NONE, MOD_NONE, Style.SECONDARY, Action.KEY, true, false, 2.0f);
-        r1.add("Home", null, "End", VK_HOME, VK_END, MOD_NONE, Style.SECONDARY, Action.KEY, true, false, 1.0f);
+        r1.add("Backspace", null, null, VK_BACK, VK_NONE, MOD_NONE, Style.SECONDARY, Action.KEY, 2.0f);
+        r1.add("Home", null, "End", VK_HOME, VK_END, MOD_NONE, Style.SECONDARY, Action.KEY, 1.0f);
 
         RowBuilder r2 = new RowBuilder(keys, 2);
-        r2.add("Tab", null, null, VK_TAB, VK_NONE, MOD_NONE, Style.SECONDARY, Action.KEY, true, false, 1.5f);
+        r2.add("Tab", null, null, VK_TAB, VK_NONE, MOD_NONE, Style.SECONDARY, Action.KEY, 1.5f);
         for (char c : "QWERTYUIOP".toCharArray()) {
             r2.letter(c);
         }
         r2.dual("[", "{", VK_OEM_4, 1.0f);
         r2.dual("]", "}", VK_OEM_6, 1.0f);
         r2.dual("\\", "|", VK_OEM_5, 1.5f);
-        r2.add("PgUp", null, "PrtSc", VK_PRIOR, VK_SNAPSHOT, MOD_NONE, Style.SECONDARY, Action.KEY, true, false, 1.0f);
+        r2.add("PgUp", null, "PrtSc", VK_PRIOR, VK_SNAPSHOT, MOD_NONE, Style.SECONDARY, Action.KEY, 1.0f);
 
         RowBuilder r3 = new RowBuilder(keys, 3);
-        r3.add("Caps", null, null, VK_CAPITAL, VK_NONE, MOD_NONE, Style.SECONDARY, Action.CAPS_LOCK, false, false, 1.75f);
+        r3.add("Caps", null, null, VK_CAPITAL, VK_NONE, MOD_NONE, Style.SECONDARY, Action.KEY, 1.75f);
         for (char c : "ASDFGHJKL".toCharArray()) {
             r3.letter(c);
         }
         r3.dual(";", ":", VK_OEM_1, 1.0f);
         r3.dual("'", "\"", VK_OEM_7, 1.0f);
-        r3.add("Enter", null, null, VK_RETURN, VK_NONE, MOD_NONE, Style.ACCENT, Action.KEY, true, false, 2.25f);
-        r3.add("PgDn", null, "Pause", VK_NEXT, VK_PAUSE, MOD_NONE, Style.SECONDARY, Action.KEY, true, false, 1.0f);
+        r3.add("Enter", null, null, VK_RETURN, VK_NONE, MOD_NONE, Style.ACCENT, Action.KEY, 2.25f);
+        r3.add("PgDn", null, "Pause", VK_NEXT, VK_PAUSE, MOD_NONE, Style.SECONDARY, Action.KEY, 1.0f);
 
         RowBuilder r4 = new RowBuilder(keys, 4);
-        r4.add("Shift", null, null, VK_LSHIFT, VK_NONE, MOD_SHIFT, Style.SECONDARY, Action.MODIFIER, false, false, 2.25f);
+        r4.add("Shift", null, null, VK_LSHIFT, VK_NONE, MOD_SHIFT, Style.SECONDARY, Action.MODIFIER, 2.25f);
         for (char c : "ZXCVBNM".toCharArray()) {
             r4.letter(c);
         }
         r4.dual(",", "<", VK_OEM_COMMA, 1.0f);
         r4.dual(".", ">", VK_OEM_PERIOD, 1.0f);
         r4.dual("/", "?", VK_OEM_2, 1.0f);
-        r4.add("Shift", null, null, VK_RSHIFT, VK_NONE, MOD_SHIFT, Style.SECONDARY, Action.MODIFIER, false, false, 1.75f);
-        r4.add("↑", null, "PgUp", VK_UP, VK_PRIOR, MOD_NONE, Style.ACCENT, Action.KEY, true, false, 1.0f);
+        r4.add("Shift", null, null, VK_RSHIFT, VK_NONE, MOD_SHIFT, Style.SECONDARY, Action.MODIFIER, 1.75f);
+        r4.add("↑", null, "PgUp", VK_UP, VK_PRIOR, MOD_NONE, Style.ACCENT, Action.KEY, 1.0f);
 
         RowBuilder r5 = new RowBuilder(keys, 5);
-        r5.add("Ctrl", null, null, VK_LCONTROL, VK_NONE, MOD_CTRL, Style.SECONDARY, Action.MODIFIER, false, false, 1.25f);
-        r5.add("Win", null, null, VK_LWIN, VK_NONE, MOD_META, Style.SECONDARY, Action.MODIFIER, false, false, 1.25f);
-        r5.add("Alt", null, null, VK_LMENU, VK_NONE, MOD_ALT, Style.SECONDARY, Action.MODIFIER, false, false, 1.25f);
-        r5.add("Space", null, null, VK_SPACE, VK_NONE, MOD_NONE, Style.ACCENT, Action.KEY, true, false, 6.25f);
-        r5.add("Alt", null, "Menu", VK_RMENU, VK_APPS, MOD_ALT, Style.SECONDARY, Action.MODIFIER, false, false, 1.25f);
-        r5.add("Fn", null, null, VK_NONE, VK_NONE, MOD_NONE, Style.SECONDARY, Action.FN, false, false, 1.25f);
+        r5.add("Ctrl", null, null, VK_LCONTROL, VK_NONE, MOD_CTRL, Style.SECONDARY, Action.MODIFIER, 1.25f);
+        r5.add("Win", null, null, VK_LWIN, VK_NONE, MOD_META, Style.SECONDARY, Action.MODIFIER, 1.25f);
+        r5.add("Alt", null, null, VK_LMENU, VK_NONE, MOD_ALT, Style.SECONDARY, Action.MODIFIER, 1.25f);
+        r5.add("Space", null, null, VK_SPACE, VK_NONE, MOD_NONE, Style.ACCENT, Action.KEY, 6.25f);
+        r5.add("Alt", null, "Menu", VK_RMENU, VK_APPS, MOD_ALT, Style.SECONDARY, Action.MODIFIER, 1.25f);
+        r5.add("Fn", null, null, VK_NONE, VK_NONE, MOD_NONE, Style.SECONDARY, Action.FN, 1.25f);
         r5.gap(0.5f);
-        r5.add("←", null, "Home", VK_LEFT, VK_HOME, MOD_NONE, Style.ACCENT, Action.KEY, true, false, 1.0f);
-        r5.add("↓", null, "PgDn", VK_DOWN, VK_NEXT, MOD_NONE, Style.ACCENT, Action.KEY, true, false, 1.0f);
-        r5.add("→", null, "End", VK_RIGHT, VK_END, MOD_NONE, Style.ACCENT, Action.KEY, true, false, 1.0f);
+        r5.add("←", null, "Home", VK_LEFT, VK_HOME, MOD_NONE, Style.ACCENT, Action.KEY, 1.0f);
+        r5.add("↓", null, "PgDn", VK_DOWN, VK_NEXT, MOD_NONE, Style.ACCENT, Action.KEY, 1.0f);
+        r5.add("→", null, "End", VK_RIGHT, VK_END, MOD_NONE, Style.ACCENT, Action.KEY, 1.0f);
 
         return Collections.unmodifiableList(keys);
     }
@@ -222,18 +213,17 @@ final class FlashLinkVirtualKeyboardLayout {
 
         void letter(char upper) {
             add(String.valueOf(upper), null, null, upper, VK_NONE, MOD_NONE,
-                    Style.PRIMARY, Action.KEY, true, upper == 'F' || upper == 'J', 1.0f);
+                    Style.PRIMARY, Action.KEY, 1.0f);
         }
 
         void dual(String base, String shifted, int vk, float widthU) {
-            add(base, shifted, null, vk, VK_NONE, MOD_NONE, Style.PRIMARY, Action.KEY, true, false, widthU);
+            add(base, shifted, null, vk, VK_NONE, MOD_NONE, Style.PRIMARY, Action.KEY, widthU);
         }
 
         void add(String label, String shiftLabel, String fnLabel, int vk, int fnVk,
-                 byte modifierMask, Style style, Action action, boolean repeatable,
-                 boolean homing, float widthU) {
+                 byte modifierMask, Style style, Action action, float widthU) {
             out.add(new Key(out.size(), row, cursor, widthU, label, shiftLabel, fnLabel,
-                    vk, fnVk, modifierMask, style, action, repeatable, homing));
+                    vk, fnVk, modifierMask, style, action));
             cursor += widthU;
         }
     }
