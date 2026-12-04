@@ -14,7 +14,7 @@ class _Player implements Player {
       null;
 
   @override
-  Future<List<NearbyDevice>> discover() async => const [
+  Future<List<NearbyDevice>> discover({String? address}) async => const [
         NearbyDevice(id: 'a', name: '书房电脑', host: '192.168.1.67:47989')
       ];
   @override
