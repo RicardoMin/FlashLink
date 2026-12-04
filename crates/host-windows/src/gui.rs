@@ -692,6 +692,7 @@ pub fn window(options: Options) -> Result<(), String> {
     let wc = WNDCLASSW {
         lpfnWndProc: Some(wndproc),
         hInstance: unsafe { GetModuleHandleW(ptr::null()) },
+        hIcon: desktop_menu::load_app_icon(),
         hCursor: unsafe { LoadCursorW(ptr::null_mut(), IDC_ARROW) },
         hbrBackground: unsafe { GetSysColorBrush(COLOR_WINDOW) },
         lpszClassName: name.as_ptr(),

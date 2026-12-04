@@ -175,4 +175,23 @@ void main() {
 
     await tester.pumpWidget(const SizedBox());
   });
+
+  testWidgets('brand mark renders custom vector emblem instead of bolt icon',
+      (tester) async {
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: FlTheme.light(),
+        home: const Scaffold(body: Center(child: FlBrandMark(size: 40))),
+      ),
+    );
+    expect(find.byType(FlBrandMark), findsOneWidget);
+    expect(
+      find.descendant(
+        of: find.byType(FlBrandMark),
+        matching: find.byType(CustomPaint),
+      ),
+      findsOneWidget,
+    );
+    expect(find.byIcon(Icons.bolt_rounded), findsNothing);
+  });
 }

@@ -520,7 +520,7 @@ class _UpdateEntryState extends State<_UpdateEntry> {
   @override
   Widget build(BuildContext context) => FlCard(
         child: ListTile(
-          leading: const FlIconBadge(Icons.system_update_rounded, pink: true),
+          leading: const FlBrandMark(size: 38),
           title: const Text('检查更新'),
           subtitle: FutureBuilder<String?>(
               future: _version,
