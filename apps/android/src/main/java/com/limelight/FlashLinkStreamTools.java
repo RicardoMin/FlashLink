@@ -70,7 +70,7 @@ final class FlashLinkStreamTools {
             if (!collapse()) open(Page.HOME);
         }, this::collapse);
         customKeys = new FlashLinkCustomKeysStore(game);
-        customOverlay = new FlashLinkCustomKeysOverlay(game, customKeys, game::sendVirtualKey);
+        customOverlay = new FlashLinkCustomKeysOverlay(game, customKeys, game.shortcutSender);
     }
 
     void attach() {
@@ -368,30 +368,33 @@ final class FlashLinkStreamTools {
             empty.setPadding(dp(6), dp(2), dp(6), dp(6));
             panel.addView(empty);
         }
-        for (FlashLinkCustomKeys.Entry entry : entries) {
-            customRow(entry);
-        }
-
-        TextView add = button("＋ 添加自定义按键", () -> open(Page.CUSTOM));
-        add.setEnabled(!customKeys.full());
-        add.setAlpha(customKeys.full() ? 0.45f : 1f);
-        panel.addView(add, new LinearLayout.LayoutParams(MATCH, dp(48)));
-
         Switch shown = new Switch(game);
         shown.setText("在画面上显示自定义按键");
         styleSwitch(shown);
         shown.setChecked(customKeys.shown());
-        shown.setEnabled(customKeys.hasPinned());
         shown.setOnCheckedChangeListener((v, checked) -> customKeys.setShown(checked));
-        panel.addView(shown, new LinearLayout.LayoutParams(MATCH, dp(48)));
 
         TextView arrange = button("调整位置", () -> {
             if (!customKeys.hasPinned()) return;
             collapse();
             customOverlay.setEditing(true);
         });
-        arrange.setEnabled(customKeys.hasPinned());
-        arrange.setAlpha(customKeys.hasPinned() ? 1f : 0.45f);
+        Runnable refreshPinControls = () -> {
+            boolean hasPinned = customKeys.hasPinned();
+            shown.setEnabled(hasPinned);
+            arrange.setEnabled(hasPinned);
+            arrange.setAlpha(hasPinned ? 1f : 0.45f);
+        };
+        refreshPinControls.run();
+        for (FlashLinkCustomKeys.Entry entry : entries) {
+            customRow(entry, refreshPinControls);
+        }
+
+        TextView add = button("＋ 添加自定义按键", () -> open(Page.CUSTOM));
+        add.setEnabled(!customKeys.full());
+        add.setAlpha(customKeys.full() ? 0.45f : 1f);
+        panel.addView(add, new LinearLayout.LayoutParams(MATCH, dp(48)));
+        panel.addView(shown, new LinearLayout.LayoutParams(MATCH, dp(48)));
         panel.addView(arrange, new LinearLayout.LayoutParams(MATCH, dp(48)));
 
         TextView hint = label("长按画面上的按键也能进入调整位置。最多保存 "
@@ -401,10 +404,10 @@ final class FlashLinkStreamTools {
         panel.addView(hint);
     }
 
-    private void customRow(FlashLinkCustomKeys.Entry entry) {
+    private void customRow(FlashLinkCustomKeys.Entry entry, Runnable refreshPinControls) {
         LinearLayout line = row();
         TextView send = button(entry.label,
-                () -> FlashLinkCustomKeys.send(entry.vk, entry.modifiers, game::sendVirtualKey));
+                () -> FlashLinkCustomKeys.send(entry.vk, entry.modifiers, game.shortcutSender));
         send.setSingleLine(true);
         send.setEllipsize(TextUtils.TruncateAt.END);
         LinearLayout.LayoutParams sendParams = new LinearLayout.LayoutParams(0, dp(48), 1f);
@@ -419,9 +422,12 @@ final class FlashLinkStreamTools {
         pin.setMinHeight(dp(48));
         pin.setChecked(entry.pinned);
         pin.setOnCheckedChangeListener((v, checked) -> {
-            if (customKeys.setPinned(entry.id, checked)) return;
-            pin.setChecked(!checked);
-            toast("最多固定 " + FlashLinkCustomKeys.MAX_PINNED + " 个按键");
+            if (customKeys.setPinned(entry.id, checked)) {
+                refreshPinControls.run();
+            } else {
+                pin.setChecked(!checked);
+                toast("最多固定 " + FlashLinkCustomKeys.MAX_PINNED + " 个按键");
+            }
         });
         line.addView(pin, new LinearLayout.LayoutParams(WRAP, dp(48)));
 
@@ -457,16 +463,15 @@ final class FlashLinkStreamTools {
         recordButton = button("录制按键", this::toggleRecording);
         panel.addView(recordButton, new LinearLayout.LayoutParams(MATCH, dp(48)));
 
-        recordField = new EditText(game);
+        recordField = new EditText(game) {
+            @Override public boolean onKeyPreIme(int keyCode, KeyEvent event) {
+                return game.routeRecordingKey(event) || super.onKeyPreIme(keyCode, event);
+            }
+        };
         recordField.setHint("录制时点此调出系统键盘，按下要录制的按键或组合键");
         recordField.setTextColor(palette.ink);
         recordField.setHintTextColor(palette.muted);
         recordField.setSingleLine(true);
-        recordField.setOnKeyListener((v, keyCode, event) -> {
-            if (event.getAction() == KeyEvent.ACTION_DOWN) return game.recordKeyDown(keyCode, event);
-            if (event.getAction() == KeyEvent.ACTION_UP) return game.recordKeyUp(keyCode);
-            return recording;
-        });
         recordField.addTextChangedListener(new android.text.TextWatcher() {
             @Override public void beforeTextChanged(CharSequence s, int start, int count, int after) {}
             @Override public void onTextChanged(CharSequence s, int start, int before, int count) {}

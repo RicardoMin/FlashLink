@@ -21,6 +21,9 @@ final class FlashLinkCustomKeys {
     /** Receives the key events of one shortcut, in press order. */
     interface Sender {
         void key(int vk, boolean down, byte modifiers);
+
+        /** Whether another input source is already holding this key on the host. */
+        default boolean held(int vk) { return false; }
     }
 
     /** One saved shortcut. Positions are fractions of the safe-area travel. */
@@ -72,6 +75,10 @@ final class FlashLinkCustomKeys {
 
     private static final int VK_RCONTROL = 0xA3;
     private static final int VK_RWIN = 0x5C;
+    private static final int[] RIGHT_MOD_VKS = {
+            VK_RCONTROL, FlashLinkVirtualKeyboardLayout.VK_RMENU,
+            FlashLinkVirtualKeyboardLayout.VK_RSHIFT, VK_RWIN,
+    };
     private static final int MODIFIER_MASK = 0x0F;
 
     private static final List<Choice> CATALOG = buildCatalog();
@@ -87,10 +94,12 @@ final class FlashLinkCustomKeys {
         List<Choice> choices = new ArrayList<>();
         Set<Integer> seen = new LinkedHashSet<>();
         for (FlashLinkVirtualKeyboardLayout.Key key : FlashLinkVirtualKeyboardLayout.KEYS) {
-            if (key.action != FlashLinkVirtualKeyboardLayout.Action.KEY) continue;
-            if (key.vk == FlashLinkVirtualKeyboardLayout.VK_NONE || modifierBit(key.vk) != 0) continue;
-            if (!seen.add(key.vk)) continue;
-            choices.add(new Choice(key.vk, key.label));
+            if (key.action == FlashLinkVirtualKeyboardLayout.Action.KEY && seen.add(key.vk)) {
+                choices.add(new Choice(key.vk, key.label));
+            }
+            if (key.hasFnAlternate() && seen.add(key.fnVk)) {
+                choices.add(new Choice(key.fnVk, key.fnLabel));
+            }
         }
         return Collections.unmodifiableList(choices);
     }
@@ -105,9 +114,6 @@ final class FlashLinkCustomKeys {
         if (vk >= '0' && vk <= '9') return String.valueOf((char) vk);
         if (vk >= 0x60 && vk <= 0x69) return "Num" + (vk - 0x60);
         switch (vk) {
-            case FlashLinkVirtualKeyboardLayout.VK_APPS: return "Menu";
-            case FlashLinkVirtualKeyboardLayout.VK_SNAPSHOT: return "PrtSc";
-            case FlashLinkVirtualKeyboardLayout.VK_PAUSE: return "Pause";
             case 0x90: return "NumLock";
             case 0x91: return "ScrLk";
             case 0x6A: return "Num*";
@@ -158,22 +164,24 @@ final class FlashLinkCustomKeys {
     }
 
     /**
-     * Sends one shortcut the way a physical keyboard would: modifiers down in order, the key
-     * down and up, then modifiers up in reverse. Every event carries the modifiers held so far,
-     * so a cancelled or repeated press can never leave a modifier stuck on the host.
+     * Borrows modifiers already held by the user and releases only keys pressed by this shortcut.
      */
     static void send(int vk, byte modifiers, Sender sender) {
-        if (vk == FlashLinkVirtualKeyboardLayout.VK_NONE || sender == null) return;
+        if (vk == FlashLinkVirtualKeyboardLayout.VK_NONE || sender == null || sender.held(vk)) return;
         int mask = 0;
         for (int i = 0; i < MOD_BITS.length; i++) {
-            if ((modifiers & MOD_BITS[i]) == 0) continue;
+            if (sender.held(MOD_VKS[i]) || sender.held(RIGHT_MOD_VKS[i])) mask |= MOD_BITS[i];
+        }
+        int toPress = modifiers & ~mask;
+        for (int i = 0; i < MOD_BITS.length; i++) {
+            if ((toPress & MOD_BITS[i]) == 0) continue;
             mask |= MOD_BITS[i];
             sender.key(MOD_VKS[i], true, (byte) mask);
         }
         sender.key(vk, true, (byte) mask);
         sender.key(vk, false, (byte) mask);
         for (int i = MOD_BITS.length - 1; i >= 0; i--) {
-            if ((modifiers & MOD_BITS[i]) == 0) continue;
+            if ((toPress & MOD_BITS[i]) == 0) continue;
             mask &= ~MOD_BITS[i];
             sender.key(MOD_VKS[i], false, (byte) mask);
         }
@@ -213,13 +221,35 @@ final class FlashLinkCustomKeys {
         return next;
     }
 
-    /** Default spot for a newly pinned key: two columns along the left edge. */
+    /** Six shortcuts down each edge, leaving the middle of the stream available. */
     static float[] defaultPosition(int index) {
-        int slot = Math.max(0, index);
-        int column = slot / 10;
-        int row = slot % 10;
-        return new float[]{clampFraction(0.03f + 0.18f * column),
-                clampFraction(0.08f + 0.085f * row)};
+        int slot = Math.max(0, Math.min(index, MAX_PINNED - 1));
+        return new float[]{slot < 6 ? 0.03f : 0.97f, 0.08f + 0.17f * (slot % 6)};
+    }
+
+    private static boolean positionTaken(List<Entry> entries, int count, float x, float y, float tolerance) {
+        for (int i = 0; i < count; i++) {
+            Entry other = entries.get(i);
+            if (other.pinned && Math.abs(other.x - x) < tolerance && Math.abs(other.y - y) < tolerance) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    static void placeForPin(List<Entry> entries, Entry entry) {
+        // Reserve just under half a row so dragging a button slightly still occupies its slot.
+        final float clearance = 0.08f;
+        if (!positionTaken(entries, entries.size(), entry.x, entry.y, clearance)) return;
+        // At most MAX_PINNED - 1 other distinct spots can be occupied.
+        for (int i = 0; i < MAX_PINNED; i++) {
+            float[] spot = defaultPosition(i);
+            if (!positionTaken(entries, entries.size(), spot[0], spot[1], clearance)) {
+                entry.x = spot[0];
+                entry.y = spot[1];
+                return;
+            }
+        }
     }
 
     static float clampFraction(float value) {
@@ -272,15 +302,41 @@ final class FlashLinkCustomKeys {
                 // A damaged record must not cost the remaining shortcuts.
             }
         }
+        // Older builds could save multiple pinned buttons at exactly the same spot.
+        // Keep the first and reserve every other saved position before moving duplicates.
+        for (int i = 0; i < entries.size(); i++) {
+            Entry entry = entries.get(i);
+            if (entry.pinned && positionTaken(entries, i, entry.x, entry.y, 0.0001f)) {
+                placeForPin(entries, entry);
+            }
+        }
         return entries;
     }
 
     /** Captures the first main key of a recording, remembering held modifiers. */
     static final class Recorder {
+        // A recording can finish or be cancelled while its physical keys are still down.
+        private final Set<Long> capturedPresses = new LinkedHashSet<>();
         private int vk = FlashLinkVirtualKeyboardLayout.VK_NONE;
         private byte modifiers;
         private boolean captured;
         private int held;
+
+        boolean consumeDown(long id, boolean recording, boolean repeat) {
+            if (!repeat) {
+                if (recording) suppressUntilUp(id);
+                else capturedPresses.remove(id);
+            }
+            return capturedPresses.contains(id);
+        }
+
+        void suppressUntilUp(long id) {
+            capturedPresses.add(id);
+        }
+
+        boolean consumeUp(long id) {
+            return capturedPresses.remove(id);
+        }
 
         void reset() {
             vk = FlashLinkVirtualKeyboardLayout.VK_NONE;

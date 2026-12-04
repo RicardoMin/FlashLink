@@ -60,6 +60,15 @@ public final class FlashLinkCustomKeysTest {
         assert FlashLinkCustomKeys.supported(0x60) && "Num0".equals(FlashLinkCustomKeys.keyLabel(0x60));
         assert "Menu".equals(FlashLinkCustomKeys.keyLabel(FlashLinkVirtualKeyboardLayout.VK_APPS));
         assert FlashLinkCustomKeys.keyLabel(0x07) == null;
+        for (FlashLinkVirtualKeyboardLayout.Key key : FlashLinkVirtualKeyboardLayout.KEYS) {
+            if (key.hasFnAlternate()) assert has(choices, key.fnVk) : key.fnLabel;
+        }
+        FlashLinkCustomKeys.Recorder recorder = new FlashLinkCustomKeys.Recorder();
+        assert recorder.keyDown(FlashLinkVirtualKeyboardLayout.VK_END, MOD_CTRL);
+        assert "Ctrl+End".equals(FlashLinkCustomKeys.label(recorder.vk(), recorder.modifiers()));
+        recorder.reset();
+        assert recorder.keyDown(FlashLinkVirtualKeyboardLayout.VK_INSERT, MOD_SHIFT);
+        assert "Shift+Ins".equals(FlashLinkCustomKeys.label(recorder.vk(), recorder.modifiers()));
     }
 
     private static boolean has(List<FlashLinkCustomKeys.Choice> choices, int vk) {
@@ -166,7 +175,7 @@ public final class FlashLinkCustomKeysTest {
         assert first[0] >= 0f && first[0] <= 1f && first[1] >= 0f && first[1] <= 1f;
         float[] second = FlashLinkCustomKeys.defaultPosition(1);
         assert second[1] > first[1] && second[0] == first[0];
-        float[] wrapped = FlashLinkCustomKeys.defaultPosition(10);
+        float[] wrapped = FlashLinkCustomKeys.defaultPosition(6);
         assert wrapped[0] > first[0];
         float[] negative = FlashLinkCustomKeys.defaultPosition(-4);
         assert negative[0] == first[0] && negative[1] == first[1];
@@ -174,6 +183,45 @@ public final class FlashLinkCustomKeysTest {
             float[] spot = FlashLinkCustomKeys.defaultPosition(i);
             assert spot[0] >= 0f && spot[0] <= 1f && spot[1] >= 0f && spot[1] <= 1f;
         }
+    }
+
+    private static void placement() {
+        List<FlashLinkCustomKeys.Entry> batch = new ArrayList<>();
+        float[] first = FlashLinkCustomKeys.defaultPosition(0);
+        for (int i = 0; i < FlashLinkCustomKeys.MAX_PINNED; i++) {
+            batch.add(new FlashLinkCustomKeys.Entry(i + 1, 'A' + i, (byte) 0, false,
+                    first[0], first[1]));
+        }
+        for (int i = 0; i < batch.size(); i++) {
+            FlashLinkCustomKeys.Entry entry = batch.get(i);
+            FlashLinkCustomKeys.placeForPin(batch, entry);
+            entry.pinned = true;
+            float[] expected = FlashLinkCustomKeys.defaultPosition(i);
+            assert entry.x == expected[0] && entry.y == expected[1];
+        }
+        // Unpinning and repinning a manually placed shortcut keeps its position.
+        FlashLinkCustomKeys.Entry moved = batch.get(2);
+        moved.pinned = false;
+        moved.x = 0.31f;
+        moved.y = 0.72f;
+        FlashLinkCustomKeys.placeForPin(batch, moved);
+        assert moved.x == 0.31f && moved.y == 0.72f;
+
+        // A slight drag should not make the previous slot available to another button.
+        batch.get(0).x += 0.005f;
+        moved.x = first[0];
+        moved.y = first[1];
+        FlashLinkCustomKeys.placeForPin(batch, moved);
+        assert moved.y == FlashLinkCustomKeys.defaultPosition(2)[1];
+
+        // Repair a duplicate after loading without displacing a later entry from its saved spot.
+        List<FlashLinkCustomKeys.Entry> restored = FlashLinkCustomKeys.decode(
+                "1,65,0,1,0.03,0.08;2,66,0,1,0.03,0.08;3,67,0,1,0.03,0.25");
+        assert restored.get(0).y == 0.08f && restored.get(2).y == 0.25f;
+        float[] third = FlashLinkCustomKeys.defaultPosition(2);
+        assert restored.get(1).x == third[0] && restored.get(1).y == third[1];
+        String saved = FlashLinkCustomKeys.encode(restored);
+        assert saved.equals(FlashLinkCustomKeys.encode(FlashLinkCustomKeys.decode(saved)));
     }
 
     private static void recording() {
@@ -213,13 +261,37 @@ public final class FlashLinkCustomKeysTest {
         assert recorder.modifiers() == MOD_CTRL;
     }
 
+    private static void recordingAcrossFocusChanges() {
+        FlashLinkCustomKeys.Recorder recorder = new FlashLinkCustomKeys.Recorder();
+        long ctrl = 1L << 32 | VK_LCONTROL;
+        long c = 1L << 32 | 'C';
+        long secondKeyboardC = 2L << 32 | 'C';
+        // Ctrl was sent to the stream before recording began. Its repeat and UP belong there.
+        assert !recorder.consumeDown(ctrl, false, false);
+        assert !recorder.consumeDown(ctrl, true, true);
+        assert !recorder.consumeUp(ctrl);
+        assert recorder.consumeDown(c, true, false);
+        recorder.reset();
+        // The editor closed on the main key's DOWN. Swallow its repeat and eventual UP.
+        assert recorder.consumeDown(c, false, true);
+        assert !recorder.consumeUp(secondKeyboardC);
+        assert recorder.consumeUp(c);
+        assert !recorder.consumeDown(c, false, false);
+        // Android can drop an UP on focus loss. The next fresh press must work normally.
+        assert recorder.consumeDown(c, true, false);
+        assert !recorder.consumeDown(c, false, false);
+        assert !recorder.consumeUp(c);
+    }
+
     public static void main(String[] args) {
         catalog();
         labels();
         sending();
         persistence();
         bookkeeping();
+        placement();
         recording();
+        recordingAcrossFocusChanges();
         System.out.println("Android custom shortcut key checks passed");
     }
 }

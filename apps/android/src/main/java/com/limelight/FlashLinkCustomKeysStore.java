@@ -55,7 +55,7 @@ final class FlashLinkCustomKeysStore {
     boolean add(int vk, byte modifiers) {
         if (full() || !FlashLinkCustomKeys.supported(vk)) return false;
         if (FlashLinkCustomKeys.contains(entries, vk, modifiers)) return false;
-        float[] spot = FlashLinkCustomKeys.defaultPosition(FlashLinkCustomKeys.pinnedCount(entries));
+        float[] spot = FlashLinkCustomKeys.defaultPosition(0);
         entries.add(new FlashLinkCustomKeys.Entry(FlashLinkCustomKeys.nextId(entries), vk, modifiers,
                 false, spot[0], spot[1]));
         save();
@@ -75,7 +75,10 @@ final class FlashLinkCustomKeysStore {
         FlashLinkCustomKeys.Entry entry = FlashLinkCustomKeys.find(entries, id);
         if (entry == null) return false;
         if (entry.pinned == pinned) return true;
-        if (pinned && !FlashLinkCustomKeys.canPin(entries)) return false;
+        if (pinned) {
+            if (!FlashLinkCustomKeys.canPin(entries)) return false;
+            FlashLinkCustomKeys.placeForPin(entries, entry);
+        }
         entry.pinned = pinned;
         save();
         return true;

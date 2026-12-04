@@ -39,22 +39,11 @@ final class FlashLinkCustomKeysOverlay extends FrameLayout {
     private final int[] rootLocation = new int[2];
     private final int slop;
     private final int longPressTimeout;
-    private final List<TextView> buttons = new ArrayList<>();
-    private final List<FlashLinkCustomKeys.Entry> pinned = new ArrayList<>();
+    private final List<ShortcutButton> buttons = new ArrayList<>();
     private final TextView doneChip;
 
     private boolean layerVisible = true;
     private boolean editing;
-    private View draggingView;
-    private int pointer = -1;
-    private float downX, downY;
-    private int initialLeft, initialTop;
-    private boolean moved, longPressed;
-
-    private final Runnable longPress = () -> {
-        longPressed = true;
-        if (!editing) setEditing(true);
-    };
 
     FlashLinkCustomKeysOverlay(Context context, FlashLinkCustomKeysStore store,
                                FlashLinkCustomKeys.Sender sender) {
@@ -66,6 +55,7 @@ final class FlashLinkCustomKeysOverlay extends FrameLayout {
         longPressTimeout = ViewConfiguration.getLongPressTimeout();
         setClickable(false);
         setFocusable(false);
+        setMotionEventSplittingEnabled(true);
 
         doneChip = new TextView(context);
         doneChip.setText("拖动调整位置 · 完成");
@@ -90,8 +80,16 @@ final class FlashLinkCustomKeysOverlay extends FrameLayout {
     }
 
     void setEditing(boolean editing) {
+        setEditing(editing, null);
+    }
+
+    private void setEditing(boolean editing, ShortcutButton initiatingButton) {
         if (this.editing == editing) return;
         this.editing = editing;
+        // A long press can continue directly into a drag. Other touches belong to the old mode.
+        for (ShortcutButton button : buttons) {
+            if (button != initiatingButton) button.cancelGesture();
+        }
         // Positions cannot be arranged while the buttons are hidden.
         if (editing && !store.shown()) store.setShown(true);
         applyMode();
@@ -115,13 +113,11 @@ final class FlashLinkCustomKeysOverlay extends FrameLayout {
             removeView(button);
         }
         buttons.clear();
-        pinned.clear();
         removeView(doneChip);
         for (FlashLinkCustomKeys.Entry entry : store.entries()) {
             if (!entry.pinned) continue;
-            TextView button = createButton(entry);
+            ShortcutButton button = createButton(entry);
             buttons.add(button);
-            pinned.add(entry);
             addView(button, new LayoutParams(LayoutParams.WRAP_CONTENT, dp(BUTTON_HEIGHT_DP),
                     Gravity.TOP | Gravity.LEFT));
         }
@@ -130,8 +126,8 @@ final class FlashLinkCustomKeysOverlay extends FrameLayout {
         applyMode();
     }
 
-    private TextView createButton(FlashLinkCustomKeys.Entry entry) {
-        TextView button = new TextView(getContext());
+    private ShortcutButton createButton(FlashLinkCustomKeys.Entry entry) {
+        ShortcutButton button = new ShortcutButton(getContext(), entry);
         button.setText(entry.label);
         button.setTextSize(13);
         button.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
@@ -145,7 +141,6 @@ final class FlashLinkCustomKeysOverlay extends FrameLayout {
             v.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP);
             FlashLinkCustomKeys.send(entry.vk, entry.modifiers, sender);
         });
-        button.setOnTouchListener((v, event) -> touchButton(v, entry, event));
         return button;
     }
 
@@ -169,73 +164,101 @@ final class FlashLinkCustomKeysOverlay extends FrameLayout {
         requestLayout();
     }
 
-    private boolean touchButton(View view, FlashLinkCustomKeys.Entry entry, MotionEvent event) {
-        switch (event.getActionMasked()) {
-            case MotionEvent.ACTION_DOWN:
-                pointer = event.getPointerId(0);
-                downX = event.getRawX();
-                downY = event.getRawY();
-                initialLeft = view.getLeft();
-                initialTop = view.getTop();
-                moved = false;
-                longPressed = false;
-                view.setPressed(true);
-                view.postDelayed(longPress, longPressTimeout);
-                return true;
-            case MotionEvent.ACTION_MOVE: {
-                if (event.getPointerId(0) != pointer) return true;
-                float dx = event.getRawX() - downX;
-                float dy = event.getRawY() - downY;
-                if (!moved && Math.hypot(dx, dy) > slop) {
-                    moved = true;
-                    view.removeCallbacks(longPress);
-                    view.setPressed(false);
+    private final class ShortcutButton extends TextView {
+        final FlashLinkCustomKeys.Entry entry;
+        private int pointer = MotionEvent.INVALID_POINTER_ID;
+        private float grabX, grabY;
+        private int initialLeft, initialTop;
+        private boolean moved, dragging;
+        private final Runnable longPress = () -> setEditing(true, this);
+
+        ShortcutButton(Context context, FlashLinkCustomKeys.Entry entry) {
+            super(context);
+            this.entry = entry;
+        }
+
+        @Override public boolean onTouchEvent(MotionEvent event) {
+            switch (event.getActionMasked()) {
+                case MotionEvent.ACTION_DOWN:
+                    pointer = event.getPointerId(0);
+                    grabX = event.getX();
+                    grabY = event.getY();
+                    initialLeft = getLeft();
+                    initialTop = getTop();
+                    setPressed(true);
+                    if (!editing) postDelayed(longPress, longPressTimeout);
+                    break;
+                case MotionEvent.ACTION_MOVE: {
+                    int index = event.findPointerIndex(pointer);
+                    if (index >= 0) updateGesture(event.getX(index), event.getY(index));
+                    break;
                 }
-                if (moved && editing) {
-                    draggingView = view;
-                    int width = view.getWidth();
-                    int height = view.getHeight();
-                    int x = FlashLinkVirtualKeyboardGeometry.clampPosition(
-                            initialLeft + Math.round(dx), safe.left, safe.right, width);
-                    int y = FlashLinkVirtualKeyboardGeometry.clampPosition(
-                            initialTop + Math.round(dy), safe.top, safe.bottom, height);
-                    view.layout(x, y, x + width, y + height);
+                case MotionEvent.ACTION_POINTER_UP:
+                case MotionEvent.ACTION_UP: {
+                    int index = event.getActionIndex();
+                    if (event.getPointerId(index) != pointer) break;
+                    updateGesture(event.getX(index), event.getY(index));
+                    boolean click = !editing && !moved;
+                    if (dragging) {
+                        store.setPosition(entry.id,
+                                FlashLinkVirtualKeyboardGeometry.fraction(getLeft(), safe.left,
+                                        safe.width(), getWidth(), entry.x),
+                                FlashLinkVirtualKeyboardGeometry.fraction(getTop(), safe.top,
+                                        safe.height(), getHeight(), entry.y));
+                    }
+                    cancelGesture();
+                    if (click) performClick();
+                    break;
                 }
-                return true;
+                case MotionEvent.ACTION_CANCEL:
+                    cancelGesture();
+                    break;
             }
-            case MotionEvent.ACTION_UP:
-            case MotionEvent.ACTION_POINTER_UP: {
-                if (event.getPointerId(event.getActionIndex()) != pointer) return true;
-                view.removeCallbacks(longPress);
-                pointer = -1;
-                view.setPressed(false);
-                boolean dragged = moved && editing;
-                draggingView = null;
-                moved = false;
-                if (dragged) {
-                    store.setPosition(entry.id,
-                            FlashLinkVirtualKeyboardGeometry.fraction(view.getLeft(), safe.left,
-                                    safe.width(), view.getWidth(), entry.x),
-                            FlashLinkVirtualKeyboardGeometry.fraction(view.getTop(), safe.top,
-                                    safe.height(), view.getHeight(), entry.y));
-                    requestLayout();
-                } else if (!longPressed) {
-                    view.performClick();
-                }
-                longPressed = false;
-                return true;
+            return true;
+        }
+
+        private void updateGesture(float x, float y) {
+            // Convert to the overlay's coordinates so an ongoing drag remains relative to the
+            // finger, even after the button has moved under it or hit a screen edge.
+            float left = getLeft() + x - grabX;
+            float top = getTop() + y - grabY;
+            if (!moved && (Math.hypot(left - initialLeft, top - initialTop) > slop
+                    || x < 0 || y < 0 || x >= getWidth() || y >= getHeight())) {
+                moved = true;
+                removeCallbacks(longPress);
+                setPressed(false);
             }
-            case MotionEvent.ACTION_CANCEL:
-                view.removeCallbacks(longPress);
-                pointer = -1;
-                moved = false;
-                longPressed = false;
-                draggingView = null;
-                view.setPressed(false);
-                requestLayout();
-                return true;
-            default:
-                return true;
+            if (moved && editing) {
+                dragging = true;
+                int width = getWidth();
+                int height = getHeight();
+                int l = FlashLinkVirtualKeyboardGeometry.clampPosition(Math.round(left),
+                        safe.left, safe.right, width);
+                int t = FlashLinkVirtualKeyboardGeometry.clampPosition(Math.round(top),
+                        safe.top, safe.bottom, height);
+                layout(l, t, l + width, t + height);
+            }
+        }
+
+        private void cancelGesture() {
+            removeCallbacks(longPress);
+            pointer = MotionEvent.INVALID_POINTER_ID;
+            setPressed(false);
+            moved = false;
+            if (dragging) {
+                dragging = false;
+                FlashLinkCustomKeysOverlay.this.requestLayout();
+            }
+        }
+
+        @Override protected void onVisibilityChanged(View changedView, int visibility) {
+            super.onVisibilityChanged(changedView, visibility);
+            if (visibility != VISIBLE) cancelGesture();
+        }
+
+        @Override protected void onDetachedFromWindow() {
+            cancelGesture();
+            super.onDetachedFromWindow();
         }
     }
 
@@ -291,16 +314,15 @@ final class FlashLinkCustomKeysOverlay extends FrameLayout {
 
     @Override protected void onLayout(boolean changed, int l, int t, int r, int b) {
         updateSafeArea(r - l, b - t);
-        for (int i = 0; i < buttons.size(); i++) {
-            TextView button = buttons.get(i);
-            FlashLinkCustomKeys.Entry entry = pinned.get(i);
+        for (ShortcutButton button : buttons) {
+            FlashLinkCustomKeys.Entry entry = button.entry;
             int width = button.getMeasuredWidth();
             int height = button.getMeasuredHeight();
             // A layout pass during a drag must not snap the button back to its saved spot.
-            int x = button == draggingView
+            int x = button.dragging
                     ? FlashLinkVirtualKeyboardGeometry.clampPosition(button.getLeft(), safe.left, safe.right, width)
                     : FlashLinkVirtualKeyboardGeometry.coordinate(safe.left, safe.width(), width, entry.x);
-            int y = button == draggingView
+            int y = button.dragging
                     ? FlashLinkVirtualKeyboardGeometry.clampPosition(button.getTop(), safe.top, safe.bottom, height)
                     : FlashLinkVirtualKeyboardGeometry.coordinate(safe.top, safe.height(), height, entry.y);
             button.layout(x, y, x + width, y + height);
