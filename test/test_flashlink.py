@@ -151,6 +151,7 @@ def development():
                                  ("android_three_finger", "FlashLinkThreeFingerGesture"),
                                  ("android_trackpad_motion", "FlashLinkTrackpadMotion"),
                                  ("android_virtual_keyboard", "FlashLinkVirtualKeyboard"),
+("android_custom_keys", "FlashLinkCustomKeys"),
                                  ("android_cursor", "FlashLinkCursor"),
                                  ("android_privacy", "FlashLinkPrivacyControl"),
                                  ("android_displays", "FlashLinkDisplayControl"),

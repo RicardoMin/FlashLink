@@ -11,6 +11,7 @@ import android.os.SystemClock;
 import android.preference.PreferenceManager;
 import android.util.Log;
 import android.view.Gravity;
+import android.view.KeyEvent;
 import android.view.MotionEvent;
 import android.view.SurfaceHolder;
 import android.view.View;
@@ -699,11 +700,69 @@ public final class FlashLinkGame extends Game {
         if (privacyLease != null) privacyLease.refresh();
     }
 
-    private void sendVirtualKey(int vk, boolean down, byte modifiers) {
+    /** Receives the outcome of a custom-shortcut recording session. */
+    interface KeyRecordingListener {
+        void recorded(int vk, byte modifiers);
+
+        /** The input method only produced text, which has no key code to record. */
+        void unsupported();
+    }
+
+    private final FlashLinkCustomKeys.Recorder keyRecorder = new FlashLinkCustomKeys.Recorder();
+    private KeyRecordingListener keyRecording;
+
+    void sendVirtualKey(int vk, boolean down, byte modifiers) {
         if (startedAt == 0 || isDestroyed()) return;
         short keyMap = (short) (0x8000 | (vk & 0xFF));
         byte action = down ? KeyboardPacket.KEY_DOWN : KeyboardPacket.KEY_UP;
         sendStreamKey(keyMap, action, modifiers);
+    }
+
+    /** Captures the next key press for a custom shortcut instead of sending it to the host. */
+    void startKeyRecording(KeyRecordingListener listener) {
+        keyRecorder.reset();
+        keyRecording = listener;
+        if (virtualKeyboard != null) virtualKeyboard.dockIfExpanded();
+    }
+
+    void stopKeyRecording() {
+        keyRecording = null;
+        keyRecorder.reset();
+    }
+
+    /** Feeds a key-down into the active recording; true when the event was consumed. */
+    boolean recordKeyDown(int keyCode, KeyEvent event) {
+        KeyRecordingListener listener = keyRecording;
+        if (listener == null) return false;
+        if (event.getRepeatCount() == 0
+                && keyRecorder.keyDown(FlashLinkKeyCodes.vk(keyCode), FlashLinkKeyCodes.modifiers(event))) {
+            listener.recorded(keyRecorder.vk(), keyRecorder.modifiers());
+        }
+        return true;
+    }
+
+    boolean recordKeyUp(int keyCode) {
+        if (keyRecording == null) return false;
+        keyRecorder.keyUp(FlashLinkKeyCodes.vk(keyCode));
+        return true;
+    }
+
+    @Override public boolean onKeyDown(int keyCode, KeyEvent event) {
+        if (recordKeyDown(keyCode, event)) return true;
+        return super.onKeyDown(keyCode, event);
+    }
+
+    @Override public boolean onKeyUp(int keyCode, KeyEvent event) {
+        if (recordKeyUp(keyCode)) return true;
+        return super.onKeyUp(keyCode, event);
+    }
+
+    @Override public boolean onKeyMultiple(int keyCode, int repeatCount, KeyEvent event) {
+        if (keyRecording != null) {
+            keyRecording.unsupported();
+            return true;
+        }
+        return super.onKeyMultiple(keyCode, repeatCount, event);
     }
 
     @Override public void toggleKeyboard() {
@@ -718,6 +777,8 @@ public final class FlashLinkGame extends Game {
 
     private void releaseControls() {
         cancelTouchscreenInput();
+        stopKeyRecording();
+        if (tools != null) tools.cancelKeyRecording();
         if (tools != null) tools.clearModeHint();
         if (virtualKeyboard != null) virtualKeyboard.releaseAll();
     }
@@ -736,6 +797,7 @@ public final class FlashLinkGame extends Game {
 
     @Override public void onBackPressed() {
         if (tools != null && tools.collapse()) return;
+        if (tools != null && tools.handleCustomKeysBack()) return;
         if (virtualKeyboard != null && virtualKeyboard.handleBackPressed()) return;
         leaveStream();
     }
