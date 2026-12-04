@@ -214,17 +214,13 @@ pub fn select_device(window: HWND, devices: &[PairedDevice]) -> Option<String> {
             .take(64)
             .collect();
         let status = if device.enabled { "" } else { " · 已禁用" };
-        let label = format!(
-            "{}  ·  {}{status}",
-            name.replace('&', "&&"),
-            device.uuid.chars().take(8).collect::<String>()
-        );
+        let label = format!("{}  ·  {}{status}", name.replace('&', "&&"), device.uuid);
         add(menu, index + 1, &label);
     }
     let device = devices.get(popup(window, menu).checked_sub(1)?)?;
     let question = format!(
-        "移除设备「{}」？这会结束它当前的连接，下次需要在电脑上重新授权。",
-        device.name
+        "移除设备「{}」？这会结束它当前的连接，下次需要在电脑上重新授权。\r\n\r\n设备 ID：{}",
+        device.name, device.uuid
     );
     let answer = unsafe {
         MessageBoxW(
