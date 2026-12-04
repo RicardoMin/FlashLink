@@ -8,20 +8,38 @@ const RECONNECT_GRACE: Duration = Duration::from_secs(18);
 const QUALITY_HANDOFF_GRACE: Duration = Duration::from_secs(35);
 const DEVICE_RETRY_INTERVAL: Duration = Duration::from_secs(2);
 
+/// Some endpoints apply their master volume before the WASAPI loopback tap, so the
+/// captured stream is scaled by the host slider. While the host must stay silent,
+/// FlashLink pins such an endpoint to full scale and gives the slider back on release.
+const FULL_SCALE: u8 = 100;
+
 trait Mixer {
     type Endpoint: Eq;
     fn default_endpoint(&self) -> io::Result<Self::Endpoint>;
     fn muted(&self, endpoint: &Self::Endpoint) -> io::Result<bool>;
+    fn volume(&self, endpoint: &Self::Endpoint) -> io::Result<u8>;
     fn set(&mut self, endpoint: &Self::Endpoint, volume: Option<u8>, muted: bool)
         -> io::Result<()>;
+    /// Move only the slider, leaving the endpoint's mute state untouched.
+    fn set_level(&mut self, endpoint: &Self::Endpoint, volume: u8) -> io::Result<()>;
 }
 
 type SampleKey = ([u8; 32], u64, Instant);
 
+/// One endpoint FlashLink changed while the controller plays alone.
+struct Silenced<E> {
+    endpoint: E,
+    /// The user's slider position before FlashLink pinned the endpoint to full scale.
+    level: Option<u8>,
+    /// Whether FlashLink muted an endpoint that was audible.
+    muted: bool,
+    retry_at: Option<Instant>,
+}
+
 struct PlaybackPolicy<M: Mixer> {
     mixer: M,
-    // Remember only endpoints that were audible when this client requested silence.
-    silenced: Vec<(M::Endpoint, Option<Instant>)>,
+    // Remember only what FlashLink changed, so a release never overrides the user.
+    silenced: Vec<Silenced<M::Endpoint>>,
     finished: Option<SampleKey>,
     finish_retry: Option<(SampleKey, Instant)>,
 }
@@ -56,8 +74,8 @@ impl<M: Mixer> PlaybackPolicy<M> {
         if stopping {
             // The host is exiting. Try pending device operations one last time.
             self.finish_retry = None;
-            for (_, retry_at) in &mut self.silenced {
-                *retry_at = None;
+            for entry in &mut self.silenced {
+                entry.retry_at = None;
             }
         }
         let Some(session) = session else {
@@ -106,12 +124,38 @@ impl<M: Mixer> PlaybackPolicy<M> {
     fn silence_default(&mut self, now: Instant) -> io::Result<()> {
         let current = self.mixer.default_endpoint()?;
         let was_muted = self.mixer.muted(&current)?;
-        if !was_muted {
-            self.mixer.set(&current, None, true)?;
+        // Muting does not attenuate a loopback capture, but a low host slider does on
+        // endpoints that apply their master volume before the tap. Pin it while the host
+        // is silent so the controller hears the unscaled mix, and remember the slider.
+        let level = self.mixer.volume(&current)?;
+        let pin = (level != FULL_SCALE).then_some(FULL_SCALE);
+        if !was_muted || pin.is_some() {
+            self.mixer.set(&current, pin, true)?;
         }
         let cleanup = self.release_except(Some(&current), now);
-        if !was_muted && !self.silenced.iter().any(|(id, _)| *id == current) {
-            self.silenced.push((current, None));
+        if !was_muted || pin.is_some() {
+            match self
+                .silenced
+                .iter()
+                .position(|entry| entry.endpoint == current)
+            {
+                Some(index) => {
+                    // Keep the slider recorded before this session, but remember that a
+                    // mute applied now is ours and has to be undone on release.
+                    let entry = &mut self.silenced[index];
+                    entry.muted |= !was_muted;
+                    if entry.level.is_none() {
+                        entry.level = pin.map(|_| level);
+                    }
+                    entry.retry_at = None;
+                }
+                None => self.silenced.push(Silenced {
+                    endpoint: current,
+                    level: pin.map(|_| level),
+                    muted: !was_muted,
+                    retry_at: None,
+                }),
+            }
         }
         cleanup
     }
@@ -129,31 +173,46 @@ impl<M: Mixer> PlaybackPolicy<M> {
     fn finish(&mut self, session: AudioSession) -> io::Result<()> {
         let current = self.mixer.default_endpoint()?;
         let sample = session.sample;
+        // A pinned endpoint has to give the slider back before the end policy applies,
+        // unless that policy writes a level of its own.
+        let pinned = self
+            .silenced
+            .iter()
+            .find(|entry| entry.endpoint == current)
+            .and_then(|entry| entry.level);
         let (level, muted) = match sample.disconnect {
-            DisconnectPolicy::Mute => (None, true),
+            DisconnectPolicy::Mute => (pinned, true),
             DisconnectPolicy::Sync => (Some(sample.volume), sample.muted || sample.volume == 0),
         };
         self.mixer.set(&current, level, muted)?;
         // The end policy replaces our temporary mute on this endpoint in one operation.
-        self.silenced.retain(|(id, _)| *id != current);
+        self.silenced.retain(|entry| entry.endpoint != current);
         Ok(())
     }
 
     fn release_except(&mut self, keep: Option<&M::Endpoint>, now: Instant) -> io::Result<()> {
         let mut failure = None;
-        self.silenced.retain_mut(|(id, retry_at)| {
-            if Some(&*id) == keep {
-                *retry_at = None;
+        self.silenced.retain_mut(|entry| {
+            if Some(&entry.endpoint) == keep {
+                entry.retry_at = None;
                 return true;
             }
-            if retry_at.is_some_and(|deadline| now < deadline) {
+            if entry.retry_at.is_some_and(|deadline| now < deadline) {
                 return true;
             }
-            match self.mixer.set(id, None, false) {
+            // Undo only our own changes: a mute the user had already set stays.
+            let released = if entry.muted {
+                self.mixer.set(&entry.endpoint, entry.level, false)
+            } else if let Some(level) = entry.level {
+                self.mixer.set_level(&entry.endpoint, level)
+            } else {
+                Ok(())
+            };
+            match released {
                 Ok(()) => false,
                 Err(error) => {
                     failure = Some(error);
-                    *retry_at = Some(now + DEVICE_RETRY_INTERVAL);
+                    entry.retry_at = Some(now + DEVICE_RETRY_INTERVAL);
                     true
                 }
             }
@@ -171,7 +230,9 @@ mod windows {
     extern "C" {
         fn flashlink_audio_default(id: *mut *mut u16, length: *mut usize) -> i32;
         fn flashlink_audio_get_mute(id: *const u16, muted: *mut i32) -> i32;
+        fn flashlink_audio_get_volume(id: *const u16, percent: *mut i32) -> i32;
         fn flashlink_audio_set(id: *const u16, percent: i32, muted: i32) -> i32;
+        fn flashlink_audio_set_level(id: *const u16, percent: i32) -> i32;
         fn flashlink_media_active(engine_pid: u32, audio_port: u16) -> i32;
         fn flashlink_media_idle(engine_pid: u32, audio_port: u16) -> i32;
     }
@@ -204,6 +265,14 @@ mod windows {
             let mut muted = 0;
             checked(unsafe { flashlink_audio_get_mute(endpoint.as_ptr(), &mut muted) })?;
             Ok(muted != 0)
+        }
+        fn volume(&self, endpoint: &Self::Endpoint) -> io::Result<u8> {
+            let mut percent = 0;
+            checked(unsafe { flashlink_audio_get_volume(endpoint.as_ptr(), &mut percent) })?;
+            Ok(percent.clamp(0, 100) as u8)
+        }
+        fn set_level(&mut self, endpoint: &Self::Endpoint, volume: u8) -> io::Result<()> {
+            checked(unsafe { flashlink_audio_set_level(endpoint.as_ptr(), i32::from(volume)) })
         }
         fn set(
             &mut self,
@@ -292,7 +361,7 @@ mod windows {
                     .policy
                     .silenced
                     .iter()
-                    .any(|(_, retry_at)| retry_at.is_some());
+                    .any(|entry| entry.retry_at.is_some());
         }
 
         pub fn poll(&mut self) {
@@ -352,6 +421,17 @@ mod tests {
         fn muted(&self, id: &usize) -> io::Result<bool> {
             Ok(self.outputs[*id].1)
         }
+        fn volume(&self, id: &usize) -> io::Result<u8> {
+            Ok(self.outputs[*id].0)
+        }
+        fn set_level(&mut self, id: &usize, level: u8) -> io::Result<()> {
+            self.writes.push((*id, Some(level), self.outputs[*id].1));
+            if self.missing_endpoint == Some(*id) {
+                return Err(io::Error::other("endpoint unplugged"));
+            }
+            self.outputs[*id].0 = level;
+            Ok(())
+        }
         fn set(&mut self, id: &usize, level: Option<u8>, muted: bool) -> io::Result<()> {
             self.writes.push((*id, level, muted));
             if self.missing_endpoint == Some(*id) {
@@ -394,10 +474,10 @@ mod tests {
         let now = Instant::now();
         let (mut policy, mut session) = setup(now);
         policy.update(Some(session), now, false).unwrap();
-        assert_eq!(policy.mixer.outputs[0], (75, true));
+        assert_eq!(policy.mixer.outputs[0], (FULL_SCALE, true));
         policy.mixer.default = 1;
         policy.update(Some(session), now, false).unwrap();
-        assert_eq!(policy.mixer.outputs, [(75, false), (42, true)]);
+        assert_eq!(policy.mixer.outputs, [(75, false), (FULL_SCALE, true)]);
         session.sample.output = AudioOutput::Both;
         policy.update(Some(session), now, false).unwrap();
         assert_eq!(policy.mixer.outputs[1], (42, false));
@@ -453,7 +533,7 @@ mod tests {
             session.last_seen = now + grace;
             session.handoff = false;
             policy.update(Some(session), now + grace, false).unwrap();
-            assert_eq!(policy.mixer.outputs[0], (33, true));
+            assert_eq!(policy.mixer.outputs[0], (FULL_SCALE, true));
             policy.update(None, now + grace, false).unwrap();
             assert_eq!(policy.mixer.outputs[0], (33, false));
         }
@@ -470,7 +550,7 @@ mod tests {
         policy
             .update_with_media(Some(session), later, false, || true)
             .unwrap();
-        assert_eq!(policy.mixer.outputs[0], (75, true));
+        assert_eq!(policy.mixer.outputs[0], (FULL_SCALE, true));
         assert_eq!(policy.mixer.writes.len(), 1);
         policy
             .update_with_media(Some(session), later, false, || false)
@@ -490,7 +570,7 @@ mod tests {
         policy.update(Some(session), now, false).unwrap();
         policy.mixer.outputs[0] = (60, false);
         policy.silence_default(now).unwrap();
-        assert_eq!(policy.mixer.outputs[0], (60, true));
+        assert_eq!(policy.mixer.outputs[0], (FULL_SCALE, true));
         policy.update(None, now, false).unwrap();
         policy.update(Some(session), now, false).unwrap();
         assert_eq!(policy.mixer.outputs[0], (60, false));
@@ -595,5 +675,84 @@ mod tests {
         session.sample.disconnect = DisconnectPolicy::Mute;
         policy.update(Some(session), now, true).unwrap();
         assert_eq!(policy.mixer.outputs[1], (33, true));
+    }
+
+    #[test]
+    fn controller_only_pins_the_slider_so_a_loopback_tap_cannot_scale_the_stream() {
+        let now = Instant::now();
+        let (mut policy, mut session) = setup(now);
+        policy.update(Some(session), now, false).unwrap();
+        // An endpoint that applies its master volume before the loopback tap would
+        // otherwise scale the captured stream by the host slider.
+        assert_eq!(policy.mixer.outputs[0], (FULL_SCALE, true));
+        session.sample.output = AudioOutput::Both;
+        policy.update(Some(session), now, false).unwrap();
+        assert_eq!(policy.mixer.outputs[0], (75, false));
+    }
+
+    #[test]
+    fn a_default_device_change_pins_the_new_endpoint_and_restores_the_old_slider() {
+        let now = Instant::now();
+        let (mut policy, session) = setup(now);
+        policy.update(Some(session), now, false).unwrap();
+        policy.mixer.default = 1;
+        policy.update(Some(session), now, false).unwrap();
+        // Both endpoints capture at full scale, so switching the default device
+        // (privacy mode) cannot change the level the controller hears.
+        assert_eq!(policy.mixer.outputs, [(75, false), (FULL_SCALE, true)]);
+        policy.update(None, now, false).unwrap();
+        assert_eq!(policy.mixer.outputs, [(75, false), (42, false)]);
+    }
+
+    #[test]
+    fn a_user_muted_endpoint_keeps_its_mute_while_flashlink_pins_the_slider() {
+        let now = Instant::now();
+        let (mut policy, mut session) = setup(now);
+        policy.mixer.outputs[0].1 = true;
+        policy.update(Some(session), now, false).unwrap();
+        assert_eq!(policy.mixer.outputs[0], (FULL_SCALE, true));
+        session.sample.output = AudioOutput::Host;
+        policy.update(Some(session), now, false).unwrap();
+        // Only the slider FlashLink moved comes back; the user's own mute stays.
+        assert_eq!(policy.mixer.outputs[0], (75, true));
+    }
+
+    #[test]
+    fn a_later_mute_of_a_tracked_endpoint_is_still_released() {
+        let now = Instant::now();
+        let (mut policy, mut session) = setup(now);
+        policy.mixer.outputs[0].1 = true;
+        policy.update(Some(session), now, false).unwrap();
+        assert_eq!(policy.mixer.outputs[0], (FULL_SCALE, true));
+        // Something unmuted the endpoint again, so FlashLink mutes it a second time.
+        policy.mixer.outputs[0].1 = false;
+        policy.update(Some(session), now, false).unwrap();
+        assert_eq!(policy.mixer.outputs[0], (FULL_SCALE, true));
+        session.sample.output = AudioOutput::Host;
+        policy.update(Some(session), now, false).unwrap();
+        // That second mute is ours too, so the release has to undo it.
+        assert_eq!(policy.mixer.outputs[0], (75, false));
+    }
+
+    #[test]
+    fn an_endpoint_already_at_full_scale_is_only_muted() {
+        let now = Instant::now();
+        let (mut policy, session) = setup(now);
+        policy.mixer.outputs[0].0 = FULL_SCALE;
+        policy.update(Some(session), now, false).unwrap();
+        assert_eq!(policy.mixer.outputs[0], (FULL_SCALE, true));
+        assert_eq!(policy.mixer.writes, vec![(0, None, true)]);
+    }
+
+    #[test]
+    fn a_mute_policy_disconnect_returns_the_pinned_slider() {
+        let now = Instant::now();
+        let (mut policy, mut session) = setup(now);
+        policy.update(Some(session), now, false).unwrap();
+        session.ended = true;
+        session.sample.disconnect = DisconnectPolicy::Mute;
+        policy.update(Some(session), now, false).unwrap();
+        // "Keep the computer silent" still keeps the user's slider position.
+        assert_eq!(policy.mixer.outputs[0], (75, true));
     }
 }

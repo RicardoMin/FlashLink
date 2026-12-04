@@ -71,7 +71,9 @@ Windows Desktop Duplication 在静止桌面上也会用缓存的画面重新合�
 
 两端都支持开流前静音时，选择「仅手机或平板播放」会先向 Windows 发送准备请求。Windows 成功静音默认输出后才应答，安卓收到确认才启动媒体。若启动取消或准备心跳过期，主机会撤销这次临时静音。串流建立后，安卓通过双向 TLS 心跳更新播放位置、断开策略、媒体音量百分比和静音状态。Windows 按客户端身份、会话编号和包序号接收更新。主动退出附带最终音量。在同一会话内调整画质期间，现有声音心跳持续运行。[安卓会话通道](../apps/android/src/main/java/com/limelight/FlashLinkPrivacyLease.java) · [Windows 消息处理](../crates/host-windows/src/audio_wire.rs)
 
-声音控制心跳超出重连宽限期时，Windows 检查当前 Sunshine 进程是否仍持有媒体音频端口。媒体仍在线时保留串流路由，会话结束后用最后收到的样本执行断开策略。「跟随」写入音量和静音状态，「保持电脑静音」只设静音，保留 Windows 滑块位置。如果默认设备暂时不可用，运行中的主机会在设备恢复后重试。串流切回本机播放时，主机只撤销 FlashLink 施加的临时静音。[声音策略](../crates/host-windows/src/audio.rs) · [媒体端口检查](../crates/host-windows/src/media_transport.cpp) · [Windows Core Audio](../crates/host-windows/src/audio_endpoint.cpp)
+声音控制心跳超出重连宽限期时，Windows 检查当前 Sunshine 进程是否仍持有媒体音频端口。媒体仍在线时保留串流路由，会话结束后用最后收到的样本执行断开策略。「跟随」写入音量和静音状态，「保持电脑静音」只设静音，保留 Windows 滑块位置。如果默认设备暂时不可用，运行中的主机会在设备恢复后重试。串流切回本机播放时，主机只撤销 FlashLink 施加的临时静音。
+
+部分播放设备（例如显示器 HDMI/DP 音频）会在 WASAPI 回环抽头之前应用端点主音量，串流电平因此被电脑音量滑块缩放，而端点静音不影响回环采集。「仅手机或平板播放」期间，主机在静音默认端点的同时把它的主音量固定到 100%，让控制端听到未缩放的混音。释放时主机只撤销自己造成的改动：切回「两端同时播放」或「仅电脑播放」时恢复固定前的滑块位置，用户自己设的静音保持不变；断开时按断开策略处理，「保持电脑静音」恢复原滑块位置并保持静音，「跟随」写入手机音量。默认播放设备改变（例如防窥模式关闭实体屏后 HDMI/DP 音频端点下线）时，主机对新的默认端点执行同样的固定，旧端点恢复原值，所以控制端电平在两端点之间保持一致。[声音策略](../crates/host-windows/src/audio.rs) · [媒体端口检查](../crates/host-windows/src/media_transport.cpp) · [Windows Core Audio](../crates/host-windows/src/audio_endpoint.cpp)
 
 ## 构建
 
