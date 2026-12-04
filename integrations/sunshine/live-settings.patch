@@ -1867,10 +1867,10 @@ index 9ace2a6..18ee9fd 100644
       *
 diff --git a/src/platform/windows/flashlink_endpoint_mix.h b/src/platform/windows/flashlink_endpoint_mix.h
 new file mode 100644
-index 0000000..6de9ff9
+index 0000000..6fb0b26
 --- /dev/null
 +++ b/src/platform/windows/flashlink_endpoint_mix.h
-@@ -0,0 +1,161 @@
+@@ -0,0 +1,173 @@
 +// Included by Windows audio.cpp inside platf::audio. Older Windows versions
 +// expose one loopback client per render endpoint. Align their packets using the
 +// shared QPC clock so an idle or slower device cannot hold up another output.
@@ -1880,6 +1880,8 @@ index 0000000..6de9ff9
 +    audio_client_t client;
 +    audio_capture_t capture;
 +    loopback_packet_clock_t clock {SAMPLE_RATE};
++    std::uint32_t native_rate = 0;
++    std::optional<UINT64> next_position;
 +    bool present = true;
 +
 +    HRESULT drain(loopback_timeline_t &timeline, std::int64_t cursor, std::int64_t now) {
@@ -1887,16 +1889,22 @@ index 0000000..6de9ff9
 +        BYTE *data = nullptr;
 +        UINT32 frames = 0;
 +        DWORD flags = 0;
-+        UINT64 qpc = 0;
-+        auto hr = capture->GetBuffer(&data, &frames, &flags, nullptr, &qpc);
++        UINT64 position = 0, qpc = 0;
++        auto hr = capture->GetBuffer(&data, &frames, &flags, &position, &qpc);
 +        if (hr == AUDCLNT_S_BUFFER_EMPTY || FAILED(hr)) {
 +          return hr;
 +        }
 +        // GetBuffer reports the first frame using the same 100 ns QPC units
 +        // on every endpoint. Device positions instead have separate origins.
 +        auto start = static_cast<std::int64_t>(std::llround(static_cast<double>(qpc) * SAMPLE_RATE / 10000000.0));
++        // Position is in native device frames, while GetBuffer returns frames
++        // at the negotiated 48 kHz. Allow for rounding during resampling.
++        bool contiguous = next_position && position + 2 >= *next_position && position <= *next_position + 2;
++        if (native_rate) {
++          next_position = position + (static_cast<UINT64>(native_rate) * frames + SAMPLE_RATE / 2) / SAMPLE_RATE;
++        }
 +        auto span = clock.place(start, frames, cursor, now, !(flags & AUDCLNT_BUFFERFLAGS_TIMESTAMP_ERROR),
-+                                flags & AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY);
++                                flags & AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY, contiguous);
 +        timeline.add(span.mix_from, span.start, frames,
 +                     flags & AUDCLNT_BUFFERFLAGS_SILENT ? nullptr : reinterpret_cast<const float *>(data), span.duration);
 +        hr = capture->ReleaseBuffer(frames);
@@ -1951,6 +1959,10 @@ index 0000000..6de9ff9
 +      input->client = make_audio_client(device, format, false);
 +      if (!input->client) {
 +        continue;
++      }
++      wave_format_t native_format;
++      if (SUCCEEDED(input->client->GetMixFormat(&native_format))) {
++        input->native_rate = native_format->nSamplesPerSec;
 +      }
 +      hr = input->client->GetService(IID_IAudioCaptureClient, reinterpret_cast<void **>(&input->capture));
 +      if (SUCCEEDED(hr)) {
@@ -2034,7 +2046,7 @@ index 0000000..6de9ff9
 +}
 diff --git a/src/platform/windows/flashlink_loopback_timeline.h b/src/platform/windows/flashlink_loopback_timeline.h
 new file mode 100644
-index 0000000..2fb329e
+index 0000000..3e0d38b
 --- /dev/null
 +++ b/src/platform/windows/flashlink_loopback_timeline.h
 @@ -0,0 +1,125 @@
@@ -2062,7 +2074,7 @@ index 0000000..2fb329e
 +    explicit loopback_packet_clock_t(int rate): rate(rate) {}
 +
 +    span_t place(std::int64_t start, std::uint32_t frames, std::int64_t cursor, std::int64_t now,
-+                 bool timestamp_valid, bool discontinuity) {
++                 bool timestamp_valid, bool discontinuity, bool position_contiguous) {
 +      // Resampled virtual endpoints can report stale QPC without flagging it.
 +      timestamp_valid = timestamp_valid && start >= cursor && start <= now + rate / 200;
 +      if (!timestamp_valid) {
@@ -2071,7 +2083,7 @@ index 0000000..2fb329e
 +      auto delta = start - previous_end;
 +      auto duration = frames;
 +      if (previous_end >= cursor && previous_end <= now + rate / 100 &&
-+          !discontinuity && (!timestamp_valid || std::abs(delta) <= rate / 500)) {
++          !discontinuity && (position_contiguous || !timestamp_valid || std::abs(delta) <= rate / 500)) {
 +        // Stitch consecutive packets through timestamp jitter. Follow sustained
 +        // clock drift by gently resampling one extra or one fewer frame.
 +        start = previous_end;
@@ -4219,7 +4231,7 @@ index 63f3cf5..1fe65d3 100644
    extern encoder_t software;
  
 diff --git a/tests/unit/platform/windows/test_audio.cpp b/tests/unit/platform/windows/test_audio.cpp
-index 27cba09..81d4a0f 100644
+index 27cba09..8a095c4 100644
 --- a/tests/unit/platform/windows/test_audio.cpp
 +++ b/tests/unit/platform/windows/test_audio.cpp
 @@ -16,11 +16,13 @@
@@ -4236,7 +4248,7 @@ index 27cba09..81d4a0f 100644
    capture_e simulate_default_device_change(bool follows_default_device, bool install_callback, bool render_device_changed, int &callback_count);
  }  // namespace platf::audio::tests
  
-@@ -328,6 +330,66 @@ TEST(WindowsAudioTest, RejectsUnavailableResolvedEndpoints) {
+@@ -328,6 +330,68 @@ TEST(WindowsAudioTest, RejectsUnavailableResolvedEndpoints) {
    EXPECT_FALSE(platf::audio::tests::sink_device_available("virtual-Stereoendpoint-id", &inactive_enumerator));
  }
  
@@ -4267,14 +4279,16 @@ index 27cba09..81d4a0f 100644
 +
 +TEST(WindowsAudioTest, StaleDriverTimestampsDoNotDropOrDoubleCountAResampledEndpoint) {
 +  platf::audio::loopback_packet_clock_t clock(48000);
-+  auto first = clock.place(50, 480, 1000, 2920, true, false);
++  auto first = clock.place(50, 480, 1000, 2920, true, false, false);
 +  EXPECT_EQ(first.start, 2440);
-+  auto stale = clock.place(100, 480, 1480, 3400, true, false);
++  auto stale = clock.place(100, 480, 1480, 3400, true, false, true);
 +  EXPECT_EQ(stale.start, 2920);
-+  auto backwards = clock.place(3210, 480, 1960, 3880, true, false);
++  auto backwards = clock.place(3210, 480, 1960, 3880, true, false, false);
 +  EXPECT_EQ(backwards.start, 3210);
 +  EXPECT_EQ(backwards.mix_from, 3400);
 +  EXPECT_EQ(backwards.duration, 480u);
++  auto contiguous = clock.place(4000, 480, 2440, 4360, true, false, true);
++  EXPECT_EQ(contiguous.start, 3690);
 +}
 +
 +TEST(WindowsAudioTest, CorrectsClockDriftWithoutGapsOrDoubleCountingChannels) {
