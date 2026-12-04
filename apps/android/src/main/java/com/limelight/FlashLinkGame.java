@@ -10,13 +10,16 @@ import android.os.Handler;
 import android.os.SystemClock;
 import android.preference.PreferenceManager;
 import android.util.Log;
+import android.view.Gravity;
 import android.view.MotionEvent;
 import android.view.SurfaceHolder;
 import android.view.View;
+import android.widget.FrameLayout;
 import android.widget.Toast;
 
 import com.limelight.binding.audio.AndroidAudioRenderer;
 import com.limelight.nvstream.NvConnection;
+import com.limelight.nvstream.input.KeyboardPacket;
 import com.limelight.nvstream.jni.MoonBridge;
 import com.limelight.preferences.PreferenceConfiguration;
 
@@ -29,6 +32,9 @@ public final class FlashLinkGame extends Game {
     static final String DEADLINE = "dev.flashlink.recoveryDeadline";
     static final int NETWORK_LOST = RESULT_FIRST_USER + 1;
     static final int EXPIRED = RESULT_FIRST_USER + 2;
+    static final int STREAM_FAILED = RESULT_FIRST_USER + 3;
+    static final String ERROR_TITLE = "dev.flashlink.errorTitle";
+    static final String ERROR_DETAIL = "dev.flashlink.errorDetail";
     static final String LOG = "FlashLinkSession";
     private static final String SHOW_STATUS = "flashlink_stream_status";
     private static final String DIRECT_CURSOR = "flashlink_direct_cursor";
@@ -38,7 +44,10 @@ public final class FlashLinkGame extends Game {
     private long recoveryDeadline;
     private long startedAt;
     private boolean foreground;
+    private FlashLinkConnectionScreen connectingScreen;
+    private String startupDiagnostic;
     private FlashLinkStreamTools tools;
+    private FlashLinkVirtualKeyboard virtualKeyboard;
     private volatile FlashLinkStreamStatus streamStatus;
     private boolean poorConnection;
     private FlashLinkStreamTouch streamTouch;
@@ -260,6 +269,7 @@ public final class FlashLinkGame extends Game {
     }
 
     @Override protected void onCreate(Bundle state) {
+        FlashLinkDesign.applyAccent(this);
         super.onCreate(state);
         PreferenceManager.getDefaultSharedPreferences(this)
                 .registerOnSharedPreferenceChangeListener(trackpadPreferenceChanged);
@@ -268,6 +278,36 @@ public final class FlashLinkGame extends Game {
         if (recoveryDeadline > 0) {
             timer.postDelayed(expire, Math.max(0, recoveryDeadline - SystemClock.elapsedRealtime()));
         }
+    }
+
+    @Override protected void showConnectionProgress() {
+        connectingScreen = new FlashLinkConnectionScreen(this, getIntent().getLongExtra(DEADLINE, 0) > 0);
+        connectingScreen.show();
+    }
+
+    private void dismissConnectionProgress() {
+        if (connectingScreen == null) return;
+        connectingScreen.dismiss();
+        connectingScreen = null;
+    }
+
+    @Override public void displayMessage(String message) {
+        runOnUiThread(() -> {
+            if (isFinishing() || isDestroyed() || message == null || message.isEmpty()) return;
+            // Moonlight sends the startup failure detail just before stageFailed().
+            if (connectingScreen != null) startupDiagnostic = message;
+            else super.displayMessage(message);
+        });
+    }
+
+    @Override protected void showConnectionFailure(String title, String detail) {
+        if (isFinishing() || isDestroyed()) return;
+        timer.removeCallbacks(expire);
+        if (startupDiagnostic != null && !detail.contains(startupDiagnostic)) {
+            detail += "\n\n" + startupDiagnostic;
+        }
+        setResult(STREAM_FAILED, new Intent().putExtra(ERROR_TITLE, title).putExtra(ERROR_DETAIL, detail));
+        finish();
     }
 
     @Override public void connectionStarted() {
@@ -280,6 +320,7 @@ public final class FlashLinkGame extends Game {
                 return;
             }
             timer.removeCallbacks(expire);
+            if (connectingScreen != null && activeQuality == null) connectingScreen.awaitFirstFrame();
             Log.i(LOG, recoveryDeadline == 0 ? "STREAM_STARTED" : "STREAM_RESUMED");
             if (privacyLease == null) privacyLease = startLease(null);
             else privacyLease.connected();
@@ -314,9 +355,15 @@ public final class FlashLinkGame extends Game {
 
     private void streamReady() {
         if (startedAt == 0 || activeQuality == null || tools != null || isFinishing() || isDestroyed()) return;
+        startupDiagnostic = null;
+        dismissConnectionProgress();
         streamStatus = new FlashLinkStreamStatus(this);
         streamStatus.setPoorConnection(poorConnection);
         refreshStatusOverlay();
+        virtualKeyboard = new FlashLinkVirtualKeyboard(this, this::sendVirtualKey);
+        addContentView(virtualKeyboard, new FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.WRAP_CONTENT, FrameLayout.LayoutParams.WRAP_CONTENT, Gravity.TOP | Gravity.LEFT));
+        virtualKeyboard.setLayerVisible(!isInPictureInPictureMode());
         tools = new FlashLinkStreamTools(this);
         tools.attach();
         tools.setVisible(!isInPictureInPictureMode());
@@ -432,7 +479,7 @@ public final class FlashLinkGame extends Game {
     }
 
     @Override public void connectionStatusUpdate(int connectionStatus) {
-        super.connectionStatusUpdate(connectionStatus);
+        // FlashLink indicates weak networks in the optional badge over the video.
         runOnUiThread(() -> {
             poorConnection = connectionStatus == MoonBridge.CONN_STATUS_POOR;
             if (streamStatus != null) streamStatus.setPoorConnection(poorConnection);
@@ -553,6 +600,9 @@ public final class FlashLinkGame extends Game {
     @Override protected boolean handleStreamFingerTouch(View source, View video, MotionEvent event,
                                                         NvConnection connection) {
         if (tools == null || !foreground || !hasWindowFocus() || isFinishing()) return true;
+        if (event.getActionMasked() == MotionEvent.ACTION_DOWN && virtualKeyboard != null) {
+            virtualKeyboard.desktopPointerDown();
+        }
         if (streamTouch == null) streamTouch = new FlashLinkStreamTouch(this, video, connection);
         return streamTouch.onTouch(source, event, isTouchscreenTrackpad());
     }
@@ -610,8 +660,7 @@ public final class FlashLinkGame extends Game {
                 String reason = reply == FlashLinkAudioControl.Reply.AUDIO_ROUTE_IN_USE
                         ? "其他设备正在串流，电脑无法保证静音。如接受电脑外放，可选择「两端同时播放」后重连。"
                         : "电脑未确认播放设备已静音。请检查电脑的音频输出和局域网后重新连接。";
-                Toast.makeText(this, reason, Toast.LENGTH_LONG).show();
-                finish();
+                showConnectionFailure("电脑声音控制暂时不可用", reason);
                 return;
             }
             // A queued confirmation may outlive its Surface or the host's preparation lease.
@@ -650,13 +699,32 @@ public final class FlashLinkGame extends Game {
         if (privacyLease != null) privacyLease.refresh();
     }
 
+    private void sendVirtualKey(int vk, boolean down, byte modifiers) {
+        if (startedAt == 0 || isDestroyed()) return;
+        short keyMap = (short) (0x8000 | (vk & 0xFF));
+        byte action = down ? KeyboardPacket.KEY_DOWN : KeyboardPacket.KEY_UP;
+        sendStreamKey(keyMap, action, modifiers);
+    }
+
+    @Override public void toggleKeyboard() {
+        if (virtualKeyboard == null || isInPictureInPictureMode()) return;
+        cancelTouchscreenInput();
+        virtualKeyboard.toggle();
+    }
+
+    void dockVirtualKeyboardForTextInput() {
+        if (virtualKeyboard != null) virtualKeyboard.dockIfExpanded();
+    }
+
     private void releaseControls() {
         cancelTouchscreenInput();
         if (tools != null) tools.clearModeHint();
+        if (virtualKeyboard != null) virtualKeyboard.releaseAll();
     }
 
     void leaveStream() {
         if (privacy.leaving()) return;
+        releaseControls();
         Log.i(LOG, "MANUAL_EXIT");
         if (startedAt != 0 && privacyLease != null && !privacySender.isShutdown()) {
             privacy.leave(lockOnPrivacyExit());
@@ -668,6 +736,7 @@ public final class FlashLinkGame extends Game {
 
     @Override public void onBackPressed() {
         if (tools != null && tools.collapse()) return;
+        if (virtualKeyboard != null && virtualKeyboard.handleBackPressed()) return;
         leaveStream();
     }
     @Override protected void onResume() {
@@ -696,6 +765,7 @@ public final class FlashLinkGame extends Game {
     @Override public void onPictureInPictureModeChanged(boolean active, Configuration config) {
         super.onPictureInPictureModeChanged(active, config);
         if (active) releaseControls();
+        if (virtualKeyboard != null && Build.VERSION.SDK_INT >= 26) virtualKeyboard.setLayerVisible(!active);
         if (tools != null && Build.VERSION.SDK_INT >= 26) tools.setVisible(!active);
         refreshStatusOverlay();
     }
@@ -707,12 +777,14 @@ public final class FlashLinkGame extends Game {
     }
 
     @Override protected void onStop() {
+        dismissConnectionProgress();
         closeLiveSettings();
         closeLease(true);
         super.onStop();
     }
 
     @Override protected void onDestroy() {
+        dismissConnectionProgress();
         PreferenceManager.getDefaultSharedPreferences(this)
                 .unregisterOnSharedPreferenceChangeListener(trackpadPreferenceChanged);
         closeLiveSettings();

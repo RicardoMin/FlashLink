@@ -161,7 +161,7 @@ final class FlashLinkStreamTools {
         });
         LinearLayout actions = row();
         tool(actions, "快捷键", R.drawable.fl_keys, () -> open(Page.KEYS));
-        tool(actions, "系统键盘", R.drawable.fl_keyboard, () -> { collapse(); game.toggleKeyboard(); });
+        tool(actions, "虚拟键盘", R.drawable.fl_keyboard, () -> { collapse(); game.toggleKeyboard(); });
         tool(actions, "输入文字", R.drawable.fl_text, this::textDialog);
         actions = row();
         tool(actions, "声音", R.drawable.fl_sound, () -> { collapse(); FlashLinkAudio.show(game); });
@@ -343,14 +343,16 @@ final class FlashLinkStreamTools {
 
     private void textDialog() {
         collapse();
-        EditText entry = new EditText(game);
+        game.dockVirtualKeyboardForTextInput();
+        AlertDialog.Builder builder = FlashLinkDesign.dialogBuilder(game, true);
+        EditText entry = new EditText(builder.getContext());
         entry.setHint("发送到电脑");
         entry.setTextColor(palette.ink);
         entry.setHintTextColor(palette.muted);
         entry.setSingleLine(true);
         entry.setImeOptions(EditorInfo.IME_ACTION_SEND);
         entry.setFilters(new android.text.InputFilter[]{new android.text.InputFilter.LengthFilter(1024)});
-        AlertDialog dialog = new AlertDialog.Builder(game).setTitle("输入文字").setView(entry)
+        AlertDialog dialog = builder.setTitle("输入文字").setView(entry)
                 .setNegativeButton("取消", null)
                 .setPositiveButton("发送", (d, which) -> {
                     String value = entry.getText().toString();
@@ -368,7 +370,7 @@ final class FlashLinkStreamTools {
         dialog.getWindow().setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_STATE_ALWAYS_VISIBLE);
         dialog.show();
         FlashLinkDesign.styleDialog(dialog, game, palette.surface, FlashLinkDesign.RADIUS_LG, 408);
-        FlashLinkDesign.tintDialogButtons(dialog, palette.accent, palette.muted);
+        FlashLinkDesign.tintDialogButtons(dialog, palette.accentText, palette.muted);
         entry.requestFocus();
     }
 
