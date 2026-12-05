@@ -51,6 +51,7 @@ public final class FlashLinkGame extends Game {
     private long recoveryDeadline;
     private final FlashLinkReconnect.PlaybackLoss playbackLoss = new FlashLinkReconnect.PlaybackLoss();
     private long startedAt;
+    private boolean switchingToIce;
     private boolean foreground;
     private FlashLinkConnectionScreen connectingScreen;
     private String startupDiagnostic;
@@ -565,7 +566,7 @@ public final class FlashLinkGame extends Game {
 
     @Override public void connectionTerminated(int code) {
         runOnUiThread(() -> {
-            if (isFinishing() || isDestroyed()) return;
+            if (isFinishing() || isDestroyed() || switchingToIce) return;
             if (privacy.leaving()) {
                 closeLiveSettings();
                 closeLease(true);
@@ -583,7 +584,7 @@ public final class FlashLinkGame extends Game {
             closeLease(!retryIce && !FlashLinkReconnect.transportLost(code));
             if (retryIce) {
                 Log.i(LOG, "PUBLIC_ROUTE_LOST_BEFORE_FIRST_FRAME " + code);
-                endWith(RETRY_WITH_ICE, 0);
+                switchToIce();
                 return;
             }
             if (!FlashLinkReconnect.transportLost(code) || (startedAt == 0 && recoveryDeadline == 0)) {
@@ -602,7 +603,7 @@ public final class FlashLinkGame extends Game {
         boolean rtsp = (ports & MoonBridge.ML_PORT_FLAG_TCP_48010) != 0;
         boolean control = (ports & MoonBridge.ML_PORT_FLAG_UDP_47999) != 0;
         if (canRetryPublicRoute() && FlashLinkReconnect.retryPublicHandshake(rtsp, control, error)) {
-            runOnUiThread(() -> endWith(RETRY_WITH_ICE, 0));
+            runOnUiThread(this::switchToIce);
         } else if (recoveryDeadline > 0 && ports != 0 && (error == 0 || FlashLinkReconnect.transportLost(error))) {
             runOnUiThread(this::transportInterrupted);
         } else {
@@ -613,6 +614,12 @@ public final class FlashLinkGame extends Game {
 
     private boolean canRetryPublicRoute() {
         return recoveryDeadline == 0 && getIntent().getBooleanExtra(PUBLIC_DIRECT, false);
+    }
+
+    private void switchToIce() {
+        if (switchingToIce || isFinishing() || isDestroyed()) return;
+        switchingToIce = true;
+        stopConnectionForQuality(() -> endWith(RETRY_WITH_ICE, 0));
     }
 
     private void transportInterrupted() {

@@ -234,6 +234,12 @@ void run(const Settings &s) {
     if (s.client) {
         for (auto &route : tcp_routes) {
             auto sock = net::create(SOCK_STREAM);
+#ifdef __ANDROID__
+            // Accepted sockets may outlive the previous player's listener in TIME_WAIT.
+            int reuse = 1;
+            check(setsockopt(sock.get(), SOL_SOCKET, SO_REUSEADDR, &reuse, sizeof(reuse)) == 0,
+                  "could not configure loopback TCP listener");
+#endif
             net::bind_local(sock, s.base + route.offset);
             check(listen(sock.get(), 8) == 0, "could not listen on client port");
             listeners.emplace_back(std::move(sock));
