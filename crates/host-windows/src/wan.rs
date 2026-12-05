@@ -1,9 +1,12 @@
 //! Keep rendezvous off the engine thread. Only current LAN pairings can start a direct bridge.
+mod diagnostics;
+
 use crate::lan::{SessionControls, SessionListener};
 use crate::lease::{ClientAuth, PairedClients};
 use crate::service::Event;
 use crate::wan_http::Coordinator;
 use crate::windows_job::KillOnClose;
+use diagnostics::Trace;
 use flashlink_wan_signaling::{
     fingerprint, unix_time, Envelope, Identity, CLOCK_SKEW_SECS, MAX_DATA,
 };
@@ -19,7 +22,9 @@ use std::{fs, thread};
 
 const MAX_SESSIONS: usize = 4;
 const POLL: Duration = Duration::from_secs(9);
-const SETUP_TIMEOUT: Duration = Duration::from_secs(60);
+// The bridge has a 120s ICE/secure-channel budget once it applies the remote description.
+// Keep a separate guard for a child that never responds.
+const SETUP_TIMEOUT: Duration = Duration::from_secs(135);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -140,6 +145,8 @@ impl Drop for SignalDir {
 }
 
 struct Session {
+    trace: Trace,
+    output: Option<thread::JoinHandle<()>>,
     client: String,
     signal: SignalDir,
     listener: SessionListener,
@@ -149,7 +156,7 @@ struct Session {
     answered: bool,
     posting: bool,
     next_post: Instant,
-    answer: Option<Envelope>,
+    answer: Option<String>,
 }
 
 impl Session {
@@ -160,6 +167,7 @@ impl Session {
         stun: &str,
         controls: &SessionControls,
         offer: &Envelope,
+        trace: Trace,
     ) -> io::Result<Self> {
         let mut owner = [0; 32];
         for (index, byte) in owner.iter_mut().enumerate() {
@@ -189,7 +197,7 @@ impl Session {
             .arg(&signal.0)
             .current_dir(&signal.0)
             .stdin(Stdio::null())
-            .stdout(Stdio::null())
+            .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .creation_flags(0x08000000)
             .spawn()?;
@@ -198,8 +206,15 @@ impl Session {
             let _ = child.wait();
             return Err(e);
         }
+        let stdout = child.stdout.take().expect("piped bridge stdout");
+        let diagnostics = trace.clone();
+        let output = thread::Builder::new()
+            .name("FlashLink WAN diagnostics".into())
+            .spawn(move || diagnostics.read_native(stdout))?;
         let started = Instant::now();
         Ok(Self {
+            trace,
+            output: Some(output),
             client: offer.client.clone(),
             signal,
             listener,
@@ -213,10 +228,18 @@ impl Session {
         })
     }
 
-    fn live(&mut self) -> bool {
-        self.child.try_wait().is_ok_and(|s| s.is_none())
-            && (self.started.elapsed() < SETUP_TIMEOUT
-                || (self.answered && self.signal.0.join("ready").is_file()))
+    fn end_reason(&mut self) -> Option<&'static str> {
+        match self.child.try_wait() {
+            Ok(Some(status)) if status.success() => Some("bridge_ended"),
+            Ok(Some(_)) | Err(_) => Some("bridge_exited"),
+            Ok(None)
+                if self.started.elapsed() >= SETUP_TIMEOUT
+                    && !self.signal.0.join("ready").is_file() =>
+            {
+                Some("host_setup_timeout")
+            }
+            Ok(None) => None,
+        }
     }
 
     fn read_answer(&self) -> io::Result<String> {
@@ -239,13 +262,17 @@ impl Drop for Session {
             let until = Instant::now() + Duration::from_millis(500);
             while Instant::now() < until {
                 if self.child.try_wait().is_ok_and(|code| code.is_some()) {
-                    return;
+                    break;
                 }
                 thread::sleep(Duration::from_millis(20));
             }
         }
         let _ = self.child.kill();
         let _ = self.child.wait();
+        if let Some(output) = self.output.take() {
+            let _ = output.join();
+        }
+        self.trace.record("session_ended");
     }
 }
 
@@ -322,13 +349,35 @@ fn supervise(
             allowed = current;
             refresh = now + Duration::from_secs(1);
         }
-        sessions.retain(|_, session| allowed.contains(&session.client) && session.live());
+        sessions.retain(|_, session| {
+            let reason = if allowed.contains(&session.client) {
+                session.end_reason()
+            } else {
+                Some("pairing_revoked")
+            };
+            if let Some(reason) = reason {
+                session.trace.record(reason);
+            }
+            reason.is_none()
+        });
         seen.retain(|_, until| *until > now);
         for event in replies.try_iter() {
             if !event.session.is_empty() {
                 if let Some(session) = sessions.get_mut(&event.session) {
                     session.posting = false;
-                    session.answered = matches!(event.result, Ok(None));
+                    match event.result {
+                        Ok(None) => {
+                            session.answered = true;
+                            session.trace.record("answer_post_acked");
+                        }
+                        Ok(Some(_)) => session
+                            .trace
+                            .record("answer_post_failed reason=unexpected_body"),
+                        Err(e) => session.trace.record(&format!(
+                            "answer_post_failed reason={}",
+                            crate::wan_http::failure_category(&e)
+                        )),
+                    }
                     session.next_post = now + Duration::from_secs(2);
                 }
                 continue;
@@ -366,11 +415,26 @@ fn supervise(
                 offer.session.clone(),
                 now + Duration::from_secs(2 * CLOCK_SKEW_SECS + 1),
             );
-            match Session::start(dir, &bridge, base, &server.stun, &controls, &offer) {
+            let Some(trace) = Trace::new(dir, &offer.session) else {
+                continue;
+            };
+            trace.record("offer_verified");
+            match Session::start(
+                dir,
+                &bridge,
+                base,
+                &server.stun,
+                &controls,
+                &offer,
+                trace.clone(),
+            ) {
                 Ok(session) => {
                     sessions.insert(offer.session, session);
                 }
-                Err(e) => note(dir, &format!("创建直连会话失败：{e}")),
+                Err(e) => {
+                    trace.record("bridge_start_failed");
+                    note(dir, &format!("创建直连会话失败：{e}"));
+                }
             }
         }
         if !polling && now >= next_poll && (!allowed.is_empty() || advertised) {
@@ -396,13 +460,23 @@ fn supervise(
                 let Ok(sdp) = session.read_answer() else {
                     continue;
                 };
-                session.answer = Some(
-                    id.sign("answer", id.id(), &session.client, token, &sdp)
-                        .map_err(io::Error::other)?,
-                );
+                session.answer = Some(sdp);
+                session.trace.record("answer_generated");
+            } else if session.signal.0.join("ready").is_file() {
+                // The peer can only open both channels after it has applied this answer.
+                // Its proof also stops duplicate POSTs when the HTTP acknowledgement was lost.
+                session.trace.record("answer_confirmed_by_peer");
+                session.answered = true;
+                continue;
             }
-            if let Some(answer) = &session.answer {
-                exchange(&server, &send, answer.clone())?;
+            if let Some(sdp) = &session.answer {
+                // The room deduplicates by SDP. Re-sign retries so a lost response does
+                // not make us submit a stale timestamp for the rest of the setup budget.
+                let answer = id
+                    .sign("answer", id.id(), &session.client, token, sdp)
+                    .map_err(io::Error::other)?;
+                session.trace.record("answer_post_started");
+                exchange(&server, &send, answer)?;
                 session.posting = true;
             }
         }

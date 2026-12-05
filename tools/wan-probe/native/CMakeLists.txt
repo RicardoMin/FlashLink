@@ -40,7 +40,7 @@ add_executable(wan_probe main.cpp measurement.cpp)
 target_link_libraries(wan_probe PRIVATE wan_direct)
 
 add_executable(wan_bridge bridge.cpp)
-target_link_libraries(wan_bridge PRIVATE wan_direct)
+target_link_libraries(wan_bridge PRIVATE wan_direct LibJuice::LibJuice)
 if(WIN32)
     find_package(Git REQUIRED)
     set(PLUM_NO_EXAMPLE ON CACHE BOOL "" FORCE)

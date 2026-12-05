@@ -10,12 +10,14 @@ import com.limelight.nvstream.http.ComputerDetails;
 import com.limelight.nvstream.http.LimelightCryptoProvider;
 import org.json.JSONObject;
 
+import java.io.BufferedReader;
 import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.FileInputStream;
 import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
+import java.io.InputStreamReader;
 import java.io.OutputStream;
 import java.net.URL;
 import java.nio.charset.StandardCharsets;
@@ -36,8 +38,13 @@ final class FlashLinkWanRoute implements AutoCloseable {
         Failure(String message, Throwable cause) { super(message, cause); }
     }
 
-    private static Failure unreachable() {
-        return new Failure("电脑已在线，但当前网络无法建立 P2P 直连。请更换一端的网络后重试。", null);
+    private enum Wait {
+        OFFER(35000, "收集手机的直连地址"), ANSWER(60000, "从协调服务取回电脑应答"),
+        CHANNEL(125000, "与电脑建立加密直连通道");
+        final int timeout;
+        final String description;
+        Wait(int timeout, String description) { this.timeout = timeout; this.description = description; }
+        long deadline() { return SystemClock.elapsedRealtime() + timeout; }
     }
     private static final int MAX_SDP = 32 * 1024;
     private final Context app;
@@ -46,6 +53,7 @@ final class FlashLinkWanRoute implements AutoCloseable {
     private final String host, client;
     private final String session = UUID.randomUUID().toString().replace("-", "");
     private final File directory;
+    final FlashLinkWanDiagnostics diagnostic;
     private URL endpoint;
     private SSLSocketFactory tls;
     private Process child;
@@ -64,6 +72,10 @@ final class FlashLinkWanRoute implements AutoCloseable {
         return playing != null && playing.session.equals(id);
     }
 
+    static synchronized void playbackEvent(String id, String event) {
+        if (ownsPlayback(id)) playing.diagnostic.mark(event);
+    }
+
     static synchronized void endPlayback(String id) {
         if (ownsPlayback(id)) {
             playing.close();
@@ -78,6 +90,7 @@ final class FlashLinkWanRoute implements AutoCloseable {
         host = FlashLinkConsent.fingerprint(hostCert);
         client = FlashLinkConsent.fingerprint(identity.getClientCertificate());
         directory = new File(app.getCacheDir(), "wan-" + session);
+        diagnostic = new FlashLinkWanDiagnostics(app, host, session);
     }
 
     ComputerDetails.AddressTuple open() throws Exception {
@@ -90,24 +103,38 @@ final class FlashLinkWanRoute implements AutoCloseable {
         tls = pinnedService(config.getString("certSha256"));
         int base = exchange("locate", "").getInt("base");
         if (base < 1032 || base > 65514) throw new IOException("Invalid host port");
+        diagnostic.mark("host_online");
         startBridge(config.getString("stun"), base);
-        long deadline = SystemClock.elapsedRealtime() + 45000;
-        String offer = waitFile("local.sdp", deadline, MAX_SDP);
+        String offer = waitFile("local.sdp", Wait.OFFER, MAX_SDP);
+        diagnostic.mark("offer_collected");
         exchange("offer", offer);
+        diagnostic.mark("offer_accepted");
+        long deadline = Wait.ANSWER.deadline();
         JSONObject answer;
         while ((answer = exchange("read", "")) == null) {
-            pause(deadline, 1150);
+            diagnostic.mark("answer_pending");
+            pause(Wait.ANSWER, deadline, 1150);
         }
-        byte[] description = verifiedAnswer(answer);
+        diagnostic.mark("answer_received");
+        byte[] description;
+        try {
+            description = verifiedAnswer(answer);
+        } catch (Exception e) {
+            diagnostic.mark("answer_verification_failed");
+            throw new Failure("已收到电脑应答，但配对身份、签名或有效时间验证失败。", e);
+        }
+        diagnostic.mark("answer_verified");
         synchronized (this) {
             checkOpen();
             File pending = new File(directory, "answer.tmp");
             try (OutputStream out = new FileOutputStream(pending)) { out.write(description); }
             if (!pending.renameTo(new File(directory, "remote.sdp"))) throw new IOException("ICE handoff failed");
         }
-        if (!("127.0.0.1:" + base).equals(waitFile("ready", deadline, 128).trim())) {
+        diagnostic.mark("answer_handed_to_bridge");
+        if (!("127.0.0.1:" + base).equals(waitFile("ready", Wait.CHANNEL, 128).trim())) {
             throw new IOException("Unexpected bridge endpoint");
         }
+        diagnostic.mark("bridge_ready");
         return new ComputerDetails.AddressTuple("127.0.0.1", base);
     }
 
@@ -119,29 +146,35 @@ final class FlashLinkWanRoute implements AutoCloseable {
                 "--signal-dir", directory.toString(), "--stun", stun).redirectErrorStream(true).start();
         final Process process = child;
         new Thread(() -> {
-            // Drain output throughout play, without retaining network addresses or ICE credentials.
-            try (InputStream in = process.getInputStream()) {
-                byte[] discard = new byte[2048];
-                while (in.read(discard) != -1) { }
+            try (BufferedReader in = new BufferedReader(new InputStreamReader(
+                    process.getInputStream(), StandardCharsets.UTF_8))) {
+                String line;
+                while ((line = in.readLine()) != null) diagnostic.nativeEvent(line);
             } catch (IOException ignored) { }
         }, "FlashLink WAN bridge").start();
     }
 
-    private String waitFile(String name, long deadline, int limit) throws Exception {
+    private String waitFile(String name, Wait stage, int limit) throws Exception {
         File file = new File(directory, name);
-        while (!file.isFile()) pause(deadline, 100);
+        long deadline = stage.deadline();
+        while (!file.isFile()) pause(stage, deadline, 100);
         checkOpen();
         try (InputStream in = new FileInputStream(file)) { return read(in, limit); }
     }
 
-    private void pause(long deadline, long millis) throws Exception {
+    private void pause(Wait stage, long deadline, long millis) throws Exception {
         checkOpen();
         try {
-            child.exitValue();
-            throw unreachable();
+            int code = child.exitValue();
+            diagnostic.mark(stage.name() + "_bridge_exit=" + code);
+            throw new Failure(stage.description + "时，手机的直连引擎已退出。可复制连接诊断。", null);
         } catch (IllegalThreadStateException running) { }
-        if (SystemClock.elapsedRealtime() >= deadline) throw unreachable();
-        Thread.sleep(millis);
+        long remaining = deadline - SystemClock.elapsedRealtime();
+        if (remaining <= 0) {
+            diagnostic.mark(stage.name() + "_timeout");
+            throw new Failure(stage.description + "超时。可复制连接诊断。", null);
+        }
+        Thread.sleep(Math.min(millis, remaining));
     }
 
     private void checkOpen() throws IOException {
@@ -179,6 +212,7 @@ final class FlashLinkWanRoute implements AutoCloseable {
                     return new JSONObject(read(in, 96 * 1024));
                 }
             }
+            diagnostic.mark(op + "_http_" + status);
             if (status == 404) {
                 throw new Failure("电脑离线或已解除授权。请确认电脑正在运行 FlashLink，并在已授权设备中检查这台手机或平板。", null);
             }
@@ -189,6 +223,7 @@ final class FlashLinkWanRoute implements AutoCloseable {
         } catch (Failure e) {
             throw e;
         } catch (IOException e) {
+            diagnostic.mark(op + "_io_failure");
             throw new Failure("协调服务暂时不可用。请检查互联网连接后重试。", e);
         } finally { connection.disconnect(); }
     }

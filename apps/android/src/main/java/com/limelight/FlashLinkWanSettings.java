@@ -3,11 +3,15 @@ package com.limelight;
 
 import android.app.Activity;
 import android.app.AlertDialog;
+import android.content.ClipData;
+import android.content.ClipboardManager;
 import android.content.Context;
 import android.content.SharedPreferences;
 import android.text.InputType;
 import android.widget.EditText;
 import android.widget.LinearLayout;
+import android.widget.Button;
+import android.widget.Toast;
 
 final class FlashLinkWanSettings {
     static final String ROUTE = "dev.flashlink.connectionRoute";
@@ -24,6 +28,15 @@ final class FlashLinkWanSettings {
         if (id != null && route != null) prefs(context).edit().putString("last-" + id, route).apply();
     }
 
+    static void copyDiagnostic(Context context, String id) {
+        String report = FlashLinkWanDiagnostics.latest(context, id);
+        ClipboardManager clipboard = (ClipboardManager) context.getSystemService(Context.CLIPBOARD_SERVICE);
+        if (clipboard != null && !report.isEmpty()) {
+            clipboard.setPrimaryClip(ClipData.newPlainText("FlashLink 跨网连接诊断", report));
+            Toast.makeText(context, "已复制跨网连接诊断", Toast.LENGTH_SHORT).show();
+        }
+    }
+
     static void show(Activity activity, String id) {
         SharedPreferences prefs = prefs(activity);
         String key = "address-" + id;
@@ -37,9 +50,16 @@ final class FlashLinkWanSettings {
         field.setText(previous);
         field.setSelection(previous.length());
         LinearLayout layout = new LinearLayout(builder.getContext());
+        layout.setOrientation(LinearLayout.VERTICAL);
         int pad = FlashLinkDesign.dp(activity, 24);
         layout.setPadding(pad, 0, pad, 0);
         layout.addView(field, new LinearLayout.LayoutParams(-1, -2));
+        if (!FlashLinkWanDiagnostics.latest(activity, id).isEmpty()) {
+            Button copy = new Button(builder.getContext());
+            copy.setText("复制最近跨网诊断");
+            copy.setOnClickListener(v -> copyDiagnostic(activity, id));
+            layout.addView(copy, new LinearLayout.LayoutParams(-1, -2));
+        }
         String help = "通常保持自动即可。已配置端口映射的用户可填写公网 IP 或域名，省略端口时沿用上次的主机端口。";
         AlertDialog dialog = builder.setTitle("高级连接设置")
                 .setMessage(last == null ? help : "上次连接：" + last + "\n\n" + help)

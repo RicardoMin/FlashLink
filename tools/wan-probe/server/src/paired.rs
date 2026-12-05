@@ -29,6 +29,7 @@ struct Session {
     answer: Option<Envelope>,
     created: Instant,
     last_delivery: Option<Instant>,
+    answer_served: bool,
     revoked: bool,
 }
 
@@ -61,6 +62,13 @@ fn json<T: serde::Serialize>(value: &T) -> Reply {
     Ok(Some(Bytes::from(
         serde_json::to_vec(value).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
     )))
+}
+
+// The identifier is a short prefix of a random session nonce, never a device identity.
+fn trace_session(session: &str, unix: u64, event: &'static str) {
+    if lower_hex(session, 32) {
+        eprintln!("wan_trace unix={unix} id={} event={event}", &session[..12]);
+    }
 }
 
 impl Directory {
@@ -112,12 +120,20 @@ impl Directory {
                             return Err(StatusCode::CONFLICT);
                         }
                     } else {
+                        trace_session(&message.session, unix, "answer_accepted");
                         room.answer = Some(message);
                     }
                     Ok(None)
                 }
                 "read" => match &room.answer {
-                    Some(answer) => json(answer),
+                    Some(answer) => {
+                        let reply = json(answer)?;
+                        if !room.answer_served {
+                            trace_session(&message.session, unix, "answer_in_read_response");
+                            room.answer_served = true;
+                        }
+                        Ok(reply)
+                    }
                     None => Ok(None),
                 },
                 _ => Err(StatusCode::BAD_REQUEST),
@@ -141,6 +157,7 @@ impl Directory {
         {
             return Err(StatusCode::TOO_MANY_REQUESTS);
         }
+        trace_session(&message.session, unix, "offer_accepted");
         self.sessions.insert(
             id,
             Session {
@@ -148,6 +165,7 @@ impl Directory {
                 answer: None,
                 created: now,
                 last_delivery: None,
+                answer_served: false,
                 revoked: false,
             },
         );
@@ -209,8 +227,12 @@ impl Directory {
             })
             .min_by_key(|s| (s.last_delivery, s.created));
         if let Some(s) = next {
+            let reply = json(&s.offer)?;
+            if s.last_delivery.is_none() {
+                trace_session(&s.offer.session, unix, "offer_in_poll_response");
+            }
             s.last_delivery = Some(now);
-            return json(&s.offer);
+            return Ok(reply);
         }
         Ok(None)
     }

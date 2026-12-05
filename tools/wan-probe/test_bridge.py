@@ -4,6 +4,7 @@
 import argparse
 import concurrent.futures
 import contextlib
+import json
 import os
 from pathlib import Path
 import socket
@@ -116,8 +117,9 @@ def main():
                 ("client", client_base, client, []),
             ]:
                 path.mkdir()
+                output = stack.enter_context((path / "events.log").open("wb"))
                 process = subprocess.Popen([str(args.bridge.resolve()), "--role", role, "--base", str(base),
-                                            "--signal-dir", str(path), *extra])
+                                            "--signal-dir", str(path), *extra], stdout=output)
                 processes.append(process)
                 stack.callback(process.wait)
                 stack.callback(process.kill)
@@ -137,6 +139,18 @@ def main():
                 time.sleep(0.01)
 
             assert (client / "ready").read_text() == f"127.0.0.1:{client_base}"
+            for peer in (host, client):
+                output = (peer / "events.log").read_text(encoding="utf-8")
+                for line in (peer / "local.sdp").read_text().splitlines():
+                    if line.startswith(("a=ice-ufrag:", "a=ice-pwd:")):
+                        assert line.partition(":")[2] not in output, "ICE credential in bridge output"
+                events = [json.loads(line) for line in output.splitlines()]
+                stages = {event.get("stage") for event in events}
+                assert {"remote_applied", "ice_peer_request_received", "ice_pair_response_received",
+                        "channels_open"} <= stages, "Missing signaling or ICE evidence"
+                assert any(event.get("event") == "connected" and
+                           {event["local_candidate"], event["remote_candidate"]} <= {"host", "prflx", "srflx"}
+                           for event in events), "Missing direct route"
 
         clients = (args.client_base, args.client_base + 32)
         for client_base in clients:

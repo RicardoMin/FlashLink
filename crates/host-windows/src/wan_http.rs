@@ -3,6 +3,7 @@ use flashlink_wan_signaling::{fingerprint, Envelope};
 use rustls::pki_types::{pem::PemObject, CertificateDer, ServerName};
 use rustls::{ClientConfig, ClientConnection, RootCertStore, StreamOwned};
 use serde::Deserialize;
+use std::fmt;
 use std::io::{self, Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::sync::Arc;
@@ -89,7 +90,9 @@ impl Coordinator {
         let socket = address
             .take(4)
             .find_map(|addr| TcpStream::connect_timeout(&addr, time).ok())
-            .ok_or_else(|| io::Error::other("coordinator unreachable"))?;
+            .ok_or_else(|| {
+                io::Error::new(io::ErrorKind::NotConnected, "coordinator unreachable")
+            })?;
         socket.set_read_timeout(Some(time))?;
         socket.set_write_timeout(Some(time))?;
         let name = ServerName::try_from(self.host.clone()).map_err(io::Error::other)?;
@@ -157,9 +160,37 @@ fn read_response(stream: impl Read) -> io::Result<Option<Envelope>> {
             reader.read_exact(&mut data)?;
             Ok(Some(serde_json::from_slice(&data)?))
         }
-        _ => Err(io::Error::other(format!(
-            "coordinator returned HTTP {}",
-            status.unwrap_or("?")
-        ))),
+        _ => {
+            let code = status
+                .and_then(|s| s.parse::<u16>().ok())
+                .filter(|s| (100..=599).contains(s))
+                .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "invalid HTTP status"))?;
+            Err(io::Error::other(HttpStatus(code)))
+        }
     }
+}
+
+#[derive(Debug)]
+struct HttpStatus(u16);
+
+impl fmt::Display for HttpStatus {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "coordinator returned HTTP {}", self.0)
+    }
+}
+
+impl std::error::Error for HttpStatus {}
+
+pub(super) fn failure_category(error: &io::Error) -> String {
+    if let Some(status) = error.get_ref().and_then(|e| e.downcast_ref::<HttpStatus>()) {
+        return format!("http_{}", status.0);
+    }
+    match error.kind() {
+        io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock => "timeout",
+        io::ErrorKind::NotConnected | io::ErrorKind::ConnectionRefused => "unreachable",
+        io::ErrorKind::ConnectionReset | io::ErrorKind::UnexpectedEof => "connection_lost",
+        io::ErrorKind::InvalidData => "invalid_response",
+        _ => "transport",
+    }
+    .into()
 }

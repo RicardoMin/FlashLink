@@ -338,6 +338,7 @@ public final class FlashLinkGame extends Game {
             timer.removeCallbacks(expire);
             if (connectingScreen != null && activeQuality == null) connectingScreen.awaitFirstFrame();
             Log.i(LOG, recoveryDeadline == 0 ? "STREAM_STARTED" : "STREAM_RESUMED");
+            FlashLinkWanRoute.playbackEvent(getIntent().getStringExtra(WAN_BRIDGE), "stream_started");
             if (privacyLease == null) privacyLease = startLease(null);
             else privacyLease.connected();
             if (!managedAudio() && recoveryDeadline == 0) {
@@ -371,6 +372,7 @@ public final class FlashLinkGame extends Game {
 
     private void streamReady() {
         if (startedAt == 0 || activeQuality == null || tools != null || isFinishing() || isDestroyed()) return;
+        FlashLinkWanRoute.playbackEvent(getIntent().getStringExtra(WAN_BRIDGE), "first_frame_presented");
         FlashLinkWanSettings.record(this, getIntent().getStringExtra(FlashLinkActivity.ID),
                 getIntent().getStringExtra(FlashLinkWanSettings.ROUTE));
         startupDiagnostic = null;

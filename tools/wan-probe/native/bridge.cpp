@@ -1,10 +1,13 @@
 // SPDX-License-Identifier: GPL-3.0-only
 #include "bridge_socket.hpp"
 #include "probe.hpp"
+#include <juice/juice.h>
 #include <array>
+#include <atomic>
 #include <deque>
 #include <fstream>
 #include <list>
+#include <string_view>
 #ifdef _WIN32
 #include <shellapi.h>
 #include "router_mapping.hpp"
@@ -20,6 +23,27 @@ constexpr size_t max_flows = 24;
 constexpr size_t tcp_chunk = 8192;
 constexpr size_t max_datagram = 16384;
 constexpr size_t queue_limit = 256 * 1024;
+
+// Each bridge process handles one peer. Only forward fixed events from the pinned ICE
+// backend: its original log messages can contain addresses and ICE credentials.
+void observe_ice_checks(rtc::LogLevel level, const std::string &message) {
+    if (level != rtc::LogLevel::Verbose || message.find(": juice: ") == std::string::npos) return;
+    struct Event { std::string_view suffix; const char *stage; };
+    static constexpr std::array<Event, 3> events{{
+        {"Received STUN Binding request", "ice_peer_request_received"},
+        {"Candidate pair check succeeded", "ice_pair_response_received"},
+        {"Candidate pair check failed", "ice_pair_check_failed"},
+    }};
+    static std::array<std::atomic<bool>, events.size()> reported{};
+    for (size_t i = 0; i < events.size(); ++i) {
+        const auto suffix = events[i].suffix;
+        if (message.size() >= suffix.size() &&
+            message.compare(message.size() - suffix.size(), suffix.size(), suffix) == 0 &&
+            !reported[i].exchange(true)) {
+            trace(events[i].stage);
+        }
+    }
+}
 
 struct Settings {
     bool client;
@@ -253,7 +277,7 @@ void run(const Settings &s) {
     config.mtu = 1200;
     config.maxMessageSize = max_datagram + 1;
     if (!s.stun.empty()) config.iceServers.emplace_back(s.stun);
-    rtc::InitLogger(rtc::LogLevel::Warning);
+    rtc::InitLogger(rtc::LogLevel::Verbose, observe_ice_checks);
     auto incoming = std::make_shared<Incoming>();
     rtc::PeerConnection peer(config);
     Channels channels;
@@ -266,6 +290,8 @@ void run(const Settings &s) {
 #endif
     negotiate(peer, s.client, s.directory, channels, prefix,
               [incoming](Channel ch) { incoming->push(std::move(ch)); }, prepare_local);
+    juice_set_log_level(JUICE_LOG_LEVEL_WARN);
+    rtc::InitLogger(rtc::LogLevel::Warning, observe_ice_checks);
     auto tmp = s.directory / "ready.tmp";
     std::ofstream marker(tmp, std::ios::binary);
     marker << "127.0.0.1:" << s.base;
@@ -361,8 +387,9 @@ int main(int argc, char **argv) {
 #endif
         run(arguments(args));
         return 0;
-    } catch (const std::exception &error) {
-        emit({{"event", "error"}, {"message", error.what()}});
+    } catch (const std::exception &) {
+        // Parser and transport exceptions can include data from the remote description.
+        emit({{"event", "error"}, {"message", "bridge_error"}});
         return 1;
     }
 }

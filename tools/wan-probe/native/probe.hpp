@@ -33,7 +33,13 @@ inline int64_t now_us() {
     return std::chrono::duration_cast<std::chrono::microseconds>(Clock::now().time_since_epoch()).count();
 }
 
-inline void emit(const Json &event) { std::cout << event.dump() << std::endl; }
+inline void emit(const Json &event) {
+    static std::mutex output;
+    std::lock_guard<std::mutex> lock(output);
+    std::cout << event.dump() << std::endl;
+}
+
+inline void trace(const char *stage) { emit({{"event", "wan_trace"}, {"stage", stage}}); }
 
 struct Channels {
     Channel control, media;

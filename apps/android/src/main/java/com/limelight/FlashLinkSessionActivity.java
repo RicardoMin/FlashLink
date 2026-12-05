@@ -50,7 +50,7 @@ public final class FlashLinkSessionActivity extends Activity {
 
     private enum Phase { CONNECTING, PAIRING, ERROR }
 
-    private TextView status, detail, pinText, closeButton, retryButton;
+    private TextView status, detail, pinText, closeButton, retryButton, diagnosticButton;
     private View phaseDot, pinCard;
     private FlashLinkConnectionScreen.Progress progress;
     private ScrollView scroll;
@@ -69,6 +69,7 @@ public final class FlashLinkSessionActivity extends Activity {
     private volatile NvHTTP current;
     private volatile FlashLinkConsent consent;
     private FlashLinkWanRoute wan;
+    private volatile boolean attemptedWan;
     private final Runnable timeout = () -> fail("配对已超时，请在两端重新发起连接。");
 
     @Override protected void onCreate(Bundle state) {
@@ -293,6 +294,13 @@ public final class FlashLinkSessionActivity extends Activity {
         LinearLayout.LayoutParams actionParams = new LinearLayout.LayoutParams(-1, -2);
         actionParams.topMargin = dp(22);
         column.addView(actions, actionParams);
+        diagnosticButton = action("复制连接诊断", false, palette);
+        diagnosticButton.setOnClickListener(v -> FlashLinkWanSettings.copyDiagnostic(this,
+                getIntent().getStringExtra(FlashLinkActivity.ID)));
+        diagnosticButton.setVisibility(View.GONE);
+        LinearLayout.LayoutParams copyParams = new LinearLayout.LayoutParams(-1, dp(48));
+        copyParams.topMargin = dp(8);
+        column.addView(diagnosticButton, copyParams);
     }
 
     private void buildFooter(FlashLinkDesign.Palette palette) {
@@ -433,10 +441,12 @@ public final class FlashLinkSessionActivity extends Activity {
 
     private void showRetry() {
         if (retryButton != null) retryButton.setVisibility(View.VISIBLE);
+        if (attemptedWan) diagnosticButton.setVisibility(View.VISIBLE);
     }
 
     private void hideRetry() {
         if (retryButton != null) retryButton.setVisibility(View.GONE);
+        if (diagnosticButton != null) diagnosticButton.setVisibility(View.GONE);
     }
 
     private void updatePhase(Phase next) {
@@ -512,6 +522,7 @@ public final class FlashLinkSessionActivity extends Activity {
         if (stopped) throw new IOException("Session closed");
         closeWan();
         wan = new FlashLinkWanRoute(this, cert);
+        attemptedWan = true;
         return wan;
     }
 
@@ -617,7 +628,12 @@ public final class FlashLinkSessionActivity extends Activity {
                 if (details != null && !saved.uuid.equals(details.uuid)) {
                     throw new CertificateException("Unexpected paired computer");
                 }
-                if (bridged) Log.i(FlashLinkGame.LOG, "WAN_BRIDGE_VERIFIED");
+                if (bridged) {
+                    synchronized (this) {
+                        if (wan != null) wan.diagnostic.mark("host_tls_verified");
+                    }
+                    Log.i(FlashLinkGame.LOG, "WAN_BRIDGE_VERIFIED");
+                }
             }
             host = address.address;
             port = address.port;
