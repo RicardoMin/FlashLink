@@ -23,6 +23,7 @@ HERE = Path(__file__).resolve().parent
 CONFIG = Path("/etc/flashlink-personal-signal")
 BINARY = Path("/usr/local/lib/flashlink-personal-signal/wan-coordinator")
 UNITS = Path("/etc/systemd/system")
+TURNSERVER = Path("/usr/bin/turnserver")
 
 
 def hostname(value):
@@ -132,11 +133,14 @@ def publish(path, content, mode):
 def verify_services(host, port, loopback, local_stun_port):
     # Test the pinned certificate and the real handler without requiring NAT loopback.
     context = ssl.create_default_context(cafile=str(CONFIG / "server.pem"))
+    expected = ssl.PEM_cert_to_DER_cert((CONFIG / "server.pem").read_text(encoding="ascii"))
     deadline = time.monotonic() + 8
     while True:
         try:
             with socket.create_connection((loopback, port), timeout=1) as conn:
                 with context.wrap_socket(conn, server_hostname=host) as tls:
+                    if tls.getpeercert(binary_form=True) != expected:
+                        raise ValueError("The HTTPS service presented a different pinned certificate.")
                     tls.sendall(b"GET /v2/exchange HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
                     with http.client.HTTPResponse(tls) as response:
                         response.begin()
@@ -169,15 +173,16 @@ def install(host, https_port, stun, local_stun_port):
         raise ValueError("Place the Linux wan-coordinator binary beside this installer.")
     # Validate the bundled binary's architecture and loader before applying an update.
     subprocess.run([coordinator, "--help"], check=True, stdout=subprocess.DEVNULL)
-    if local_stun_port and not Path("/usr/bin/turnserver").is_file():
+    if local_stun_port and not TURNSERVER.is_file():
         raise ValueError("Install the coturn package or specify an existing --external-stun endpoint.")
     listen = "[::]" if ":" in host or socket.has_dualstack_ipv6() else "0.0.0.0"
     services = {"flashlink-personal-signal.service": unit("signaling",
-        f"{BINARY} --https {listen}:{https_port} --cert %d/server.pem --key %d/server.key",
+        f"{BINARY} --https {listen}:{https_port} "
+        "--cert ${CREDENTIALS_DIRECTORY}/server.pem --key ${CREDENTIALS_DIRECTORY}/server.key",
         f"LoadCredential=server.pem:{CONFIG}/server.pem\nLoadCredential=server.key:{CONFIG}/server.key")}
     if local_stun_port:
         services["flashlink-personal-stun.service"] = unit("STUN discovery",
-            "/usr/bin/turnserver -c %d/stun.conf --pidfile=/run/flashlink-personal-stun/turn.pid "
+            f"{TURNSERVER} -c " "${CREDENTIALS_DIRECTORY}/stun.conf --pidfile=/run/flashlink-personal-stun/turn.pid "
             "--userdb=/run/flashlink-personal-stun/turndb",
             f"RuntimeDirectory=flashlink-personal-stun\nLoadCredential=stun.conf:{CONFIG}/stun.conf")
 
@@ -196,8 +201,8 @@ def install(host, https_port, stun, local_stun_port):
         subprocess.run(["systemctl", "daemon-reload"], check=True)
         subprocess.run(["systemctl", "enable", *services], check=True)
         subprocess.run(["systemctl", "restart", *services], check=True)
-        subprocess.run(["systemctl", "is-active", *services], check=True)
         verify_services(host, https_port, "::1" if ":" in host else "127.0.0.1", local_stun_port)
+        subprocess.run(["systemctl", "is-active", *services], check=True)
 
 
 def main():

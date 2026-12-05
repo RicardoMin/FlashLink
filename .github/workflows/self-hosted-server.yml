@@ -45,7 +45,11 @@ jobs:
           mkdir "$RUNNER_TEMP/flashlink-vps"
           tar -xzf FlashLink-Server-linux-x64.tar.gz -C "$RUNNER_TEMP/flashlink-vps"
           cd "$RUNNER_TEMP/flashlink-vps"
-          sudo python3 install-signal.py 127.0.0.1 --https-port 18443 --stun-port 13479
+          sudo python3 install-signal.py 127.0.0.1 --https-port 18443 --stun-port 13479 || {
+            sudo systemctl status --no-pager flashlink-personal-signal flashlink-personal-stun || true
+            sudo systemd-analyze verify /etc/systemd/system/flashlink-personal-{signal,stun}.service
+            exit 1
+          }
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
         with:
           name: FlashLink-Server-linux-x64

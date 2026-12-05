@@ -2,13 +2,13 @@
 
 阶段一用 Windows 发送端和独立的 Android 测试 App 验证 ICE 直连。探针在可靠通道双向测量控制消息 RTT，同时在无序、零重传通道发送定速的模拟媒体。两个通道都使用 DTLS 加密。Windows 和 Android 共用同一份原生程序，已有 FlashLink 发行包可以独立使用。
 
-Rust 协调服务交换 offer 和 answer。阶段一探针使用带令牌的实验邀请，并检查实际选中的直连路径。已配对客户端默认通过官方信令和 STUN 发现彼此并尝试 P2P 直连。两端导入相同的自建信令配置后，由用户的 VPS 提供这些服务。只有手机为当前电脑配置了个人 TURN/UDP，才会尝试用该服务器转发串流。
+Rust 协调服务交换 offer 和 answer。阶段一探针使用带令牌的实验邀请，并检查实际选中的直连路径。已配对客户端默认通过官方信令和 STUN 发现彼此并尝试 P2P 直连。两端导入相同的自建信令配置后，由用户的 VPS 提供这些服务。只有手机为当前电脑勾选「启用个人中继」并保存可用的 TURN/UDP 配置后，才会尝试用该服务器转发串流。
 
 ## 自建信令服务器
 
 自建信令让手机在外网也能找到已配对的电脑。可以只自建信令、只配置个人中继，也可以将两项服务部署在同一台或两台 VPS 上。
 
-1. 在有公网 IP 或域名的 Debian / Ubuntu 服务器上准备安装包。GitHub Actions 的「Self-hosted server」作业提供 `FlashLink-Server-linux-x64` 产物，下载并解压后，再解开其中的 `FlashLink-Server-linux-x64.tar.gz`，进入 `install-signal.py` 所在目录。其他架构可在对应 Linux 环境从源码构建。
+1. 在有公网 IP 或域名的 Debian / Ubuntu 服务器上准备安装包。GitHub Actions 的「Self-hosted server」作业提供 `FlashLink-Server-linux-x64` 产物，下载并解压后，再解开其中的 `FlashLink-Server-linux-x64.tar.gz`，进入 `install-signal.py` 所在目录。预编译程序适用于 Ubuntu 22.04、Debian 12 及更新的 x86-64 系统。其他架构或较旧系统可在对应 Linux 环境从源码构建。
 
    ```sh
    cargo build --locked --release --manifest-path tools/wan-probe/server/Cargo.toml
@@ -41,7 +41,7 @@ Rust 协调服务交换 offer 和 answer。阶段一探针使用带令牌的实�
      sudo python3 install-signal.py signal.example.org --external-stun stun:turn.example.org:3478
      ```
 
-4. 执行 `sudo cat /etc/flashlink-personal-signal/client.json`。通过可信渠道将这段 JSON 导入 Windows 主机的信令设置和 Android 对应电脑的高级连接设置。两端需要使用同一配置才能通过它找到彼此。保存后仍从原来的已配对设备卡发起连接。需要使用个人 TURN 转发画面时，在手机单独配置中继凭据。
+4. 执行 `sudo cat /etc/flashlink-personal-signal/client.json`。通过可信渠道将这段 JSON 导入 Windows 主机的信令设置和 Android 对应电脑的高级连接设置。两端需要使用同一配置才能通过它找到彼此。保存后仍从原来的已配对设备卡发起连接。需要使用个人 TURN 转发画面时，在手机单独配置中继凭据，并勾选「启用个人中继」。
 
 安装器生成与域名或 IP 匹配的三年期 TLS 证书，配置文件包含服务地址、公开证书及其指纹。私钥 `server.key` 留在 VPS。协调器和独立 STUN 服务使用 systemd 动态用户运行并开机自启。相同参数重复安装可更新程序并重启服务，保留原有证书。可在 VPS 上查看 `systemctl status flashlink-personal-signal`，使用独立 STUN 时也可查看 `systemctl status flashlink-personal-stun`。本机验收后，再用移动网络从原设备卡连接，检查云防火墙及实际可达性。
 
@@ -49,7 +49,7 @@ Rust 协调服务交换 offer 和 answer。阶段一探针使用带令牌的实�
 
 ## 自建个人中继
 
-**已有 TURN 服务**的用户，可直接在手机「设备详情 → 高级连接设置 → 自建 TURN 中继」填入服务器地址、用户名和密码，点「保存」。Windows 端保持运行即可，配对方式不变。直连可用时优先直连，选中中继时由个人服务器承担音视频和操作流量。打开「始终使用此中继」后，即使两端位于同一局域网，这台电脑的连接也会经指定服务器；中继不可用时会提示连接失败。
+**已有 TURN 服务**的用户，可直接在手机「设备详情 → 高级连接设置 → 自建 TURN 中继」填入服务器地址、用户名和密码，勾选「启用个人中继」后点「保存」。仅保存未启用的凭据时，连接仍只尝试直连。Windows 端保持运行即可，配对方式不变。直连可用时优先直连，选中中继时由个人服务器承担音视频和操作流量。打开「始终使用此中继」后，即使两端位于同一局域网，这台电脑的连接也会经指定服务器；中继不可用时会提示连接失败。
 
 **只有 Linux 云服务器**的用户，可在有公网 IPv4、使用 systemd 的 Debian 或 Ubuntu 专用服务器上运行下面的安装命令。已有业务使用 coturn 时，请直接使用现有账号。
 
@@ -73,9 +73,9 @@ Rust 协调服务交换 offer 和 answer。阶段一探针使用带令牌的实�
    脚本为 coturn 生成个人账号、载入配置并设置开机启动。相同参数可重复执行，保留已有凭据。若检测到自定义 coturn 配置或账号，脚本会退出。
 
 3. 在云防火墙和主机防火墙放行入站 **UDP 3478**（或指定的监听端口）和 **UDP 49160–49259**。使用云 NAT 时，这些端口需要保留原端口映射到本机。
-4. 在服务器的私有终端运行 `sudo cat /etc/flashlink-personal-turn/client.txt`。将 `Server`、`Username`、`Password` 填入手机「自建 TURN 中继」。从原来的设备卡连接，再到「高级连接设置」查看上次使用的路径。密码应只保存在自己的服务器和手机中。
+4. 在服务器的私有终端运行 `sudo cat /etc/flashlink-personal-turn/client.txt`。将 `Server`、`Username`、`Password` 填入手机「自建 TURN 中继」，勾选「启用个人中继」并保存。从原来的设备卡连接，再到「高级连接设置」查看上次使用的路径。密码应只保存在自己的服务器和手机中。
 
-若服务启动失败，可查看 `sudo journalctl -u coturn -n 50`。若仍无法连接，请核对两端能否向服务器发送 UDP，以及公网地址和防火墙端口段是否正确。手机点「移除中继」即可恢复仅尝试直连。
+若服务启动失败，可查看 `sudo journalctl -u coturn -n 50`。若仍无法连接，请核对两端能否向服务器发送 UDP，以及公网地址和防火墙端口段是否正确。取消「启用个人中继」并保存可暂时停用中继，点「移除中继」可清除凭据。
 
 使用其他发行版或服务管理器时，可以只生成文件，再自行托管启动命令。
 
@@ -117,7 +117,7 @@ python tools/wan-probe/test_stun_candidates.py build/wan/wan_bridge.exe
 
 ### 验证个人 TURN/UDP
 
-Windows 在签名的轮询中通告支持手机的个人中继。协调服务向已配对手机返回 `clientTurnSupported`。配置了个人中继的手机在 offer 中签名声明 `a=x-flashlink-client-turn:1`，并提供自己取得的中继候选。Windows 可以连接该地址，个人 TURN 的用户名和密码只需保存在手机和个人服务器上。双方仍通过 ICE 优先检查直连路径。
+Windows 在签名的轮询中通告支持手机的个人中继。协调服务向已配对手机返回 `clientTurnSupported`。启用了个人中继的手机在 offer 中签名声明 `a=x-flashlink-client-turn:1`，并提供自己取得的中继候选。Windows 可以连接该地址，个人 TURN 的用户名和密码只需保存在手机和个人服务器上。双方仍通过 ICE 优先检查直连路径。
 
 在本机运行强制中转回归可验证两端实际选中的候选对及双向媒体、控制数据。验收自建中继时可通过 `--turn-config FILE` 提供权限受限的个人凭据 JSON，字段为 `host`、`port`、`username`、`password`。
 
@@ -151,7 +151,7 @@ turnserver -c "$PWD/tools/wan-probe/server/coturn-stun.conf.sample" --pidfile="$
 
 **从 v1.1.0 的官方 TURN 部署迁移**时，先停止旧的 coturn 中继进程，现有的中继会话会随之结束。将它的服务启动配置改为上面的 `stun-only` 配置再启动，保持原有 UDP 3478 可达。移除协调服务启动命令中的所有 `--turn-*` 参数，再重启协调服务，保留原 HTTPS 端口、证书与私钥。检查服务管理器的开机启动项，确保重启后仍加载 STUN 配置。官方实例可撤销仅用于旧中继的 UDP 49160–49259 防火墙规则；个人服务器仍需自己的中继端口段。
 
-验收时从外网发送 STUN Binding，确认能取回映射地址，再对同一监听端口发送 TURN Allocate，确认拿不到中继地址。对已配对设备同时检查两条路径：默认尝试 P2P，直连不可达时提示失败；在手机配置自己的 TURN 后，可通过个人服务器上的中继候选建立加密通道。
+验收时从外网发送 STUN Binding，确认能取回映射地址，再对同一监听端口发送 TURN Allocate，确认拿不到中继地址。对已配对设备同时检查两条路径：默认尝试 P2P，直连不可达时提示失败；在手机配置并启用自己的 TURN 后，可通过个人服务器上的中继候选建立加密通道。
 
 将 `cert.pem` 和 `token` 通过可信渠道复制到测试电脑的 `build/wan-private/`。私钥保存在服务器。房间从提交 offer 起五分钟过期，服务最多同时保存 32 间。测试令牌在服务重启并更换令牌文件时轮换。
 
