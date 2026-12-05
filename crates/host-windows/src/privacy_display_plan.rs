@@ -211,27 +211,27 @@ pub fn rounded_refresh_hz(numerator: u32, denominator: u32) -> Option<u32> {
 /// physical rate is not already an integer. An empty result means the physical
 /// primary did not report a usable rate.
 pub fn refresh_rate_candidates(numerator: u32, denominator: u32) -> Vec<(u32, u32)> {
-    let mut rates = Vec::new();
     if numerator == 0 || denominator == 0 {
-        return rates;
+        return Vec::new();
     }
-    rates.push((numerator, denominator));
-    if let Some(hz) = rounded_refresh_hz(numerator, denominator) {
-        if u64::from(hz) * u64::from(denominator) != u64::from(numerator) {
-            rates.push((hz, 1));
-        }
+    let Some(hz) = rounded_refresh_hz(numerator, denominator) else {
+        return vec![(numerator, denominator)];
+    };
+    if u64::from(hz) * u64::from(denominator) == u64::from(numerator) {
+        vec![(hz, 1)]
+    } else {
+        vec![(numerator, denominator), (hz, 1)]
     }
-    rates
 }
 
 /// Two refresh rates describe the same mode when they are the same rational or when
 /// both round to the same whole Hz (143998/1000 vs 144/1). An unspecified rate on
 /// either side never matches: Windows then picks the display's default mode.
 pub fn refresh_rate_equivalent(actual: (u32, u32), wanted: (u32, u32)) -> bool {
-    if actual.1 != 0
-        && wanted.1 != 0
-        && u64::from(actual.0) * u64::from(wanted.1) == u64::from(wanted.0) * u64::from(actual.1)
-    {
+    if actual.0 == 0 || actual.1 == 0 || wanted.0 == 0 || wanted.1 == 0 {
+        return false;
+    }
+    if u64::from(actual.0) * u64::from(wanted.1) == u64::from(wanted.0) * u64::from(actual.1) {
         return true;
     }
     matches!(
@@ -379,7 +379,7 @@ mod tests {
         );
         // An already whole-number rate gets no duplicate candidate.
         assert_eq!(refresh_rate_candidates(144, 1), vec![(144, 1)]);
-        assert_eq!(refresh_rate_candidates(288, 2), vec![(288, 2)]);
+        assert_eq!(refresh_rate_candidates(288, 2), vec![(144, 1)]);
         assert!(refresh_rate_candidates(0, 0).is_empty());
         assert!(refresh_rate_candidates(60, 0).is_empty());
     }
@@ -395,6 +395,7 @@ mod tests {
         assert!(!refresh_rate_equivalent((0, 0), (144, 1)));
         assert!(!refresh_rate_equivalent((144, 1), (0, 0)));
         assert!(!refresh_rate_equivalent((144, 0), (144, 1)));
+        assert!(!refresh_rate_equivalent((0, 1), (0, 1)));
     }
 
     #[test]

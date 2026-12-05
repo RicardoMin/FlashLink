@@ -120,7 +120,46 @@ struct PlanAttempt {
     config_flags: u32,
 }
 
+fn read_settled_refresh_rate(
+    desired: u32,
+    mut sample: impl FnMut() -> Option<DISPLAYCONFIG_RATIONAL>,
+) -> Option<DISPLAYCONFIG_RATIONAL> {
+    // QueryDisplayConfig can briefly return the old topology after a successful mode set.
+    // Allow up to 150 ms for readback before issuing another mode change.
+    let mut rate = sample();
+    for _ in 0..3 {
+        if rate.is_some_and(|r| refresh_rate_equivalent((r.Numerator, r.Denominator), (desired, 1)))
+        {
+            break;
+        }
+        thread::sleep(Duration::from_millis(50));
+        rate = sample();
+    }
+    rate
+}
+
 impl PlanAttempt {
+    fn matches(&self, now: &Topology) -> bool {
+        let [path] = now.paths.as_slice() else {
+            return false;
+        };
+        let wanted = &self.topology.paths[0].targetInfo;
+        let actual = &path.targetInfo;
+        actual.adapterId.HighPart == wanted.adapterId.HighPart
+            && actual.adapterId.LowPart == wanted.adapterId.LowPart
+            && actual.id == wanted.id
+            && now.primary_resolution() == self.topology.primary_resolution()
+    }
+
+    fn observed_rate(&self, now: &Topology) -> Option<DISPLAYCONFIG_RATIONAL> {
+        if !self.matches(now)
+            || now.paths[0].targetInfo.rotation != self.topology.paths[0].targetInfo.rotation
+        {
+            return None;
+        }
+        Some(now.paths[0].targetInfo.refreshRate)
+    }
+
     fn validate(&self, log_dir: &Path) -> std::result::Result<(), i32> {
         self.topology.apply_config(
             Some(log_dir),
@@ -161,15 +200,18 @@ impl VirtualPlan {
         // may already load the previously saved virtual-only Set-A database topology.
         // Skip a redundant SetDisplayConfig call when the active topology already matches
         // the validated plan (target, resolution, rotation, and requested refresh rate).
-        if Topology::active().is_ok_and(|now| self.matches_exact(&now)) {
+        if let Some(now) = Topology::active()
+            .ok()
+            .filter(|now| self.matches_exact(now))
+        {
             log_topology_call(
                 log_dir,
                 "apply",
                 "already_active",
                 0,
                 0,
-                &self.active.topology.paths,
-                &self.active.topology.modes,
+                &now.paths,
+                &now.modes,
             );
             self.sync_dpi(log_dir);
             return Ok(());
@@ -197,96 +239,105 @@ impl VirtualPlan {
         log_dir: &Path,
         persistence: ApplyPersistence,
     ) -> Result<()> {
-        let mut last_phase = "apply";
-        let mut last_code = match self.active.apply(log_dir, persistence) {
-            Ok(()) => return Ok(()),
-            Err(code) => code,
-        };
-        if persistence == ApplyPersistence::SaveToDatabase
-            && last_code != 5
-            && self
-                .active
-                .apply(log_dir, ApplyPersistence::Transient)
-                .is_ok()
-        {
-            return Ok(());
-        }
-        let remaining = std::mem::take(&mut self.fallbacks);
-        for candidate in remaining {
-            match candidate.validate(log_dir) {
-                Ok(()) => match candidate.apply(log_dir, persistence) {
-                    Ok(()) => {
-                        self.active = candidate;
-                        return Ok(());
-                    }
-                    Err(code) => {
-                        if persistence == ApplyPersistence::SaveToDatabase
-                            && code != 5
-                            && candidate
-                                .apply(log_dir, ApplyPersistence::Transient)
-                                .is_ok()
-                        {
-                            self.active = candidate;
-                            return Ok(());
-                        }
-                        last_phase = "apply";
-                        last_code = code;
-                    }
-                },
-                Err(code) => {
-                    last_phase = "validate";
-                    last_code = code;
-                }
+        let desired = self.desired_refresh_hz;
+        self.apply_candidates(log_dir, |attempt, already_validated| {
+            if !already_validated {
+                attempt
+                    .validate(log_dir)
+                    .map_err(|code| format_display_error("validate", code))?;
             }
-        }
-        Err(format_display_error(last_phase, last_code))
+            if let Err(code) = attempt.apply(log_dir, persistence) {
+                if persistence != ApplyPersistence::SaveToDatabase || code == 5 {
+                    return Err(format_display_error("apply", code));
+                }
+                attempt
+                    .apply(log_dir, ApplyPersistence::Transient)
+                    .map_err(|code| format_display_error("apply", code))?;
+            }
+            Ok(desired.and_then(|hz| {
+                read_settled_refresh_rate(hz, || {
+                    Topology::active()
+                        .ok()
+                        .and_then(|now| attempt.observed_rate(&now))
+                })
+            }))
+        })
     }
 
-    fn matches(&self, now: &Topology) -> bool {
-        let [path] = now.paths.as_slice() else {
-            return false;
-        };
-        let wanted = &self.active.topology.paths[0].targetInfo;
-        let actual = &path.targetInfo;
-        actual.adapterId.HighPart == wanted.adapterId.HighPart
-            && actual.adapterId.LowPart == wanted.adapterId.LowPart
-            && actual.id == wanted.id
-            && now.primary_resolution() == self.active.topology.primary_resolution()
+    fn apply_candidates(
+        &mut self,
+        log_dir: &Path,
+        mut apply: impl FnMut(&PlanAttempt, bool) -> Result<Option<DISPLAYCONFIG_RATIONAL>>,
+    ) -> Result<()> {
+        let mut selected = None;
+        let mut last_error = String::new();
+        for (index, attempt) in std::iter::once(&self.active)
+            .chain(&self.fallbacks)
+            .enumerate()
+        {
+            let requested = attempt.topology.paths[0].targetInfo.refreshRate;
+            let requested_hz = rounded_refresh_hz(requested.Numerator, requested.Denominator);
+            // Keep an already protected desktop once the remaining attempts can only
+            // ask for the display default or another rate below the requested quality.
+            if selected.is_some() && requested_hz != self.desired_refresh_hz {
+                break;
+            }
+            let observed = match apply(attempt, index == 0) {
+                Ok(observed) => observed,
+                Err(error) => {
+                    last_error = error;
+                    continue;
+                }
+            };
+            selected = Some(index);
+            let Some(desired) = self.desired_refresh_hz else {
+                break;
+            };
+            let Some(rate) = observed.filter(|r| r.Numerator != 0 && r.Denominator != 0) else {
+                // A hotplug can race the readback. The privacy guard verifies the
+                // active target separately; an unreadable rate is not proof of a mismatch.
+                append_display_log(
+                    log_dir,
+                    &format!(
+                        "{} phase=refresh_readback desired_hz={desired} rr=unknown",
+                        now_secs()
+                    ),
+                );
+                break;
+            };
+            append_display_log(
+                log_dir,
+                &format!(
+                    "{} phase=refresh_readback desired_hz={desired} rr={}/{}",
+                    now_secs(),
+                    rate.Numerator,
+                    rate.Denominator
+                ),
+            );
+            if refresh_rate_equivalent((rate.Numerator, rate.Denominator), (desired, 1)) {
+                break;
+            }
+        }
+        let index = selected.ok_or(last_error)?;
+        if index > 0 {
+            self.active = self.fallbacks.remove(index - 1);
+        }
+        self.fallbacks.clear();
+        Ok(())
     }
 
     fn matches_exact(&self, now: &Topology) -> bool {
-        if !self.matches(now) {
+        let Some(rate) = self.active.observed_rate(now) else {
             return false;
-        }
-        let wanted = &self.active.topology.paths[0].targetInfo;
-        let actual = &now.paths[0].targetInfo;
-        if actual.rotation != wanted.rotation {
-            return false;
-        }
-        let wanted_rate = (
-            wanted.refreshRate.Numerator,
-            wanted.refreshRate.Denominator,
-        );
-        let actual_rate = (
-            actual.refreshRate.Numerator,
-            actual.refreshRate.Denominator,
-        );
-        if wanted_rate.0 != 0 && wanted_rate.1 != 0 {
-            return refresh_rate_equivalent(actual_rate, wanted_rate);
-        }
-        // An unspecified plan rate lets Windows fall back to the virtual display's
-        // default mode. Never accept that as "already active" when the physical
-        // primary ran faster, otherwise a saved 60 Hz topology sticks for the whole
-        // session and streaming stays capped at 60 fps.
-        match self.desired_refresh_hz {
-            Some(hz) => rounded_refresh_hz(actual_rate.0, actual_rate.1) == Some(hz),
-            None => true,
-        }
+        };
+        // A saved lower-rate target must not bypass the initial mode selection.
+        self.desired_refresh_hz
+            .is_none_or(|hz| refresh_rate_equivalent((rate.Numerator, rate.Denominator), (hz, 1)))
     }
 
     pub fn still_private(&self, log_dir: &Path) -> bool {
         let actual = Topology::active();
-        if actual.as_ref().is_ok_and(|now| self.matches(now)) {
+        if actual.as_ref().is_ok_and(|now| self.active.matches(now)) {
             return true;
         }
         let secs = now_secs();
@@ -326,7 +377,7 @@ impl VirtualPlan {
         let mut now = Topology::active()?;
         // Windows may have finished the transition since the watchdog sampled
         // the mismatch. Another mode set here would restart desktop capture.
-        if self.matches(&now) {
+        if self.active.matches(&now) {
             return Ok(false);
         }
         now.paths.retain(|p| !is_mttvdd(p.targetInfo.adapterId));
@@ -894,12 +945,7 @@ impl Topology {
             primary.targetInfo.refreshRate.Numerator,
             primary.targetInfo.refreshRate.Denominator,
         );
-        let mut attempts = Vec::new();
-        for raw in candidates {
-            build_attempts_for_candidate(raw, &all.modes, primary, desktop, &mut attempts);
-        }
-
-        let mut iter = attempts.into_iter();
+        let mut iter = virtual_plan_attempts(&candidates, &all.modes, primary, desktop).into_iter();
         let mut last_code = 0;
         while let Some(attempt) = iter.next() {
             match attempt.validate(log_dir) {
@@ -924,6 +970,29 @@ impl Topology {
             format_display_error("validate", last_code)
         ))
     }
+}
+
+fn virtual_plan_attempts(
+    candidates: &[DISPLAYCONFIG_PATH_INFO],
+    all_modes: &[DISPLAYCONFIG_MODE_INFO],
+    primary: &DISPLAYCONFIG_PATH_INFO,
+    desktop: DISPLAYCONFIG_SOURCE_MODE,
+) -> Vec<PlanAttempt> {
+    let mut attempts = Vec::new();
+    for &raw in candidates {
+        build_attempts_for_candidate(raw, all_modes, primary, desktop, &mut attempts);
+    }
+    let wanted = primary.targetInfo.refreshRate;
+    // Preserve path and rotation preference within each group. A later path may
+    // support the original rate even if the first path only works at its default.
+    attempts.sort_by_key(|attempt| {
+        let rate = attempt.topology.paths[0].targetInfo.refreshRate;
+        !refresh_rate_equivalent(
+            (rate.Numerator, rate.Denominator),
+            (wanted.Numerator, wanted.Denominator),
+        )
+    });
+    attempts
 }
 
 fn build_attempts_for_candidate(
@@ -967,6 +1036,9 @@ fn build_attempts_for_candidate(
                 Numerator: numerator,
                 Denominator: denominator,
             };
+            // SetDisplayConfig only accepts UNSPECIFIED scan lines with a 0/0 rate.
+            // All target timings advertised by MttVDD use progressive scan.
+            preferred.targetInfo.scanLineOrdering = DISPLAYCONFIG_SCANLINE_ORDERING_PROGRESSIVE;
             out.push(PlanAttempt {
                 topology: Topology {
                     paths: vec![preferred],
@@ -990,6 +1062,11 @@ fn build_attempts_for_candidate(
             .filter(|m| m.infoType == DISPLAYCONFIG_MODE_INFO_TYPE_TARGET)
         {
             path.targetInfo.Anonymous.modeInfoIdx = 1;
+            // With a supplied target mode, Windows takes the scan order and refresh
+            // rate from its signal timing. Use those same values for ranking and logs.
+            let signal = unsafe { target.Anonymous.targetMode.targetVideoSignalInfo };
+            path.targetInfo.refreshRate = signal.vSyncFreq;
+            path.targetInfo.scanLineOrdering = signal.scanLineOrdering;
             out.push(PlanAttempt {
                 topology: Topology {
                     paths: vec![path],
@@ -1099,44 +1176,161 @@ mod tests {
     }
 
     #[test]
-    fn a_fractional_physical_rate_also_offers_the_whole_hz_virtual_mode() {
+    fn waits_for_a_transition_before_deciding_the_refresh_rate() {
+        for first in [None, Some(60)] {
+            let mut readings = [first, Some(144)].into_iter();
+            let settled = read_settled_refresh_rate(144, || {
+                readings.next().unwrap().map(|hz| DISPLAYCONFIG_RATIONAL {
+                    Numerator: hz,
+                    Denominator: 1,
+                })
+            });
+            assert_eq!(settled.unwrap().Numerator, 144);
+        }
+    }
+
+    #[test]
+    fn reads_back_each_applied_rate_before_accepting_a_downgrade() {
+        let attempt = |id: u32, numerator: u32, denominator: u32| {
+            let mut path = DISPLAYCONFIG_PATH_INFO::default();
+            path.targetInfo.id = id;
+            path.targetInfo.refreshRate = DISPLAYCONFIG_RATIONAL {
+                Numerator: numerator,
+                Denominator: denominator,
+            };
+            PlanAttempt {
+                topology: Topology {
+                    paths: vec![path],
+                    modes: vec![],
+                },
+                strategy: PlanStrategy::SuppliedSourceOnly,
+                config_flags: SDC_USE_SUPPLIED_DISPLAY_CONFIG,
+            }
+        };
+        let make_plan = || VirtualPlan {
+            active: attempt(0, 143998, 1000),
+            fallbacks: vec![attempt(1, 144, 1), attempt(2, 0, 0)],
+            primary_dpi_percent: None,
+            desired_refresh_hz: Some(144),
+        };
+        let dir =
+            std::env::temp_dir().join(format!("flashlink-refresh-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for (readbacks, expected_calls, expected_selection) in [
+            ([Some(60), Some(144), None], 2, Some(1)), // The second path achieves 144 Hz.
+            ([Some(60), None, None], 2, Some(0)),      // Keep 60 Hz if other strict paths fail.
+            ([None, None, Some(60)], 3, Some(2)),      // Only the default works.
+            ([None, None, None], 3, None),             // Propagate the error if every path fails.
+        ] {
+            let mut plan = make_plan();
+            let mut calls = 0;
+            let result = plan.apply_candidates(&dir, |candidate, already_validated| {
+                assert_eq!(candidate.topology.paths[0].targetInfo.id as usize, calls);
+                assert_eq!(already_validated, calls == 0);
+                let observed = readbacks[calls];
+                calls += 1;
+                let hz = observed.ok_or_else(|| "rejected".to_owned())?;
+                Ok(Some(DISPLAYCONFIG_RATIONAL {
+                    Numerator: hz,
+                    Denominator: 1,
+                }))
+            });
+            assert_eq!(calls, expected_calls);
+            if let Some(id) = expected_selection {
+                result.unwrap();
+                assert_eq!(plan.active.topology.paths[0].targetInfo.id, id);
+            } else {
+                assert_eq!(result.unwrap_err(), "rejected");
+            }
+        }
+        let log = std::fs::read_to_string(dir.join(DISPLAY_LOG)).unwrap();
+        assert!(log.contains("desired_hz=144 rr=60/1"));
+        assert!(log.contains("desired_hz=144 rr=144/1"));
+        std::fs::remove_file(dir.join(DISPLAY_LOG)).unwrap();
+        std::fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
+    fn tries_matching_refresh_rates_on_every_path_and_rotation_before_falling_back() {
         let mut desktop = DISPLAYCONFIG_SOURCE_MODE::default();
-        desktop.width = 3840;
-        desktop.height = 2160;
+        desktop.width = 2160;
+        desktop.height = 3840;
         let mut primary = DISPLAYCONFIG_PATH_INFO::default();
+        primary.targetInfo.rotation = DISPLAYCONFIG_ROTATION_ROTATE90;
         primary.targetInfo.refreshRate = DISPLAYCONFIG_RATIONAL {
             Numerator: 143998,
             Denominator: 1000,
         };
-        let mut mode = DISPLAYCONFIG_MODE_INFO::default();
-        mode.infoType = DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE;
-        mode.Anonymous.sourceMode = desktop;
-        primary.sourceInfo.Anonymous.modeInfoIdx = 0;
-        let original = Topology {
-            paths: vec![primary],
-            modes: vec![mode],
-        };
-        let (p, src) = original.primary_path().unwrap();
-        let mut candidates = Vec::new();
-        build_attempts_for_candidate(
-            DISPLAYCONFIG_PATH_INFO::default(),
-            &[],
-            p,
-            src,
-            &mut candidates,
+        let paths = [0, 1].map(|id| {
+            let mut path = DISPLAYCONFIG_PATH_INFO::default();
+            path.targetInfo.id = id;
+            path.targetInfo.Anonymous.modeInfoIdx = id;
+            path
+        });
+        let timings = [60, 144].map(|hz| {
+            let mut mode = DISPLAYCONFIG_MODE_INFO::default();
+            mode.infoType = DISPLAYCONFIG_MODE_INFO_TYPE_TARGET;
+            mode.Anonymous.targetMode.targetVideoSignalInfo.vSyncFreq = DISPLAYCONFIG_RATIONAL {
+                Numerator: hz,
+                Denominator: 1,
+            };
+            mode.Anonymous
+                .targetMode
+                .targetVideoSignalInfo
+                .scanLineOrdering = DISPLAYCONFIG_SCANLINE_ORDERING_PROGRESSIVE;
+            mode
+        });
+        let attempts = virtual_plan_attempts(&paths, &timings, &primary, desktop);
+        let mut general_fallback_seen = false;
+        let mut matching_cached_timing_seen = false;
+        let mut slower_cached_timing_seen = false;
+        for attempt in &attempts {
+            let target = attempt.topology.paths[0].targetInfo;
+            let rate = target.refreshRate;
+            if rate.Numerator == 0 {
+                assert_eq!(rate.Denominator, 0);
+                assert_eq!(
+                    target.scanLineOrdering,
+                    DISPLAYCONFIG_SCANLINE_ORDERING_UNSPECIFIED
+                );
+            } else {
+                assert_eq!(
+                    target.scanLineOrdering,
+                    DISPLAYCONFIG_SCANLINE_ORDERING_PROGRESSIVE
+                );
+            }
+            if rounded_refresh_hz(rate.Numerator, rate.Denominator) == Some(144) {
+                assert!(
+                    !general_fallback_seen,
+                    "a 144 Hz option followed a lower-priority fallback"
+                );
+                matching_cached_timing_seen |= attempt.strategy == PlanStrategy::SuppliedFullModes;
+            } else {
+                general_fallback_seen = true;
+                slower_cached_timing_seen |=
+                    attempt.strategy == PlanStrategy::SuppliedFullModes && rate.Numerator == 60;
+            }
+        }
+        assert!(matching_cached_timing_seen && slower_cached_timing_seen);
+        let first = attempts[0].topology.paths[0].targetInfo;
+        assert_eq!(
+            (first.id, first.rotation, first.refreshRate.Numerator),
+            (0, DISPLAYCONFIG_ROTATION_ROTATE90, 143998)
         );
-        let rates: Vec<(u32, u32)> = candidates
+        // The first path could validate at 0/0. Only the second path, with the
+        // alternative native portrait timing, accepts the explicit whole-Hz rate.
+        let usable = attempts
             .iter()
-            .map(|c| {
-                let rate = c.topology.paths[0].targetInfo.refreshRate;
-                (rate.Numerator, rate.Denominator)
+            .map(|a| a.topology.paths[0].targetInfo)
+            .find(|t| {
+                t.refreshRate.Numerator == 0
+                    || (t.id == 1
+                        && t.rotation == DISPLAYCONFIG_ROTATION_IDENTITY
+                        && t.refreshRate.Numerator == 144
+                        && t.refreshRate.Denominator == 1)
             })
-            .collect();
-        assert_eq!(rates[0], (143998, 1000));
-        assert_eq!(rates[1], (144, 1));
-        // Both explicit rates must be tried before any attempt that lets Windows choose.
-        let first_unspecified = rates.iter().position(|&rate| rate.0 == 0).unwrap();
-        assert!(first_unspecified > 1);
+            .unwrap();
+        assert_eq!(usable.refreshRate.Numerator, 144);
     }
 
     #[test]
