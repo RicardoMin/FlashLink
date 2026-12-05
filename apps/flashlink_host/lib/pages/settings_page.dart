@@ -261,7 +261,7 @@ class _WanSettingsCard extends StatelessWidget {
     final summary = info.connected > 0
         ? [
             if (direct > 0) '直连 $direct 个会话',
-            if (info.relayed > 0) '服务器中转 ${info.relayed} 个会话',
+            if (info.relayed > 0) '自建中继 ${info.relayed} 个会话',
           ].join(' · ')
         : info.connecting > 0 ? '正在建立跨网连接…' : registration;
     final mapping = switch (info.mapping) {

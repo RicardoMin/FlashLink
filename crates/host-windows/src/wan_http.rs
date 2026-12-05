@@ -2,7 +2,7 @@
 use flashlink_wan_signaling::{fingerprint, Envelope};
 use rustls::pki_types::{pem::PemObject, CertificateDer, ServerName};
 use rustls::{ClientConfig, ClientConnection, RootCertStore, StreamOwned};
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use std::fmt;
 use std::io::{self, Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
@@ -28,32 +28,21 @@ pub struct Coordinator {
     pub stun_alternate: Option<String>,
 }
 
-// The outer response comes from the pinned coordinator. Only the inner envelope
-// is signed by the client, and it is always verified before starting a bridge.
+// Older coordinators may wrap the signed offer with TURN credentials. Accept
+// either response shape, but only deserialize the signed offer.
 #[derive(Deserialize)]
 #[serde(untagged)]
 pub enum OfferResponse {
-    WithTurn { offer: Envelope, turn: TurnConfig },
+    Wrapped { offer: Envelope },
     Plain(Envelope),
 }
 
 impl OfferResponse {
-    pub fn parts(&self) -> (&Envelope, Option<&TurnConfig>) {
+    pub fn offer(&self) -> &Envelope {
         match self {
-            Self::WithTurn { offer, turn } => (offer, Some(turn)),
-            Self::Plain(offer) => (offer, None),
+            Self::Wrapped { offer } | Self::Plain(offer) => offer,
         }
     }
-}
-
-#[derive(Deserialize, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct TurnConfig {
-    host: String,
-    port: u16,
-    username: String,
-    password: String,
-    relay_only: bool,
 }
 
 fn endpoint(authority: &str, default_port: u16) -> io::Result<(&str, u16)> {
@@ -265,7 +254,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn poll_reads_legacy_offer_or_coordinator_turn_credentials() {
+    fn legacy_turn_wrapper_only_delivers_the_signed_offer() {
         let offer = serde_json::json!({
             "op": "offer", "host": "", "client": "", "session": "session-1",
             "time": 3, "data": "sdp", "cert": "", "sig": ""
@@ -274,9 +263,9 @@ mod tests {
             "host": "relay.example", "port": 3478, "username": "temporary",
             "password": "fixture", "relayOnly": false
         });
-        for (body, relayed) in [
-            (offer.clone(), false),
-            (serde_json::json!({ "offer": offer, "turn": turn }), true),
+        for body in [
+            offer.clone(),
+            serde_json::json!({ "offer": offer, "turn": turn }),
         ] {
             let body = body.to_string();
             let wire = format!(
@@ -284,12 +273,7 @@ mod tests {
                 body.len()
             );
             let response = read_response(wire.as_bytes()).unwrap().unwrap();
-            let (offer, config) = response.parts();
-            assert_eq!(offer.session, "session-1");
-            assert_eq!(
-                config.map(|c| serde_json::to_value(c).unwrap()),
-                relayed.then(|| turn.clone())
-            );
+            assert_eq!(response.offer().session, "session-1");
         }
         assert!(legacy_poll_required(&io::Error::other(HttpStatus(401))));
         assert!(!legacy_poll_required(&io::Error::other(HttpStatus(429))));

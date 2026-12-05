@@ -62,10 +62,6 @@ final class FlashLinkTurnStore {
         return decode(new JSONObject(new String(clear, StandardCharsets.UTF_8)));
     }
 
-    static boolean configured(Context context, String id) {
-        return prefs(context).contains(id);
-    }
-
     static void save(Context context, String id, FlashLinkTurn turn) throws Exception {
         Cipher cipher = Cipher.getInstance("AES/GCM/NoPadding");
         cipher.init(Cipher.ENCRYPT_MODE, key());
