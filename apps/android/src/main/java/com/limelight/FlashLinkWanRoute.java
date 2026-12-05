@@ -121,25 +121,15 @@ final class FlashLinkWanRoute implements AutoCloseable {
     }
 
     ComputerDetails.AddressTuple open(FlashLinkTurn savedTurn) throws Exception {
-        JSONObject config;
-        try (InputStream in = app.getAssets().open("wan-service.json")) {
-            config = new JSONObject(read(in, 16384));
+        FlashLinkSignalProfile config;
+        try {
+            config = FlashLinkSignalStore.active(app, host);
+        } catch (Exception invalid) {
+            throw new Failure("信令配置无效。请在高级连接设置中重新导入，或选择官方信令。", invalid);
         }
-        endpoint = new URL(new URL(config.getString("url")), "/v2/exchange");
-        if (!"https".equals(endpoint.getProtocol())) throw new IOException("HTTPS required");
-        tls = pinnedService(config.getString("certSha256"));
-        String stun = config.getString("stun");
-        Object alternate = config.opt("stunAlternate");
-        String alternateStun = "";
-        if (alternate != null && alternate != JSONObject.NULL) {
-            if (!(alternate instanceof String)) throw new Failure("备用 STUN 地址配置无效。", null);
-            try {
-                alternateStun = FlashLinkWanProbe.checkedAlternate(stun, (String) alternate);
-            } catch (IllegalArgumentException invalid) {
-                throw new Failure("备用 STUN 地址配置无效。", invalid);
-            }
-        }
-        if (!alternateStun.isEmpty()) diagnostic.mark("stun_alternate_configured");
+        endpoint = config.origin.resolve("/v2/exchange").toURL();
+        tls = pinnedService(config.pin);
+        if (!config.alternate.isEmpty()) diagnostic.mark("stun_alternate_configured");
         JSONObject location = exchange("locate", "");
         int base = location.getInt("base");
         if (base < 1032 || base > 65514) throw new IOException("Invalid host port");
@@ -148,7 +138,7 @@ final class FlashLinkWanRoute implements AutoCloseable {
         // A previous player can still be releasing its loopback ports and TURN allocation.
         Future<?> previous = pendingShutdown;
         if (previous != null) previous.get();
-        startBridge(stun, alternateStun, base, turn);
+        startBridge(config.stun, config.alternate, base, turn);
         String offer = FlashLinkWanProbe.offer(waitFile("local.sdp", Wait.OFFER, MAX_SDP), turn != null);
         diagnostic.mark("offer_collected");
         exchange("offer", offer);
@@ -313,7 +303,7 @@ final class FlashLinkWanRoute implements AutoCloseable {
             }
             diagnostic.mark(op + "_http_" + status);
             if (status == 404) {
-                throw new Failure("电脑离线或已解除授权。请确认电脑正在运行 FlashLink，并在已授权设备中检查这台手机或平板。", null);
+                throw new Failure("当前信令服务器找不到这台已配对电脑。请确认电脑在线、两端选择了同一信令服务，并检查手机授权。", null);
             }
             if (status == 401) {
                 throw new Failure("连接请求验证失败。请检查两端的系统时间，并确认配对仍有效。", null);
@@ -323,7 +313,7 @@ final class FlashLinkWanRoute implements AutoCloseable {
             throw e;
         } catch (IOException e) {
             diagnostic.mark(op + "_io_failure");
-            throw new Failure("协调服务暂时不可用。请检查互联网连接后重试。", e);
+            throw new Failure("无法连接所选信令服务器 " + endpoint.getAuthority() + "。请检查网络和服务器配置。", e);
         } finally { connection.disconnect(); }
     }
 

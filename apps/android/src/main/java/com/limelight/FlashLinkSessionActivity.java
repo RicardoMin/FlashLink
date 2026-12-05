@@ -538,7 +538,7 @@ public final class FlashLinkSessionActivity extends Activity {
             // Read credentials and route preference together before attempting any LAN or public address.
             FlashLinkTurn turn;
             try {
-                turn = FlashLinkTurnStore.load(this, digest);
+                turn = FlashLinkTurnStore.active(this, digest);
             } catch (Exception unreadable) {
                 throw new UserVisibleError("无法读取此电脑的自建中继设置。请在高级连接设置中重新保存凭据或移除中继。");
             }

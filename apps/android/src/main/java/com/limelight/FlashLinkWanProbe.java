@@ -57,7 +57,7 @@ final class FlashLinkWanProbe {
         return value;
     }
 
-    private static URI stunUri(String value) {
+    static URI stunUri(String value) {
         if (!value.startsWith("stun:") || value.endsWith(":")) throw new IllegalArgumentException("Invalid STUN endpoint");
         URI uri = URI.create("stun://" + value.substring(5));
         if (uri.getHost() == null || uri.getRawUserInfo() != null || uri.getRawQuery() != null
