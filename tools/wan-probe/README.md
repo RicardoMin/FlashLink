@@ -2,26 +2,50 @@
 
 阶段一用 Windows 发送端和独立的 Android 测试 App 验证 ICE 直连。探针在可靠通道双向测量控制消息 RTT，同时在无序、零重传通道发送定速的模拟媒体。两个通道都使用 DTLS 加密。Windows 和 Android 共用同一份原生程序，已有 FlashLink 发行包可以独立使用。
 
-Rust 协调服务交换 offer 和 answer。阶段一探针使用带令牌的实验邀请，并检查实际选中的直连路径。已配对客户端使用局域网配对证书，可以通过 STUN 探测直连，也可以通过 TURN/UDP 建立中继。
+Rust 协调服务交换 offer 和 answer。阶段一探针使用带令牌的实验邀请，并检查实际选中的直连路径。已配对客户端使用局域网配对证书，通过官方 STUN 探测地址并尝试 P2P 直连。官方协助服务只处理连接协商与地址查询。只有手机为当前电脑配置了个人 TURN/UDP，才会尝试用该服务器转发串流。
 
 ## 自建个人中继
 
-已有 TURN/UDP 服务的用户，在 Android 的设备详情点「高级连接设置 → 自建 TURN 中转」，填地址、用户名和密码即可。手机仍用 FlashLink 协调服务找到已配对电脑。
+**已有 TURN 服务**的用户，可直接在手机「设备详情 → 高级连接设置 → 自建 TURN 中继」填入服务器地址、用户名和密码，点「保存」。Windows 端保持运行即可，配对方式不变。直连可用时优先直连，选中中继时由个人服务器承担音视频和操作流量。打开「始终使用此中继」后，即使两端位于同一局域网，这台电脑的连接也会经指定服务器；中继不可用时会提示连接失败。
 
-在有公网 IPv4 的 Linux 服务器安装 coturn 和 Python 3 后，从本仓库运行下面两条命令。把 `10.0.0.5` 换成服务器网卡的 IPv4，把 `203.0.113.5` 换成公网 IPv4。公网地址直接配在网卡上时，两处填同一个地址。
+**只有 Linux 云服务器**的用户，可在有公网 IPv4、使用 systemd 的 Debian 或 Ubuntu 专用服务器上运行下面的安装命令。已有业务使用 coturn 时，请直接使用现有账号。
+
+1. 安装依赖并获取三个部署文件。已有本仓库时，直接进入 `tools/wan-probe/server`，跳过下载。
+
+   ```sh
+   sudo apt-get install coturn python3 curl
+   mkdir -p "$HOME/flashlink-turn-setup" && cd "$HOME/flashlink-turn-setup"
+   base=https://raw.githubusercontent.com/RicardoMin/FlashLink/main/tools/wan-probe/server
+   for file in install-personal-turn.sh configure-turn.sh coturn-relay.conf.sample; do
+     curl -fsSLo "$file" "$base/$file" || exit 1
+   done
+   ```
+
+2. 运行一次安装脚本。把 `10.0.0.5` 换成网卡 IPv4，把 `203.0.113.5` 换成公网 IPv4。公网地址直接配在网卡上时，两处填同一地址。可在末尾追加自定义监听端口（默认 3478）。
+
+   ```sh
+   sudo sh install-personal-turn.sh 10.0.0.5 203.0.113.5
+   ```
+
+   脚本为 coturn 生成个人账号、载入配置并设置开机启动。相同参数可重复执行，保留已有凭据。若检测到自定义 coturn 配置或账号，脚本会退出。
+
+3. 在云防火墙和主机防火墙放行入站 **UDP 3478**（或指定的监听端口）和 **UDP 49160–49259**。使用云 NAT 时，这些端口需要保留原端口映射到本机。
+4. 在服务器的私有终端运行 `sudo cat /etc/flashlink-personal-turn/client.txt`。将 `Server`、`Username`、`Password` 填入手机「自建 TURN 中继」。从原来的设备卡连接，再到「高级连接设置」查看上次使用的路径。密码应只保存在自己的服务器和手机中。
+
+若服务启动失败，可查看 `sudo journalctl -u coturn -n 50`。若仍无法连接，请核对两端能否向服务器发送 UDP，以及公网地址和防火墙端口段是否正确。手机点「移除中继」即可恢复仅尝试直连。
+
+使用其他发行版或服务管理器时，可以只生成文件，再自行托管启动命令。
 
 ```sh
-sh tools/wan-probe/server/configure-turn.sh --personal 10.0.0.5 203.0.113.5 "$HOME/flashlink-personal-turn"
+sh configure-turn.sh --personal 10.0.0.5 203.0.113.5 "$HOME/flashlink-personal-turn"
 turnserver -c "$HOME/flashlink-personal-turn/coturn.conf"
 ```
-
-在主机防火墙和云安全组开放 UDP 3478 及 UDP 49160–49259。将目录中的 `client.txt` 所列三项填入手机即可。这个文件含账号密码，请留在自己的服务器上。确认连通后用系统服务托管上面的启动命令，以便重启后恢复。个人中继沿用项目的证书配对，已配对电脑也不需要安装额外程序。
 
 ## 已配对设备的跨网连接
 
 Windows 使用实际运行的引擎端口和当前已授权设备的证书指纹向 `POST /v2/exchange` 登记。Android 首先探测已保存的主机地址。需要 ICE 时，它用自己的配对私钥签名查询主机端口，随后发起 offer。双方校验对端签名、主机与客户端指纹、会话 ID 和时间，再将 SDP 交给本地传输组件。撤销授权会使正在使用该授权的桥接会话关闭。
 
-服务在内存中短期保存在线信息、授权指纹和签名后的协商消息。直连实验需要入站 TCP 8443 和 UDP 3478。部署中继时还须允许中继端口段。v1 探针和统计接口需要单独的测试令牌。更换 TLS 证书前，请安排更新两个客户端内置的服务配置，并用新证书重新生成 v1 探针邀请。私钥留在部署主机上。[服务配置](../../release/wan-service.json)
+服务在内存中短期保存在线信息、授权指纹和签名后的协商消息。官方协助服务需要入站 TCP 8443 和 UDP 3478。个人中继服务器的端口要求见上节。v1 探针和统计接口需要单独的测试令牌。更换 TLS 证书前，请安排更新两个客户端内置的服务配置，并用新证书重新生成 v1 探针邀请。私钥留在部署主机上。[服务配置](../../release/wan-service.json)
 
 两端打包的 `wan_bridge` 仅处理 GameStream 使用的 TCP 和 UDP 通道。Android 端把串流连接交给回环监听器，Windows 端只连接本机的串流引擎和本次会话专用的控制监听器。Windows 与 Android 的系统管理端口没有参与转发。
 
@@ -48,28 +72,11 @@ Windows 和 Android 打包脚本都接受 `--wan-config FILE`。如需验证双 
 python tools/wan-probe/test_stun_candidates.py build/wan/wan_bridge.exe
 ```
 
-### 为已配对设备部署 TURN/UDP
+### 验证个人 TURN/UDP
 
-在协调服务与 coturn 之间安全分发同一份随机密钥。以下命令在受限目录里生成密钥和 coturn 配置。替换本机 IPv4 和公网 IPv4。公网地址直接配置在网卡上时，两者填相同值。服务器位于云 NAT 后时，两者之间需要一对一端口映射。让服务账户读取对应文件。
+Windows 在签名的轮询中通告支持手机的个人中继。协调服务向已配对手机返回 `clientTurnSupported`。配置了个人中继的手机在 offer 中签名声明 `a=x-flashlink-client-turn:1`，并提供自己取得的中继候选。Windows 可以连接该地址，个人 TURN 的用户名和密码只需保存在手机和个人服务器上。双方仍通过 ICE 优先检查直连路径。
 
-```sh
-umask 077
-config="$HOME/.config/flashlink-turn"
-mkdir -p "$config"
-test -e "$config/turn.secret" || openssl rand -hex 32 > "$config/turn.secret"
-sh tools/wan-probe/server/configure-turn.sh 10.0.0.5 203.0.113.5 "$config/turn.secret" "$config/coturn.conf"
-turnserver -c "$config/coturn.conf"
-```
-
-在协调服务原有启动参数末尾增加 `--turn-host 203.0.113.5 --turn-port 3478 --turn-secret-file /absolute/path/turn.secret`。防火墙和云安全组放行 TCP 8443、UDP 3478 和 UDP 49160–49259。中继模板为每个账户配置 8 个分配、全服 64 个分配，并限制每个分配和全服的带宽。可选的 `--turn-hosts-file FILE` 将官方中继限制为名单中的电脑，每行一个小写配对证书 SHA-256。公网自注册环境还应按可承受的带宽调整总配额。
-
-Windows 签名的 `poll-turn` 通告本机支持中继。服务核对在线主机公布的配对名单后，向支持中继的会话发放有效期 10 到 20 分钟的临时凭据。同一来源 IPv4 地址或 IPv6 /64 前缀同时可为 8 台不同电脑取得官方中继凭据。达到上限后，新的电脑仍可使用直连或手机配置的自建服务。凭据限制新建 TURN 分配的时段，已验证的分配通过 TURN Refresh 续租。旧 Windows 继续登记 `poll`，保留直连协议。新版手机在签名 offer 中通告中继能力，即使手机没有取得中继地址，Windows 也能使用自己的 TURN 分配。ICE 同时检查多条候选路径，优先使用可达直连。当前后端支持 TURN/UDP。
-
-运营者可以根据实际可用出口带宽，用协调服务参数 `--turn-start-kbps 2000` 建议官方中继的起始视频码率。单位为 kbps，有效范围为 500 到 150000，省略该参数时服务不会提供建议。建议随已配对手机的 `locate` 响应返回，即使只有电脑取得中继地址也能生效。客户端在 ICE 选中官方中继后才应用该值，直连和手动自建路径使用原设置。
-
-手机选择自建 TURN 时，协调服务与电脑通过 `clientTurnSupported` 通告支持，手机在签名 offer 中声明 `a=x-flashlink-client-turn:1`。电脑继续尝试直连，并可连接手机的自建中继候选。该会话的电脑只收到签名 offer。自建用户名和密码保存在手机，旧组件组合保留直连。
-
-在本机运行强制中转回归可验证两端实际选中的候选对及双向媒体、控制数据。线上验收可向 `--turn-config FILE` 提供临时凭据 JSON，字段为 `host`、`port`、`username`、`password`。需要对移动端实测强制中转时，可为单独测试协调服务设置 `--turn-relay-only true`。
+在本机运行强制中转回归可验证两端实际选中的候选对及双向媒体、控制数据。验收自建中继时可通过 `--turn-config FILE` 提供权限受限的个人凭据 JSON，字段为 `host`、`port`、`username`、`password`。
 
 ```sh
 cmake --build build/wan --target wan_bridge test_turn_server
@@ -98,6 +105,10 @@ tools/wan-probe/server/target/release/wan-coordinator --https 0.0.0.0:8443 --cer
 ```sh
 turnserver -c "$PWD/tools/wan-probe/server/coturn-stun.conf.sample" --pidfile="$PWD/build/wan-private/coturn.pid" --userdb="$PWD/build/wan-private/coturn.sqlite"
 ```
+
+**从 v1.1.0 的官方 TURN 部署迁移**时，先停止旧的 coturn 中继进程，现有的中继会话会随之结束。将它的服务启动配置改为上面的 `stun-only` 配置再启动，保持原有 UDP 3478 可达。移除协调服务启动命令中的所有 `--turn-*` 参数，再重启协调服务，保留原 HTTPS 端口、证书与私钥。检查服务管理器的开机启动项，确保重启后仍加载 STUN 配置。官方实例可撤销仅用于旧中继的 UDP 49160–49259 防火墙规则；个人服务器仍需自己的中继端口段。
+
+验收时从外网发送 STUN Binding，确认能取回映射地址，再对同一监听端口发送 TURN Allocate，确认拿不到中继地址。对已配对设备同时检查两条路径：默认尝试 P2P，直连不可达时提示失败；在手机配置自己的 TURN 后，可通过个人服务器上的中继候选建立加密通道。
 
 将 `cert.pem` 和 `token` 通过可信渠道复制到测试电脑的 `build/wan-private/`。私钥保存在服务器。房间从提交 offer 起五分钟过期，服务最多同时保存 32 间。测试令牌在服务重启并更换令牌文件时轮换。
 
