@@ -148,6 +148,16 @@ public final class FlashLinkActivity extends FlutterActivity {
                 }, "FlashLink LAN discovery").start();
                 return;
             }
+            if (call.method.equals("wanSettings")) {
+                String id = call.argument("id");
+                if (attemptId != 0 || id == null || !id.matches("[a-f0-9]{64}")) {
+                    result.error("unavailable", "请先选择一台已配对的电脑。", null);
+                    return;
+                }
+                FlashLinkWanSettings.show(this, id);
+                result.success(null);
+                return;
+            }
             if (call.method.equals("settings")) {
                 if (attemptId != 0) {
                     result.error("busy", "Close the player before changing settings.", null);

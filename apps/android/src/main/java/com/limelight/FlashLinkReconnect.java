@@ -41,6 +41,12 @@ final class FlashLinkReconnect {
         return now + delay < deadline ? delay : -1;
     }
 
+    // Only explicit socket errors in the RTSP/control handshake qualify. Generic failures
+    // here can also be application or protocol errors and should retain their diagnostics.
+    static boolean mediaSocketFailed(boolean mediaPort, int error) {
+        return mediaPort && error > 0 && transportLost(error);
+    }
+
     // moonlight-common-c uses -1 for an unexpected ENet disconnect, -100 for
     // lost video traffic, and Android socket errno for failed send/receive.
     // Host termination reasons and local decoder failures are terminal.

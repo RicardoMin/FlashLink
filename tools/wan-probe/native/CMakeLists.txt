@@ -42,7 +42,36 @@ target_link_libraries(wan_probe PRIVATE wan_direct)
 add_executable(wan_bridge bridge.cpp)
 target_link_libraries(wan_bridge PRIVATE wan_direct)
 if(WIN32)
-    target_link_libraries(wan_bridge PRIVATE ws2_32 winmm shell32)
+    find_package(Git REQUIRED)
+    set(PLUM_NO_EXAMPLE ON CACHE BOOL "" FORCE)
+    set(PLUM_STATIC_RUNTIME ON CACHE BOOL "" FORCE)
+    FetchContent_Declare(libplum
+        GIT_REPOSITORY https://github.com/paullouisageneau/libplum.git
+        GIT_TAG e4be508aad4297b190498c7e26552e0f495a9aa1 # 0.6.0
+        PATCH_COMMAND ${GIT_EXECUTABLE} apply --ignore-space-change
+                      ${CMAKE_CURRENT_SOURCE_DIR}/libplum-session-leases.patch)
+    FetchContent_MakeAvailable(libplum)
+    # libjuice and libplum use the same names for private C helpers. Both are
+    # statically linked into one executable; keep their implementations distinct.
+    foreach(symbol IN ITEMS
+        addr_get_len addr_get_port addr_is_any addr_is_equal addr_is_local
+        addr_map_inet6_v4mapped addr_record_is_equal addr_record_to_string
+        addr_resolve addr_set_port addr_to_string addr_unmap_inet6_v4mapped
+        current_timestamp udp_create_socket udp_get_bound_addr udp_get_local_addr
+        udp_get_port udp_recvfrom udp_sendto udp_sendto_self udp_set_diffserv)
+        target_compile_definitions(plum-static PRIVATE "${symbol}=plum_private_${symbol}")
+    endforeach()
+    # Also check pre-populated FetchContent source trees, which skip PATCH_COMMAND.
+    execute_process(COMMAND ${GIT_EXECUTABLE} apply --ignore-space-change --reverse --check
+                    ${CMAKE_CURRENT_SOURCE_DIR}/libplum-session-leases.patch
+                    WORKING_DIRECTORY ${libplum_SOURCE_DIR} COMMAND_ERROR_IS_FATAL ANY)
+    target_sources(wan_bridge PRIVATE router_mapping.cpp)
+    target_link_libraries(wan_bridge PRIVATE LibPlum::LibPlumStatic ws2_32 winmm shell32)
+    configure_file("${libplum_SOURCE_DIR}/LICENSE" "${CMAKE_BINARY_DIR}/wan-licenses/libplum.txt" COPYONLY)
+    add_executable(test_router_mapping EXCLUDE_FROM_ALL tests/router_mapping.cpp router_mapping.cpp)
+    target_include_directories(test_router_mapping PRIVATE "${libplum_SOURCE_DIR}/include" "${CMAKE_CURRENT_SOURCE_DIR}")
+    target_compile_definitions(test_router_mapping PRIVATE PLUM_STATIC)
+    target_link_libraries(test_router_mapping PRIVATE wan_direct ws2_32 winmm)
 endif()
 
 # Both application packagers ship the notices matching the actual native build.

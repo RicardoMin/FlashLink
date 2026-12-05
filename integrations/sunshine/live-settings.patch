@@ -1434,9 +1434,9 @@ index 8e33cad..4637313 100644
        response->close_connection_after_response = true;
      });
  
-+    // A bridge uses this dedicated loopback source for every WAN GameStream socket.
-+    // Enrollment remains a LAN operation, regardless of HTTP transport or certificate.
-+    if (net::addr_to_normalized_string(request->remote_endpoint().address()) == "127.0.0.2") {
++    // New devices must pair locally, including when the stream ports were manually forwarded.
++    const auto peer = net::addr_to_normalized_string(request->remote_endpoint().address());
++    if (peer == "127.0.0.2" || net::from_address(peer) == net::net_e::WAN) {
 +      tree.put("root.<xmlattr>.status_code", 403);
 +      tree.put("root.<xmlattr>.status_message", "Pair on the local network first");
 +      return;

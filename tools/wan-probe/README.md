@@ -12,11 +12,15 @@ Windows 使用实际运行的引擎端口和当前已授权设备的证书指纹
 
 两端打包的 `wan_bridge` 仅处理 GameStream 使用的 TCP 和 UDP 通道。Android 端把串流连接交给回环监听器，Windows 端只连接本机的串流引擎和本次会话专用的控制监听器。Windows 与 Android 的系统管理端口没有参与转发。
 
-下列命令可验证桥接组件的 TCP 半关闭、并发会话和双向 UDP，并在本机模拟突发视频包。播放器的实际编码、解码和运营商 NAT 需要另做端到端验证。
+Windows 收到通过配对签名验证的 offer 后，使用 [libplum](https://github.com/paullouisageneau/libplum) 尝试通过 PCP、NAT-PMP 或 UPnP 为本次 ICE 套接字申请临时 UDP 映射。地址可用时会把候选加入签名 answer，由 ICE 验证可达性。请求租期为 120 秒，会话期间续租，关闭时释放。仅支持永久映射的路由器、返回运营商共享地址的路由器以及没有可用网关的设备均可继续走其他 ICE 候选。自动映射只涉及本次 ICE 使用的一个 UDP 端口。
+
+下列命令可验证桥接组件的 TCP 半关闭、并发会话和双向 UDP，并在本机模拟突发视频包。Windows 的映射回归使用模拟网关检查实际 ICE 端口、候选地址与释放流程。播放器的实际编码、解码和运营商 NAT 需要另做端到端验证。
 
 ```sh
 cmake --build build/wan --target wan_bridge
 python tools/wan-probe/test_bridge.py build/wan/wan_bridge.exe --video-seconds 8
+cmake --build build/wan --target test_router_mapping
+build/wan/test_router_mapping.exe
 ```
 
 ## 启动协调服务

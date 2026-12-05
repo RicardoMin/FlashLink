@@ -1,11 +1,13 @@
 //! Keep rendezvous off the engine thread. Only current LAN pairings can start a direct bridge.
 use crate::lan::{SessionControls, SessionListener};
-use crate::lease::PairedClients;
+use crate::lease::{ClientAuth, PairedClients};
+use crate::service::Event;
 use crate::wan_http::Coordinator;
 use crate::windows_job::KillOnClose;
 use flashlink_wan_signaling::{
     fingerprint, unix_time, Envelope, Identity, CLOCK_SKEW_SECS, MAX_DATA,
 };
+use serde::{Deserialize, Serialize};
 use std::collections::{BTreeSet, HashMap};
 use std::io::{self, Read, Write};
 use std::os::windows::process::CommandExt;
@@ -19,22 +21,89 @@ const MAX_SESSIONS: usize = 4;
 const POLL: Duration = Duration::from_secs(9);
 const SETUP_TIMEOUT: Duration = Duration::from_secs(60);
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Registration {
+    NeedsPairing,
+    Registering,
+    Registered,
+    CoordinatorUnavailable,
+    PairingDataUnavailable,
+    ComponentUnavailable,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Mapping {
+    #[default]
+    Idle,
+    Unavailable,
+    Checking,
+    Unneeded,
+    Mapped,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Status {
+    pub registration: Registration,
+    pub connected: usize,
+    pub connecting: usize,
+    pub mapping: Mapping,
+}
+
+impl Status {
+    fn new(registration: Registration) -> Self {
+        Self {
+            registration,
+            connected: 0,
+            connecting: 0,
+            mapping: Mapping::Idle,
+        }
+    }
+
+    fn add_session(&mut self, ready: bool, mapping: Option<&str>) {
+        if ready {
+            self.connected += 1;
+        } else {
+            self.connecting += 1;
+        }
+        self.mapping = self.mapping.max(match mapping.map(str::trim) {
+            Some("mapped") => Mapping::Mapped,
+            Some("unneeded") => Mapping::Unneeded,
+            Some("unavailable") => Mapping::Unavailable,
+            _ => Mapping::Checking,
+        });
+    }
+}
+
 pub struct Host {
     stop: mpsc::Sender<()>,
     worker: Option<thread::JoinHandle<()>>,
 }
 
 impl Host {
-    pub fn start(dir: &Path, engine: &Path, base: u16, controls: SessionControls) -> Option<Self> {
+    pub fn start(
+        dir: &Path,
+        engine: &Path,
+        base: u16,
+        controls: SessionControls,
+        ui: &mpsc::Sender<Event>,
+    ) -> Option<Self> {
         let dir = dir.to_owned();
         let engine = engine.to_owned();
         let (stop, recv) = mpsc::channel();
+        let events = ui.clone();
         let worker = thread::Builder::new()
             .name("FlashLink WAN".into())
             .spawn(move || {
-                if let Err(e) = supervise(&dir, &engine, base, controls, recv) {
+                if let Err(e) = supervise(&dir, &engine, base, controls, recv, &events) {
                     note(&dir, &format!("无法开始跨网直连：{e}"));
+                    let _ =
+                        events.send(Event::Wan(Status::new(Registration::ComponentUnavailable)));
                 }
+            })
+            .inspect_err(|_| {
+                let _ = ui.send(Event::Wan(Status::new(Registration::ComponentUnavailable)));
             })
             .ok()?;
         Some(Self {
@@ -164,6 +233,17 @@ impl Session {
 
 impl Drop for Session {
     fn drop(&mut self) {
+        // Let the bridge close its peer and release the router lease. The job
+        // still terminates an unresponsive child if it misses the deadline.
+        if fs::write(self.signal.0.join("stop"), []).is_ok() {
+            let until = Instant::now() + Duration::from_millis(500);
+            while Instant::now() < until {
+                if self.child.try_wait().is_ok_and(|code| code.is_some()) {
+                    return;
+                }
+                thread::sleep(Duration::from_millis(20));
+            }
+        }
         let _ = self.child.kill();
         let _ = self.child.wait();
     }
@@ -198,6 +278,7 @@ fn supervise(
     base: u16,
     controls: SessionControls,
     stop: mpsc::Receiver<()>,
+    ui: &mpsc::Sender<Event>,
 ) -> io::Result<()> {
     let bridge = crate::bundle::wan_bridge(engine)?;
     let server = Arc::new(Coordinator::load()?);
@@ -206,7 +287,7 @@ fn supervise(
         &fs::read(dir.join("flashlink-key.pem"))?,
     )
     .map_err(io::Error::other)?;
-    let clients = PairedClients(dir.join("flashlink-state.json"), None);
+    let clients = PairedClients(dir.join("flashlink-state.json"), ClientAuth::Paired);
     let (send, replies) = mpsc::channel::<Reply>();
     let mut sessions: HashMap<String, Session> = HashMap::new();
     let mut seen = HashMap::new();
@@ -216,18 +297,27 @@ fn supervise(
     let mut polling = false;
     let mut next_poll = Instant::now();
     let mut refresh = next_poll;
+    let mut retry_delay = POLL;
     let mut failed = false;
+    let mut last_status = None;
+    let mut roster_readable = true;
     loop {
         let now = Instant::now();
-        if now >= refresh {
-            let current: BTreeSet<_> = clients
-                .enabled()
+        let refresh_status = now >= refresh;
+        if refresh_status {
+            let result = clients.enabled();
+            roster_readable = result
+                .as_ref()
+                .err()
+                .is_none_or(|e| e.kind() == io::ErrorKind::NotFound);
+            let current: BTreeSet<_> = result
                 .unwrap_or_default()
                 .iter()
                 .map(|cert| fingerprint(cert.as_ref()))
                 .collect();
             if current != allowed {
                 next_poll = now;
+                retry_delay = POLL;
             }
             allowed = current;
             refresh = now + Duration::from_secs(1);
@@ -248,6 +338,7 @@ fn supervise(
                 Ok(value) => {
                     advertised = poll_had_clients;
                     failed = false;
+                    retry_delay = POLL;
                     value
                 }
                 Err(e) => {
@@ -255,6 +346,8 @@ fn supervise(
                         note(dir, &format!("协调服务暂时不可用：{e}"));
                     }
                     failed = true;
+                    next_poll = now + retry_delay;
+                    retry_delay = (retry_delay * 2).min(Duration::from_secs(45));
                     continue;
                 }
             };
@@ -313,6 +406,28 @@ fn supervise(
                 session.posting = true;
             }
         }
+        if refresh_status {
+            let registration = if !roster_readable {
+                Registration::PairingDataUnavailable
+            } else if allowed.is_empty() {
+                Registration::NeedsPairing
+            } else if failed {
+                Registration::CoordinatorUnavailable
+            } else if advertised {
+                Registration::Registered
+            } else {
+                Registration::Registering
+            };
+            let mut status = Status::new(registration);
+            for session in sessions.values() {
+                let mapping = fs::read_to_string(session.signal.0.join("mapping-status")).ok();
+                status.add_session(session.signal.0.join("ready").is_file(), mapping.as_deref());
+            }
+            if last_status != Some(status) {
+                let _ = ui.send(Event::Wan(status));
+                last_status = Some(status);
+            }
+        }
         if !matches!(
             stop.recv_timeout(Duration::from_millis(if sessions.is_empty() {
                 250
@@ -329,6 +444,22 @@ fn supervise(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mapping_and_session_readiness_are_independent() {
+        let mut status = Status::new(Registration::CoordinatorUnavailable);
+        status.add_session(true, Some("unavailable\n"));
+        assert_eq!(status.connected, 1);
+        assert_eq!(status.mapping, Mapping::Unavailable);
+        status.add_session(false, None);
+        assert_eq!(status.mapping, Mapping::Checking);
+        status.add_session(false, Some("unneeded"));
+        assert_eq!(status.mapping, Mapping::Unneeded);
+        status.add_session(false, Some("mapped"));
+        assert_eq!((status.connected, status.connecting), (1, 3));
+        assert_eq!(status.mapping, Mapping::Mapped);
+        assert_eq!(status.registration, Registration::CoordinatorUnavailable);
+    }
 
     /// Keeps the production service alive for an emulator/phone test with a separate host profile.
     /// The operator confirms the exact pairing code in allow.txt and writes stop to finish.

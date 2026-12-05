@@ -7,6 +7,7 @@
 #include <list>
 #ifdef _WIN32
 #include <shellapi.h>
+#include "router_mapping.hpp"
 #endif
 
 namespace {
@@ -250,7 +251,15 @@ void run(const Settings &s) {
     auto incoming = std::make_shared<Incoming>();
     rtc::PeerConnection peer(config);
     Channels channels;
-    negotiate(peer, s.client, s.directory, channels, prefix, [incoming](Channel ch) { incoming->push(std::move(ch)); });
+    std::function<void(rtc::Description &)> prepare_local;
+#ifdef _WIN32
+    RouterMapping router(s.directory);
+    if (!s.client && !s.stun.empty()) {
+        prepare_local = [&router](rtc::Description &desc) { router.add_candidate(desc); };
+    }
+#endif
+    negotiate(peer, s.client, s.directory, channels, prefix,
+              [incoming](Channel ch) { incoming->push(std::move(ch)); }, prepare_local);
     auto tmp = s.directory / "ready.tmp";
     std::ofstream marker(tmp, std::ios::binary);
     marker << "127.0.0.1:" << s.base;
@@ -260,7 +269,16 @@ void run(const Settings &s) {
 
     std::list<TcpFlow> flows;
     auto last_connected = Clock::now();
+    auto next_stop_check = last_connected;
     while (!channels.control->isClosed() && !channels.media->isClosed()) {
+        auto now = Clock::now();
+        if (now >= next_stop_check) {
+            if (fs::exists(s.directory / "stop")) break;
+            next_stop_check = now + 100ms;
+        }
+#ifdef _WIN32
+        router.refresh(now);
+#endif
         auto state = peer.state();
         if (state == rtc::PeerConnection::State::Failed || state == rtc::PeerConnection::State::Closed) break;
         if (state == rtc::PeerConnection::State::Connected) last_connected = Clock::now();

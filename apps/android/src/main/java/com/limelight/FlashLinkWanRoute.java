@@ -32,6 +32,13 @@ import javax.net.ssl.X509TrustManager;
 
 /** One paired connection attempt. Only signed ICE descriptions go to the coordinator. */
 final class FlashLinkWanRoute implements AutoCloseable {
+    static final class Failure extends IOException {
+        Failure(String message, Throwable cause) { super(message, cause); }
+    }
+
+    private static Failure unreachable() {
+        return new Failure("电脑已在线，但当前网络无法建立 P2P 直连。请更换一端的网络后重试。", null);
+    }
     private static final int MAX_SDP = 32 * 1024;
     private final Context app;
     private final X509Certificate hostCert;
@@ -82,7 +89,7 @@ final class FlashLinkWanRoute implements AutoCloseable {
         if (!"https".equals(endpoint.getProtocol())) throw new IOException("HTTPS required");
         tls = pinnedService(config.getString("certSha256"));
         int base = exchange("locate", "").getInt("base");
-        if (base <= 8 || base > 65535 - 21) throw new IOException("Invalid host port");
+        if (base < 1032 || base > 65514) throw new IOException("Invalid host port");
         startBridge(config.getString("stun"), base);
         long deadline = SystemClock.elapsedRealtime() + 45000;
         String offer = waitFile("local.sdp", deadline, MAX_SDP);
@@ -131,9 +138,9 @@ final class FlashLinkWanRoute implements AutoCloseable {
         checkOpen();
         try {
             child.exitValue();
-            throw new IOException("Bridge stopped");
+            throw unreachable();
         } catch (IllegalThreadStateException running) { }
-        if (SystemClock.elapsedRealtime() >= deadline) throw new IOException("Direct connection timed out");
+        if (SystemClock.elapsedRealtime() >= deadline) throw unreachable();
         Thread.sleep(millis);
     }
 
@@ -172,7 +179,17 @@ final class FlashLinkWanRoute implements AutoCloseable {
                     return new JSONObject(read(in, 96 * 1024));
                 }
             }
+            if (status == 404) {
+                throw new Failure("电脑离线或已解除授权。请确认电脑正在运行 FlashLink，并在已授权设备中检查这台手机或平板。", null);
+            }
+            if (status == 401) {
+                throw new Failure("连接请求验证失败。请检查两端的系统时间，并确认配对仍有效。", null);
+            }
             throw new IOException("Coordinator returned " + status);
+        } catch (Failure e) {
+            throw e;
+        } catch (IOException e) {
+            throw new Failure("协调服务暂时不可用。请检查互联网连接后重试。", e);
         } finally { connection.disconnect(); }
     }
 

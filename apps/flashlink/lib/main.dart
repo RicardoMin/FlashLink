@@ -225,6 +225,15 @@ class _HomeState extends State<_Home> with WidgetsBindingObserver {
                     label: const Text('刷新状态'))),
           ]),
         ])),
+        if (saved != null)
+          Align(
+            alignment: Alignment.centerLeft,
+            child: TextButton.icon(
+              onPressed: busy ? null : () => _showResult(controller.openWanSettings(device.id)),
+              icon: const Icon(Icons.settings_ethernet_rounded),
+              label: const Text('高级连接设置'),
+            ),
+          ),
         const SizedBox(height: 12),
         FlCard(
           color: p.blueSoft,

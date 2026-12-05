@@ -40,5 +40,6 @@ struct Channels {
 };
 
 void negotiate(rtc::PeerConnection &peer, bool offerer, const fs::path &directory, Channels &channels,
-               const std::string &prefix = {}, std::function<void(Channel)> on_extra = {});
+               const std::string &prefix = {}, std::function<void(Channel)> on_extra = {},
+               std::function<void(rtc::Description &)> prepare_local = {});
 void measure(const Options &options, const Channels &channels);

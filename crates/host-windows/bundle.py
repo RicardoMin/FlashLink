@@ -86,7 +86,8 @@ def build_wan_bridge(build_dir):
     if bridge is None:
         raise ValueError(f"CMake did not produce the Windows x64 WAN bridge in {build_dir}")
     licenses = [build_dir / "wan-licenses" / f"{name}.txt" for name in
-                ("libdatachannel", "libjuice", "mbedtls", "nlohmann-json", "plog", "usrsctp")]
+                 ("libdatachannel", "libjuice", "libplum", "mbedtls", "nlohmann-json", "plog", "usrsctp")]
+    licenses.append(source / "libplum-session-leases.patch")
     for notice in licenses:
         if not notice.is_file() or not notice.stat().st_size:
             raise ValueError(f"WAN bridge dependency license missing: {notice.name}")

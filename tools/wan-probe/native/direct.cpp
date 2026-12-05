@@ -14,7 +14,8 @@ static void validate_candidates(const rtc::Description &description) {
 }
 
 void negotiate(rtc::PeerConnection &peer, bool offerer, const fs::path &directory, Channels &result,
-               const std::string &prefix, std::function<void(Channel)> on_extra) {
+               const std::string &prefix, std::function<void(Channel)> on_extra,
+               std::function<void(rtc::Description &)> prepare_local) {
     struct Incoming {
         std::mutex mutex;
         Channels channels;
@@ -53,6 +54,7 @@ void negotiate(rtc::PeerConnection &peer, bool offerer, const fs::path &director
         if (!published && peer.gatheringState() == rtc::PeerConnection::GatheringState::Complete) {
             auto desc = peer.localDescription().value();
             validate_candidates(desc);
+            if (prepare_local) prepare_local(desc);
             auto temp = directory / "local.sdp.tmp";
             std::ofstream stream(temp, std::ios::binary);
             stream << std::string(desc);

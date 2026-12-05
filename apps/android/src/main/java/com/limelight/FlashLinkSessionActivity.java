@@ -63,6 +63,7 @@ public final class FlashLinkSessionActivity extends Activity {
     private final FlashLinkReconnect recovery = new FlashLinkReconnect();
     private final Runnable recoveryTimeout = this::expireRecovery;
     private boolean gameOpen;
+    private boolean useIce;
     private Intent ready;
     private volatile boolean stopped;
     private volatile NvHTTP current;
@@ -77,6 +78,7 @@ public final class FlashLinkSessionActivity extends Activity {
         setContentView(root);
         applyChrome();
         gameOpen = state != null && state.getBoolean("player");
+        useIce = state != null && state.getBoolean("useIce");
         if (gameOpen) return; // Android will deliver the result of the existing child.
         if (state != null && state.getBoolean("recovering")) {
             fail("连接已中断，点返回后可重新连接。");
@@ -552,19 +554,40 @@ public final class FlashLinkSessionActivity extends Activity {
             ComputerDetails details = null;
             boolean bridged = false;
             boolean rememberAddress = true;
+            String route = "局域网直连";
+            int verifiedCapability = -1;
             if (saved != null) {
                 stage = "验证已配对的电脑";
                 setStage(stage);
                 java.util.LinkedHashSet<ComputerDetails.AddressTuple> candidates = new java.util.LinkedHashSet<>();
                 candidates.add(address);
                 if (saved.localAddress != null) candidates.add(saved.localAddress);
+                FlashLinkWanAddress override = FlashLinkWanSettings.address(this, digest, port);
+                ComputerDetails.AddressTuple manual = override == null ? null :
+                        new ComputerDetails.AddressTuple(override.host, override.port);
+                if (manual != null) candidates.add(manual);
                 if (saved.ipv6Address != null) candidates.add(saved.ipv6Address);
                 if (saved.remoteAddress != null) candidates.add(saved.remoteAddress);
+                if (useIce) candidates.clear();
                 boolean revoked = false;
                 for (ComputerDetails.AddressTuple candidate : candidates) {
+                    boolean localLink = FlashLinkDiscovery.onLocalLink(this, candidate.address);
+                    boolean custom = candidate.equals(manual);
+                    setStage(custom ? "验证指定的公网地址" : "尝试已知地址直连");
                     http = client(candidate, candidate.port - 5, uid, trusted);
                     try {
-                        details = http.getComputerDetails(http.getAuthenticatedServerInfo());
+                        ComputerDetails checked = http.getComputerDetails(http.getAuthenticatedServerInfo());
+                        if (!saved.uuid.equals(checked.uuid)) continue;
+                        // Port forwarding can make the engine reachable while the authenticated
+                        // controls still have no route. Keep looking before committing to this peer.
+                        if (custom || !localLink) {
+                            if (checked.pairState != PairingManager.PairState.PAIRED) continue;
+                            int caps = FlashLinkPrivacyLease.audioCapability(this, candidate.address,
+                                    candidate.port, trusted.getEncoded());
+                            if (caps < 1) continue;
+                            verifiedCapability = caps;
+                        }
+                        details = checked;
                     } catch (HostHttpResponseException e) {
                         if (e.getErrorCode() != 401 && e.getErrorCode() != 403) throw e;
                         revoked = true;
@@ -573,15 +596,17 @@ public final class FlashLinkSessionActivity extends Activity {
                         if (stopped) return;
                         continue; // Every subsequent route is pinned to the same host.
                     }
+                    route = custom ? "指定地址直连" : localLink ? "局域网直连" : "公网地址直连";
                     rememberAddress = address.equals(candidate);
                     address = candidate;
                     break;
                 }
                 if (details == null && !revoked) {
-                    stage = "建立跨网络直连";
+                    stage = "协商 P2P 直连";
                     setStage(stage);
                     address = newWanRoute(trusted).open();
                     bridged = true;
+                    route = "P2P 直连";
                     rememberAddress = false;
                     http = client(address, address.port - 5, uid, trusted);
                     details = http.getComputerDetails(http.getAuthenticatedServerInfo());
@@ -671,6 +696,9 @@ public final class FlashLinkSessionActivity extends Activity {
                 throw new UserVisibleError("电脑正在串流另一个应用，请先结束那次串流。");
             }
             Intent game = ServerHelper.createStartIntent(this, desktop, details, uid);
+            game.putExtra(FlashLinkActivity.ID, digest);
+            game.putExtra(FlashLinkWanSettings.ROUTE, route);
+            game.putExtra(FlashLinkGame.PUBLIC_DIRECT, verifiedCapability >= 0);
             game.putExtra(Game.EXTRA_HTTPS_PORT, port - 5);
             game.setClass(this, FlashLinkGame.class);
             game.putExtra(FlashLinkGame.DEADLINE, recovery.deadline);
@@ -678,7 +706,8 @@ public final class FlashLinkSessionActivity extends Activity {
             setStage(stage);
             int capability;
             try {
-                capability = FlashLinkPrivacyLease.audioCapability(getApplicationContext(), host, port, trusted.getEncoded());
+                capability = verifiedCapability >= 0 ? verifiedCapability :
+                        FlashLinkPrivacyLease.audioCapability(getApplicationContext(), host, port, trusted.getEncoded());
             } catch (javax.net.ssl.SSLException identityError) {
                 throw identityError;
             } catch (IOException unavailable) {
@@ -699,11 +728,11 @@ public final class FlashLinkSessionActivity extends Activity {
                 return;
             }
             android.util.Log.w("FlashLink", stage + " · " + e.getClass().getSimpleName());
-            String message = e instanceof UserVisibleError ? e.getMessage()
+            String message = e instanceof UserVisibleError || e instanceof FlashLinkWanRoute.Failure ? e.getMessage()
                     : e instanceof javax.net.ssl.SSLException || e instanceof CertificateException
                     ? "无法核实电脑身份，请重新搜索并核对电脑。"
-                    : "建立跨网络直连".equals(stage)
-                    ? "无法与电脑建立直连。请确认电脑在线、已授权此设备，且两端网络允许直连。"
+                    : "协商 P2P 直连".equals(stage)
+                    ? "无法启动跨网连接，请确认两端已经更新 FlashLink。"
                     : ("读取电脑串流信息".equals(stage) || "验证已配对的电脑".equals(stage))
                     ? stage + "失败。请在电脑端「设置 → 防火墙规则」放行串流端口，并确认当前 Wi-Fi/热点为“专用网络”。"
                     : stage + "失败。请确认电脑仍在运行 FlashLink，并检查电脑上的授权提示。";
@@ -771,7 +800,11 @@ public final class FlashLinkSessionActivity extends Activity {
         if (request != PLAY_DESKTOP) return;
         closeWan();
         gameOpen = false;
-        if (result == FlashLinkGame.STREAM_FAILED && data != null) {
+        if (result == FlashLinkGame.RETRY_WITH_ICE && !useIce && !stopped) {
+            useIce = true;
+            setStatus("公网串流端口无法连接，正在尝试 P2P 直连…");
+            new Thread(this::connect, "FlashLink P2P fallback").start();
+        } else if (result == FlashLinkGame.STREAM_FAILED && data != null) {
             fail(data.getStringExtra(FlashLinkGame.ERROR_TITLE), data.getStringExtra(FlashLinkGame.ERROR_DETAIL));
         } else if (result == FlashLinkGame.EXPIRED) {
             expireRecovery();
@@ -817,6 +850,7 @@ public final class FlashLinkSessionActivity extends Activity {
 
     @Override protected void onSaveInstanceState(Bundle state) {
         state.putBoolean("player", gameOpen);
+        state.putBoolean("useIce", useIce);
         state.putBoolean("recovering", recovery.deadline > 0);
         super.onSaveInstanceState(state);
     }
