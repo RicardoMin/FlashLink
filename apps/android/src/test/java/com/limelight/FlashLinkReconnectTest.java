@@ -43,11 +43,13 @@ public final class FlashLinkReconnectTest {
         for (int code : new int[]{0, -101, -102, -103, -104, 401, 403, 0x80030023}) {
             assert !FlashLinkReconnect.transportLost(code);
         }
-        assert FlashLinkReconnect.mediaSocketFailed(true, 110); // ENet timeout
-        assert FlashLinkReconnect.mediaSocketFailed(true, 111); // RTSP connection refused
-        assert !FlashLinkReconnect.mediaSocketFailed(false, 110);
-        for (int code : new int[]{-1, 0, 401, 403, 500, -101}) {
-            assert !FlashLinkReconnect.mediaSocketFailed(true, code);
+        assert FlashLinkReconnect.retryPublicHandshake(false, true, 110); // ENet timeout
+        assert FlashLinkReconnect.retryPublicHandshake(true, false, 111); // RTSP connection refused
+        assert FlashLinkReconnect.retryPublicHandshake(true, false, -1); // Partial encrypted RTSP reply
+        assert !FlashLinkReconnect.retryPublicHandshake(false, true, -1);
+        assert !FlashLinkReconnect.retryPublicHandshake(false, false, 110);
+        for (int code : new int[]{0, 401, 403, 500, -101}) {
+            assert !FlashLinkReconnect.retryPublicHandshake(true, false, code);
         }
         System.out.println("Android recovery policy passed");
     }

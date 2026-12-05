@@ -596,8 +596,9 @@ public final class FlashLinkGame extends Game {
     @Override public void stageFailed(String stage, int ports, int error) {
         if (isFinishing()) return;
         runOnUiThread(() -> { if (startedAt == 0) closeLease(false); });
-        boolean mediaPort = (ports & (MoonBridge.ML_PORT_FLAG_TCP_48010 | MoonBridge.ML_PORT_FLAG_UDP_47999)) != 0;
-        if (canRetryPublicRoute() && FlashLinkReconnect.mediaSocketFailed(mediaPort, error)) {
+        boolean rtsp = (ports & MoonBridge.ML_PORT_FLAG_TCP_48010) != 0;
+        boolean control = (ports & MoonBridge.ML_PORT_FLAG_UDP_47999) != 0;
+        if (canRetryPublicRoute() && FlashLinkReconnect.retryPublicHandshake(rtsp, control, error)) {
             runOnUiThread(() -> endWith(RETRY_WITH_ICE, 0));
         } else if (recoveryDeadline > 0 && ports != 0 && (error == 0 || FlashLinkReconnect.transportLost(error))) {
             runOnUiThread(this::transportInterrupted);

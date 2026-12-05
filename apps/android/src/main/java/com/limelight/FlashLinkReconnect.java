@@ -41,10 +41,10 @@ final class FlashLinkReconnect {
         return now + delay < deadline ? delay : -1;
     }
 
-    // Only explicit socket errors in the RTSP/control handshake qualify. Generic failures
-    // here can also be application or protocol errors and should retain their diagnostics.
-    static boolean mediaSocketFailed(boolean mediaPort, int error) {
-        return mediaPort && error > 0 && transportLost(error);
+    // Moonlight also reports a partial encrypted RTSP response as -1. Other stages
+    // use the same status for unrelated failures, including decoder setup.
+    static boolean retryPublicHandshake(boolean rtsp, boolean control, int error) {
+        return (rtsp && error == -1) || ((rtsp || control) && error > 0 && transportLost(error));
     }
 
     // moonlight-common-c uses -1 for an unexpected ENet disconnect, -100 for
