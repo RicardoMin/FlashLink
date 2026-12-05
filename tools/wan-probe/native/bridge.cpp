@@ -6,8 +6,12 @@
 #include <atomic>
 #include <deque>
 #include <fstream>
+#include <future>
 #include <list>
 #include <string_view>
+#ifndef _WIN32
+#include <netdb.h>
+#endif
 #ifdef _WIN32
 #include <shellapi.h>
 #include "router_mapping.hpp"
@@ -29,7 +33,13 @@ constexpr size_t queue_limit = 256 * 1024;
 void observe_ice_checks(rtc::LogLevel level, const std::string &message) {
     if (level != rtc::LogLevel::Verbose || message.find(": juice: ") == std::string::npos) return;
     struct Event { std::string_view suffix; const char *stage; };
-    static constexpr std::array<Event, 3> events{{
+    static constexpr std::array<Event, 9> events{{
+        {"Primary IPv4 mapping observed", "stun_primary_observed"},
+        {"Alternate IPv4 mapping observed", "stun_alternate_observed"},
+        {"IPv4 mappings match", "stun_mapping_same"},
+        {"IPv4 mappings differ", "stun_mapping_changed"},
+        {"IPv4 srflx peer check sent", "ice_peer_check_sent"},
+        {"IPv4 srflx peer check send failed", "ice_peer_check_send_failed"},
         {"Received STUN Binding request", "ice_peer_request_received"},
         {"Candidate pair check succeeded", "ice_pair_response_received"},
         {"Candidate pair check failed", "ice_pair_check_failed"},
@@ -51,6 +61,7 @@ struct Settings {
     int sidecar = 0;
     fs::path directory;
     std::string stun;
+    std::string alternate_stun;
 };
 
 int port(const std::string &value) {
@@ -72,6 +83,7 @@ Settings arguments(const std::vector<std::string> &args) {
         else if (key == "--sidecar-port") s.sidecar = port(value);
         else if (key == "--signal-dir") s.directory = fs::u8path(value);
         else if (key == "--stun") s.stun = value;
+        else if (key == "--stun-alternate") s.alternate_stun = value;
         else throw std::runtime_error("unknown bridge option");
     }
     check(role == "client" || role == "host", "--role must be client or host");
@@ -81,7 +93,32 @@ Settings arguments(const std::vector<std::string> &args) {
     check(fs::is_directory(s.directory), "signal directory missing");
     check(!fs::exists(s.directory / "local.sdp") && !fs::exists(s.directory / "ready"), "reused signaling directory");
     check(s.stun.empty() || s.stun.rfind("stun:", 0) == 0, "only STUN is supported");
+    check(s.alternate_stun.empty() || (!s.stun.empty() && s.alternate_stun.rfind("stun:", 0) == 0),
+          "alternate requires a primary STUN server");
     return s;
+}
+
+// The optional observer must not hold up the main route on slow or failed DNS.
+// Pass a numeric result to the ICE library so it never repeats the lookup.
+std::string resolve_observer_ipv4(const std::string &host) {
+    in_addr numeric{};
+    if (inet_pton(AF_INET, host.c_str(), &numeric) == 1) return host;
+    std::packaged_task<std::string()> task([host] {
+        addrinfo hints{}, *addresses = nullptr;
+        hints.ai_family = AF_INET;
+        hints.ai_socktype = SOCK_DGRAM;
+        if (getaddrinfo(host.c_str(), nullptr, &hints, &addresses) != 0) return std::string{};
+        char ip[INET_ADDRSTRLEN]{};
+        if (addresses) {
+            const auto *first = reinterpret_cast<const sockaddr_in *>(addresses->ai_addr);
+            inet_ntop(AF_INET, &first->sin_addr, ip, sizeof(ip));
+            freeaddrinfo(addresses);
+        }
+        return std::string(ip);
+    });
+    auto answer = task.get_future();
+    std::thread(std::move(task)).detach();
+    return answer.wait_for(600ms) == std::future_status::ready ? answer.get() : std::string{};
 }
 
 bool reliable(const Channel &channel) {
@@ -277,6 +314,11 @@ void run(const Settings &s) {
     config.mtu = 1200;
     config.maxMessageSize = max_datagram + 1;
     if (!s.stun.empty()) config.iceServers.emplace_back(s.stun);
+    if (!s.alternate_stun.empty() && s.alternate_stun != s.stun) {
+        const rtc::IceServer observer(s.alternate_stun);
+        const auto ip = resolve_observer_ipv4(observer.hostname);
+        if (!ip.empty()) config.iceServers.emplace_back(ip, observer.port);
+    }
     rtc::InitLogger(rtc::LogLevel::Verbose, observe_ice_checks);
     auto incoming = std::make_shared<Incoming>();
     rtc::PeerConnection peer(config);

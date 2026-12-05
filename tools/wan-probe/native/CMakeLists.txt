@@ -30,6 +30,7 @@ FetchContent_Declare(libdatachannel
     GIT_SUBMODULES deps/json deps/libjuice deps/plog deps/usrsctp
     GIT_TAG bdd115e4f8f303591cb8d1932efed4375036a112) # 0.24.9
 FetchContent_MakeAvailable(libdatachannel)
+include(stun-observer.cmake)
 
 add_library(wan_direct STATIC direct.cpp)
 target_compile_features(wan_direct PUBLIC cxx_std_17)
@@ -42,7 +43,6 @@ target_link_libraries(wan_probe PRIVATE wan_direct)
 add_executable(wan_bridge bridge.cpp)
 target_link_libraries(wan_bridge PRIVATE wan_direct LibJuice::LibJuice)
 if(WIN32)
-    find_package(Git REQUIRED)
     set(PLUM_NO_EXAMPLE ON CACHE BOOL "" FORCE)
     set(PLUM_STATIC_RUNTIME ON CACHE BOOL "" FORCE)
     FetchContent_Declare(libplum
@@ -76,6 +76,9 @@ endif()
 
 # Both application packagers ship the notices matching the actual native build.
 set(notices "${CMAKE_BINARY_DIR}/wan-licenses")
+foreach(patch IN ITEMS libdatachannel-stun-observer.patch libjuice-stun-observer.patch)
+    configure_file("${CMAKE_CURRENT_SOURCE_DIR}/${patch}" "${notices}/${patch}" COPYONLY)
+endforeach()
 configure_file("${libdatachannel_SOURCE_DIR}/LICENSE" "${notices}/libdatachannel.txt" COPYONLY)
 configure_file("${libdatachannel_SOURCE_DIR}/deps/libjuice/LICENSE" "${notices}/libjuice.txt" COPYONLY)
 configure_file("${libdatachannel_SOURCE_DIR}/deps/plog/LICENSE" "${notices}/plog.txt" COPYONLY)

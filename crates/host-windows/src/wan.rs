@@ -164,7 +164,7 @@ impl Session {
         dir: &Path,
         exe: &Path,
         base: u16,
-        stun: &str,
+        server: &Coordinator,
         controls: &SessionControls,
         offer: &Envelope,
         trace: Trace,
@@ -182,7 +182,8 @@ impl Session {
         let signal = SignalDir(path);
         fs::write(signal.0.join("remote.sdp"), &offer.data)?;
         let job = KillOnClose::new()?;
-        let mut child = Command::new(exe)
+        let mut command = Command::new(exe);
+        command
             .args([
                 "--role",
                 "host",
@@ -191,10 +192,14 @@ impl Session {
                 "--sidecar-port",
                 &listener.port()?.to_string(),
                 "--stun",
-                stun,
+                &server.stun,
                 "--signal-dir",
             ])
-            .arg(&signal.0)
+            .arg(&signal.0);
+        if let Some(alt) = &server.stun_alternate {
+            command.arg("--stun-alternate").arg(alt);
+        }
+        let mut child = command
             .current_dir(&signal.0)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
@@ -423,7 +428,7 @@ fn supervise(
                 dir,
                 &bridge,
                 base,
-                &server.stun,
+                &server,
                 &controls,
                 &offer,
                 trace.clone(),

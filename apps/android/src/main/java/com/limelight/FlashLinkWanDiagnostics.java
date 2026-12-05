@@ -20,7 +20,9 @@ final class FlashLinkWanDiagnostics {
             "ice_checking", "ice_connected", "ice_completed", "ice_failed", "ice_disconnected", "ice_closed",
             "peer_connecting", "peer_connected", "peer_failed", "peer_disconnected", "peer_closed",
             "channels_open", "negotiation_timeout", "selected_pair_missing", "direct_rejected",
-            "ice_peer_request_received", "ice_pair_response_received", "ice_pair_check_failed"));
+            "ice_peer_request_received", "ice_pair_response_received", "ice_pair_check_failed",
+            "ice_peer_check_sent", "ice_peer_check_send_failed", "stun_primary_observed",
+            "stun_alternate_observed", "stun_mapping_same", "stun_mapping_changed"));
     private final SharedPreferences prefs;
     private final String key, header;
     private final long started = SystemClock.elapsedRealtime();
@@ -30,7 +32,7 @@ final class FlashLinkWanDiagnostics {
     FlashLinkWanDiagnostics(Context context, String host, String session) {
         prefs = preferences(context);
         key = "report-" + host;
-        header = "FlashLink WAN/1 android session=" + session.substring(0, 12) + "\n";
+        header = "FlashLink WAN/2 android session=" + session.substring(0, 12) + "\n";
         report = new StringBuilder(header);
         synchronized (FlashLinkWanDiagnostics.class) {
             prefs.edit().putString(key, header).apply();
@@ -44,6 +46,10 @@ final class FlashLinkWanDiagnostics {
 
     static String latest(Context context, String host) {
         return preferences(context).getString("report-" + host, "");
+    }
+
+    synchronized String failureMessage() {
+        return FlashLinkWanProbe.failureMessage(seen);
     }
 
     // Java callers pass fixed stage names or bounded protocol status codes.

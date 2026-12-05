@@ -1,4 +1,4 @@
-# Unified diffs prefix unchanged lines with a space, including tab-indented lines.
-*.patch text eol=lf whitespace=-blank-at-eol,-space-before-tab
+# Context lines in unified diffs may be blank or tab-indented, including at EOF.
+*.patch text eol=lf whitespace=-blank-at-eol,-blank-at-eof,-space-before-tab
 *.der binary
 crates/host-windows/build-sunshine.sh text eol=lf

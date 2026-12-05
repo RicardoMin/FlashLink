@@ -23,6 +23,18 @@ cmake --build build/wan --target test_router_mapping
 build/wan/test_router_mapping.exe
 ```
 
+### 验证不同公网目的地的 IPv4 映射
+
+Windows 和 Android 打包脚本都接受 `--wan-config FILE`。如需验证双 STUN，可复制 `release/wan-service.json`，保留现有协调服务和证书配置，添加 `"stunAlternate": "stun:stun2.example.org:3478"`，将示例域名替换为部署者选定的第二个 STUN 服务。使用不同的公网 IPv4 地址，才能观察更换目的 IP 后映射是否改变。两个脚本均应指定单独的 `--output` 位置。仓库默认配置只使用项目原有的 STUN 服务。
+
+每端使用本次 ICE 会话的 UDP 套接字获取映射。两个观察结果不同，双方就能通过原有签名协商交换额外的实测候选；只有一个服务应答时，仍保留这条观察。手机可在失败页复制诊断，按会话编号与 Windows 的 `wan-diagnostics.log` 对照。两个 STUN 看到相同映射也无法证明对端可达，实际路径以 ICE 选中的候选对和首帧为准。
+
+下列回归只使用本机回环地址，覆盖两个映射相同、映射不同以及任一服务无响应，并验证只有第二个映射可达时的双向数据传输。
+
+```sh
+python tools/wan-probe/test_stun_candidates.py build/wan/wan_bridge.exe
+```
+
 ## 启动协调服务
 
 需要 Rust 工具链、OpenSSL 和 [coturn](https://github.com/coturn/coturn)。以下 Linux 示例在当前目录创建独立的测试凭据。把示例地址换成客户端实际连接的 IP。使用域名时，将证书的 SAN 改为相应的 `DNS:主机名`。服务器需允许两端访问 HTTPS 和 STUN 的监听端口。

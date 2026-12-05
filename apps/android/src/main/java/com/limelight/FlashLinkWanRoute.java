@@ -25,6 +25,9 @@ import java.security.MessageDigest;
 import java.security.Signature;
 import java.security.cert.CertificateException;
 import java.security.cert.X509Certificate;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.List;
 import java.util.UUID;
 import javax.net.ssl.HttpsURLConnection;
 import javax.net.ssl.SSLContext;
@@ -57,6 +60,7 @@ final class FlashLinkWanRoute implements AutoCloseable {
     private URL endpoint;
     private SSLSocketFactory tls;
     private Process child;
+    private Thread bridgeOutput;
     private volatile boolean closed;
     // SessionCore admits one foreground player. Its bridge must outlive a stopped
     // connection Activity that Android may reclaim while the Game remains visible.
@@ -101,10 +105,22 @@ final class FlashLinkWanRoute implements AutoCloseable {
         endpoint = new URL(new URL(config.getString("url")), "/v2/exchange");
         if (!"https".equals(endpoint.getProtocol())) throw new IOException("HTTPS required");
         tls = pinnedService(config.getString("certSha256"));
+        String stun = config.getString("stun");
+        Object alternate = config.opt("stunAlternate");
+        String alternateStun = "";
+        if (alternate != null && alternate != JSONObject.NULL) {
+            if (!(alternate instanceof String)) throw new Failure("备用 STUN 地址配置无效。", null);
+            try {
+                alternateStun = FlashLinkWanProbe.checkedAlternate(stun, (String) alternate);
+            } catch (IllegalArgumentException invalid) {
+                throw new Failure("备用 STUN 地址配置无效。", invalid);
+            }
+        }
+        if (!alternateStun.isEmpty()) diagnostic.mark("stun_alternate_configured");
         int base = exchange("locate", "").getInt("base");
         if (base < 1032 || base > 65514) throw new IOException("Invalid host port");
         diagnostic.mark("host_online");
-        startBridge(config.getString("stun"), base);
+        startBridge(stun, alternateStun, base);
         String offer = waitFile("local.sdp", Wait.OFFER, MAX_SDP);
         diagnostic.mark("offer_collected");
         exchange("offer", offer);
@@ -138,20 +154,26 @@ final class FlashLinkWanRoute implements AutoCloseable {
         return new ComputerDetails.AddressTuple("127.0.0.1", base);
     }
 
-    private synchronized void startBridge(String stun, int base) throws IOException {
+    private synchronized void startBridge(String stun, String alternateStun, int base) throws IOException {
         checkOpen();
         if (!directory.mkdir()) throw new IOException("Cannot create private session directory");
         File executable = new File(app.getApplicationInfo().nativeLibraryDir, "libwan_bridge.so");
-        child = new ProcessBuilder(executable.toString(), "--role", "client", "--base", String.valueOf(base),
-                "--signal-dir", directory.toString(), "--stun", stun).redirectErrorStream(true).start();
+        List<String> command = new ArrayList<>(Arrays.asList(executable.toString(), "--role", "client",
+                "--base", String.valueOf(base), "--signal-dir", directory.toString(), "--stun", stun));
+        if (!alternateStun.isEmpty()) {
+            command.add("--stun-alternate");
+            command.add(alternateStun);
+        }
+        child = new ProcessBuilder(command).redirectErrorStream(true).start();
         final Process process = child;
-        new Thread(() -> {
+        bridgeOutput = new Thread(() -> {
             try (BufferedReader in = new BufferedReader(new InputStreamReader(
                     process.getInputStream(), StandardCharsets.UTF_8))) {
                 String line;
                 while ((line = in.readLine()) != null) diagnostic.nativeEvent(line);
             } catch (IOException ignored) { }
-        }, "FlashLink WAN bridge").start();
+        }, "FlashLink WAN bridge");
+        bridgeOutput.start();
     }
 
     private String waitFile(String name, Wait stage, int limit) throws Exception {
@@ -166,7 +188,13 @@ final class FlashLinkWanRoute implements AutoCloseable {
         checkOpen();
         try {
             int code = child.exitValue();
+            // The child has exited; allow its reader to consume the final ICE events.
+            bridgeOutput.join(500);
             diagnostic.mark(stage.name() + "_bridge_exit=" + code);
+            if (stage == Wait.CHANNEL) {
+                String reason = diagnostic.failureMessage();
+                if (reason != null) throw new Failure(reason, null);
+            }
             throw new Failure(stage.description + "时，手机的直连引擎已退出。可复制连接诊断。", null);
         } catch (IllegalThreadStateException running) { }
         long remaining = deadline - SystemClock.elapsedRealtime();
@@ -210,6 +238,9 @@ final class FlashLinkWanRoute implements AutoCloseable {
             if (status == 200 && (op.equals("read") || op.equals("locate"))) {
                 try (InputStream in = connection.getInputStream()) {
                     return new JSONObject(read(in, 96 * 1024));
+                } catch (org.json.JSONException malformed) {
+                    diagnostic.mark(op + "_invalid_json");
+                    throw new Failure("协调服务返回了无法解析的连接信息。", malformed);
                 }
             }
             diagnostic.mark(op + "_http_" + status);

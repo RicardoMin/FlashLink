@@ -14,6 +14,7 @@ use std::time::Duration;
 struct Config {
     url: String,
     stun: String,
+    stun_alternate: Option<String>,
     cert_sha256: String,
     ca_pem: String,
 }
@@ -24,13 +25,46 @@ pub struct Coordinator {
     tls: Arc<ClientConfig>,
     pin: String,
     pub stun: String,
+    pub stun_alternate: Option<String>,
+}
+
+fn endpoint(authority: &str, default_port: u16) -> io::Result<(&str, u16)> {
+    let invalid = || io::Error::other("invalid endpoint");
+    let (host, port) = if let Some(ipv6) = authority.strip_prefix('[') {
+        let (ip, tail) = ipv6.split_once(']').ok_or_else(invalid)?;
+        ip.parse::<std::net::Ipv6Addr>().map_err(io::Error::other)?;
+        (
+            ip,
+            if tail.is_empty() {
+                None
+            } else {
+                Some(tail.strip_prefix(':').ok_or_else(invalid)?)
+            },
+        )
+    } else if let Some((host, port)) = authority.split_once(':') {
+        (host, Some(port))
+    } else {
+        (authority, None)
+    };
+    ServerName::try_from(host).map_err(io::Error::other)?;
+    let port = match port {
+        Some(raw) if raw.bytes().all(|b| b.is_ascii_digit()) => {
+            raw.parse::<u16>().map_err(io::Error::other)?
+        }
+        Some(_) => return Err(invalid()),
+        None => default_port,
+    };
+    if port == 0 {
+        return Err(invalid());
+    }
+    Ok((host, port))
 }
 
 impl Coordinator {
     pub fn load() -> io::Result<Self> {
         let config = match std::env::var_os("FLASHLINK_WAN_CONFIG") {
             Some(path) => std::fs::read(path)?,
-            None => include_bytes!("../../../release/wan-service.json").to_vec(),
+            None => include_bytes!(env!("FLASHLINK_EMBEDDED_WAN_CONFIG")).to_vec(),
         };
         Self::parse(&config)
     }
@@ -42,28 +76,23 @@ impl Coordinator {
             .strip_prefix("https://")
             .ok_or_else(|| io::Error::other("HTTPS required"))?
             .trim_end_matches('/');
-        let (host, port) = if let Some(ipv6) = authority.strip_prefix('[') {
-            let (ip, tail) = ipv6
-                .split_once(']')
-                .ok_or_else(|| io::Error::other("invalid IPv6 authority"))?;
-            ip.parse::<std::net::Ipv6Addr>().map_err(io::Error::other)?;
-            let port = if tail.is_empty() {
-                443
-            } else {
-                tail.strip_prefix(':')
-                    .and_then(|p| p.parse().ok())
-                    .ok_or_else(|| io::Error::other("invalid port"))?
-            };
-            (ip, port)
-        } else {
-            match authority.split_once(':') {
-                Some((ip, port)) => (ip, port.parse::<u16>().map_err(io::Error::other)?),
-                None => (authority, 443),
+        let (host, port) = endpoint(authority, 443)?;
+        let primary = config
+            .stun
+            .strip_prefix("stun:")
+            .ok_or_else(|| io::Error::other("invalid STUN endpoint"))?;
+        let stun_alternate = config.stun_alternate.filter(|s| !s.is_empty());
+        if let Some(alt) = &stun_alternate {
+            let (other_host, other_port) = endpoint(
+                alt.strip_prefix("stun:")
+                    .ok_or_else(|| io::Error::other("invalid alternate STUN endpoint"))?,
+                3478,
+            )?;
+            if let Ok((primary_host, primary_port)) = endpoint(primary, 3478) {
+                if primary_host.eq_ignore_ascii_case(other_host) && primary_port == other_port {
+                    return Err(io::Error::other("duplicate STUN endpoint"));
+                }
             }
-        };
-        ServerName::try_from(host).map_err(io::Error::other)?;
-        if port == 0 || !config.stun.starts_with("stun:") {
-            return Err(io::Error::other("invalid signaling or STUN endpoint"));
         }
         let ca =
             CertificateDer::from_pem_slice(config.ca_pem.as_bytes()).map_err(io::Error::other)?;
@@ -81,6 +110,7 @@ impl Coordinator {
             tls: Arc::new(tls),
             pin: config.cert_sha256,
             stun: config.stun,
+            stun_alternate,
         })
     }
 
@@ -193,4 +223,39 @@ pub(super) fn failure_category(error: &io::Error) -> String {
         _ => "transport",
     }
     .into()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn alternate_stun_is_optional_and_must_be_a_distinct_stun_endpoint() {
+        let default = include_bytes!("../../../release/wan-service.json");
+        assert!(Coordinator::parse(default)
+            .unwrap()
+            .stun_alternate
+            .is_none());
+        let mut config: serde_json::Value = serde_json::from_slice(default).unwrap();
+        config["stun"] = "stun:primary.example".into();
+        for alt in [
+            "turn:other.example",
+            "stun:PRIMARY.example:3478",
+            "stun:other.example/extra",
+            "stun:other.example:0",
+            "stun:user@other.example",
+            "stun:other.example:65536",
+        ] {
+            config["stunAlternate"] = alt.into();
+            assert!(
+                Coordinator::parse(&serde_json::to_vec(&config).unwrap()).is_err(),
+                "{alt}"
+            );
+        }
+        for alt in ["stun:other.example:3478", "stun:[2001:db8::1]:3479"] {
+            config["stunAlternate"] = alt.into();
+            let coordinator = Coordinator::parse(&serde_json::to_vec(&config).unwrap()).unwrap();
+            assert_eq!(coordinator.stun_alternate.as_deref(), Some(alt));
+        }
+    }
 }

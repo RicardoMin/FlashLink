@@ -1,0 +1,176 @@
+--- a/include/juice/juice.h
++++ b/include/juice/juice.h
+@@ -115,6 +115,10 @@
+ 	juice_cb_recv_t cb_recv;
+ 
+ 	void *user_ptr;
++
++	// Optional second IPv4 Binding destination, pre-resolved by the caller.
++	const char *alternate_stun_host;
++	uint16_t alternate_stun_port;
+ 
+ } juice_config_t;
+ 
+--- a/src/agent.h
++++ b/src/agent.h
+@@ -68,7 +68,7 @@
+ #define MAX_TURN_REDIRECTIONS 1
+ 
+ // Compute max candidates and entries count
+-#define MAX_STUN_SERVER_RECORDS_COUNT MAX_SERVER_ENTRIES_COUNT
++#define MAX_STUN_SERVER_RECORDS_COUNT (MAX_SERVER_ENTRIES_COUNT + 1)
+ #define MAX_HOST_CANDIDATES_COUNT ((ICE_MAX_CANDIDATES_COUNT - MAX_STUN_SERVER_RECORDS_COUNT) / 2)
+ #define MAX_PEER_REFLEXIVE_CANDIDATES_COUNT MAX_HOST_CANDIDATES_COUNT
+ #define MAX_CANDIDATE_PAIRS_COUNT (ICE_MAX_CANDIDATES_COUNT * (1 + MAX_RELAY_ENTRIES_COUNT))
+@@ -149,6 +149,10 @@
+ 	timestamp_t pac_timestamp; // Patiently Awaiting Connectivity timer
+ 	timestamp_t nomination_timestamp;
+ 	bool gathering_done;
++	agent_stun_entry_t *alternate_stun_entry;
++	addr_record_t primary_mapping;
++	addr_record_t alternate_mapping;
++	timestamp_t stun_sample_deadline;
+ 
+ 	conn_registry_t *registry;
+ 	int conn_index;
+--- a/src/agent.c
++++ b/src/agent.c
+@@ -100,6 +100,8 @@
+ 	agent->config.concurrency_mode = config->concurrency_mode;
+ 	agent->config.stun_server_host = alloc_string_copy(config->stun_server_host, &alloc_failed);
+ 	agent->config.stun_server_port = config->stun_server_port;
++	agent->config.alternate_stun_host = alloc_string_copy(config->alternate_stun_host, &alloc_failed);
++	agent->config.alternate_stun_port = config->alternate_stun_port;
+ 	agent->config.bind_address = alloc_string_copy(config->bind_address, &alloc_failed);
+ 	agent->config.local_port_range_begin = config->local_port_range_begin;
+ 	agent->config.local_port_range_end = config->local_port_range_end;
+@@ -180,6 +182,7 @@
+ 
+ 	// Free strings in config
+ 	free((void *)agent->config.stun_server_host);
++	free((void *)agent->config.alternate_stun_host);
+ 	for (int i = 0; i < agent->config.turn_servers_count; ++i) {
+ 		juice_turn_server_t *turn_server = agent->config.turn_servers + i;
+ 		free((void *)turn_server->host);
+@@ -340,6 +343,24 @@
+ 	}
+ 
+ 	return 0;
++}
++
++static agent_stun_entry_t *register_stun_server(juice_agent_t *agent, const addr_record_t *record,
++                                                timediff_t delay) {
++	if (agent->entries_count >= MAX_STUN_ENTRIES_COUNT)
++		return NULL;
++	for (int i = 0; i < agent->entries_count; ++i) {
++		agent_stun_entry_t *entry = agent->entries + i;
++		if (entry->type == AGENT_STUN_ENTRY_TYPE_SERVER && addr_record_is_equal(&entry->record, record, true))
++			return NULL;
++	}
++	agent_stun_entry_t *entry = agent->entries + agent->entries_count++;
++	entry->type = AGENT_STUN_ENTRY_TYPE_SERVER;
++	entry->state = AGENT_STUN_ENTRY_STATE_PENDING;
++	entry->record = *record;
++	juice_random(entry->transaction_id, STUN_TRANSACTION_ID_SIZE);
++	agent_arm_transmission(agent, entry, delay);
++	return entry;
+ }
+ 
+ int agent_resolve_servers(juice_agent_t *agent) {
+@@ -469,24 +490,22 @@
+ 
+ 			JLOG_INFO("Using STUN server %s:%s", agent->config.stun_server_host, service);
+ 
+-			for (int i = 0; i < records_count; ++i) {
+-				if (i >= MAX_SERVER_ENTRIES_COUNT)
+-					break;
+-				JLOG_VERBOSE("Registering STUN entry %d for server request", agent->entries_count);
+-				agent_stun_entry_t *entry = agent->entries + agent->entries_count;
+-				entry->type = AGENT_STUN_ENTRY_TYPE_SERVER;
+-				entry->state = AGENT_STUN_ENTRY_STATE_PENDING;
+-				entry->pair = NULL;
+-				entry->record = records[i];
+-				juice_random(entry->transaction_id, STUN_TRANSACTION_ID_SIZE);
+-				entry->transaction_id_expired = false;
+-				++agent->entries_count;
+-
+-				agent_arm_transmission(agent, entry, STUN_PACING_TIME * i);
+-			}
++			for (int i = 0; i < records_count && i < MAX_SERVER_ENTRIES_COUNT; ++i)
++				register_stun_server(agent, &records[i], STUN_PACING_TIME * i);
+ 		} else {
+ 			JLOG_ERROR("STUN server address resolution failed");
+ 		}
++	}
++
++	if (agent->config.alternate_stun_host) {
++		addr_record_t record = {0};
++		struct sockaddr_in *dest = (struct sockaddr_in *)&record.addr;
++		dest->sin_family = AF_INET;
++		dest->sin_port = htons(agent->config.alternate_stun_port);
++		record.len = sizeof(*dest);
++		record.socktype = SOCK_DGRAM;
++		if (inet_pton(AF_INET, agent->config.alternate_stun_host, &dest->sin_addr) == 1)
++			agent->alternate_stun_entry = register_stun_server(agent, &record, STUN_PACING_TIME);
+ 	}
+ 
+ 	agent_update_gathering_done(agent);
+@@ -924,6 +943,16 @@
+ 		agent_stun_entry_t *entry = agent->entries + i;
+ 
+ 		if (entry->state == AGENT_STUN_ENTRY_STATE_PENDING) { // STUN transmission or retransmission
++			if (entry->type == AGENT_STUN_ENTRY_TYPE_SERVER && agent->stun_sample_deadline) {
++				if (now >= agent->stun_sample_deadline) {
++					entry->state = AGENT_STUN_ENTRY_STATE_FAILED;
++					entry->next_transmission = 0;
++					agent_update_gathering_done(agent);
++					continue;
++				}
++				if (*next_timestamp > agent->stun_sample_deadline)
++					*next_timestamp = agent->stun_sample_deadline;
++			}
+ 			if (entry->next_transmission > now)
+ 				continue;
+ 
+@@ -1536,8 +1565,29 @@
+ 		JLOG_DEBUG("Received STUN Binding success response from %s",
+ 		           entry->type == AGENT_STUN_ENTRY_TYPE_CHECK ? "peer" : "server");
+ 
+-		if (entry->type == AGENT_STUN_ENTRY_TYPE_SERVER)
++		if (entry->type == AGENT_STUN_ENTRY_TYPE_SERVER) {
++			if (!addr_record_is_equal(src, &entry->record, true) || relayed)
++				return -1;
+ 			JLOG_INFO("STUN server binding successful");
++			if (msg->mapped.len && msg->mapped.addr.ss_family == AF_INET &&
++			    addr_get_port((const struct sockaddr *)&msg->mapped.addr) != 0 &&
++			    !addr_is_any((const struct sockaddr *)&msg->mapped.addr)) {
++				const bool alternate = entry == agent->alternate_stun_entry;
++				addr_record_t *slot = alternate ? &agent->alternate_mapping : &agent->primary_mapping;
++				if (!slot->len) {
++					*slot = msg->mapped;
++					JLOG_DEBUG(alternate ? "Alternate IPv4 mapping observed" : "Primary IPv4 mapping observed");
++					if (agent->primary_mapping.len && agent->alternate_mapping.len) {
++						bool same = addr_record_is_equal(&agent->primary_mapping, &agent->alternate_mapping, true);
++						JLOG_DEBUG(same ? "IPv4 mappings match" : "IPv4 mappings differ");
++					}
++				}
++				// One successful observer is sufficient. Allow a second reply/retry but
++				// never delay a working route for the full STUN retransmission budget.
++				if (agent->alternate_stun_entry && !agent->stun_sample_deadline)
++					agent->stun_sample_deadline = current_timestamp() + 1000;
++			}
++		}
+ 
+ 		if (entry->state != AGENT_STUN_ENTRY_STATE_SUCCEEDED_KEEPALIVE) {
+ 			entry->state = AGENT_STUN_ENTRY_STATE_SUCCEEDED;
+@@ -1799,6 +1849,10 @@
+ 
+ 	// Direct send
+ 	int ret = agent_direct_send(agent, &entry->record, buffer, size, 0);
++	if (entry->type == AGENT_STUN_ENTRY_TYPE_CHECK && msg_class == STUN_CLASS_REQUEST &&
++	    entry->record.addr.ss_family == AF_INET && entry->pair && entry->pair->remote &&
++	    entry->pair->remote->type == ICE_CANDIDATE_TYPE_SERVER_REFLEXIVE)
++		JLOG_DEBUG(ret < 0 ? "IPv4 srflx peer check send failed" : "IPv4 srflx peer check sent");
+ 	if (ret < 0) {
+ 		if (ret == -SENETUNREACH)
+ 			JLOG_INFO("STUN binding failed: Network unreachable");

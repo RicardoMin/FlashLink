@@ -79,6 +79,12 @@ fn native_event(line: &str) -> Option<String> {
                 | "ice_peer_request_received"
                 | "ice_pair_response_received"
                 | "ice_pair_check_failed"
+                | "stun_primary_observed"
+                | "stun_alternate_observed"
+                | "stun_mapping_same"
+                | "stun_mapping_changed"
+                | "ice_peer_check_sent"
+                | "ice_peer_check_send_failed"
                 | "peer_connecting"
                 | "peer_connected"
                 | "peer_failed"
@@ -129,6 +135,10 @@ mod tests {
         )
         .is_none());
         assert!(native_event(r#"{"event":"error","message":"sdp with credentials"}"#).is_none());
+        assert_eq!(
+            native_event(r#"{"event":"wan_trace","stage":"stun_mapping_changed","endpoint":"192.0.2.10:55000"}"#).as_deref(),
+            Some("stun_mapping_changed")
+        );
         assert_eq!(native_event(r#"{"event":"connected","local_family":"IPv4","remote_family":"IPv6","local_candidate":"host","remote_candidate":"prflx"}"#).as_deref(), Some("selected_pair local=host/IPv4 remote=prflx/IPv6"));
         assert!(Trace::new(Path::new("."), &"0".repeat(64)).is_none());
     }
