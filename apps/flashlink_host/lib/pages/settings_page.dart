@@ -6,6 +6,7 @@ import 'package:flutter/material.dart';
 import '../controller.dart';
 import '../protocol.dart';
 import '../widgets/common.dart';
+import '../widgets/signaling_settings.dart';
 
 /// Sub-sections inside the unified host Settings page.
 enum HostSettingsTab { general, logs, licenses }
@@ -205,6 +206,10 @@ class _GeneralSettingsTab extends StatelessWidget {
               ),
             )
           else ...[
+            if (snapshot.signaling case final signaling?) ...[
+              SignalingSettingsCard(info: signaling, controller: controller),
+              const SizedBox(height: FlSpace.lg),
+            ],
             if (snapshot.wan case final wan?) ...[
               _WanSettingsCard(info: wan, port: snapshot.port),
               const SizedBox(height: FlSpace.lg),

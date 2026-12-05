@@ -318,7 +318,7 @@ fn supervise(
     ui: &mpsc::Sender<Event>,
 ) -> io::Result<()> {
     let bridge = crate::bundle::wan_bridge(engine)?;
-    let server = Arc::new(Coordinator::load()?);
+    let server = Arc::new(Coordinator::load(dir)?);
     let id = Identity::from_pem(
         &fs::read(dir.join("flashlink-cert.pem"))?,
         &fs::read(dir.join("flashlink-key.pem"))?,
