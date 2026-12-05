@@ -22,5 +22,14 @@ public final class FlashLinkWanProbeTest {
         assert FlashLinkWanProbe.failureMessage(Set.of("remote_applied", "ice_failed")).contains("没有收到");
         assert FlashLinkWanProbe.failureMessage(Set.of("remote_applied", "ice_failed", "ice_peer_request_received")).contains("手机收到了");
         assert FlashLinkWanProbe.failureMessage(Set.of("remote_applied", "ice_failed", "ice_peer_check_send_failed")).contains("发送");
+        assert FlashLinkWanProbe.failureMessage(Set.of("remote_applied","ice_failed","relay_custom_configured")).contains("自建");
+        assert FlashLinkWanProbe.failureMessage(Set.of("remote_applied","ice_failed","relay_service_configured")).contains("中转");
+        assert FlashLinkWanProbe.routeLabel("relay").contains("中转");
+        assert FlashLinkWanProbe.routeLabel("ipv6").equals("IPv6 直连");
+        assert FlashLinkWanProbe.routeLabel("ipv4").equals("IPv4 直连");
+        assert !FlashLinkWanProbe.routeLabel("unrecognized").contains("直连");
+        assert FlashLinkWanProbe.offer("sdp\r\n", true, false).equals("sdp\r\na=x-flashlink-relay:1\r\n");
+        assert FlashLinkWanProbe.offer("sdp", true, true).endsWith("\r\na=x-flashlink-client-turn:1\r\n");
+        assert FlashLinkWanProbe.offer("sdp", false, true).equals("sdp");
     }
 }

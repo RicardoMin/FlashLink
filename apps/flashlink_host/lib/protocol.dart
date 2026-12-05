@@ -269,11 +269,13 @@ class WanInfo {
   WanInfo.fromJson(Map<String, Object?> data)
       : registration = _string(data['registration']),
         connected = _intOrNull(data['connected']) ?? 0,
+        relayed = _intOrNull(data['relayed']) ?? 0,
         connecting = _intOrNull(data['connecting']) ?? 0,
         mapping = _string(data['mapping']);
 
   final String registration;
   final int connected;
+  final int relayed;
   final int connecting;
   final String mapping;
 }

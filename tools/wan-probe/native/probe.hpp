@@ -43,9 +43,11 @@ inline void trace(const char *stage) { emit({{"event", "wan_trace"}, {"stage", s
 
 struct Channels {
     Channel control, media;
+    std::string route;
 };
 
+enum class IceMode { DirectProbe, Paired, RelayRequired };
 void negotiate(rtc::PeerConnection &peer, bool offerer, const fs::path &directory, Channels &channels,
                const std::string &prefix = {}, std::function<void(Channel)> on_extra = {},
-               std::function<void(rtc::Description &)> prepare_local = {});
+               std::function<void(rtc::Description &)> prepare_local = {}, IceMode mode = IceMode::DirectProbe);
 void measure(const Options &options, const Channels &channels);

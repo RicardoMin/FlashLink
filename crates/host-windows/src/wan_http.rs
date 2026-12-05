@@ -2,7 +2,7 @@
 use flashlink_wan_signaling::{fingerprint, Envelope};
 use rustls::pki_types::{pem::PemObject, CertificateDer, ServerName};
 use rustls::{ClientConfig, ClientConnection, RootCertStore, StreamOwned};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::fmt;
 use std::io::{self, Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
@@ -26,6 +26,34 @@ pub struct Coordinator {
     pin: String,
     pub stun: String,
     pub stun_alternate: Option<String>,
+}
+
+// The outer response comes from the pinned coordinator. Only the inner envelope
+// is signed by the client, and it is always verified before starting a bridge.
+#[derive(Deserialize)]
+#[serde(untagged)]
+pub enum OfferResponse {
+    WithTurn { offer: Envelope, turn: TurnConfig },
+    Plain(Envelope),
+}
+
+impl OfferResponse {
+    pub fn parts(&self) -> (&Envelope, Option<&TurnConfig>) {
+        match self {
+            Self::WithTurn { offer, turn } => (offer, Some(turn)),
+            Self::Plain(offer) => (offer, None),
+        }
+    }
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TurnConfig {
+    host: String,
+    port: u16,
+    username: String,
+    password: String,
+    relay_only: bool,
 }
 
 fn endpoint(authority: &str, default_port: u16) -> io::Result<(&str, u16)> {
@@ -114,7 +142,7 @@ impl Coordinator {
         })
     }
 
-    pub fn exchange(&self, request: &Envelope) -> io::Result<Option<Envelope>> {
+    pub fn exchange(&self, request: &Envelope) -> io::Result<Option<OfferResponse>> {
         let time = Duration::from_secs(5);
         let address = (self.host.as_str(), self.port).to_socket_addrs()?;
         let socket = address
@@ -152,7 +180,7 @@ impl Coordinator {
     }
 }
 
-fn read_response(stream: impl Read) -> io::Result<Option<Envelope>> {
+fn read_response(stream: impl Read) -> io::Result<Option<OfferResponse>> {
     // The coordinator returns a fixed-length JSON envelope or an empty 204.
     use std::io::{BufRead, BufReader};
     let mut reader = BufReader::new(stream);
@@ -211,6 +239,13 @@ impl fmt::Display for HttpStatus {
 
 impl std::error::Error for HttpStatus {}
 
+pub fn legacy_poll_required(error: &io::Error) -> bool {
+    matches!(
+        error.get_ref().and_then(|e| e.downcast_ref::<HttpStatus>()),
+        Some(HttpStatus(400 | 401))
+    )
+}
+
 pub(super) fn failure_category(error: &io::Error) -> String {
     if let Some(status) = error.get_ref().and_then(|e| e.downcast_ref::<HttpStatus>()) {
         return format!("http_{}", status.0);
@@ -228,6 +263,37 @@ pub(super) fn failure_category(error: &io::Error) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn poll_reads_legacy_offer_or_coordinator_turn_credentials() {
+        let offer = serde_json::json!({
+            "op": "offer", "host": "", "client": "", "session": "session-1",
+            "time": 3, "data": "sdp", "cert": "", "sig": ""
+        });
+        let turn = serde_json::json!({
+            "host": "relay.example", "port": 3478, "username": "temporary",
+            "password": "fixture", "relayOnly": false
+        });
+        for (body, relayed) in [
+            (offer.clone(), false),
+            (serde_json::json!({ "offer": offer, "turn": turn }), true),
+        ] {
+            let body = body.to_string();
+            let wire = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            );
+            let response = read_response(wire.as_bytes()).unwrap().unwrap();
+            let (offer, config) = response.parts();
+            assert_eq!(offer.session, "session-1");
+            assert_eq!(
+                config.map(|c| serde_json::to_value(c).unwrap()),
+                relayed.then(|| turn.clone())
+            );
+        }
+        assert!(legacy_poll_required(&io::Error::other(HttpStatus(401))));
+        assert!(!legacy_poll_required(&io::Error::other(HttpStatus(429))));
+    }
 
     #[test]
     fn alternate_stun_is_optional_and_must_be_a_distinct_stun_endpoint() {

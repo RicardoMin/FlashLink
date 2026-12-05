@@ -42,6 +42,8 @@ target_link_libraries(wan_probe PRIVATE wan_direct)
 
 add_executable(wan_bridge bridge.cpp)
 target_link_libraries(wan_bridge PRIVATE wan_direct LibJuice::LibJuice)
+add_executable(test_turn_server EXCLUDE_FROM_ALL tests/turn_server.cpp)
+target_link_libraries(test_turn_server PRIVATE LibJuice::LibJuice)
 if(WIN32)
     set(PLUM_NO_EXAMPLE ON CACHE BOOL "" FORCE)
     set(PLUM_STATIC_RUNTIME ON CACHE BOOL "" FORCE)

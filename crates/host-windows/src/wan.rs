@@ -1,10 +1,10 @@
-//! Keep rendezvous off the engine thread. Only current LAN pairings can start a direct bridge.
+//! Keep rendezvous off the engine thread. Only current LAN pairings can start a WAN bridge.
 mod diagnostics;
 
 use crate::lan::{SessionControls, SessionListener};
 use crate::lease::{ClientAuth, PairedClients};
 use crate::service::Event;
-use crate::wan_http::Coordinator;
+use crate::wan_http::{Coordinator, OfferResponse};
 use crate::windows_job::KillOnClose;
 use diagnostics::Trace;
 use flashlink_wan_signaling::{
@@ -52,6 +52,8 @@ pub enum Mapping {
 pub struct Status {
     pub registration: Registration,
     pub connected: usize,
+    #[serde(default)]
+    pub relayed: usize,
     pub connecting: usize,
     pub mapping: Mapping,
 }
@@ -61,14 +63,16 @@ impl Status {
         Self {
             registration,
             connected: 0,
+            relayed: 0,
             connecting: 0,
             mapping: Mapping::Idle,
         }
     }
 
-    fn add_session(&mut self, ready: bool, mapping: Option<&str>) {
+    fn add_session(&mut self, ready: bool, relayed: bool, mapping: Option<&str>) {
         if ready {
             self.connected += 1;
+            self.relayed += usize::from(relayed);
         } else {
             self.connecting += 1;
         }
@@ -102,7 +106,7 @@ impl Host {
             .name("FlashLink WAN".into())
             .spawn(move || {
                 if let Err(e) = supervise(&dir, &engine, base, controls, recv, &events) {
-                    note(&dir, &format!("无法开始跨网直连：{e}"));
+                    note(&dir, &format!("无法开始跨网连接：{e}"));
                     let _ =
                         events.send(Event::Wan(Status::new(Registration::ComponentUnavailable)));
                 }
@@ -166,9 +170,10 @@ impl Session {
         base: u16,
         server: &Coordinator,
         controls: &SessionControls,
-        offer: &Envelope,
+        response: &OfferResponse,
         trace: Trace,
     ) -> io::Result<Self> {
+        let (offer, turn) = response.parts();
         let mut owner = [0; 32];
         for (index, byte) in owner.iter_mut().enumerate() {
             *byte = u8::from_str_radix(&offer.client[index * 2..index * 2 + 2], 16)
@@ -180,6 +185,9 @@ impl Session {
         let path = dir.join(format!("wan-{:032x}", u128::from_ne_bytes(nonce)));
         fs::create_dir(&path)?;
         let signal = SignalDir(path);
+        if let Some(turn) = turn {
+            fs::write(signal.0.join("turn.json"), serde_json::to_vec(turn)?)?;
+        }
         fs::write(signal.0.join("remote.sdp"), &offer.data)?;
         let job = KillOnClose::new()?;
         let mut command = Command::new(exe);
@@ -261,10 +269,10 @@ impl Session {
 
 impl Drop for Session {
     fn drop(&mut self) {
-        // Let the bridge close its peer and release the router lease. The job
-        // still terminates an unresponsive child if it misses the deadline.
+        // Let the bridge release its TURN allocation and router lease before
+        // the job terminates an unresponsive child.
         if fs::write(self.signal.0.join("stop"), []).is_ok() {
-            let until = Instant::now() + Duration::from_millis(500);
+            let until = Instant::now() + Duration::from_secs(2);
             while Instant::now() < until {
                 if self.child.try_wait().is_ok_and(|code| code.is_some()) {
                     break;
@@ -283,7 +291,7 @@ impl Drop for Session {
 
 struct Reply {
     session: String, // Empty for presence polls.
-    result: io::Result<Option<Envelope>>,
+    result: io::Result<Option<OfferResponse>>,
 }
 
 fn exchange(
@@ -327,6 +335,8 @@ fn supervise(
     let mut advertised = false;
     let mut poll_had_clients = false;
     let mut polling = false;
+    let mut polled_with_turn = false;
+    let mut try_turn_after = Instant::now();
     let mut next_poll = Instant::now();
     let mut refresh = next_poll;
     let mut retry_delay = POLL;
@@ -388,7 +398,7 @@ fn supervise(
                 continue;
             }
             polling = false;
-            let offer = match event.result {
+            let response = match event.result {
                 Ok(value) => {
                     advertised = poll_had_clients;
                     failed = false;
@@ -396,6 +406,13 @@ fn supervise(
                     value
                 }
                 Err(e) => {
+                    if polled_with_turn && crate::wan_http::legacy_poll_required(&e) {
+                        // Older coordinators reject the new signed operation. Keep
+                        // direct service online and notice a server upgrade later.
+                        try_turn_after = now + Duration::from_secs(300);
+                        next_poll = now;
+                        continue;
+                    }
                     if !failed {
                         note(dir, &format!("协调服务暂时不可用：{e}"));
                     }
@@ -405,7 +422,8 @@ fn supervise(
                     continue;
                 }
             };
-            let Some(offer) = offer else { continue };
+            let Some(response) = response else { continue };
+            let (offer, _) = response.parts();
             if sessions.len() == MAX_SESSIONS
                 || seen.len() >= 256
                 || seen.contains_key(&offer.session)
@@ -430,15 +448,15 @@ fn supervise(
                 base,
                 &server,
                 &controls,
-                &offer,
+                &response,
                 trace.clone(),
             ) {
                 Ok(session) => {
-                    sessions.insert(offer.session, session);
+                    sessions.insert(offer.session.clone(), session);
                 }
                 Err(e) => {
                     trace.record("bridge_start_failed");
-                    note(dir, &format!("创建直连会话失败：{e}"));
+                    note(dir, &format!("创建跨网会话失败：{e}"));
                 }
             }
         }
@@ -448,8 +466,14 @@ fn supervise(
                 data.push('\n');
                 data.push_str(peer);
             }
+            polled_with_turn = now >= try_turn_after;
+            let op = if polled_with_turn {
+                "poll-turn"
+            } else {
+                "poll"
+            };
             let poll = id
-                .sign("poll", id.id(), "", "", &data)
+                .sign(op, id.id(), "", "", &data)
                 .map_err(io::Error::other)?;
             exchange(&server, &send, poll)?;
             poll_had_clients = !allowed.is_empty();
@@ -500,7 +524,11 @@ fn supervise(
             let mut status = Status::new(registration);
             for session in sessions.values() {
                 let mapping = fs::read_to_string(session.signal.0.join("mapping-status")).ok();
-                status.add_session(session.signal.0.join("ready").is_file(), mapping.as_deref());
+                let ready = session.signal.0.join("ready").is_file();
+                let relayed = ready
+                    && fs::read_to_string(session.signal.0.join("route"))
+                        .is_ok_and(|route| route.trim() == "relay");
+                status.add_session(ready, relayed, mapping.as_deref());
             }
             if last_status != Some(status) {
                 let _ = ui.send(Event::Wan(status));
@@ -527,15 +555,16 @@ mod tests {
     #[test]
     fn mapping_and_session_readiness_are_independent() {
         let mut status = Status::new(Registration::CoordinatorUnavailable);
-        status.add_session(true, Some("unavailable\n"));
+        status.add_session(true, true, Some("unavailable\n"));
         assert_eq!(status.connected, 1);
         assert_eq!(status.mapping, Mapping::Unavailable);
-        status.add_session(false, None);
+        status.add_session(false, false, None);
         assert_eq!(status.mapping, Mapping::Checking);
-        status.add_session(false, Some("unneeded"));
+        status.add_session(false, false, Some("unneeded"));
         assert_eq!(status.mapping, Mapping::Unneeded);
-        status.add_session(false, Some("mapped"));
+        status.add_session(false, true, Some("mapped"));
         assert_eq!((status.connected, status.connecting), (1, 3));
+        assert_eq!(status.relayed, 1);
         assert_eq!(status.mapping, Mapping::Mapped);
         assert_eq!(status.registration, Registration::CoordinatorUnavailable);
     }

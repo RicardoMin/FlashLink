@@ -257,15 +257,19 @@ class _WanSettingsCard extends StatelessWidget {
       'component_unavailable' => '无法启动跨网组件。请检查运行日志，或重新安装完整的 Windows 版本。',
       _ => '正在获取登记状态…',
     };
+    final direct = info.connected - info.relayed;
     final summary = info.connected > 0
-        ? 'P2P 已连接 · ${info.connected} 个会话'
-        : info.connecting > 0 ? '正在建立 P2P 连接…' : registration;
+        ? [
+            if (direct > 0) '直连 $direct 个会话',
+            if (info.relayed > 0) '服务器中转 ${info.relayed} 个会话',
+          ].join(' · ')
+        : info.connecting > 0 ? '正在建立跨网连接…' : registration;
     final mapping = switch (info.mapping) {
       'mapped' => '路由器已建立临时 UDP 映射',
       'unneeded' => '主机已有公网 IPv4 地址，无需映射',
       'checking' => '正在向路由器请求临时 UDP 映射…',
-      'unavailable' => '自动映射不可用，仍可尝试其他直连路径',
-      _ => '发起 P2P 连接时检测',
+      'unavailable' => '路由器未提供可用的自动映射',
+      _ => '发起跨网连接时检测',
     };
     return FlCard(
       padding: EdgeInsets.zero,

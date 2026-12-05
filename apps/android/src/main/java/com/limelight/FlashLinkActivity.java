@@ -43,6 +43,7 @@ public final class FlashLinkActivity extends FlutterActivity {
             attemptId = savedInstanceState.getLong(SAVED_ATTEMPT);
         }
         super.onCreate(savedInstanceState);
+        FlashLinkWanRoute.cleanupAbandoned(this);
         updates = new FlashLinkUpdates(this, savedInstanceState);
         seedDisplayResolution();
     }

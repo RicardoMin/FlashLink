@@ -19,6 +19,7 @@ const Map<String, Object?> _welcomeJson = <String, Object?>{
     'wan': <String, Object?>{
       'registration': 'coordinator_unavailable',
       'connected': 1,
+      'relayed': 1,
       'connecting': 0,
       'mapping': 'unavailable',
     },
@@ -66,6 +67,7 @@ void main() {
     expect(snapshot.endpoint, '192.168.1.5:47989');
     expect(snapshot.wan?.registration, 'coordinator_unavailable');
     expect(snapshot.wan?.connected, 1);
+    expect(snapshot.wan?.relayed, 1);
     expect(snapshot.wan?.mapping, 'unavailable');
     expect(snapshot.consent?.code, '482913');
     expect(snapshot.privacy.control, PrivacyControl.disable);

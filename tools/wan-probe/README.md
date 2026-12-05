@@ -1,14 +1,27 @@
-# FlashLink 跨网直连实验
+# FlashLink 跨网连接与中继部署
 
 阶段一用 Windows 发送端和独立的 Android 测试 App 验证 ICE 直连。探针在可靠通道双向测量控制消息 RTT，同时在无序、零重传通道发送定速的模拟媒体。两个通道都使用 DTLS 加密。Windows 和 Android 共用同一份原生程序，已有 FlashLink 发行包可以独立使用。
 
-Rust 协调服务交换 offer 和 answer。独立的 coturn 进程通过 STUN Binding 返回映射地址。两端检查候选地址和实际选中的路径，拒绝中继。阶段一探针使用带令牌的实验邀请，阶段二客户端使用现有的局域网配对证书。
+Rust 协调服务交换 offer 和 answer。阶段一探针使用带令牌的实验邀请，并检查实际选中的直连路径。已配对客户端使用局域网配对证书，可以通过 STUN 探测直连，也可以通过 TURN/UDP 建立中继。
+
+## 自建个人中继
+
+已有 TURN/UDP 服务的用户，在 Android 的设备详情点「高级连接设置 → 自建 TURN 中转」，填地址、用户名和密码即可。手机仍用 FlashLink 协调服务找到已配对电脑。
+
+在有公网 IPv4 的 Linux 服务器安装 coturn 和 Python 3 后，从本仓库运行下面两条命令。把 `10.0.0.5` 换成服务器网卡的 IPv4，把 `203.0.113.5` 换成公网 IPv4。公网地址直接配在网卡上时，两处填同一个地址。
+
+```sh
+sh tools/wan-probe/server/configure-turn.sh --personal 10.0.0.5 203.0.113.5 "$HOME/flashlink-personal-turn"
+turnserver -c "$HOME/flashlink-personal-turn/coturn.conf"
+```
+
+在主机防火墙和云安全组开放 UDP 3478 及 UDP 49160–49259。将目录中的 `client.txt` 所列三项填入手机即可。这个文件含账号密码，请留在自己的服务器上。确认连通后用系统服务托管上面的启动命令，以便重启后恢复。个人中继沿用项目的证书配对，已配对电脑也不需要安装额外程序。
 
 ## 已配对设备的跨网连接
 
 Windows 使用实际运行的引擎端口和当前已授权设备的证书指纹向 `POST /v2/exchange` 登记。Android 首先探测已保存的主机地址。需要 ICE 时，它用自己的配对私钥签名查询主机端口，随后发起 offer。双方校验对端签名、主机与客户端指纹、会话 ID 和时间，再将 SDP 交给本地传输组件。撤销授权会使正在使用该授权的桥接会话关闭。
 
-服务在内存中短期保存在线信息、授权指纹和签名后的协商消息。部署时允许入站 TCP 8443 和 UDP 3478，并使用下面的 STUN-only 配置。协调服务可以只提供 v2；若同时提供 v1 探针和统计接口，请另外配置测试令牌。更换 TLS 证书前，请安排更新两个客户端内置的 [服务配置](../../release/wan-service.json)，并用新证书重新生成 v1 探针邀请。私钥留在部署主机上。
+服务在内存中短期保存在线信息、授权指纹和签名后的协商消息。直连实验需要入站 TCP 8443 和 UDP 3478。部署中继时还须允许中继端口段。v1 探针和统计接口需要单独的测试令牌。更换 TLS 证书前，请安排更新两个客户端内置的服务配置，并用新证书重新生成 v1 探针邀请。私钥留在部署主机上。[服务配置](../../release/wan-service.json)
 
 两端打包的 `wan_bridge` 仅处理 GameStream 使用的 TCP 和 UDP 通道。Android 端把串流连接交给回环监听器，Windows 端只连接本机的串流引擎和本次会话专用的控制监听器。Windows 与 Android 的系统管理端口没有参与转发。
 
@@ -34,6 +47,35 @@ Windows 和 Android 打包脚本都接受 `--wan-config FILE`。如需验证双 
 ```sh
 python tools/wan-probe/test_stun_candidates.py build/wan/wan_bridge.exe
 ```
+
+### 为已配对设备部署 TURN/UDP
+
+在协调服务与 coturn 之间安全分发同一份随机密钥。以下命令在受限目录里生成密钥和 coturn 配置。替换本机 IPv4 和公网 IPv4。公网地址直接配置在网卡上时，两者填相同值。服务器位于云 NAT 后时，两者之间需要一对一端口映射。让服务账户读取对应文件。
+
+```sh
+umask 077
+config="$HOME/.config/flashlink-turn"
+mkdir -p "$config"
+test -e "$config/turn.secret" || openssl rand -hex 32 > "$config/turn.secret"
+sh tools/wan-probe/server/configure-turn.sh 10.0.0.5 203.0.113.5 "$config/turn.secret" "$config/coturn.conf"
+turnserver -c "$config/coturn.conf"
+```
+
+在协调服务原有启动参数末尾增加 `--turn-host 203.0.113.5 --turn-port 3478 --turn-secret-file /absolute/path/turn.secret`。防火墙和云安全组放行 TCP 8443、UDP 3478 和 UDP 49160–49259。中继模板为每个账户配置 8 个分配、全服 64 个分配，并限制每个分配和全服的带宽。可选的 `--turn-hosts-file FILE` 将官方中继限制为名单中的电脑，每行一个小写配对证书 SHA-256。公网自注册环境还应按可承受的带宽调整总配额。
+
+Windows 签名的 `poll-turn` 通告本机支持中继。服务核对在线主机公布的配对名单后，向支持中继的会话发放有效期 10 到 20 分钟的临时凭据。同一来源 IPv4 地址或 IPv6 /64 前缀同时可为 8 台不同电脑取得官方中继凭据。达到上限后，新的电脑仍可使用直连或手机配置的自建服务。凭据限制新建 TURN 分配的时段，已验证的分配通过 TURN Refresh 续租。旧 Windows 继续登记 `poll`，保留直连协议。新版手机在签名 offer 中通告中继能力，即使手机没有取得中继地址，Windows 也能使用自己的 TURN 分配。ICE 同时检查多条候选路径，优先使用可达直连。当前后端支持 TURN/UDP。
+
+手机选择自建 TURN 时，协调服务与电脑通过 `clientTurnSupported` 通告支持，手机在签名 offer 中声明 `a=x-flashlink-client-turn:1`。电脑继续尝试直连，并可连接手机的自建中继候选。该会话的电脑只收到签名 offer。自建用户名和密码保存在手机，旧组件组合保留直连。
+
+在本机运行强制中转回归可验证两端实际选中的候选对及双向媒体、控制数据。线上验收可向 `--turn-config FILE` 提供临时凭据 JSON，字段为 `host`、`port`、`username`、`password`。需要对移动端实测强制中转时，可为单独测试协调服务设置 `--turn-relay-only true`。
+
+```sh
+cmake --build build/wan --target wan_bridge test_turn_server
+python tools/wan-probe/test_bridge.py build/wan/wan_bridge.exe --turn-fixture build/wan/test_turn_server.exe --video-seconds 2
+python tools/wan-probe/test_bridge.py build/wan/wan_bridge.exe --turn-fixture build/wan/test_turn_server.exe --reconnects 10 --hold-seconds 130
+```
+
+本机 TURN 测试账号和服务器均只允许 4 个分配。第二条测试先用同一账号连续连接、转发、关闭十次，再运行两个双端中转会话，占用全部 4 个分配。桥正常退出时发送经过认证、寿命为零的 TURN Refresh。崩溃或丢包时，模板将分配的剩余寿命限制在 120 秒。活跃会话按服务端授予寿命的一半续租，130 秒用例验证超过首次分配寿命后两端仍能传输。
 
 ## 启动协调服务
 

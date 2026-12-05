@@ -304,7 +304,7 @@ public final class FlashLinkSessionActivity extends Activity {
     }
 
     private void buildFooter(FlashLinkDesign.Palette palette) {
-        TextView footer = text("首次配对请连接同一局域网 · 已配对的电脑可跨网直连",
+        TextView footer = text("首次配对请连接同一局域网 · 已配对的电脑可跨网连接",
                 12, palette.muted, Typeface.NORMAL);
         footer.setGravity(Gravity.CENTER);
         LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(-1, -2);
@@ -613,11 +613,12 @@ public final class FlashLinkSessionActivity extends Activity {
                     break;
                 }
                 if (details == null && !revoked) {
-                    stage = "协商 P2P 直连";
+                    stage = "协商跨网连接";
                     setStage(stage);
-                    address = newWanRoute(trusted).open();
+                    FlashLinkWanRoute attempt = newWanRoute(trusted);
+                    address = attempt.open();
                     bridged = true;
-                    route = "P2P 直连";
+                    route = attempt.selectedRoute();
                     rememberAddress = false;
                     http = client(address, address.port - 5, uid, trusted);
                     details = http.getComputerDetails(http.getAuthenticatedServerInfo());
@@ -747,7 +748,7 @@ public final class FlashLinkSessionActivity extends Activity {
             String message = e instanceof UserVisibleError || e instanceof FlashLinkWanRoute.Failure ? e.getMessage()
                     : e instanceof javax.net.ssl.SSLException || e instanceof CertificateException
                     ? "无法核实电脑身份，请重新搜索并核对电脑。"
-                    : "协商 P2P 直连".equals(stage)
+                    : "协商跨网连接".equals(stage)
                     ? "无法启动跨网连接，请确认两端已经更新 FlashLink。"
                     : ("读取电脑串流信息".equals(stage) || "验证已配对的电脑".equals(stage))
                     ? stage + "失败。请在电脑端「设置 → 防火墙规则」放行串流端口，并确认当前 Wi-Fi/热点为“专用网络”。"
@@ -818,7 +819,7 @@ public final class FlashLinkSessionActivity extends Activity {
         gameOpen = false;
         if (result == FlashLinkGame.RETRY_WITH_ICE && !useIce && !stopped) {
             useIce = true;
-            setStatus("公网串流端口无法连接，正在尝试 P2P 直连…");
+            setStatus("公网串流端口无法连接，正在协商跨网连接…");
             new Thread(this::connect, "FlashLink P2P fallback").start();
         } else if (result == FlashLinkGame.STREAM_FAILED && data != null) {
             fail(data.getStringExtra(FlashLinkGame.ERROR_TITLE), data.getStringExtra(FlashLinkGame.ERROR_DETAIL));

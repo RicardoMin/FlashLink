@@ -29,6 +29,9 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
 import java.util.UUID;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
 import javax.net.ssl.HttpsURLConnection;
 import javax.net.ssl.SSLContext;
 import javax.net.ssl.SSLSocketFactory;
@@ -42,8 +45,8 @@ final class FlashLinkWanRoute implements AutoCloseable {
     }
 
     private enum Wait {
-        OFFER(35000, "收集手机的直连地址"), ANSWER(60000, "从协调服务取回电脑应答"),
-        CHANNEL(125000, "与电脑建立加密直连通道");
+        OFFER(35000, "收集手机的连接地址"), ANSWER(60000, "从协调服务取回电脑应答"),
+        CHANNEL(125000, "与电脑建立加密串流通道");
         final int timeout;
         final String description;
         Wait(int timeout, String description) { this.timeout = timeout; this.description = description; }
@@ -62,9 +65,28 @@ final class FlashLinkWanRoute implements AutoCloseable {
     private Process child;
     private Thread bridgeOutput;
     private volatile boolean closed;
+    private String selectedRoute = "P2P 直连";
     // SessionCore admits one foreground player. Its bridge must outlive a stopped
     // connection Activity that Android may reclaim while the Game remains visible.
     private static FlashLinkWanRoute playing;
+    private static final ExecutorService shutdown = Executors.newSingleThreadExecutor(task -> {
+        Thread worker = new Thread(task, "FlashLink WAN shutdown");
+        worker.setDaemon(true);
+        return worker;
+    });
+    private static volatile Future<?> pendingShutdown;
+    private static boolean checkedCache;
+
+    static synchronized void cleanupAbandoned(Context context) {
+        if (checkedCache) return;
+        checkedCache = true;
+        // Snapshot before the first session in this process can create its directory.
+        File[] old = context.getCacheDir().listFiles(file -> file.isDirectory()
+                && file.getName().matches("wan-[0-9a-f]{32}"));
+        if (old != null && old.length > 0) shutdown.execute(() -> {
+            for (File directory : old) clearDirectory(directory);
+        });
+    }
 
     static synchronized String beginPlayback(FlashLinkWanRoute route) {
         if (playing != null) throw new IllegalStateException("Another WAN player is active");
@@ -89,6 +111,7 @@ final class FlashLinkWanRoute implements AutoCloseable {
 
     FlashLinkWanRoute(Context context, X509Certificate hostCert) throws Exception {
         app = context.getApplicationContext();
+        cleanupAbandoned(app);
         this.hostCert = hostCert;
         identity = PlatformBinding.getCryptoProvider(app);
         host = FlashLinkConsent.fingerprint(hostCert);
@@ -117,11 +140,18 @@ final class FlashLinkWanRoute implements AutoCloseable {
             }
         }
         if (!alternateStun.isEmpty()) diagnostic.mark("stun_alternate_configured");
-        int base = exchange("locate", "").getInt("base");
+        JSONObject location = exchange("locate", "");
+        int base = location.getInt("base");
         if (base < 1032 || base > 65514) throw new IOException("Invalid host port");
         diagnostic.mark("host_online");
-        startBridge(stun, alternateStun, base);
-        String offer = waitFile("local.sdp", Wait.OFFER, MAX_SDP);
+        boolean custom = FlashLinkTurnStore.configured(app, host);
+        FlashLinkTurn turn = chooseTurn(location, custom);
+        boolean advertiseRelay = location.optBoolean("relaySupported", false) && (!custom || turn != null);
+        // A previous player can still be releasing its loopback ports and TURN allocation.
+        Future<?> previous = pendingShutdown;
+        if (previous != null) previous.get();
+        startBridge(stun, alternateStun, base, turn);
+        String offer = FlashLinkWanProbe.offer(waitFile("local.sdp", Wait.OFFER, MAX_SDP), advertiseRelay, custom);
         diagnostic.mark("offer_collected");
         exchange("offer", offer);
         diagnostic.mark("offer_accepted");
@@ -150,13 +180,61 @@ final class FlashLinkWanRoute implements AutoCloseable {
         if (!("127.0.0.1:" + base).equals(waitFile("ready", Wait.CHANNEL, 128).trim())) {
             throw new IOException("Unexpected bridge endpoint");
         }
+        File route = new File(directory, "route");
+        if (route.isFile()) {
+            try (InputStream in = new FileInputStream(route)) {
+                selectedRoute = FlashLinkWanProbe.routeLabel(read(in, 32).trim());
+            }
+        }
         diagnostic.mark("bridge_ready");
         return new ComputerDetails.AddressTuple("127.0.0.1", base);
     }
 
-    private synchronized void startBridge(String stun, String alternateStun, int base) throws IOException {
+    String selectedRoute() { return selectedRoute; }
+
+    private FlashLinkTurn chooseTurn(JSONObject location, boolean custom) {
+        if (!location.optBoolean("relaySupported", false)) {
+            diagnostic.mark("relay_unsupported");
+            return null;
+        }
+        if (custom) {
+            if (!location.optBoolean("clientTurnSupported", false)) {
+                diagnostic.mark("relay_custom_unsupported");
+                return null;
+            }
+            try {
+                FlashLinkTurn turn = FlashLinkTurnStore.load(app, host);
+                if (turn == null) return null;
+                diagnostic.mark("relay_custom_configured");
+                return turn;
+            } catch (Exception invalid) {
+                diagnostic.mark("relay_custom_unreadable");
+                return null;
+            }
+        }
+        JSONObject service = location.optJSONObject("turn");
+        if (service != null) {
+            try {
+                FlashLinkTurn turn = FlashLinkTurnStore.decode(service);
+                diagnostic.mark("relay_service_configured");
+                return turn;
+            } catch (Exception invalid) {
+                diagnostic.mark("relay_service_invalid");
+            }
+        }
+        diagnostic.mark("relay_no_local_credentials");
+        return null;
+    }
+
+    private synchronized void startBridge(String stun, String alternateStun, int base, FlashLinkTurn turn) throws Exception {
         checkOpen();
         if (!directory.mkdir()) throw new IOException("Cannot create private session directory");
+        if (turn != null) {
+            // The bridge consumes the file from this app-private session before gathering candidates.
+            try (OutputStream out = new FileOutputStream(new File(directory, "turn.json"))) {
+                out.write(FlashLinkTurnStore.json(turn).toString().getBytes(StandardCharsets.UTF_8));
+            }
+        }
         File executable = new File(app.getApplicationInfo().nativeLibraryDir, "libwan_bridge.so");
         List<String> command = new ArrayList<>(Arrays.asList(executable.toString(), "--role", "client",
                 "--base", String.valueOf(base), "--signal-dir", directory.toString(), "--stun", stun));
@@ -191,11 +269,11 @@ final class FlashLinkWanRoute implements AutoCloseable {
             // The child has exited; allow its reader to consume the final ICE events.
             bridgeOutput.join(500);
             diagnostic.mark(stage.name() + "_bridge_exit=" + code);
-            if (stage == Wait.CHANNEL) {
+            if (stage == Wait.CHANNEL || stage == Wait.OFFER) {
                 String reason = diagnostic.failureMessage();
                 if (reason != null) throw new Failure(reason, null);
             }
-            throw new Failure(stage.description + "时，手机的直连引擎已退出。可复制连接诊断。", null);
+            throw new Failure(stage.description + "时，手机的连接引擎已退出。可复制连接诊断。", null);
         } catch (IllegalThreadStateException running) { }
         long remaining = deadline - SystemClock.elapsedRealtime();
         if (remaining <= 0) {
@@ -317,10 +395,47 @@ final class FlashLinkWanRoute implements AutoCloseable {
     }
 
     @Override public synchronized void close() {
+        if (closed) return;
         closed = true;
-        if (child != null) child.destroy();
+        Process process = child;
+        pendingShutdown = shutdown.submit(() -> stopBridge(process, directory));
+    }
+
+    private static void stopBridge(Process process, File directory) {
+        if (process != null) {
+            try {
+                // Both ICE negotiation and the running bridge observe this marker.
+                new File(directory, "stop").createNewFile();
+                if (!exitedWithin(process, 2000)) {
+                    process.destroy();
+                    if (!exitedWithin(process, 500)) {
+                        if (android.os.Build.VERSION.SDK_INT >= 26) process.destroyForcibly();
+                        else process.destroy();
+                        exitedWithin(process, 500);
+                    }
+                }
+            } catch (IOException e) {
+                process.destroy();
+            } catch (InterruptedException e) {
+                process.destroy();
+                Thread.currentThread().interrupt();
+            }
+        }
+        clearDirectory(directory);
+    }
+
+    private static void clearDirectory(File directory) {
         File[] files = directory.listFiles();
         if (files != null) for (File file : files) file.delete();
         directory.delete();
+    }
+
+    private static boolean exitedWithin(Process process, long timeoutMs) throws InterruptedException {
+        long deadline = SystemClock.elapsedRealtime() + timeoutMs;
+        do {
+            try { process.exitValue(); return true; }
+            catch (IllegalThreadStateException running) { Thread.sleep(30); }
+        } while (SystemClock.elapsedRealtime() < deadline);
+        return false;
     }
 }

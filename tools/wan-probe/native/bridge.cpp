@@ -126,6 +126,35 @@ bool reliable(const Channel &channel) {
     return !r.unordered && !r.maxPacketLifeTime && !r.maxRetransmits;
 }
 
+IceMode configure_turn(const fs::path &dir, rtc::Configuration &config) {
+    auto path = dir / "turn.json";
+    if (!fs::exists(path)) return IceMode::Paired;
+    check(fs::file_size(path) <= 8192, "invalid TURN configuration");
+    std::ifstream file(path, std::ios::binary);
+    auto item = Json::parse(file, nullptr, false);
+    file.close();
+    fs::remove(path);
+    check(item.is_object() && item.contains("host") && item["host"].is_string() &&
+          item.contains("port") && item["port"].is_number_unsigned() &&
+          item.contains("username") && item["username"].is_string() &&
+          item.contains("password") && item["password"].is_string() &&
+          (!item.contains("relayOnly") || item["relayOnly"].is_boolean()), "invalid TURN configuration");
+    auto host = item["host"].get<std::string>();
+    auto port = item["port"].get<uint64_t>();
+    auto user = item["username"].get<std::string>();
+    auto password = item["password"].get<std::string>();
+    check(!host.empty() && host.size() <= 253 &&
+          host.find_first_not_of("0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ.:-") == std::string::npos &&
+          port > 0 && port <= 65535 && !user.empty() && user.size() <= 255 &&
+          !password.empty() && password.size() <= 255 &&
+          user.find('\0') == std::string::npos && password.find('\0') == std::string::npos,
+          "invalid TURN configuration");
+    config.iceServers.emplace_back(host, static_cast<uint16_t>(port), user, password);
+    if (!item.value("relayOnly", false)) return IceMode::Paired;
+    config.iceTransportPolicy = rtc::TransportPolicy::Relay;
+    return IceMode::RelayRequired;
+}
+
 class TcpFlow {
     net::Socket socket;
     Channel channel;
@@ -319,6 +348,7 @@ void run(const Settings &s) {
         const auto ip = resolve_observer_ipv4(observer.hostname);
         if (!ip.empty()) config.iceServers.emplace_back(ip, observer.port);
     }
+    auto mode = configure_turn(s.directory, config);
     rtc::InitLogger(rtc::LogLevel::Verbose, observe_ice_checks);
     auto incoming = std::make_shared<Incoming>();
     rtc::PeerConnection peer(config);
@@ -326,14 +356,20 @@ void run(const Settings &s) {
     std::function<void(rtc::Description &)> prepare_local;
 #ifdef _WIN32
     RouterMapping router(s.directory);
-    if (!s.client && !s.stun.empty()) {
+    if (!s.client && !s.stun.empty() && mode != IceMode::RelayRequired) {
         prepare_local = [&router](rtc::Description &desc) { router.add_candidate(desc); };
     }
 #endif
     negotiate(peer, s.client, s.directory, channels, prefix,
-              [incoming](Channel ch) { incoming->push(std::move(ch)); }, prepare_local);
+              [incoming](Channel ch) { incoming->push(std::move(ch)); }, prepare_local, mode);
     juice_set_log_level(JUICE_LOG_LEVEL_WARN);
     rtc::InitLogger(rtc::LogLevel::Warning, observe_ice_checks);
+    auto route_tmp = s.directory / "route.tmp";
+    std::ofstream route(route_tmp, std::ios::binary);
+    route << channels.route;
+    route.close();
+    check(route.good(), "could not publish selected route");
+    fs::rename(route_tmp, s.directory / "route");
     auto tmp = s.directory / "ready.tmp";
     std::ofstream marker(tmp, std::ios::binary);
     marker << "127.0.0.1:" << s.base;
@@ -406,6 +442,7 @@ void run(const Settings &s) {
 } // namespace
 
 int main(int argc, char **argv) {
+    int result = 0;
     try {
 #ifdef __ANDROID__
         // ProcessBuilder can run on a short-lived Java worker thread. PR_SET_PDEATHSIG
@@ -428,10 +465,13 @@ int main(int argc, char **argv) {
         std::vector<std::string> args(argv, argv + argc);
 #endif
         run(arguments(args));
-        return 0;
     } catch (const std::exception &) {
         // Parser and transport exceptions can include data from the remote description.
         emit({{"event", "error"}, {"message", "bridge_error"}});
-        return 1;
+        result = 1;
     }
+    // PeerConnection destroys its transports on a worker. Let ICE release
+    // its TURN allocations before this one-session process exits.
+    rtc::Cleanup().wait_for(1200ms);
+    return result;
 }

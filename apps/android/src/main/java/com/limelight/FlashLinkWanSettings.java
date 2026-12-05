@@ -11,6 +11,7 @@ import android.text.InputType;
 import android.widget.EditText;
 import android.widget.LinearLayout;
 import android.widget.Button;
+import android.widget.ScrollView;
 import android.widget.Toast;
 
 final class FlashLinkWanSettings {
@@ -54,13 +55,17 @@ final class FlashLinkWanSettings {
         int pad = FlashLinkDesign.dp(activity, 24);
         layout.setPadding(pad, 0, pad, 0);
         layout.addView(field, new LinearLayout.LayoutParams(-1, -2));
+        Button relay = new Button(builder.getContext());
+        relay.setText("自建 TURN 中转");
+        relay.setOnClickListener(v -> showTurn(activity, id));
+        layout.addView(relay);
         if (!FlashLinkWanDiagnostics.latest(activity, id).isEmpty()) {
             Button copy = new Button(builder.getContext());
             copy.setText("复制最近跨网诊断");
             copy.setOnClickListener(v -> copyDiagnostic(activity, id));
             layout.addView(copy, new LinearLayout.LayoutParams(-1, -2));
         }
-        String help = "通常保持自动即可。已配置端口映射的用户可填写公网 IP 或域名，省略端口时沿用上次的主机端口。";
+        String help = "自动选择直连或可用的中转。若电脑有可访问的公网 IP 或域名，也可在下方填写。";
         AlertDialog dialog = builder.setTitle("高级连接设置")
                 .setMessage(last == null ? help : "上次连接：" + last + "\n\n" + help)
                 .setView(layout).setNegativeButton("取消", null)
@@ -75,6 +80,65 @@ final class FlashLinkWanSettings {
                 prefs.edit().putString(key, value).apply();
             }
             dialog.dismiss();
+        }));
+        dialog.show();
+    }
+
+    private static EditText input(LinearLayout layout, String hint, int type) {
+        EditText field = new EditText(layout.getContext());
+        field.setSingleLine();
+        field.setInputType(InputType.TYPE_CLASS_TEXT | type);
+        field.setHint(hint);
+        layout.addView(field);
+        return field;
+    }
+
+    private static void showTurn(Activity activity, String id) {
+        FlashLinkTurn existing = null;
+        try {
+            existing = FlashLinkTurnStore.load(activity, id);
+        } catch (Exception unreadable) {
+            Toast.makeText(activity, "无法读取已保存的凭据，请重新填写或恢复默认。", Toast.LENGTH_LONG).show();
+        }
+        final FlashLinkTurn previous = existing;
+        AlertDialog.Builder builder = FlashLinkDesign.dialogBuilder(activity, false);
+        LinearLayout fields = new LinearLayout(builder.getContext());
+        fields.setOrientation(LinearLayout.VERTICAL);
+        int pad = FlashLinkDesign.dp(activity, 24);
+        fields.setPadding(pad, 0, pad, 0);
+        EditText server = input(fields, "服务器地址，例如 turn.example.org:3478", InputType.TYPE_TEXT_VARIATION_URI);
+        EditText user = input(fields, "TURN 用户名", InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS);
+        EditText password = input(fields, previous == null ? "TURN 密码" : "密码已保存，留空以保留",
+                InputType.TYPE_TEXT_VARIATION_PASSWORD);
+        password.setSaveEnabled(false);
+        if (previous != null) {
+            server.setText(previous.address());
+            user.setText(previous.username);
+        }
+        ScrollView scroll = new ScrollView(builder.getContext());
+        scroll.addView(fields);
+        AlertDialog dialog = builder.setTitle("自建 TURN 中转")
+                .setMessage("仅对此电脑生效。需要中转时使用你指定的 TURN/UDP 服务，恢复默认后使用服务端提供的中转。")
+                .setView(scroll).setNegativeButton("取消", null)
+                .setNeutralButton("恢复默认", (d, w) -> FlashLinkTurnStore.clear(activity, id))
+                .setPositiveButton("保存", null).create();
+        dialog.setOnShowListener(d -> dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(v -> {
+            String address = server.getText().toString().trim();
+            String username = user.getText().toString();
+            String secret = password.getText().toString();
+            if (secret.isEmpty() && previous != null && previous.username.equals(username)
+                    && previous.address().equals(address)) secret = previous.password;
+            if (username.isEmpty()) { user.setError("请输入 TURN 用户名"); return; }
+            if (secret.isEmpty()) { password.setError("请输入 TURN 密码"); return; }
+            try {
+                FlashLinkTurn turn = FlashLinkTurn.fromInput(address, username, secret);
+                FlashLinkTurnStore.save(activity, id, turn);
+                dialog.dismiss();
+            } catch (IllegalArgumentException e) {
+                server.setError(e.getMessage());
+            } catch (Exception e) {
+                Toast.makeText(activity, "无法加密保存中转凭据，请重试。", Toast.LENGTH_LONG).show();
+            }
         }));
         dialog.show();
     }

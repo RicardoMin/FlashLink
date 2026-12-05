@@ -42,19 +42,20 @@ static void trace_peer(rtc::PeerConnection::State state) {
     }
 }
 
-static void validate_candidates(const rtc::Description &description) {
+static void validate_candidates(const rtc::Description &description, IceMode mode) {
     const auto candidates = description.candidates();
     check(!candidates.empty(), "SDP has no candidates");
     for (const auto &c : candidates) {
         check(c.type() == rtc::Candidate::Type::Host || c.type() == rtc::Candidate::Type::PeerReflexive ||
-                  c.type() == rtc::Candidate::Type::ServerReflexive,
-              "non-direct ICE candidate");
+                  c.type() == rtc::Candidate::Type::ServerReflexive ||
+                  (mode != IceMode::DirectProbe && c.type() == rtc::Candidate::Type::Relayed),
+              "unexpected ICE candidate");
     }
 }
 
 void negotiate(rtc::PeerConnection &peer, bool offerer, const fs::path &directory, Channels &result,
                const std::string &prefix, std::function<void(Channel)> on_extra,
-               std::function<void(rtc::Description &)> prepare_local) {
+               std::function<void(rtc::Description &)> prepare_local, IceMode mode) {
     struct Incoming {
         std::mutex mutex;
         Channels channels;
@@ -95,7 +96,7 @@ void negotiate(rtc::PeerConnection &peer, bool offerer, const fs::path &director
                 std::string sdp(std::istreambuf_iterator<char>{stream}, {});
                 auto desc = rtc::Description(sdp, offerer ? "answer" : "offer");
                 trace_candidates("remote_candidate", desc);
-                validate_candidates(desc);
+                validate_candidates(desc, mode);
                 peer.setRemoteDescription(desc);
             } catch (...) {
                 trace("remote_rejected");
@@ -108,7 +109,7 @@ void negotiate(rtc::PeerConnection &peer, bool offerer, const fs::path &director
         }
         if (!published && peer.gatheringState() == rtc::PeerConnection::GatheringState::Complete) {
             auto desc = peer.localDescription().value();
-            validate_candidates(desc);
+            validate_candidates(desc, mode);
             if (prepare_local) prepare_local(desc);
             trace_candidates("local_candidate", desc);
             auto temp = directory / "local.sdp.tmp";
@@ -131,10 +132,11 @@ void negotiate(rtc::PeerConnection &peer, bool offerer, const fs::path &director
                 trace("selected_pair_missing");
                 throw std::runtime_error("missing selected candidate pair");
             }
-            if (local.type() == rtc::Candidate::Type::Relayed || other.type() == rtc::Candidate::Type::Relayed ||
+            const bool relayed = local.type() == rtc::Candidate::Type::Relayed || other.type() == rtc::Candidate::Type::Relayed;
+            if ((mode == IceMode::DirectProbe && relayed) || (mode == IceMode::RelayRequired && !relayed) ||
                 local.type() == rtc::Candidate::Type::Unknown || other.type() == rtc::Candidate::Type::Unknown) {
                 trace("direct_rejected");
-                throw std::runtime_error("selected pair is not direct");
+                throw std::runtime_error("selected pair violates ICE policy");
             }
             check(result.media->reliability().unordered &&
                       result.media->reliability().maxRetransmits == 0 &&
@@ -161,6 +163,11 @@ void negotiate(rtc::PeerConnection &peer, bool offerer, const fs::path &director
                   {"remote_candidate", remote_type.str()},
                   {"local_family", family(local)},
                   {"remote_family", family(other)}});
+            result.route = relayed ? "relay" : "direct";
+            if (!relayed && local.family() == other.family()) {
+                if (local.family() == rtc::Candidate::Family::Ipv6) result.route = "ipv6";
+                if (local.family() == rtc::Candidate::Family::Ipv4) result.route = "ipv4";
+            }
             return;
         }
         check(peer.state() != rtc::PeerConnection::State::Failed &&

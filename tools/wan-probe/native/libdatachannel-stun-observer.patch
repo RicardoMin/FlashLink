@@ -1,12 +1,13 @@
 --- a/src/impl/icetransport.cpp
 +++ b/src/impl/icetransport.cpp
-@@ -102,15 +102,17 @@
+@@ -102,15 +102,18 @@
  	std::vector<IceServer> servers = config.iceServers;
  	std::shuffle(servers.begin(), servers.end(), utils::random_engine());
  
 -	// Pick a STUN server
 -	for (auto &server : servers) {
 +	// Preserve the configured primary before the optional IPv4 observer.
++	jconfig.relay_only = config.iceTransportPolicy == TransportPolicy::Relay;
 +	for (const auto &server : config.iceServers) {
  		if (!server.hostname.empty() && server.type == IceServer::Type::Stun) {
 -			if (server.port == 0)
