@@ -578,8 +578,11 @@ public final class FlashLinkGame extends Game {
             }
             releaseControls();
             closeLiveSettings();
-            closeLease(!FlashLinkReconnect.transportLost(code));
-            if (canRetryPublicRoute() && code == MoonBridge.ML_ERROR_NO_VIDEO_TRAFFIC) {
+            boolean retryIce = foreground && FlashLinkReconnect.retryBeforeFirstFrame(
+                    canRetryPublicRoute(), activeQuality != null, code);
+            closeLease(!retryIce && !FlashLinkReconnect.transportLost(code));
+            if (retryIce) {
+                Log.i(LOG, "PUBLIC_ROUTE_LOST_BEFORE_FIRST_FRAME " + code);
                 endWith(RETRY_WITH_ICE, 0);
                 return;
             }

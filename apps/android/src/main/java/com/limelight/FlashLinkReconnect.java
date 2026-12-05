@@ -47,6 +47,12 @@ final class FlashLinkReconnect {
         return (rtsp && error == -1) || ((rtsp || control) && error > 0 && transportLost(error));
     }
 
+    // The control channel can disconnect before the video receiver reports -100.
+    // EAGAIN can also be reported if the loss-stats sender notices this first.
+    static boolean retryBeforeFirstFrame(boolean publicDirect, boolean hasFrame, int error) {
+        return publicDirect && !hasFrame && (transportLost(error) || error == 11);
+    }
+
     // moonlight-common-c uses -1 for an unexpected ENet disconnect, -100 for
     // lost video traffic, and Android socket errno for failed send/receive.
     // Host termination reasons and local decoder failures are terminal.
