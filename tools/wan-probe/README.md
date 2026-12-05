@@ -2,7 +2,50 @@
 
 阶段一用 Windows 发送端和独立的 Android 测试 App 验证 ICE 直连。探针在可靠通道双向测量控制消息 RTT，同时在无序、零重传通道发送定速的模拟媒体。两个通道都使用 DTLS 加密。Windows 和 Android 共用同一份原生程序，已有 FlashLink 发行包可以独立使用。
 
-Rust 协调服务交换 offer 和 answer。阶段一探针使用带令牌的实验邀请，并检查实际选中的直连路径。已配对客户端使用局域网配对证书，通过官方 STUN 探测地址并尝试 P2P 直连。官方协助服务只处理连接协商与地址查询。只有手机为当前电脑配置了个人 TURN/UDP，才会尝试用该服务器转发串流。
+Rust 协调服务交换 offer 和 answer。阶段一探针使用带令牌的实验邀请，并检查实际选中的直连路径。已配对客户端默认通过官方信令和 STUN 发现彼此并尝试 P2P 直连。两端导入相同的自建信令配置后，由用户的 VPS 提供这些服务。只有手机为当前电脑配置了个人 TURN/UDP，才会尝试用该服务器转发串流。
+
+## 自建信令服务器
+
+自建信令让手机在外网也能找到已配对的电脑。可以只自建信令、只配置个人中继，也可以将两项服务部署在同一台或两台 VPS 上。
+
+1. 在有公网 IP 或域名的 Debian / Ubuntu 服务器上准备安装包。GitHub Actions 的「Self-hosted server」作业提供 `FlashLink-Server-linux-x64` 产物，下载并解压后，再解开其中的 `FlashLink-Server-linux-x64.tar.gz`，进入 `install-signal.py` 所在目录。其他架构可在对应 Linux 环境从源码构建。
+
+   ```sh
+   cargo build --locked --release --manifest-path tools/wan-probe/server/Cargo.toml
+   cd tools/wan-probe/server
+   cp target/release/wan-coordinator .
+   ```
+
+2. 安装 Python 3 和 OpenSSL。**仅自建信令**时，安装器还需要 `coturn` 程序运行独立的 STUN 地址发现服务。在一台尚未安装 coturn 的新 VPS 上可执行以下命令，避免软件包自动启动默认的 TURN 实例。
+
+   ```sh
+   sudo systemctl mask --runtime coturn.service
+   sudo apt-get install python3 openssl coturn
+   sudo systemctl unmask --runtime coturn.service
+   sudo systemctl disable --now coturn.service
+   ```
+
+   如果已经安装 coturn，保留正在使用的服务配置。只想复用现有 STUN 服务时，信令 VPS 只需要 Python 3 和 OpenSSL。
+
+3. 选择一种方式运行安装命令。把 `signal.example.org` 换成两台设备都能访问的 VPS 域名或 IP。
+
+   - **使用独立的信令和 STUN 服务**。允许云防火墙和主机防火墙入站 TCP 8443、UDP 3479。也可用 `--https-port`、`--stun-port` 自定义端口。
+
+     ```sh
+     sudo python3 install-signal.py signal.example.org
+     ```
+
+   - **复用已有个人 TURN 的 STUN 地址发现功能**。同机部署时两个域名可以相同。开放信令 VPS 的 TCP 8443，个人中继本身的端口见下一节。
+
+     ```sh
+     sudo python3 install-signal.py signal.example.org --external-stun stun:turn.example.org:3478
+     ```
+
+4. 执行 `sudo cat /etc/flashlink-personal-signal/client.json`。通过可信渠道将这段 JSON 导入 Windows 主机的信令设置和 Android 对应电脑的高级连接设置。两端需要使用同一配置才能通过它找到彼此。保存后仍从原来的已配对设备卡发起连接。需要使用个人 TURN 转发画面时，在手机单独配置中继凭据。
+
+安装器生成与域名或 IP 匹配的三年期 TLS 证书，配置文件包含服务地址、公开证书及其指纹。私钥 `server.key` 留在 VPS。协调器和独立 STUN 服务使用 systemd 动态用户运行并开机自启。相同参数重复安装可更新程序并重启服务，保留原有证书。可在 VPS 上查看 `systemctl status flashlink-personal-signal`，使用独立 STUN 时也可查看 `systemctl status flashlink-personal-stun`。本机验收后，再用移动网络从原设备卡连接，检查云防火墙及实际可达性。
+
+仅需为其他服务管理器生成配置时，可执行 `python3 install-signal.py signal.example.org --prepare ./flashlink-config`。目录包含 `server.pem`、`server.key`、`client.json`，以及独立 STUN 模式下的 `stun.conf`。更换证书或服务地址前，应保留原目录备份，在新目录生成并部署配置，随后在两端重新导入。要恢复官方信令，请在两端各自选择官方服务器。
 
 ## 自建个人中继
 
@@ -45,7 +88,7 @@ turnserver -c "$HOME/flashlink-personal-turn/coturn.conf"
 
 Windows 使用实际运行的引擎端口和当前已授权设备的证书指纹向 `POST /v2/exchange` 登记。Android 首先探测已保存的主机地址。需要 ICE 时，它用自己的配对私钥签名查询主机端口，随后发起 offer。双方校验对端签名、主机与客户端指纹、会话 ID 和时间，再将 SDP 交给本地传输组件。撤销授权会使正在使用该授权的桥接会话关闭。
 
-服务在内存中短期保存在线信息、授权指纹和签名后的协商消息。官方协助服务需要入站 TCP 8443 和 UDP 3478。个人中继服务器的端口要求见上节。v1 探针和统计接口需要单独的测试令牌。更换 TLS 证书前，请安排更新两个客户端内置的服务配置，并用新证书重新生成 v1 探针邀请。私钥留在部署主机上。[服务配置](../../release/wan-service.json)
+服务在内存中短期保存在线信息、授权指纹和签名后的协商消息。官方协助服务需要入站 TCP 8443 和 UDP 3478。个人中继服务器的端口要求见上节。v1 探针和统计接口需要单独的测试令牌。官方证书随客户端内置配置分发，个人信令使用两端导入的配置。更换测试证书时，请重新生成 v1 探针邀请。私钥留在部署主机上。[官方服务配置](../../release/wan-service.json)
 
 两端打包的 `wan_bridge` 仅处理 GameStream 使用的 TCP 和 UDP 通道。Android 端把串流连接交给回环监听器，Windows 端只连接本机的串流引擎和本次会话专用的控制监听器。Windows 与 Android 的系统管理端口没有参与转发。
 
