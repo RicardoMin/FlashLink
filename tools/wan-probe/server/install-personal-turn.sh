@@ -40,7 +40,7 @@ PY
 if [ ! -f "$dir/coturn.conf" ] || ! cmp -s "$active" "$dir/coturn.conf"; then
     stock=$(dpkg-query -W -f='${Conffiles}\n' coturn | awk '$1 == "/etc/turnserver.conf" {print $2}')
     actual=$(md5sum "$active" | cut -d' ' -f1)
-    [ "$actual" = "$stock" ] || fail "Existing coturn configuration detected. Use its existing TURN account."
+    [ -n "$stock" ] && [ "$actual" = "$stock" ] || fail "Existing coturn configuration detected. Use its existing TURN account."
     if [ -f /var/lib/turn/turndb ]; then
         python3 - <<'PY'
 import sqlite3
