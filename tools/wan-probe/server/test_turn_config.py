@@ -9,8 +9,28 @@ import unittest
 SCRIPT = Path(__file__).with_name("configure-turn.sh")
 
 
+class TurnPeerRulesTest(unittest.TestCase):
+    def test_ipv4_listener_and_relay_have_no_cross_family_wildcard(self):
+        lines = SCRIPT.with_name("coturn-relay.conf.sample").read_text().splitlines()
+        for setting in ("listening-ip", "relay-ip"):
+            self.assertEqual([line for line in lines if line.startswith(setting + "=")],
+                             [setting + "=@LOCAL_IP@"])
+        # Coturn 4.6 treats an all-zero lower bound as a wildcard across families.
+        self.assertFalse(any(line.startswith("denied-peer-ip=::-") for line in lines))
+
+
 @unittest.skipUnless(os.name == "posix", "Deployment uses a POSIX shell and file permissions")
 class TurnConfigTest(unittest.TestCase):
+    def test_generator_requires_ipv4_for_listener_and_advertised_address(self):
+        with tempfile.TemporaryDirectory() as temp:
+            directory = Path(temp) / "personal"
+            for local, public in [("::", "203.0.113.5"), ("10.0.0.5", "2001:db8::5")]:
+                with self.subTest(local=local, public=public):
+                    result = subprocess.run(["sh", SCRIPT, "--personal", local, public, directory],
+                                            capture_output=True)
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertFalse(directory.exists())
+
     def test_personal_account_is_private_and_preserved_on_retry(self):
         with tempfile.TemporaryDirectory() as temp:
             directory = Path(temp) / "personal"
