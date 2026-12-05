@@ -1,8 +1,9 @@
 use super::privacy_display_plan::{
     candidate_sort_key, canonical_source_groups, dpi_scale_percent, format_available_target_log,
     format_call_log, format_display_error, format_indexed_path_log, normalize_origin_positions,
-    normalize_rotation, normalize_scaling, relative_dpi_for_percent, select_grouped_source_paths,
-    ApplyPersistence, AvailableTargetLogInfo, PathLogInfo, PlanStrategy, MODE_IDX_INVALID,
+    normalize_rotation, normalize_scaling, refresh_rate_candidates, refresh_rate_equivalent,
+    relative_dpi_for_percent, rounded_refresh_hz, select_grouped_source_paths, ApplyPersistence,
+    AvailableTargetLogInfo, PathLogInfo, PlanStrategy, MODE_IDX_INVALID,
 };
 use std::{
     fs::OpenOptions,
@@ -147,6 +148,11 @@ pub struct VirtualPlan {
     active: PlanAttempt,
     fallbacks: Vec<PlanAttempt>,
     primary_dpi_percent: Option<u32>,
+    /// Whole-Hz rate of the pre-privacy physical primary. Tracked separately from the
+    /// active attempt because a fallback attempt may leave the requested rate
+    /// unspecified, and Windows then silently selects the virtual display's default
+    /// mode (60 Hz on MttVDD).
+    desired_refresh_hz: Option<u32>,
 }
 
 impl VirtualPlan {
@@ -257,19 +263,25 @@ impl VirtualPlan {
         if actual.rotation != wanted.rotation {
             return false;
         }
-        if wanted.refreshRate.Numerator != 0 && wanted.refreshRate.Denominator != 0 {
-            if actual.refreshRate.Denominator == 0 {
-                return false;
-            }
-            let lhs =
-                u64::from(actual.refreshRate.Numerator) * u64::from(wanted.refreshRate.Denominator);
-            let rhs =
-                u64::from(wanted.refreshRate.Numerator) * u64::from(actual.refreshRate.Denominator);
-            if lhs != rhs {
-                return false;
-            }
+        let wanted_rate = (
+            wanted.refreshRate.Numerator,
+            wanted.refreshRate.Denominator,
+        );
+        let actual_rate = (
+            actual.refreshRate.Numerator,
+            actual.refreshRate.Denominator,
+        );
+        if wanted_rate.0 != 0 && wanted_rate.1 != 0 {
+            return refresh_rate_equivalent(actual_rate, wanted_rate);
         }
-        true
+        // An unspecified plan rate lets Windows fall back to the virtual display's
+        // default mode. Never accept that as "already active" when the physical
+        // primary ran faster, otherwise a saved 60 Hz topology sticks for the whole
+        // session and streaming stays capped at 60 fps.
+        match self.desired_refresh_hz {
+            Some(hz) => rounded_refresh_hz(actual_rate.0, actual_rate.1) == Some(hz),
+            None => true,
+        }
     }
 
     pub fn still_private(&self, log_dir: &Path) -> bool {
@@ -878,6 +890,10 @@ impl Topology {
             .ok_or("无法读取当前主屏的桌面分辨率。")?;
         let primary_dpi_percent =
             source_dpi_percent(primary.sourceInfo.adapterId, primary.sourceInfo.id);
+        let desired_refresh_hz = rounded_refresh_hz(
+            primary.targetInfo.refreshRate.Numerator,
+            primary.targetInfo.refreshRate.Denominator,
+        );
         let mut attempts = Vec::new();
         for raw in candidates {
             build_attempts_for_candidate(raw, &all.modes, primary, desktop, &mut attempts);
@@ -892,6 +908,7 @@ impl Topology {
                         active: attempt,
                         fallbacks: iter.collect(),
                         primary_dpi_percent,
+                        desired_refresh_hz,
                     });
                 }
                 Err(code) => last_code = code,
@@ -933,13 +950,23 @@ fn build_attempts_for_candidate(
     if rotation != DISPLAYCONFIG_ROTATION_IDENTITY {
         rotations.push(DISPLAYCONFIG_ROTATION_IDENTITY);
     }
+    let rates = refresh_rate_candidates(
+        primary.targetInfo.refreshRate.Numerator,
+        primary.targetInfo.refreshRate.Denominator,
+    );
     for rotation in rotations {
         let mut path = normalized_path_without_target_mode(raw, 0);
         path.targetInfo.rotation = rotation;
-        let rate = primary.targetInfo.refreshRate;
-        if rate.Numerator != 0 && rate.Denominator != 0 {
+        // Ask for a rate MttVDD actually exposes before falling back to an unspecified
+        // rate: without SDC_ALLOW_CHANGES, an unsupported rational (the physical
+        // panel's 143998/1000) fails validation and Windows then defaults the virtual
+        // display to 60 Hz.
+        for &(numerator, denominator) in &rates {
             let mut preferred = path;
-            preferred.targetInfo.refreshRate = rate;
+            preferred.targetInfo.refreshRate = DISPLAYCONFIG_RATIONAL {
+                Numerator: numerator,
+                Denominator: denominator,
+            };
             out.push(PlanAttempt {
                 topology: Topology {
                     paths: vec![preferred],
@@ -1021,12 +1048,95 @@ mod tests {
             },
             fallbacks: Vec::new(),
             primary_dpi_percent: None,
+            desired_refresh_hz: Some(144),
         };
         assert!(plan.matches_exact(&make(3840, 2160, 1, 144, 1)));
         assert!(plan.matches_exact(&make(3840, 2160, 1, 288, 2)));
+        // A physical panel's fractional rate is the same mode as the whole-Hz one MttVDD exposes.
+        assert!(plan.matches_exact(&make(3840, 2160, 1, 143998, 1000)));
+        assert!(plan.matches_exact(&make(3840, 2160, 1, 144001, 1000)));
         assert!(!plan.matches_exact(&make(3840, 2160, 1, 60, 1)));
         assert!(!plan.matches_exact(&make(3840, 2160, 2, 144, 1)));
         assert!(!plan.matches_exact(&make(1920, 1080, 1, 144, 1)));
+    }
+
+    #[test]
+    fn an_unspecified_plan_rate_still_rejects_the_virtual_default_60hz() {
+        let make = |num, den| {
+            let mut path = DISPLAYCONFIG_PATH_INFO::default();
+            path.targetInfo.adapterId.LowPart = 0x5f41_39e9;
+            path.targetInfo.id = 256;
+            path.targetInfo.rotation = DISPLAYCONFIG_ROTATION_IDENTITY;
+            path.targetInfo.refreshRate = DISPLAYCONFIG_RATIONAL {
+                Numerator: num,
+                Denominator: den,
+            };
+            let mut mode = DISPLAYCONFIG_MODE_INFO::default();
+            mode.infoType = DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE;
+            mode.Anonymous.sourceMode.width = 3840;
+            mode.Anonymous.sourceMode.height = 2160;
+            Topology {
+                paths: vec![path],
+                modes: vec![mode],
+            }
+        };
+        let plan = VirtualPlan {
+            active: PlanAttempt {
+                topology: make(0, 0),
+                strategy: PlanStrategy::SuppliedSourceOnly,
+                config_flags: SDC_USE_SUPPLIED_DISPLAY_CONFIG,
+            },
+            fallbacks: Vec::new(),
+            primary_dpi_percent: None,
+            desired_refresh_hz: Some(144),
+        };
+        // Windows defaulted the virtual display to 60 Hz. Treating that topology as
+        // "already active" is what kept 4K 144 fps streaming capped at 60 fps.
+        assert!(!plan.matches_exact(&make(60, 1)));
+        assert!(!plan.matches_exact(&make(0, 0)));
+        assert!(plan.matches_exact(&make(144, 1)));
+        assert!(plan.matches_exact(&make(143998, 1000)));
+    }
+
+    #[test]
+    fn a_fractional_physical_rate_also_offers_the_whole_hz_virtual_mode() {
+        let mut desktop = DISPLAYCONFIG_SOURCE_MODE::default();
+        desktop.width = 3840;
+        desktop.height = 2160;
+        let mut primary = DISPLAYCONFIG_PATH_INFO::default();
+        primary.targetInfo.refreshRate = DISPLAYCONFIG_RATIONAL {
+            Numerator: 143998,
+            Denominator: 1000,
+        };
+        let mut mode = DISPLAYCONFIG_MODE_INFO::default();
+        mode.infoType = DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE;
+        mode.Anonymous.sourceMode = desktop;
+        primary.sourceInfo.Anonymous.modeInfoIdx = 0;
+        let original = Topology {
+            paths: vec![primary],
+            modes: vec![mode],
+        };
+        let (p, src) = original.primary_path().unwrap();
+        let mut candidates = Vec::new();
+        build_attempts_for_candidate(
+            DISPLAYCONFIG_PATH_INFO::default(),
+            &[],
+            p,
+            src,
+            &mut candidates,
+        );
+        let rates: Vec<(u32, u32)> = candidates
+            .iter()
+            .map(|c| {
+                let rate = c.topology.paths[0].targetInfo.refreshRate;
+                (rate.Numerator, rate.Denominator)
+            })
+            .collect();
+        assert_eq!(rates[0], (143998, 1000));
+        assert_eq!(rates[1], (144, 1));
+        // Both explicit rates must be tried before any attempt that lets Windows choose.
+        let first_unspecified = rates.iter().position(|&rate| rate.0 == 0).unwrap();
+        assert!(first_unspecified > 1);
     }
 
     #[test]
