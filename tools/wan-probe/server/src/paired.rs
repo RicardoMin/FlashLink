@@ -1,9 +1,11 @@
 // SPDX-License-Identifier: GPL-3.0-only
-use crate::rooms::{direct_sdp, lower_hex};
+use crate::rooms::{lower_hex, valid_sdp};
+use crate::turn::Issuer;
 use bytes::Bytes;
 use flashlink_wan_signaling::Envelope;
 use hyper::StatusCode;
 use std::collections::{BTreeSet, HashMap};
+use std::net::IpAddr;
 use std::time::{Duration, Instant};
 
 const MAX_HOSTS: usize = 1024;
@@ -19,13 +21,41 @@ type Reply = Result<Option<Bytes>, StatusCode>;
 
 struct Host {
     base: u16,
+    relay_supported: bool,
     clients: BTreeSet<String>,
     signed_at: u64,
     last_seen: Instant,
 }
 
+#[derive(PartialEq, Eq)]
+enum RelayOffer {
+    Direct,
+    Automatic,
+    ClientProvided,
+}
+
+impl RelayOffer {
+    fn from_signed_sdp(sdp: &str) -> Self {
+        if sdp
+            .lines()
+            .any(|line| line == "a=x-flashlink-client-turn:1")
+        {
+            return Self::ClientProvided;
+        }
+        if sdp.lines().any(|line| {
+            line == "a=x-flashlink-relay:1"
+                || (line.starts_with("a=candidate:")
+                    && line.split_ascii_whitespace().nth(7) == Some("relay"))
+        }) {
+            return Self::Automatic;
+        }
+        Self::Direct
+    }
+}
+
 struct Session {
     offer: Envelope,
+    relay_offer: RelayOffer,
     answer: Option<Envelope>,
     created: Instant,
     last_delivery: Option<Instant>,
@@ -35,6 +65,7 @@ struct Session {
 
 #[derive(Default)]
 pub struct Directory {
+    turn: Option<Issuer>,
     hosts: HashMap<String, Host>,
     sessions: HashMap<(String, String, String), Session>,
 }
@@ -72,18 +103,35 @@ fn trace_session(session: &str, unix: u64, event: &'static str) {
 }
 
 impl Directory {
+    pub fn new(turn: Option<Issuer>) -> Self {
+        Self {
+            turn,
+            ..Self::default()
+        }
+    }
     pub fn knows_host(&self, host: &str) -> bool {
         self.hosts.contains_key(host)
     }
 
     // Caller verifies the envelope signature and timestamp before taking the lock.
-    pub fn exchange(&mut self, message: Envelope, now: Instant, unix: u64) -> Reply {
+    #[cfg(test)]
+    fn exchange(&mut self, message: Envelope, now: Instant, unix: u64) -> Reply {
+        self.exchange_from(message, now, unix, IpAddr::from([192, 0, 2, 1]))
+    }
+
+    pub fn exchange_from(
+        &mut self,
+        message: Envelope,
+        now: Instant,
+        unix: u64,
+        peer: IpAddr,
+    ) -> Reply {
         self.hosts
             .retain(|_, host| now.duration_since(host.last_seen) < HISTORY);
         self.sessions
             .retain(|_, s| now.duration_since(s.created) < HISTORY);
-        if message.op == "poll" {
-            return self.poll(message, now, unix);
+        if matches!(message.op.as_str(), "poll" | "poll-turn") {
+            return self.poll(message, now, unix, peer);
         }
 
         let host = self
@@ -94,7 +142,19 @@ impl Directory {
             })
             .ok_or(StatusCode::NOT_FOUND)?;
         if message.op == "locate" {
-            return json(&serde_json::json!({ "base": host.base }));
+            let mut response = serde_json::json!({ "base": host.base });
+            if host.relay_supported {
+                response["relaySupported"] = true.into();
+                response["clientTurnSupported"] = true.into();
+                if let Some(turn) = self
+                    .turn
+                    .as_mut()
+                    .and_then(|t| t.issue(peer, &message.host, "client", unix))
+                {
+                    response["turn"] = turn;
+                }
+            }
+            return json(&response);
         }
 
         let id = (
@@ -103,13 +163,20 @@ impl Directory {
             message.session.clone(),
         );
         if matches!(message.op.as_str(), "offer" | "answer")
-            && (message.data.len() > 32 * 1024 || !direct_sdp(message.data.as_bytes()))
+            && (message.data.len() > 32 * 1024
+                || !valid_sdp(message.data.as_bytes(), host.relay_supported))
         {
             return Err(StatusCode::BAD_REQUEST);
         }
         if let Some(room) = self.sessions.get_mut(&id) {
             if room.revoked {
                 return Err(StatusCode::NOT_FOUND);
+            }
+            if message.op == "answer"
+                && room.relay_offer == RelayOffer::Direct
+                && !valid_sdp(message.data.as_bytes(), false)
+            {
+                return Err(StatusCode::BAD_REQUEST);
             }
             return match message.op.as_str() {
                 "offer" if message.data == room.offer.data => Ok(None),
@@ -158,10 +225,12 @@ impl Directory {
             return Err(StatusCode::TOO_MANY_REQUESTS);
         }
         trace_session(&message.session, unix, "offer_accepted");
+        let relay_offer = RelayOffer::from_signed_sdp(&message.data);
         self.sessions.insert(
             id,
             Session {
                 offer: message,
+                relay_offer,
                 answer: None,
                 created: now,
                 last_delivery: None,
@@ -172,12 +241,15 @@ impl Directory {
         Ok(None)
     }
 
-    fn poll(&mut self, message: Envelope, now: Instant, unix: u64) -> Reply {
+    fn poll(&mut self, message: Envelope, now: Instant, unix: u64, peer: IpAddr) -> Reply {
         let (base, clients) = roster(&message.data)?;
+        let relay_supported = message.op == "poll-turn";
         if let Some(host) = self.hosts.get_mut(&message.host) {
             if message.time < host.signed_at
                 || (message.time == host.signed_at
-                    && (host.clients != clients || host.base != base))
+                    && (host.clients != clients
+                        || host.base != base
+                        || host.relay_supported != relay_supported))
             {
                 return Err(StatusCode::CONFLICT);
             }
@@ -189,12 +261,16 @@ impl Directory {
                     .values_mut()
                     .filter(|s| s.offer.host == message.host)
                 {
-                    if !clients.contains(&s.offer.client) || host.base != base {
+                    if !clients.contains(&s.offer.client)
+                        || host.base != base
+                        || (!relay_supported && s.relay_offer != RelayOffer::Direct)
+                    {
                         s.revoked = true;
                     }
                 }
                 *host = Host {
                     base,
+                    relay_supported,
                     clients,
                     signed_at: message.time,
                     last_seen: now,
@@ -208,6 +284,7 @@ impl Directory {
                 message.host.clone(),
                 Host {
                     base,
+                    relay_supported,
                     clients,
                     signed_at: message.time,
                     last_seen: now,
@@ -227,7 +304,15 @@ impl Directory {
             })
             .min_by_key(|s| (s.last_delivery, s.created));
         if let Some(s) = next {
-            let reply = json(&s.offer)?;
+            let turn = self
+                .turn
+                .as_mut()
+                .filter(|_| s.relay_offer == RelayOffer::Automatic && relay_supported)
+                .and_then(|t| t.issue(peer, &message.host, "host", unix));
+            let reply = match turn {
+                Some(turn) => json(&serde_json::json!({"offer": s.offer, "turn": turn}))?,
+                None => json(&s.offer)?,
+            };
             if s.last_delivery.is_none() {
                 trace_session(&s.offer.session, unix, "offer_in_poll_response");
             }
@@ -261,6 +346,77 @@ mod tests {
     }
     fn poll(time: u64) -> Envelope {
         msg("poll", time, &format!("47989\n{}", "b".repeat(64)))
+    }
+
+    #[test]
+    fn paired_relay_requires_capabilities_and_roster_and_preserves_signed_offer() {
+        let now = Instant::now();
+        let mut dir = Directory::new(Some(Issuer::for_test()));
+        let mut modern_poll = poll(100);
+        modern_poll.op = "poll-turn".into();
+        dir.exchange(modern_poll.clone(), now, 100).unwrap();
+        let decode = |reply: Reply| {
+            serde_json::from_slice::<serde_json::Value>(&reply.unwrap().unwrap()).unwrap()
+        };
+        let mut locate = msg("locate", 101, "");
+        locate.client = "f".repeat(64);
+        assert_eq!(dir.exchange(locate, now, 101), Err(StatusCode::NOT_FOUND));
+        let response = decode(dir.exchange(msg("locate", 101, ""), now, 101));
+        assert_eq!(response["relaySupported"], true);
+        assert_eq!(response["clientTurnSupported"], true);
+        assert_eq!(response["turn"]["host"], "turn.example");
+
+        // If client TURN gathering failed, its signed capability still lets
+        // the host gather its own relay candidate and send it in the answer.
+        let offer = msg("offer", 101, &format!("{SDP}a=x-flashlink-relay:1\r\n"));
+        dir.exchange(offer.clone(), now, 101).unwrap();
+        modern_poll.time = 102;
+        let response = decode(dir.exchange(modern_poll, now, 102));
+        assert_eq!(response["offer"], serde_json::to_value(offer).unwrap());
+        assert_eq!(response["turn"]["host"], "turn.example");
+        dir.exchange(
+            msg("answer", 102, &SDP.replace("typ host", "typ relay")),
+            now,
+            102,
+        )
+        .unwrap();
+        dir.exchange(msg("poll", 103, "47989"), now, 103).unwrap();
+        assert_eq!(
+            dir.exchange(msg("locate", 104, ""), now, 104),
+            Err(StatusCode::NOT_FOUND)
+        );
+        dir.exchange(poll(105), now, 105).unwrap();
+        let legacy = decode(dir.exchange(msg("locate", 105, ""), now, 105));
+        assert_eq!(legacy, serde_json::json!({"base":47989}));
+    }
+
+    #[test]
+    fn client_provided_turn_keeps_the_host_off_the_official_service() {
+        let now = Instant::now();
+        let mut dir = Directory::new(Some(Issuer::for_test()));
+        let mut host = poll(100);
+        host.op = "poll-turn".into();
+        dir.exchange(host.clone(), now, 100).unwrap();
+        let sdp = format!("{SDP}a=x-flashlink-relay:1\r\na=x-flashlink-client-turn:1\r\n")
+            .replace("typ host", "typ relay");
+        let offer = msg("offer", 101, &sdp);
+        dir.exchange(offer.clone(), now, 101).unwrap();
+        host.time = 102;
+        let payload = dir.exchange(host, now, 102).unwrap().unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&payload).unwrap();
+        assert_eq!(body, serde_json::to_value(offer).unwrap());
+        assert!(body.get("turn").is_none());
+        // Remote relay candidates remain valid independently of who allocated them.
+        let answer = msg("answer", 103, &SDP.replace("typ host", "typ relay"));
+        assert_eq!(dir.exchange(answer.clone(), now, 103), Ok(None));
+        let read = dir
+            .exchange(msg("read", 104, ""), now, 104)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&read).unwrap(),
+            serde_json::to_value(answer).unwrap()
+        );
     }
 
     #[test]
