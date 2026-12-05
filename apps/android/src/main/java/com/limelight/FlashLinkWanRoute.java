@@ -264,7 +264,7 @@ final class FlashLinkWanRoute implements AutoCloseable {
         long remaining = deadline - SystemClock.elapsedRealtime();
         if (remaining <= 0) {
             diagnostic.mark(stage.name() + "_timeout");
-            if (stage == Wait.CHANNEL) {
+            if (stage == Wait.OFFER || stage == Wait.CHANNEL) {
                 String reason = diagnostic.failureMessage();
                 if (reason != null) throw new Failure(reason, null);
             }
