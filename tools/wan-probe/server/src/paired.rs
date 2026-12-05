@@ -146,12 +146,15 @@ impl Directory {
             if host.relay_supported {
                 response["relaySupported"] = true.into();
                 response["clientTurnSupported"] = true.into();
-                if let Some(turn) = self
-                    .turn
-                    .as_mut()
-                    .and_then(|t| t.issue(peer, &message.host, "client", unix))
-                {
-                    response["turn"] = turn;
+                if let Some(issuer) = self.turn.as_mut() {
+                    // The host can still obtain the official relay even when this
+                    // client has no allocation. Apply the hint after ICE selection.
+                    if let Some(rate) = issuer.start_kbps(&message.host) {
+                        response["turnStartKbps"] = rate.into();
+                    }
+                    if let Some(turn) = issuer.issue(peer, &message.host, "client", unix) {
+                        response["turn"] = turn;
+                    }
                 }
             }
             return json(&response);
@@ -364,6 +367,7 @@ mod tests {
         let response = decode(dir.exchange(msg("locate", 101, ""), now, 101));
         assert_eq!(response["relaySupported"], true);
         assert_eq!(response["clientTurnSupported"], true);
+        assert_eq!(response["turnStartKbps"], 2000);
         assert_eq!(response["turn"]["host"], "turn.example");
 
         // If client TURN gathering failed, its signed capability still lets
@@ -417,6 +421,36 @@ mod tests {
             serde_json::from_slice::<serde_json::Value>(&read).unwrap(),
             serde_json::to_value(answer).unwrap()
         );
+    }
+
+    #[test]
+    fn starting_bitrate_reaches_client_for_host_only_allocation() {
+        let now = Instant::now();
+        let mobile = IpAddr::from([192, 0, 2, 1]);
+        let desktop = IpAddr::from([198, 51, 100, 1]);
+        let mut issuer = Issuer::for_test();
+        for n in 0..8 {
+            issuer
+                .issue(mobile, &format!("{n:064x}"), "client", 100)
+                .unwrap();
+        }
+        let mut dir = Directory::new(Some(issuer));
+        let mut host = poll(100);
+        host.op = "poll-turn".into();
+        dir.exchange_from(host.clone(), now, 100, desktop).unwrap();
+        let locate = dir
+            .exchange_from(msg("locate", 101, ""), now, 101, mobile)
+            .unwrap()
+            .unwrap();
+        let location: serde_json::Value = serde_json::from_slice(&locate).unwrap();
+        assert!(location.get("turn").is_none());
+        assert_eq!(location["turnStartKbps"], 2000);
+        let offer = msg("offer", 101, &format!("{SDP}a=x-flashlink-relay:1\r\n"));
+        dir.exchange_from(offer, now, 101, mobile).unwrap();
+        host.time = 102;
+        let delivery = dir.exchange_from(host, now, 102, desktop).unwrap().unwrap();
+        let delivery: serde_json::Value = serde_json::from_slice(&delivery).unwrap();
+        assert_eq!(delivery["turn"]["host"], "turn.example");
     }
 
     #[test]

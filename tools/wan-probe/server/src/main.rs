@@ -24,7 +24,7 @@ async fn main() -> Result<(), Error> {
     let mut args = env::args().skip(1);
     while let Some(arg) = args.next() {
         if matches!(arg.as_str(), "-h" | "--help") {
-            println!("wan-coordinator --https HOST:PORT --cert CERT.pem --key KEY.pem [--token-file FILE] [--turn-host HOST --turn-secret-file FILE [--turn-port PORT] [--turn-hosts-file FILE] [--turn-relay-only true|false]]");
+            println!("wan-coordinator --https HOST:PORT --cert CERT.pem --key KEY.pem [--token-file FILE] [--turn-host HOST --turn-secret-file FILE [--turn-port PORT] [--turn-hosts-file FILE] [--turn-start-kbps 500..150000] [--turn-relay-only true|false]]");
             return Ok(());
         }
         let value = args.next().ok_or("missing option value")?;
@@ -37,6 +37,7 @@ async fn main() -> Result<(), Error> {
             "--turn-secret-file" => turn.secret_file = Some(value.into()),
             "--turn-hosts-file" => turn.hosts_file = Some(value.into()),
             "--turn-port" => turn.port = Some(value.parse()?),
+            "--turn-start-kbps" => turn.start_kbps = Some(turn::parse_start_kbps(&value)?),
             "--turn-relay-only" => turn.relay_only = value.parse()?,
             _ => return Err(format!("unknown option {arg}").into()),
         }

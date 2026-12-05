@@ -23,6 +23,12 @@ final class FlashLinkWanProbe {
                 + (custom ? "a=x-flashlink-client-turn:1\r\n" : "");
     }
 
+    static int relayStartKbps(String route, boolean custom, Object suggestion) {
+        if (!"relay".equals(route) || custom || !(suggestion instanceof Integer)) return 0;
+        int kbps = (Integer) suggestion;
+        return FlashLinkLiveSetting.Kind.BITRATE.valid(kbps) ? kbps : 0;
+    }
+
     /** Only an explicitly configured STUN destination can be passed to the bridge. */
     static String checkedAlternate(String primary, String value) {
         if (value.isEmpty()) return "";

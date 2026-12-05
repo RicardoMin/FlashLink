@@ -31,6 +31,7 @@ import android.widget.ScrollView;
 import android.widget.TextView;
 
 import com.limelight.binding.PlatformBinding;
+import com.limelight.preferences.PreferenceConfiguration;
 import com.limelight.computers.ComputerDatabaseManager;
 import com.limelight.computers.IdentityManager;
 import com.limelight.nvstream.http.ComputerDetails;
@@ -566,6 +567,7 @@ public final class FlashLinkSessionActivity extends Activity {
             boolean bridged = false;
             boolean rememberAddress = true;
             String route = "局域网直连";
+            int relayStartKbps = 0;
             int verifiedCapability = -1;
             if (saved != null) {
                 stage = "验证已配对的电脑";
@@ -619,6 +621,7 @@ public final class FlashLinkSessionActivity extends Activity {
                     address = attempt.open();
                     bridged = true;
                     route = attempt.selectedRoute();
+                    relayStartKbps = attempt.relayStartKbps();
                     rememberAddress = false;
                     http = client(address, address.port - 5, uid, trusted);
                     details = http.getComputerDetails(http.getAuthenticatedServerInfo());
@@ -713,6 +716,13 @@ public final class FlashLinkSessionActivity extends Activity {
                 throw new UserVisibleError("电脑正在串流另一个应用，请先结束那次串流。");
             }
             Intent game = ServerHelper.createStartIntent(this, desktop, details, uid);
+            if (relayStartKbps > 0) {
+                PreferenceConfiguration prefs = PreferenceConfiguration.readPreferences(this);
+                if (prefs.bitrate > relayStartKbps) {
+                    FlashLinkQuality quality = new FlashLinkQuality(prefs.width, prefs.height, prefs.fps, relayStartKbps);
+                    game.putExtra(FlashLinkQuality.EXTRA, quality.toArray());
+                }
+            }
             game.putExtra(FlashLinkActivity.ID, digest);
             game.putExtra(FlashLinkWanSettings.ROUTE, route);
             game.putExtra(FlashLinkGame.PUBLIC_DIRECT, verifiedCapability >= 0);

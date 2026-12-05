@@ -66,6 +66,7 @@ final class FlashLinkWanRoute implements AutoCloseable {
     private Thread bridgeOutput;
     private volatile boolean closed;
     private String selectedRoute = "P2P 直连";
+    private int relayStartKbps;
     // SessionCore admits one foreground player. Its bridge must outlive a stopped
     // connection Activity that Android may reclaim while the Game remains visible.
     private static FlashLinkWanRoute playing;
@@ -183,7 +184,9 @@ final class FlashLinkWanRoute implements AutoCloseable {
         File route = new File(directory, "route");
         if (route.isFile()) {
             try (InputStream in = new FileInputStream(route)) {
-                selectedRoute = FlashLinkWanProbe.routeLabel(read(in, 32).trim());
+                String selected = read(in, 32).trim();
+                selectedRoute = FlashLinkWanProbe.routeLabel(selected);
+                relayStartKbps = FlashLinkWanProbe.relayStartKbps(selected, custom, location.opt("turnStartKbps"));
             }
         }
         diagnostic.mark("bridge_ready");
@@ -191,6 +194,7 @@ final class FlashLinkWanRoute implements AutoCloseable {
     }
 
     String selectedRoute() { return selectedRoute; }
+    int relayStartKbps() { return relayStartKbps; }
 
     private FlashLinkTurn chooseTurn(JSONObject location, boolean custom) {
         if (!location.optBoolean("relaySupported", false)) {

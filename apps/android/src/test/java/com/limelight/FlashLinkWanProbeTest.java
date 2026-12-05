@@ -31,5 +31,10 @@ public final class FlashLinkWanProbeTest {
         assert FlashLinkWanProbe.offer("sdp\r\n", true, false).equals("sdp\r\na=x-flashlink-relay:1\r\n");
         assert FlashLinkWanProbe.offer("sdp", true, true).endsWith("\r\na=x-flashlink-client-turn:1\r\n");
         assert FlashLinkWanProbe.offer("sdp", false, true).equals("sdp");
+        assert FlashLinkWanProbe.relayStartKbps("relay", false, 1500) == 1500;
+        assert FlashLinkWanProbe.relayStartKbps("relay", true, 1500) == 0;
+        assert FlashLinkWanProbe.relayStartKbps("ipv6", false, 1500) == 0;
+        assert FlashLinkWanProbe.relayStartKbps("relay", false, 499) == 0;
+        assert FlashLinkWanProbe.relayStartKbps("relay", false, "1500") == 0;
     }
 }

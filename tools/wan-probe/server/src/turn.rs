@@ -12,6 +12,14 @@ use std::{
 const MAX_SOURCES: usize = 4096;
 const HOSTS_PER_SOURCE: usize = 8;
 
+pub fn parse_start_kbps(value: &str) -> Result<u32, super::Error> {
+    let bitrate = value.parse::<u32>()?;
+    if !(500..=150_000).contains(&bitrate) {
+        return Err("--turn-start-kbps must be between 500 and 150000".into());
+    }
+    Ok(bitrate)
+}
+
 pub fn source_network(ip: IpAddr) -> IpAddr {
     match ip.to_canonical() {
         IpAddr::V6(v6) => IpAddr::V6((u128::from(v6) & (u128::MAX << 64)).into()),
@@ -25,6 +33,7 @@ pub struct Options {
     pub secret_file: Option<PathBuf>,
     pub hosts_file: Option<PathBuf>,
     pub port: Option<u16>,
+    pub start_kbps: Option<u32>,
     pub relay_only: bool,
 }
 
@@ -34,6 +43,7 @@ pub struct Issuer {
     key: hmac::Key,
     hosts: Option<BTreeSet<String>>,
     relay_only: bool,
+    start_kbps: Option<u32>,
     granted: HashMap<IpAddr, HashMap<String, u64>>,
 }
 
@@ -43,6 +53,7 @@ impl Options {
             && self.secret_file.is_none()
             && self.hosts_file.is_none()
             && self.port.is_none()
+            && self.start_kbps.is_none()
             && !self.relay_only
         {
             return Ok(None);
@@ -89,6 +100,7 @@ impl Options {
             key: hmac::Key::new(hmac::HMAC_SHA1_FOR_LEGACY_USE_ONLY, secret.as_bytes()),
             hosts,
             relay_only: self.relay_only,
+            start_kbps: self.start_kbps,
             granted: HashMap::new(),
         }))
     }
@@ -106,16 +118,21 @@ impl Issuer {
             ),
             hosts: None,
             relay_only: false,
+            start_kbps: Some(2000),
             granted: HashMap::new(),
         }
     }
 
+    fn allows(&self, host: &str) -> bool {
+        self.hosts.as_ref().is_none_or(|hosts| hosts.contains(host))
+    }
+
+    pub fn start_kbps(&self, host: &str) -> Option<u32> {
+        self.start_kbps.filter(|_| self.allows(host))
+    }
+
     pub fn issue(&mut self, peer: IpAddr, host: &str, role: &str, now: u64) -> Option<Value> {
-        if self
-            .hosts
-            .as_ref()
-            .is_some_and(|hosts| !hosts.contains(host))
-        {
+        if !self.allows(host) {
             return None;
         }
         let source = source_network(peer);
@@ -156,6 +173,21 @@ impl Issuer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn optional_starting_bitrate_uses_client_supported_bounds_and_host_entitlement() {
+        for value in ["-1", "0", "499", "150001", "1.5"] {
+            assert!(parse_start_kbps(value).is_err());
+        }
+        assert_eq!(parse_start_kbps("500").unwrap(), 500);
+        assert_eq!(parse_start_kbps("150000").unwrap(), 150000);
+        let mut issuer = Issuer::for_test();
+        issuer.hosts = Some(BTreeSet::new());
+        assert_eq!(issuer.start_kbps("host"), None);
+        issuer.hosts = None;
+        issuer.start_kbps = None;
+        assert_eq!(issuer.start_kbps("host"), None);
+    }
 
     #[test]
     fn sybil_registrations_share_a_budget_per_source_network_and_grants_expire() {
