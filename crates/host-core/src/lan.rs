@@ -1,6 +1,9 @@
 //! Nearby discovery is public. A device becomes trusted only through Sunshine's
-//! pairing exchange after the local Windows user approves the matching request.
+//! pairing exchange after the local host user approves the matching request.
+pub use crate::audio_wire;
+use crate::audio_wire::{Phase, PlaybackTarget, Report, Streams};
 use crate::lease::ClientAuth;
+use crate::wallpaper::{wire as wallpaper_wire, NoopWallpaperProvider, WallpaperProvider};
 use if_addrs::IfAddr;
 use rustls::pki_types::{pem::PemObject, CertificateDer, PrivateKeyDer};
 use rustls::{ServerConfig, ServerConnection, StreamOwned};
@@ -13,13 +16,6 @@ use std::sync::mpsc::{self, Receiver, Sender, SyncSender};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
-
-#[path = "audio_wire.rs"]
-pub mod audio_wire;
-use audio_wire::{Phase, PlaybackTarget, Report, Streams};
-#[path = "wallpaper_wire.rs"]
-mod wallpaper_wire;
-use crate::wallpaper::WallpaperCache;
 
 pub const DISCOVERY_PORT: u16 = 47980;
 const LIFETIME: Duration = Duration::from_secs(90);
@@ -170,8 +166,19 @@ fn token_ok(token: &str) -> bool {
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
-pub(super) fn display_name(s: &str) -> String {
-    s.chars().filter(|c| !c.is_control() && !matches!(c, '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}')).take(64).collect::<String>().trim().to_owned()
+pub fn display_name(s: &str) -> String {
+    s.chars()
+        .filter(|c| {
+            !c.is_control()
+                && !matches!(
+                    c,
+                    '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}'
+                )
+        })
+        .take(64)
+        .collect::<String>()
+        .trim()
+        .to_owned()
 }
 
 fn discover_nonce(query: &[u8]) -> Option<&str> {
@@ -337,11 +344,7 @@ fn receive(
     };
     let report_desktop = live && line.starts_with(b"FLASHLINK_STREAM/3") && owner.is_some();
     if report_desktop {
-        #[cfg(windows)]
-        let restricted =
-            !session.secure_desktop_available && super::privacy::input_desktop_restricted();
-        #[cfg(not(windows))]
-        let restricted = false;
+        let restricted = (session.desktop_restricted)();
         encrypted.write_all(if restricted {
             b"RESTRICTED "
         } else {
@@ -373,15 +376,16 @@ struct ControlCertificates {
     paired_devices: PathBuf,
 }
 
+pub type DesktopRestrictedCheck = Arc<dyn Fn() -> bool + Send + Sync>;
+
 #[derive(Clone)]
 pub struct SessionControls {
     cert: ControlCertificates,
     key: PathBuf,
     streams: Arc<Mutex<Streams>>,
     controls: SyncSender<StreamRequest>,
-    wallpapers: WallpaperCache,
-    #[cfg_attr(not(windows), allow(dead_code))]
-    secure_desktop_available: bool,
+    wallpapers: Arc<dyn WallpaperProvider>,
+    desktop_restricted: DesktopRestrictedCheck,
 }
 
 fn control_tls(
@@ -391,7 +395,7 @@ fn control_tls(
 ) -> io::Result<Arc<ServerConfig>> {
     let key = PrivateKeyDer::from_pem_file(key_path).map_err(io::Error::other)?;
     let mut config = ServerConfig::builder()
-        .with_client_cert_verifier(Arc::new(super::lease::PairedClients(
+        .with_client_cert_verifier(Arc::new(crate::lease::PairedClients(
             cert.paired_devices.clone(),
             auth,
         )))
@@ -412,8 +416,8 @@ pub struct SessionListener {
 }
 
 impl SessionControls {
-    pub(crate) fn paired_clients(&self) -> super::lease::PairedClients {
-        super::lease::PairedClients(self.cert.paired_devices.clone(), ClientAuth::Paired)
+    pub fn paired_clients(&self) -> crate::lease::PairedClients {
+        crate::lease::PairedClients(self.cert.paired_devices.clone(), ClientAuth::Paired)
     }
 
     pub fn listen(&self, owner: [u8; 32]) -> io::Result<SessionListener> {
@@ -454,7 +458,7 @@ impl SessionListener {
     }
 }
 
-pub(crate) fn dual_stack_socket() -> io::Result<socket2::Socket> {
+pub fn dual_stack_socket() -> io::Result<socket2::Socket> {
     let socket = socket2::Socket::new(
         socket2::Domain::IPV6,
         socket2::Type::STREAM,
@@ -476,13 +480,16 @@ fn control_listener(address: Ipv4Addr, port: u16) -> io::Result<TcpListener> {
 }
 
 impl Nearby {
+    #[allow(clippy::too_many_arguments)]
     pub fn start(
         base: u16,
         name: &str,
+        default_name: &str,
         cert_path: &Path,
         key_path: &Path,
         paired_devices: &Path,
-        secure_desktop_available: bool,
+        wallpapers: Arc<dyn WallpaperProvider>,
+        desktop_restricted: DesktopRestrictedCheck,
     ) -> io::Result<Self> {
         let discovery_port = DISCOVERY_PORT;
         #[cfg(test)]
@@ -490,19 +497,22 @@ impl Nearby {
             .ok()
             .and_then(|s| s.parse::<u16>().ok())
             .unwrap_or(discovery_port);
-        Self::listen(
+        Self::listen_with_wallpaper(
             Ipv4Addr::UNSPECIFIED,
             base,
             discovery_port,
             name,
+            default_name,
             cert_path,
             key_path,
             paired_devices,
-            secure_desktop_available,
+            wallpapers,
+            desktop_restricted,
         )
     }
 
-    pub(crate) fn listen(
+    #[allow(clippy::too_many_arguments)]
+    pub fn listen(
         bind_address: Ipv4Addr,
         base: u16,
         discovery_port: u16,
@@ -510,7 +520,34 @@ impl Nearby {
         cert_path: &Path,
         key_path: &Path,
         paired_devices: &Path,
-        secure_desktop_available: bool,
+        desktop_restricted: DesktopRestrictedCheck,
+    ) -> io::Result<Self> {
+        Self::listen_with_wallpaper(
+            bind_address,
+            base,
+            discovery_port,
+            name,
+            "FlashLink Host",
+            cert_path,
+            key_path,
+            paired_devices,
+            Arc::new(NoopWallpaperProvider),
+            desktop_restricted,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn listen_with_wallpaper(
+        bind_address: Ipv4Addr,
+        base: u16,
+        discovery_port: u16,
+        name: &str,
+        default_name: &str,
+        cert_path: &Path,
+        key_path: &Path,
+        paired_devices: &Path,
+        wallpapers: Arc<dyn WallpaperProvider>,
+        desktop_restricted: DesktopRestrictedCheck,
     ) -> io::Result<Self> {
         let consent = base
             .checked_sub(8)
@@ -536,7 +573,7 @@ impl Nearby {
         let mut networks = Subnets::local()?;
         let name = display_name(name);
         let name = if name.is_empty() {
-            "Windows 电脑"
+            default_name
         } else {
             &name
         };
@@ -544,14 +581,13 @@ impl Nearby {
         let inbox = Arc::new(Mutex::new(Inbox::default()));
         let stop = Arc::new(AtomicBool::new(false));
         let (queue, signal) = (inbox.clone(), stop.clone());
-        let wallpapers = WallpaperCache::new(cert_path.parent().unwrap_or(Path::new(".")).into());
         let session_controls = SessionControls {
             cert,
             key: key_path.into(),
             streams: streams.clone(),
             controls: control_tx,
             wallpapers,
-            secure_desktop_available,
+            desktop_restricted,
         };
         let lan_controls = session_controls.clone();
         let worker = thread::Builder::new()
@@ -632,7 +668,6 @@ impl Nearby {
         self.controls.try_iter()
     }
 
-    #[cfg(windows)]
     pub fn may_resume(&self) -> bool {
         self.streams
             .lock()
