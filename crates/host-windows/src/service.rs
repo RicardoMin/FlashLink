@@ -15,7 +15,7 @@ use service_privacy::PrivacySession;
 use std::{
     env, fs,
     net::UdpSocket,
-    os::windows::process::CommandExt,
+    os::windows::{io::AsHandle, process::CommandExt},
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, TryRecvError},
@@ -357,7 +357,11 @@ fn run_engine(
     let mut next_audio_poll = next_poll;
     let mut next_deferred = Instant::now();
     let mut failures = 0;
-    let mut privacy = PrivacySession::new(dir, &nearby, &api, ui, child.id());
+    let engine_handle = child
+        .as_handle()
+        .try_clone_to_owned()
+        .map_err(|e| e.to_string())?;
+    let mut privacy = PrivacySession::new(dir, &nearby, &api, ui, engine_handle);
     let mut guard_outcome = None;
     let mut last_media = None;
     loop {

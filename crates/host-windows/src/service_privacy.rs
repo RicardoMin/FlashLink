@@ -9,7 +9,13 @@ use crate::{
     privacy_time::STALE,
 };
 use sha2::{Digest, Sha256};
-use std::{collections::HashSet, path::Path, sync::mpsc::Sender, time::Instant};
+use std::{
+    collections::HashSet,
+    os::windows::io::{AsHandle, OwnedHandle},
+    path::Path,
+    sync::mpsc::Sender,
+    time::Instant,
+};
 
 type Owner = [u8; 32];
 type SessionKey = (Owner, u32);
@@ -69,7 +75,7 @@ pub(super) struct PrivacySession<'a> {
     nearby: &'a Nearby,
     api: &'a Api,
     ui: &'a Sender<Event>,
-    pid: u32,
+    engine: OwnedHandle,
     viewers: Viewers,
     pub(super) guard: Option<Guard>,
     pub(super) requested_owner: Option<SessionKey>,
@@ -83,14 +89,14 @@ impl<'a> PrivacySession<'a> {
         nearby: &'a Nearby,
         api: &'a Api,
         ui: &'a Sender<Event>,
-        pid: u32,
+        engine: OwnedHandle,
     ) -> Self {
         Self {
             dir,
             nearby,
             api,
             ui,
-            pid,
+            engine,
             viewers: Viewers::default(),
             guard: None,
             requested_owner: None,
@@ -120,7 +126,7 @@ impl<'a> PrivacySession<'a> {
         if privacy::reconcile_deferred_restore(self.dir) {
             return Err("正在恢复原显示器布局，请稍后再开启防窥。".into());
         }
-        self.guard = Some(Guard::start(self.dir, self.pid, beat)?);
+        self.guard = Some(Guard::start(self.dir, self.engine.as_handle(), beat)?);
         self.confirmed = false;
         self.last_error = None;
         self.show(PrivacyControl::Busy, "正在切换到防窥模式…");
