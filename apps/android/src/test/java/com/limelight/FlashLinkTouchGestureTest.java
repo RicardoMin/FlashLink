@@ -518,6 +518,16 @@ public final class FlashLinkTouchGestureTest {
 
         f = new Fixture(8, 2);
         f.touch.down(7, 400, 400, 0, true);
+        f.touch.move(7, 422, 400, 60); // 22 px: past the native bounds, inside the tap tolerance.
+        f.touch.secondDown(2, 422, 400, 600, 400);
+        f.touch.pointerUp(2);
+        f.touch.up(7, 422, 400, 160); // Both fingers lift within 160 ms.
+        f.expect("right down"); // The two-finger tap keeps its own 32 px tolerance.
+        f.advance(210);
+        f.expect("right up");
+
+        f = new Fixture(8, 2);
+        f.touch.down(7, 400, 400, 0, true);
         f.touch.up(7, 400, 400, 120); // A tap still belongs to the native context.
         f.advance(1000);
         f.expect();

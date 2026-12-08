@@ -158,8 +158,7 @@ final class FlashLinkTouchGesture {
         if (!trackpad) output.fingerContact(x, y, time, false);
         if (state == State.TAP && trackpad && leftNativeTapBounds(x, y)) {
             // The native context cancels its drag timer here, so a finger that nudged the
-            // pointer before the hold must not press the button either.
-            state = State.MOVED;
+            // pointer must not press the button. The two-finger tap keeps its own tolerance.
             disarmLongPress();
         }
         if (state == State.TAP && longPressArmed && time >= longPressAt) {
@@ -170,7 +169,13 @@ final class FlashLinkTouchGesture {
         trackpadX = x;
         trackpadY = y;
         float dx = x - startX, dy = y - startY;
-        if (state == State.TAP && !trackpad && pastSlop(dx, dy)) beginSlide();
+        if (state == State.TAP && pastSlop(dx, dy)) {
+            if (trackpad) {
+                // Moving the pointer is the native context's job. Only a held finger drags.
+                state = State.MOVED;
+                disarmLongPress();
+            } else beginSlide();
+        }
         if (state == State.NATIVE_SLIDE && !sendContact(Contact.MOVE, x, y)) cancel();
         if (state == State.MOUSE_DRAG) position(x, y, false);
     }
