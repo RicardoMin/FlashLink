@@ -1,10 +1,11 @@
 //! macOS 14.2+ host service orchestration: supervises Sunshine, LAN discovery/mTLS,
-//! WAN P2P bridge, CoreAudio routing, screen-lock pause/resume, and idle-sleep prevention.
+//! optional experimental WAN P2P bridge, screen-lock pause/resume, and idle-sleep prevention.
 #[cfg(target_os = "macos")]
 use crate::{
-    audio::Playback,
     engine::{profile_dir, resolve_engine, resolve_wan_bridge, Engine},
-    native::{ensure_supported_os, host_display_name, permissions, screen_locked, Permissions, SleepGuard},
+    native::{
+        ensure_supported_os, host_display_name, permissions, screen_locked, Permissions, SleepGuard,
+    },
     process_guard::{MacBridgeSpawner, ProcessGuard},
 };
 use flashlink_host_core::management::PairedDevice;
@@ -93,6 +94,7 @@ enum Exit {
 #[cfg(target_os = "macos")]
 pub fn serve(
     options: &Options,
+    experimental_wan: bool,
     ui: &Sender<Event>,
     commands: &Receiver<Action>,
 ) -> Result<(), String> {
@@ -111,7 +113,7 @@ pub fn serve(
             return Ok(());
         }
         let _ = ui.send(Event::Status("正在启动并验证 macOS 串流引擎…".into()));
-        match run_engine(options, &engine, &dir, ui, commands)? {
+        match run_engine(options, experimental_wan, &engine, &dir, ui, commands)? {
             Exit::Stop => return Ok(()),
             Exit::DesktopChanged => {}
         }
@@ -139,26 +141,38 @@ fn wait_for_unlocked_desktop(ui: &Sender<Event>, commands: &Receiver<Action>) ->
 }
 
 #[cfg(target_os = "macos")]
-fn handle_stream_requests(nearby: &Nearby, api: &Api) {
+fn handle_stream_requests(nearby: &Nearby, api: &Api, active_sessions_supported: &mut bool) {
     for req in nearby.control_requests() {
         let reply = match req.op {
             StreamOp::Privacy(_) => {
-                "PRIVACY/1 UNAVAILABLE macOS 第一阶段不支持防窥模式\n"
-                    .to_owned()
+                "PRIVACY/1 UNAVAILABLE macOS 端暂不启用防窥模式\n".to_owned()
             }
-            StreamOp::Displays(selection) => match api.media_sessions() {
-                Ok(sessions) => {
-                    let matching: Vec<_> =
-                        sessions.iter().filter(|s| s.owner == req.owner).collect();
-                    if matching.len() == 1 && req.received_at >= matching[0].started_by {
-                        api.displays(matching[0].id, selection.as_deref(), req.deadline)
-                            .unwrap_or_else(|_| "DISPLAYS/1 UNAVAILABLE\n".into())
-                    } else {
-                        "DISPLAYS/1 UNAVAILABLE\n".into()
+            StreamOp::Displays(selection) => {
+                if !*active_sessions_supported {
+                    "DISPLAYS/1 UNAVAILABLE\n".into()
+                } else {
+                    match api.media_sessions() {
+                        Ok(sessions) => {
+                            let matching: Vec<_> =
+                                sessions.iter().filter(|s| s.owner == req.owner).collect();
+                            if matching.len() == 1 && req.received_at >= matching[0].started_by {
+                                api.displays(matching[0].id, selection.as_deref(), req.deadline)
+                                    .unwrap_or_else(|_| "DISPLAYS/1 UNAVAILABLE\n".into())
+                            } else {
+                                "DISPLAYS/1 UNAVAILABLE\n".into()
+                            }
+                        }
+                        Err(err) => {
+                            // Upstream Sunshine does not expose `active_sessions`; stop retrying
+                            // management TLS requests for this engine instance once detected.
+                            if err.contains("活跃会话") {
+                                *active_sessions_supported = false;
+                            }
+                            "DISPLAYS/1 UNAVAILABLE\n".into()
+                        }
                     }
                 }
-                Err(_) => "DISPLAYS/1 UNAVAILABLE\n".into(),
-            },
+            }
         };
         let _ = req.reply.send(reply);
     }
@@ -167,6 +181,7 @@ fn handle_stream_requests(nearby: &Nearby, api: &Api) {
 #[cfg(target_os = "macos")]
 fn run_engine(
     options: &Options,
+    experimental_wan: bool,
     engine: &Engine,
     dir: &std::path::Path,
     ui: &Sender<Event>,
@@ -201,6 +216,7 @@ fn run_engine(
         .map_err(|e| format!("启动串流引擎 {} 失败：{e}", engine.path.display()))?;
     let result = supervise_engine(
         engine,
+        experimental_wan,
         dir,
         base,
         &profile,
@@ -220,6 +236,7 @@ fn run_engine(
 #[allow(clippy::too_many_arguments)]
 fn supervise_engine(
     engine: &Engine,
+    experimental_wan: bool,
     dir: &std::path::Path,
     base: u16,
     profile: &Profile,
@@ -266,7 +283,9 @@ fn supervise_engine(
         }
     };
 
-    let nearby = Nearby::start(
+    // Phase 1 keeps basic system audio streaming via Sunshine/Moonlight and leaves automatic
+    // CoreAudio host muting/recovery disabled until per-channel mute and UID recovery land.
+    let nearby = Nearby::start_with_audio_control(
         base,
         name,
         "Mac 电脑",
@@ -275,11 +294,11 @@ fn supervise_engine(
         &profile.paired_devices,
         Arc::new(NoopWallpaperProvider),
         Arc::new(|| false),
+        false,
     )
     .map_err(|e| {
         format!("无法开启附近发现或安全配对。请关闭另一个 FlashLink 后重试。\n{e}")
     })?;
-    let mut audio = Playback::new(&nearby, &api, ui, dir);
     let _ = ui.send(Event::Online {
         base,
         exe: engine.path.clone(),
@@ -287,6 +306,9 @@ fn supervise_engine(
     });
 
     let start_wan = || {
+        if !experimental_wan {
+            return None;
+        }
         let events = ui.clone();
         let host = wan::Host::start(
             dir,
@@ -307,8 +329,8 @@ fn supervise_engine(
     };
     let mut wan = start_wan();
     let mut active: Option<(String, Approval, Instant)> = None;
+    let mut active_sessions_supported = true;
     let mut next_poll = Instant::now();
-    let mut next_audio_poll = next_poll;
     let mut failures = 0;
 
     loop {
@@ -318,13 +340,12 @@ fn supervise_engine(
                 log_note(&profile.log)
             ));
         }
-        let wait = next_audio_poll
-            .saturating_duration_since(Instant::now())
-            .min(Duration::from_millis(150));
-        match commands.recv_timeout(wait) {
+        match commands.recv_timeout(Duration::from_millis(150)) {
             Ok(Action::ReloadSignaling) => {
-                drop(wan.take());
-                wan = start_wan();
+                if experimental_wan {
+                    drop(wan.take());
+                    wan = start_wan();
+                }
             }
             Ok(Action::ListDevices) => {
                 let _ = ui.send(Event::Devices(api.devices()));
@@ -361,12 +382,8 @@ fn supervise_engine(
             _ => {}
         }
 
-        handle_stream_requests(&nearby, &api);
+        handle_stream_requests(&nearby, &api, &mut active_sessions_supported);
 
-        if Instant::now() >= next_audio_poll {
-            audio.poll();
-            next_audio_poll = Instant::now() + audio.poll_interval();
-        }
         if Instant::now() < next_poll {
             continue;
         }

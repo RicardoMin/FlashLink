@@ -304,38 +304,43 @@ fn receive(
     let mut audio_route_in_use = false;
     let mut live = false;
     let accepted = if line == b"FLASHLINK_AUDIO_CAPS/1\n" || line == b"FLASHLINK_AUDIO_CAPS/2\n" {
-        owner.is_some()
+        session.audio_control && owner.is_some()
     } else if line == b"FLASHLINK_STREAM/1\n" || line == b"FLASHLINK_STREAM/3\n" {
         live = true;
         owner.is_some_and(|id| {
             session.streams.lock().is_ok_and(|mut s| {
                 let now = Instant::now();
                 s.privacy_beat(id, received_at);
-                s.legacy(id, now);
+                if session.audio_control {
+                    s.legacy(id, now);
+                }
                 true
             })
         })
     } else if let Some(report) = Report::parse(&line) {
-        owner.is_some_and(|id| {
-            let Ok(mut state) = session.streams.lock() else {
-                return false;
-            };
-            let now = Instant::now();
-            live = report.phase == Phase::Live;
-            if live {
-                state.privacy_beat(id, received_at);
-            }
-            if state.route_conflict(id, &report, now) {
-                audio_route_in_use = true;
-                return false;
-            }
-            if report.phase != Phase::Prepare {
-                return state.update(id, report, received_at);
-            }
-            let reply = state.prepare(id, report, now);
-            drop(state);
-            reply.is_some_and(|reply| reply.recv_timeout(Duration::from_millis(1500)) == Ok(true))
-        })
+        session.audio_control
+            && owner.is_some_and(|id| {
+                let Ok(mut state) = session.streams.lock() else {
+                    return false;
+                };
+                let now = Instant::now();
+                live = report.phase == Phase::Live;
+                if live {
+                    state.privacy_beat(id, received_at);
+                }
+                if state.route_conflict(id, &report, now) {
+                    audio_route_in_use = true;
+                    return false;
+                }
+                if report.phase != Phase::Prepare {
+                    return state.update(id, report, received_at);
+                }
+                let reply = state.prepare(id, report, now);
+                drop(state);
+                reply.is_some_and(|reply| {
+                    reply.recv_timeout(Duration::from_millis(1500)) == Ok(true)
+                })
+            })
     } else {
         pairing.is_some_and(|(inbox, host_code)| {
             parse_pair(&line, peer, host_code)
@@ -386,6 +391,7 @@ pub struct SessionControls {
     controls: SyncSender<StreamRequest>,
     wallpapers: Arc<dyn WallpaperProvider>,
     desktop_restricted: DesktopRestrictedCheck,
+    audio_control: bool,
 }
 
 fn control_tls(
@@ -491,13 +497,38 @@ impl Nearby {
         wallpapers: Arc<dyn WallpaperProvider>,
         desktop_restricted: DesktopRestrictedCheck,
     ) -> io::Result<Self> {
+        Self::start_with_audio_control(
+            base,
+            name,
+            default_name,
+            cert_path,
+            key_path,
+            paired_devices,
+            wallpapers,
+            desktop_restricted,
+            true,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn start_with_audio_control(
+        base: u16,
+        name: &str,
+        default_name: &str,
+        cert_path: &Path,
+        key_path: &Path,
+        paired_devices: &Path,
+        wallpapers: Arc<dyn WallpaperProvider>,
+        desktop_restricted: DesktopRestrictedCheck,
+        audio_control: bool,
+    ) -> io::Result<Self> {
         let discovery_port = DISCOVERY_PORT;
         #[cfg(test)]
         let discovery_port = std::env::var("FLASHLINK_WAN_TEST_DISCOVERY_PORT")
             .ok()
             .and_then(|s| s.parse::<u16>().ok())
             .unwrap_or(discovery_port);
-        Self::listen_with_wallpaper(
+        Self::listen_with_options(
             Ipv4Addr::UNSPECIFIED,
             base,
             discovery_port,
@@ -508,6 +539,7 @@ impl Nearby {
             paired_devices,
             wallpapers,
             desktop_restricted,
+            audio_control,
         )
     }
 
@@ -522,7 +554,7 @@ impl Nearby {
         paired_devices: &Path,
         desktop_restricted: DesktopRestrictedCheck,
     ) -> io::Result<Self> {
-        Self::listen_with_wallpaper(
+        Self::listen_with_options(
             bind_address,
             base,
             discovery_port,
@@ -533,11 +565,12 @@ impl Nearby {
             paired_devices,
             Arc::new(NoopWallpaperProvider),
             desktop_restricted,
+            true,
         )
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub fn listen_with_wallpaper(
+    pub fn listen_with_options(
         bind_address: Ipv4Addr,
         base: u16,
         discovery_port: u16,
@@ -548,6 +581,7 @@ impl Nearby {
         paired_devices: &Path,
         wallpapers: Arc<dyn WallpaperProvider>,
         desktop_restricted: DesktopRestrictedCheck,
+        audio_control: bool,
     ) -> io::Result<Self> {
         let consent = base
             .checked_sub(8)
@@ -588,6 +622,7 @@ impl Nearby {
             controls: control_tx,
             wallpapers,
             desktop_restricted,
+            audio_control,
         };
         let lan_controls = session_controls.clone();
         let worker = thread::Builder::new()

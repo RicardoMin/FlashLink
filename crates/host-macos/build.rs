@@ -4,7 +4,6 @@ fn main() {
             "src/native/permissions.mm",
             "src/native/desktop_session.mm",
             "src/native/power.mm",
-            "src/native/audio_hal.mm",
         ];
         for src in sources {
             println!("cargo:rerun-if-changed={src}");
@@ -23,8 +22,6 @@ fn main() {
             "Foundation",
             "CoreGraphics",
             "ApplicationServices",
-            "CoreAudio",
-            "AudioToolbox",
             "IOKit",
             "SystemConfiguration",
         ] {

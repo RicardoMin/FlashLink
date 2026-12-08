@@ -1,6 +1,4 @@
 //! Safe Rust wrappers over macOS 14.2+ Objective-C++ native bridges.
-use flashlink_host_core::audio_policy::Mixer;
-use std::io;
 
 pub const MIN_MACOS_MAJOR: i32 = 14;
 pub const MIN_MACOS_MINOR: i32 = 2;
@@ -50,14 +48,6 @@ mod imp {
         fn flashlink_mac_screen_locked() -> i32;
         fn flashlink_mac_prevent_idle_sleep(assertion_id: *mut u32) -> i32;
         fn flashlink_mac_release_sleep_assertion(assertion_id: u32);
-        fn flashlink_mac_audio_default(device_id: *mut u32) -> i32;
-        fn flashlink_mac_audio_active(
-            out_ids: *mut u32,
-            capacity: usize,
-            out_count: *mut usize,
-        ) -> i32;
-        fn flashlink_mac_audio_get_mute(device_id: u32, muted: *mut i32) -> i32;
-        fn flashlink_mac_audio_set(device_id: u32, percent: i32, muted: i32) -> i32;
     }
 
     pub fn os_version() -> OsVersion {
@@ -125,76 +115,11 @@ mod imp {
             unsafe { flashlink_mac_release_sleep_assertion(self.assertion_id) };
         }
     }
-
-    pub struct CoreAudioMixer;
-
-    impl Mixer for CoreAudioMixer {
-        type Endpoint = u32;
-
-        fn default_endpoint(&self) -> io::Result<u32> {
-            let mut id = 0;
-            let rc = unsafe { flashlink_mac_audio_default(&mut id) };
-            if rc == 0 {
-                Ok(id)
-            } else {
-                Err(io::Error::other(format!("CoreAudio default output error {rc}")))
-            }
-        }
-
-        fn active_endpoints(&self) -> io::Result<Vec<u32>> {
-            let mut count = 0;
-            let rc = unsafe { flashlink_mac_audio_active(std::ptr::null_mut(), 0, &mut count) };
-            if rc != 0 {
-                return Err(io::Error::other(format!("CoreAudio enumerate error {rc}")));
-            }
-            if count == 0 {
-                return Ok(Vec::new());
-            }
-            let mut ids = vec![0u32; count];
-            let mut written = 0;
-            let rc = unsafe { flashlink_mac_audio_active(ids.as_mut_ptr(), ids.len(), &mut written) };
-            if rc != 0 {
-                return Err(io::Error::other(format!("CoreAudio enumerate error {rc}")));
-            }
-            ids.truncate(written);
-            Ok(ids)
-        }
-
-        fn muted(&self, endpoint: &u32) -> io::Result<bool> {
-            let mut muted = 0;
-            let rc = unsafe { flashlink_mac_audio_get_mute(*endpoint, &mut muted) };
-            if rc == 0 {
-                Ok(muted != 0)
-            } else {
-                Err(io::Error::other(format!(
-                    "CoreAudio get mute for device {endpoint} failed ({rc})"
-                )))
-            }
-        }
-
-        fn set(&mut self, endpoint: &u32, volume: Option<u8>, muted: bool) -> io::Result<()> {
-            let rc = unsafe {
-                flashlink_mac_audio_set(
-                    *endpoint,
-                    volume.map_or(-1, i32::from),
-                    i32::from(muted),
-                )
-            };
-            if rc == 0 {
-                Ok(())
-            } else {
-                Err(io::Error::other(format!(
-                    "CoreAudio set volume/mute for device {endpoint} failed ({rc})"
-                )))
-            }
-        }
-    }
 }
 
 #[cfg(target_os = "macos")]
 pub use imp::{
-    host_display_name, os_version, permissions, request_permissions, screen_locked,
-    CoreAudioMixer, SleepGuard,
+    host_display_name, os_version, permissions, request_permissions, screen_locked, SleepGuard,
 };
 
 #[cfg(target_os = "macos")]

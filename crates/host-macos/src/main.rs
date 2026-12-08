@@ -1,5 +1,4 @@
 //! FlashLink macOS 14.2+ host executable.
-mod audio;
 mod engine;
 mod native;
 mod process_guard;
@@ -14,7 +13,7 @@ use std::process::ExitCode;
 
 const HELP: &str = "flashlink-host-macos [OPTIONS]
 
-启动 FlashLink macOS 14.2+ 被控端，允许同一局域网或跨网 P2P 的手机/平板连接这台 Mac。
+启动 FlashLink macOS 14.2+ 被控端（阶段一局域网预览），允许同一局域网内的手机/平板连接这台 Mac。
 
 OPTIONS:
   --sunshine PATH        手动指定兼容的串流引擎（FlashLinkStream 或 sunshine）
@@ -23,6 +22,7 @@ OPTIONS:
   --check-permissions    仅检查 macOS 系统版本和 TCC 权限状态并退出
   --request-permissions  触发 macOS 屏幕录制与辅助功能权限提示并退出
   --ui-bridge            以本机 NDJSON 桥接模式运行（供 Flutter 控制面板连接）
+  --experimental-wan     启用实验性跨网 P2P 桥接（默认关闭，阶段一仅推荐局域网使用）
   -h, --help             显示此帮助信息";
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -31,6 +31,7 @@ struct Cli {
     check_permissions: bool,
     request_permissions: bool,
     ui_bridge: bool,
+    experimental_wan: bool,
 }
 
 fn parse_cli(args: impl IntoIterator<Item = OsString>) -> Result<Option<Cli>, String> {
@@ -42,6 +43,7 @@ fn parse_cli(args: impl IntoIterator<Item = OsString>) -> Result<Option<Cli>, St
             Some("--check-permissions") => cli.check_permissions = true,
             Some("--request-permissions") => cli.request_permissions = true,
             Some("--ui-bridge") => cli.ui_bridge = true,
+            Some("--experimental-wan") => cli.experimental_wan = true,
             _ => core_args.push(arg),
         }
     }
@@ -53,8 +55,8 @@ fn parse_cli(args: impl IntoIterator<Item = OsString>) -> Result<Option<Cli>, St
 }
 
 #[cfg(target_os = "macos")]
-fn run_interactive(options: Options) -> Result<(), String> {
-    run_cli(move |events, actions| service::serve(&options, events, actions))
+fn run_interactive(options: Options, experimental_wan: bool) -> Result<(), String> {
+    run_cli(move |events, actions| service::serve(&options, experimental_wan, events, actions))
 }
 
 #[cfg(any(target_os = "macos", all(unix, test)))]
@@ -245,12 +247,14 @@ fn main() -> ExitCode {
                 ExitCode::from(2)
             };
         }
+        let experimental_wan = cli.experimental_wan
+            || std::env::var("FLASHLINK_EXPERIMENTAL_WAN").as_deref() == Ok("1");
         let use_bridge = cli.ui_bridge
             || std::env::var_os(flashlink_host_core::ui_protocol::ENV_FRONTEND).is_some();
         let result = if use_bridge {
-            ui_bridge::run(cli.options)
+            ui_bridge::run(cli.options, experimental_wan)
         } else {
-            run_interactive(cli.options)
+            run_interactive(cli.options, experimental_wan)
         };
         match result {
             Ok(()) => ExitCode::SUCCESS,
@@ -290,6 +294,11 @@ mod tests {
         assert_eq!(cli.options.port, Some(49000));
         assert!(cli.ui_bridge);
         assert!(!cli.check_permissions);
+        assert!(!cli.experimental_wan);
+        let wan_cli = parse_cli(["--experimental-wan"].map(OsString::from))
+            .unwrap()
+            .unwrap();
+        assert!(wan_cli.experimental_wan);
     }
 
     // Run in a fresh process so signal handlers never affect the test harness.
