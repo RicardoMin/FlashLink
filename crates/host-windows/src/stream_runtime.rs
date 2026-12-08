@@ -479,12 +479,13 @@ impl Runtime {
         }
     }
 
-    pub fn start(&self, base: u16) -> Result<Lease, String> {
+    pub fn start(&self, base: u16, gamepad: bool) -> Result<Lease, String> {
         let service = open_service(SERVICE_START | SERVICE_STOP | SERVICE_QUERY_STATUS)
             .map_err(|e| e.to_string())?;
         let pid = wide(std::process::id().to_string());
         let port = wide(base.to_string());
-        let args = [pid.as_ptr(), port.as_ptr()];
+        let gamepad = wide(if gamepad { "1" } else { "0" });
+        let args = [pid.as_ptr(), port.as_ptr(), gamepad.as_ptr()];
         if unsafe { StartServiceW(service.0, args.len() as u32, args.as_ptr()) } == 0 {
             return Err(io::Error::last_os_error().to_string());
         }

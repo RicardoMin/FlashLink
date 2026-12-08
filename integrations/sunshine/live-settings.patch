@@ -5312,7 +5312,7 @@ index eddaf20..8a93190 100644
    const auto credentials = test_utils::certificates::generate_ca_credentials();
    const auto uuid = nvhttp::test_support::add_client("concurrent", credentials.x509, true);
 diff --git a/tools/sunshinesvc.cpp b/tools/sunshinesvc.cpp
-index e23ecf9..d04597a 100644
+index e23ecf9..5d5d60f 100644
 --- a/tools/sunshinesvc.cpp
 +++ b/tools/sunshinesvc.cpp
 @@ -3,13 +3,13 @@
@@ -5393,8 +5393,8 @@ index e23ecf9..d04597a 100644
 -
 -  // Create the current sunshine.log
 -  return CreateFileW(log_file_name, GENERIC_WRITE, FILE_SHARE_READ, &security_attributes, CREATE_ALWAYS, 0, nullptr);
-+// StartService's only argument is the PID of the ordinary host. Paths, accounts
-+// and engine arguments never come from the requesting process.
++// StartService takes the host PID, a validated base port and a gamepad flag.
++// Engine and profile paths always come from the protected installation.
 +bool IsUnlockedOwnerSession(DWORD session) {
 +  if (session == 0 || session != WTSGetActiveConsoleSessionId()) {
 +    return false;
@@ -5493,7 +5493,7 @@ index e23ecf9..d04597a 100644
  }
  
  VOID WINAPI ServiceMain(DWORD dwArgc, LPTSTR *lpszArgv) {
-@@ -200,123 +215,85 @@ VOID WINAPI ServiceMain(DWORD dwArgc, LPTSTR *lpszArgv) {
+@@ -200,123 +215,87 @@ VOID WINAPI ServiceMain(DWORD dwArgc, LPTSTR *lpszArgv) {
      return;
    }
  
@@ -5516,6 +5516,7 @@ index e23ecf9..d04597a 100644
 -    return;
 +  DWORD host_pid {};
 +  DWORD port {};
++  DWORD gamepad {};
 +  const auto number = [](const char *value, DWORD &output) {
 +    const std::string_view arg {value};
 +    const auto [end, error] = std::from_chars(arg.data(), arg.data() + arg.size(), output);
@@ -5525,8 +5526,8 @@ index e23ecf9..d04597a 100644
 +  wchar_t sid[256] {};
 +  DWORD sid_size = sizeof(sid);
 +  HANDLE host {};
-+  if (dwArgc == 3 && number(lpszArgv[1], host_pid) && host_pid && number(lpszArgv[2], port) &&
-+      port >= 1032 && port <= 65514) {
++  if (dwArgc == 4 && number(lpszArgv[1], host_pid) && host_pid && number(lpszArgv[2], port) &&
++      port >= 1032 && port <= 65514 && number(lpszArgv[3], gamepad) && gamepad <= 1) {
 +    host = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, FALSE, host_pid);
    }
 -
@@ -5581,6 +5582,7 @@ index e23ecf9..d04597a 100644
 +  // Attach the job at process creation so a crashing service cannot orphan it.
 +  // DXGI can reacquire the secure desktop after a desktop switch. WGC cannot.
 +  auto command_line = L"\"" + engine_path + L"\" machine-stream.conf port=" + std::to_wstring(port);
++  command_line += gamepad ? L" controller=enabled" : L" controller=disabled";
 +  const auto process_dacl = std::wstring {L"D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;0x101001;;;"} + sid + L")";
 +  PSECURITY_DESCRIPTOR descriptor {};
 +  SECURITY_ATTRIBUTES access {sizeof(SECURITY_ATTRIBUTES), nullptr, FALSE};
@@ -5684,7 +5686,7 @@ index e23ecf9..d04597a 100644
    }
  
    // Let SCM know we've stopped
-@@ -324,47 +301,31 @@ VOID WINAPI ServiceMain(DWORD dwArgc, LPTSTR *lpszArgv) {
+@@ -324,47 +303,31 @@ VOID WINAPI ServiceMain(DWORD dwArgc, LPTSTR *lpszArgv) {
    SetServiceStatus(service_status_handle, &service_status);
  }
  
