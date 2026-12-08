@@ -79,24 +79,5 @@ public final class FlashLinkThreeFingerGestureTest {
             if (trackpad) f.expect("press", "0,30", "release");
             else f.expect();
         }
-
-        for (boolean trackpad : new boolean[]{true, false}) {
-            f = new Fixture(trackpad);
-            f.chord.setDragEnabled(false);
-            f.chord.sample(3, IDS, X, new float[]{60, 110, 160});
-            f.chord.lift(true, 100);
-            f.expect(); // A disabled drag never presses, and movement is not a tap.
-        }
-
-        f = new Fixture(true);
-        f.chord.setDragEnabled(false);
-        f.chord.lift(true, 150);
-        f.expect("keyboard"); // A stationary three-finger tap still toggles the keyboard.
-
-        f = new Fixture(true);
-        f.chord.sample(3, IDS, X, new float[]{60, 110, 160});
-        f.expect("press", "0,30");
-        f.chord.setDragEnabled(false); // Turning it off during a drag releases the button.
-        f.expect("press", "0,30", "release");
     }
 }

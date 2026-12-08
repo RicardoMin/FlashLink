@@ -43,7 +43,6 @@ final class FlashLinkStreamTouch implements FlashLinkTouchGesture.Output, FlashL
             public void remove(Runnable task) { handler.removeCallbacks(task); }
         }, config.getScaledTouchSlop(), ViewConfiguration.getLongPressTimeout(),
                 video.getResources().getDisplayMetrics().density);
-        refreshDragPreferences();
         View.OnLayoutChangeListener layout = (v, l, t, r, b, oldL, oldT, oldR, oldB) -> {
             if (l != oldL || t != oldT || r != oldR || b != oldB) threeFinger.cancel();
             updateViewport();
@@ -122,11 +121,6 @@ final class FlashLinkStreamTouch implements FlashLinkTouchGesture.Output, FlashL
         if (width <= 0 || height <= 0) return;
         // Keep the pointer speed of the native context so starting a drag does not change it.
         game.trackpadMotion.move(dx * REFERENCE_WIDTH / width, dy * REFERENCE_HEIGHT / height, this);
-    }
-
-    void refreshDragPreferences() {
-        gesture.setTrackpadDrag(FlashLinkTrackpadPreferences.longPressDrag(game));
-        threeFinger.setDragEnabled(FlashLinkTrackpadPreferences.threeFingerDrag(game));
     }
 
     void cancel() {

@@ -14,7 +14,7 @@ final class FlashLinkThreeFingerGesture {
     private final float slopSquared;
     private final int[] ids = new int[3];
     private final float[] startX = new float[3], startY = new float[3];
-    private boolean active, allowDrag, dragEnabled = true, tap, pressed;
+    private boolean active, allowDrag, tap, pressed;
     private long deadline;
     private float lastX, lastY;
 
@@ -26,21 +26,12 @@ final class FlashLinkThreeFingerGesture {
 
     boolean active() { return active; }
 
-    /** Enables or disables the drag. A running drag releases the button. */
-    void setDragEnabled(boolean enabled) {
-        if (dragEnabled == enabled) return;
-        dragEnabled = enabled;
-        if (enabled) return;
-        allowDrag = false;
-        if (pressed) cancel();
-    }
-
     void begin(int[] contacts, float[] xs, float[] ys, long firstDownTime, boolean trackpad) {
         System.arraycopy(contacts, 0, ids, 0, 3);
         System.arraycopy(xs, 0, startX, 0, 3);
         System.arraycopy(ys, 0, startY, 0, 3);
         active = tap = true;
-        allowDrag = trackpad && dragEnabled;
+        allowDrag = trackpad;
         deadline = firstDownTime + TAP_MS;
         lastX = lastY = 0;
         motion.reset();

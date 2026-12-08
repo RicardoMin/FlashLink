@@ -32,9 +32,7 @@ final class FlashLinkTouchGesture {
     // Moonlight's native trackpad context holds the left button after 650 ms. Claim the
     // sequence earlier so a single recognizer owns the button events.
     private static final int MAX_TRACKPAD_LONG_PRESS_MS = 500;
-    // With the drag setting off, the same claim keeps that native drag from starting at all.
-    private static final int NATIVE_DRAG_GUARD_MS = 550;
-    private enum State { IDLE, TAP, MOVED, LONG_PRESS, NATIVE_SLIDE, MOUSE_DRAG, TRACKPAD_DRAG, TRACKPAD_POINTER, TWO_FINGERS, LAST_FINGER, SCROLL, PAN, PINCH }
+    private enum State { IDLE, TAP, MOVED, LONG_PRESS, NATIVE_SLIDE, MOUSE_DRAG, TRACKPAD_DRAG, TWO_FINGERS, LAST_FINGER, SCROLL, PAN, PINCH }
 
     private final Output output;
     private final Timer timer;
@@ -52,8 +50,8 @@ final class FlashLinkTouchGesture {
     private float firstDownX, firstDownY, secondDownX, secondDownY;
     private float trackpadX, trackpadY, dragX, dragY;
     private boolean trackpad, twoFingerTapPossible;
-    private boolean trackpadDrag = true, longPressArmed;
-    private long longPressAt, tapDeadline, downAt;
+    private boolean longPressArmed;
+    private long longPressAt, tapDeadline;
     private int activeContact = -1;
     private long retryUntil;
     private boolean buttonDown, rightButton;
@@ -77,16 +75,6 @@ final class FlashLinkTouchGesture {
         cancel();
         view.reset();
         publishTransform();
-    }
-
-    /** Enables or disables the trackpad long-press drag. A running drag is released. */
-    void setTrackpadDrag(boolean enabled) {
-        if (trackpadDrag == enabled) return;
-        trackpadDrag = enabled;
-        if (enabled) return;
-        disarmLongPress();
-        if (state == State.TRACKPAD_DRAG) cancel();
-        else if (state == State.TAP && trackpad) armLongPress(downAt + NATIVE_DRAG_GUARD_MS);
     }
 
     private void publishTransform() {
@@ -132,11 +120,10 @@ final class FlashLinkTouchGesture {
         startY = y;
         trackpadX = dragX = x;
         trackpadY = dragY = y;
-        downAt = time;
         if (trackpad) {
             releaseButton();
             tapDeadline = time + TWO_FINGER_TAP_MS;
-            armLongPress(time + (trackpadDrag ? trackpadLongPressMs : NATIVE_DRAG_GUARD_MS));
+            armLongPress(time + trackpadLongPressMs);
         } else {
             output.fingerContact(x, y, time, true);
             armLongPress(time + longPressMs);
@@ -148,7 +135,7 @@ final class FlashLinkTouchGesture {
             if (id != remainingId || leftTapArea(id, x, y)) cancel();
             return;
         }
-        if (state == State.TRACKPAD_DRAG || state == State.TRACKPAD_POINTER) {
+        if (state == State.TRACKPAD_DRAG) {
             if (id != firstId) {
                 cancel();
                 return;
@@ -164,7 +151,7 @@ final class FlashLinkTouchGesture {
         if (!trackpad) output.fingerContact(x, y, time, false);
         if (state == State.TAP && longPressArmed && time >= longPressAt) {
             longPress(); // The input event can arrive ahead of the timer callback.
-            if (state == State.TRACKPAD_DRAG || state == State.TRACKPAD_POINTER) dragTo(x, y);
+            if (state == State.TRACKPAD_DRAG) dragTo(x, y);
             return;
         }
         trackpadX = x;
@@ -191,7 +178,7 @@ final class FlashLinkTouchGesture {
         } else if (state == State.NATIVE_SLIDE) {
             if (sendContact(Contact.UP, x, y)) activeContact = -1;
             else endNativeSlide();
-        } else if (state == State.MOUSE_DRAG || state == State.TRACKPAD_DRAG || state == State.TRACKPAD_POINTER) {
+        } else if (state == State.MOUSE_DRAG || state == State.TRACKPAD_DRAG) {
             releaseButton();
         }
         state = State.IDLE;
@@ -207,10 +194,6 @@ final class FlashLinkTouchGesture {
             dragX = trackpadX;
             dragY = trackpadY;
             output.claimTrackpad();
-            if (!trackpadDrag) {
-                state = State.TRACKPAD_POINTER; // The setting is off: keep moving the pointer only.
-                return;
-            }
             state = State.TRACKPAD_DRAG;
             pressAt(trackpadX, trackpadY, false);
             output.longPressFeedback();

@@ -532,42 +532,6 @@ public final class FlashLinkTouchGestureTest {
         f.touch.down(8, 400, 400, 600, false); // Switching to direct touch releases the button.
         f.expect("left up");
 
-        f = new Fixture(8, 2);
-        f.touch.down(7, 400, 400, 0, true);
-        f.advance(500);
-        f.expect("claim", "left down", "haptic");
-        f.touch.setTrackpadDrag(false); // Turning the setting off mid-drag releases the button.
-        f.expect("left up");
-
-        f = new Fixture(8, 2);
-        f.touch.setTrackpadDrag(false);
-        f.touch.down(7, 400, 400, 0, true);
-        f.advance(549);
-        f.expect(); // Moonlight's native context would hold the button at 650 ms.
-        f.advance(550);
-        f.expect("claim"); // The setting is off: take the pointer over without a button.
-        f.touch.move(7, 430, 410, 560);
-        f.expect("move 30.0 10.0");
-        f.touch.up(7, 440, 410, 570);
-        f.expect("move 10.0 0.0");
-
-        f = new Fixture(8, 2);
-        f.touch.setTrackpadDrag(false);
-        f.touch.down(7, 400, 400, 0, true);
-        f.touch.up(7, 400, 400, 120); // A tap still belongs to the native context.
-        f.advance(1000);
-        f.expect();
-
-        f = new Fixture(8, 2);
-        f.touch.down(7, 400, 400, 0, true);
-        f.advance(200);
-        f.touch.setTrackpadDrag(false); // Turning it off while holding still keeps the native drag away.
-        f.advance(549);
-        f.expect(); // The guard stays anchored to the touch-down, ahead of the native 650 ms.
-        f.advance(550);
-        f.expect("claim");
-        f.touch.up(7, 400, 400, 600);
-        f.expect();
     }
 
     public static void main(String[] args) {

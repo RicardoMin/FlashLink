@@ -130,15 +130,6 @@ public final class FlashLinkStreamSettings {
             sensitivity.setPersistent(false);
             ((PreferenceCategory) input).addPreference(sensitivity);
         }
-        if (input instanceof PreferenceCategory) {
-            PreferenceCategory category = (PreferenceCategory) input;
-            addDragToggle(category, FlashLinkTrackpadPreferences.LONG_PRESS_DRAG_KEY, "单指长按拖动",
-                    "触控板模式下原地按住片刻再移动手指，按住鼠标左键拖动，抬手释放",
-                    FlashLinkTrackpadPreferences.longPressDrag(screen.getContext()));
-            addDragToggle(category, FlashLinkTrackpadPreferences.THREE_FINGER_DRAG_KEY, "三指拖动",
-                    "触控板模式下三指一起移动时按住鼠标左键拖动。部分系统会拦截三指手势，可关闭后改用单指长按拖动",
-                    FlashLinkTrackpadPreferences.threeFingerDrag(screen.getContext()));
-        }
         Preference uiCategory = screen.findPreference("category_ui_settings");
         if (uiCategory instanceof PreferenceCategory) {
             Preference smallIcons = ((PreferenceCategory) uiCategory).findPreference("checkbox_small_icon_mode");
@@ -147,17 +138,6 @@ public final class FlashLinkStreamSettings {
             }
         }
         styleGroup(screen);
-    }
-
-    private static void addDragToggle(PreferenceCategory category, String key, String title,
-                                      String summary, boolean checked) {
-        if (category.findPreference(key) != null) return;
-        CheckBoxPreference toggle = new CheckBoxPreference(category.getContext());
-        toggle.setKey(key);
-        toggle.setTitle(title);
-        toggle.setSummary(summary);
-        toggle.setChecked(checked);
-        category.addPreference(toggle);
     }
 
     private static void styleGroup(PreferenceGroup group) {
