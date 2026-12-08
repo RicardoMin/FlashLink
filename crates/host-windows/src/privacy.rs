@@ -205,13 +205,16 @@ fn restore(dir: &Path, journal: &Journal, original: Option<&Topology>) -> Result
                 let _ = privacy_display::restore_database(log_dir);
             }
         }
-        if journal.restored() {
+        // A journal may only be retired once the managed virtual display is confirmed off:
+        // Windows switches the layout again when a still-enabled one disappears.
+        let off = virtual_display_off();
+        if journal.restored() && off {
             if reported {
                 privacy_display::log_restore_recovered(dir, manual);
             }
             return journal.clear(dir);
         }
-        if manual && Topology::active().is_ok_and(|s| s.has_physical_output()) {
+        if manual && off && Topology::active().is_ok_and(|s| s.has_physical_output()) {
             if reported {
                 privacy_display::log_restore_recovered(dir, true);
             }
@@ -237,7 +240,13 @@ fn ending_deadline() -> Instant {
 /// True when no dynamically managed virtual display can still switch this layout: either
 /// this host never managed one, or the device is confirmed gone. Windows switches the
 /// layout again when a still-enabled virtual display disappears, so a journal may only be
-/// retired once this holds.
+/// retired once this holds. A device state that cannot be read never counts as gone.
+fn virtual_display_off() -> bool {
+    !privacy_driver::uses_flashlink_directory()
+        || Topology::privacy_target_available().is_ok_and(|available| !available)
+}
+
+/// Wait up to `timeout` for [virtual_display_off].
 fn virtual_display_settled(dir: &Path, timeout: Duration) -> bool {
     !privacy_driver::uses_flashlink_directory()
         || privacy_display::wait_for_mttvdd_state(dir, false, timeout).is_ok()
@@ -323,7 +332,7 @@ fn restore_for_ending(
     deadline: Instant,
 ) {
     loop {
-        if virtual_display_settled(dir, Duration::ZERO) && journal.restored() {
+        if virtual_display_off() && journal.restored() {
             let _ = journal.clear(dir);
             return;
         }
@@ -334,7 +343,7 @@ fn restore_for_ending(
             if !journal.restored() {
                 let _ = privacy_display::restore_targets(Some(dir), &journal.targets);
             }
-            if virtual_display_settled(dir, Duration::ZERO) && journal.restored() {
+            if virtual_display_off() && journal.restored() {
                 let _ = journal.clear(dir);
                 return;
             }

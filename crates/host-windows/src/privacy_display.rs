@@ -1712,7 +1712,11 @@ pub fn wait_for_mttvdd_state(
 ) -> Result<()> {
     let start = Instant::now();
     loop {
-        if Topology::privacy_target_available().unwrap_or(false) == expected_available {
+        // A failed query proves nothing: an unknown state must never count as reached, or a
+        // virtual display that is still enabled would look disabled.
+        let reached =
+            Topology::privacy_target_available().is_ok_and(|state| state == expected_available);
+        if reached {
             append_display_log(
                 log_dir,
                 &format!(

@@ -77,9 +77,11 @@ const CLIENT_OPEN_ACCESS: u32 =
 static STATUS_HANDLE: AtomicUsize = AtomicUsize::new(0);
 static STOP_EVENT_RAW: AtomicUsize = AtomicUsize::new(0);
 static STOPPING: AtomicBool = AtomicBool::new(false);
-/// Lease record the service control handler consults for session changes. One reference is
-/// intentionally leaked: the handler may run until this service process exits.
-static TRACKER_RAW: AtomicUsize = AtomicUsize::new(0);
+/// Logoff sessions the kernel announced since the recovery worker last looked. The control
+/// callback only records them: applying them to the lease needs the lock a slow display
+/// driver may hold, and Windows cannot deliver its remaining stop or shutdown notifications
+/// until that callback returns.
+static SESSION_LOGOFFS: Mutex<Vec<u32>> = Mutex::new(Vec::new());
 
 fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain([0]).collect()
@@ -257,12 +259,11 @@ unsafe extern "system" fn service_ctrl_handler(
             } else {
                 (*event_data.cast::<WTSSESSION_NOTIFICATION>()).dwSessionId
             };
-            let raw = TRACKER_RAW.load(Ordering::Acquire);
-            if event_type == WTS_SESSION_LOGOFF && raw != 0 {
-                (*(raw as *const Mutex<LeaseTracker>))
+            if event_type == WTS_SESSION_LOGOFF {
+                SESSION_LOGOFFS
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
-                    .note_session_ending(session);
+                    .push(session);
             }
             NO_ERROR
         }
@@ -519,10 +520,22 @@ fn recovery_action(
 fn recover_abandoned(tracker: Arc<Mutex<LeaseTracker>>, changes: mpsc::Receiver<()>) {
     let mut watch = RecoveryWatch::default();
     while !STOPPING.load(Ordering::Acquire) {
+        // Apply the logoffs the control callback recorded, here under the lease lock instead
+        // of in that callback.
+        let announced = {
+            let mut pending = SESSION_LOGOFFS.lock().unwrap_or_else(|e| e.into_inner());
+            std::mem::take(&mut *pending)
+        };
         let mut leases = tracker.lock().unwrap_or_else(|e| e.into_inner());
+        for session in announced {
+            leases.note_session_ending(session);
+        }
         let Some(owner) = leases.pending() else {
             drop(leases);
-            if changes.recv().is_err() {
+            if matches!(
+                changes.recv_timeout(Duration::from_millis(500)),
+                Err(mpsc::RecvTimeoutError::Disconnected)
+            ) {
                 break;
             }
             continue;
@@ -751,12 +764,6 @@ unsafe extern "system" fn service_main(_argc: u32, _argv: *mut *mut u16) {
     }
 
     let tracker = Arc::new(Mutex::new(LeaseTracker::recover(pending)));
-    // The control handler may run until this process exits, so this reference is leaked on
-    // purpose and never reclaimed.
-    TRACKER_RAW.store(
-        Arc::into_raw(Arc::clone(&tracker)) as usize,
-        Ordering::Release,
-    );
     let first_pipe = match create_pipe_instance(true) {
         Ok(p) => p,
         Err(e) => {

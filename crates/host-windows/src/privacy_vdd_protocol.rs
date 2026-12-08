@@ -205,18 +205,27 @@ impl LeaseTracker {
         if self.owner.is_some() && (self.owner != Some(owner) || self.active_leases == 0) {
             return None;
         }
+        if self.active_leases > 0 {
+            // A second lease may only come from the process that already holds one, and must
+            // never replace its identity or drop a session end it already confirmed.
+            let same_holder = self
+                .holder_image
+                .as_deref()
+                .is_some_and(|holder| holder.eq_ignore_ascii_case(image));
+            if !same_holder {
+                return None;
+            }
+            self.active_leases += 1;
+            return Some(LeaseAction::Noop);
+        }
         self.owner = Some(owner);
         self.holder_image = Some(image.to_string());
-        // A live unlocked desktop taking a fresh lease proves Windows is not ending this
+        // A live unlocked desktop taking the first lease proves Windows is not ending this
         // session, even after an earlier owner logged off while this service kept running.
         self.ending = false;
-        self.active_leases += 1;
-        Some(if self.active_leases == 1 {
-            self.generation = self.generation.wrapping_add(1);
-            LeaseAction::Enable
-        } else {
-            LeaseAction::Noop
-        })
+        self.active_leases = 1;
+        self.generation = self.generation.wrapping_add(1);
+        Some(LeaseAction::Enable)
     }
 
     pub fn release(&mut self, explicit: bool) -> LeaseAction {
@@ -506,6 +515,31 @@ mod tests {
         let mut recovered = LeaseTracker::recover(Some(owner));
         assert!(!recovered.note_ending(4, IMAGE));
         assert!(!recovered.ending());
+    }
+
+    #[test]
+    fn a_second_lease_never_replaces_the_holder_or_its_confirmed_end() {
+        let owner = LeaseOwner {
+            session: 4,
+            logon: 120,
+        };
+        let mut tracker = LeaseTracker::default();
+        assert_eq!(tracker.acquire(owner, IMAGE), Some(LeaseAction::Enable));
+        tracker.note_lease_ending();
+
+        // Another program in the same session must not take over the lease.
+        assert_eq!(
+            tracker.acquire(owner, r"C:\Windows\System32\evil.exe"),
+            None
+        );
+        assert_eq!(tracker.owner(), Some(owner));
+        assert!(tracker.ending());
+
+        // The holder itself may take a second lease without losing its confirmed notice.
+        assert_eq!(tracker.acquire(owner, IMAGE), Some(LeaseAction::Noop));
+        assert!(tracker.ending());
+        assert_eq!(tracker.release(true), LeaseAction::Noop);
+        assert_eq!(tracker.release(true), LeaseAction::Disable);
     }
 
     #[test]
