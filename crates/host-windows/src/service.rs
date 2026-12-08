@@ -209,7 +209,9 @@ impl GamepadSetup {
         Some((action, outcome))
     }
 
-    fn show(&self, ui: &Sender<Event>) {
+    /// `engine_forwards_gamepads` is what the running engine was started with: a driver that only
+    /// became ready afterwards still needs a new engine instance before it can forward gamepads.
+    fn show(&self, ui: &Sender<Event>, engine_forwards_gamepads: bool) {
         use GamepadControl::{Busy, Install, Ready};
         // ViGEmBus is a known offender on machines that enforce memory integrity.
         let warning = if super::gamepad::memory_integrity() {
@@ -225,9 +227,13 @@ impl GamepadSetup {
                 Busy,
                 "正在下载并安装虚拟手柄驱动。若 Windows 请求管理员授权，请确认。".to_owned(),
             ),
-            Self::Checked(Ok(GamepadState::Ready)) => (
+            Self::Checked(Ok(GamepadState::Ready)) if engine_forwards_gamepads => (
                 Ready,
                 format!("手柄转发已就绪：控制端连接的手柄会映射到这台电脑。{warning}"),
+            ),
+            Self::Checked(Ok(GamepadState::Ready)) => (
+                Busy,
+                "虚拟手柄驱动已就绪，等待重启串流引擎后启用手柄。".to_owned(),
             ),
             Self::Checked(Ok(GamepadState::RestartRequired)) => (
                 Busy,
@@ -253,6 +259,14 @@ impl GamepadSetup {
         };
         let _ = ui.send(Event::Gamepad(control, message));
     }
+}
+
+/// A driver that only became ready after the engine started takes effect on the next engine start.
+fn needs_gamepad_restart(
+    engine_forwards_gamepads: bool,
+    outcome: &Result<GamepadState, String>,
+) -> bool {
+    !engine_forwards_gamepads && matches!(outcome, Ok(GamepadState::Ready))
 }
 
 pub fn profile_dir(options: &Options) -> Result<PathBuf, String> {
@@ -392,14 +406,16 @@ fn run_engine(
     }
     // Sunshine forwards client gamepads only while Windows can attach a virtual gamepad.
     let driver = super::gamepad::detect().unwrap_or(GamepadState::Missing);
-    let profile = Profile::prepare(dir, base, driver == GamepadState::Ready)
+    // Sunshine only forwards client gamepads when this engine instance was started with them.
+    let engine_forwards_gamepads = driver == GamepadState::Ready;
+    let profile = Profile::prepare(dir, base, engine_forwards_gamepads)
         .map_err(|e| format!("无法打开主机配置。请确认 FlashLink 只运行了一次。\r\n{e}"))?;
     if matches!(setup, PrivacySetup::New) {
         setup.start(SetupAction::Startup);
         setup.show(ui);
     }
     gamepad.refresh(dir);
-    gamepad.show(ui);
+    gamepad.show(ui, engine_forwards_gamepads);
     let cert = dir.join("flashlink-cert.pem");
     let key = dir.join("flashlink-key.pem");
     let creds = Credentials::create(&profile.auth)?;
@@ -493,11 +509,11 @@ fn run_engine(
         if let Some(owner) = setup.poll(&mut privacy.requested_owner, ui) {
             privacy.setup_finished(owner, active.is_some());
         }
-        if let Some((action, outcome)) = gamepad.poll() {
-            if action == GamepadAction::Install {
-                restart_for_gamepad = matches!(outcome, Ok(GamepadState::Ready));
+        if let Some((_, outcome)) = gamepad.poll() {
+            if needs_gamepad_restart(engine_forwards_gamepads, &outcome) {
+                restart_for_gamepad = true;
             }
-            gamepad.show(ui);
+            gamepad.show(ui, engine_forwards_gamepads);
         }
         if let Some(g) = privacy.guard.as_mut() {
             let exited = g.exited();
@@ -592,7 +608,7 @@ fn run_engine(
             Ok(Action::SetPrivacy(enable)) => privacy.local(enable, setup, active.is_some()),
             Ok(Action::InstallGamepad) => {
                 gamepad.start(GamepadAction::Install, dir);
-                gamepad.show(ui);
+                gamepad.show(ui, engine_forwards_gamepads);
             }
             Ok(Action::ListDevices) => {
                 let _ = ui.send(Event::Devices(api.devices()));
@@ -670,7 +686,7 @@ fn run_engine(
             }
         };
         if restart_for_gamepad {
-            // A driver installed while the engine runs only takes effect on the next engine start.
+            // A driver that became ready while the engine runs only takes effect on the next start.
             let idle = active.is_none()
                 && pending.is_empty()
                 && privacy.guard.is_none()
@@ -806,7 +822,7 @@ mod tests {
         assert_eq!(action, GamepadAction::Detect);
         assert_eq!(outcome, Ok(GamepadState::Missing));
         assert_eq!(setup.poll(), None);
-        setup.show(&ui);
+        setup.show(&ui, false);
         let Event::Gamepad(control, text) = events.recv().unwrap() else {
             panic!("missing gamepad state");
         };
@@ -824,7 +840,7 @@ mod tests {
             (Err("安装失败".to_owned()), GamepadControl::Install),
         ] {
             let setup = GamepadSetup::Checked(outcome);
-            setup.show(&ui);
+            setup.show(&ui, true);
             let Event::Gamepad(shown, _) = events.recv().unwrap() else {
                 panic!("missing gamepad state");
             };
@@ -834,6 +850,22 @@ mod tests {
         let mut ready = GamepadSetup::Checked(Ok(GamepadState::Ready));
         ready.refresh(Path::new("."));
         assert!(matches!(ready, GamepadSetup::Checked(Ok(GamepadState::Ready))));
+    }
+
+    #[test]
+    fn a_driver_that_became_ready_later_cannot_forward_gamepads_yet() {
+        let (ui, events) = mpsc::channel();
+        GamepadSetup::Checked(Ok(GamepadState::Ready)).show(&ui, false);
+        let Event::Gamepad(control, text) = events.recv().unwrap() else {
+            panic!("missing gamepad state");
+        };
+        assert_eq!(control, GamepadControl::Busy);
+        assert!(text.contains("重启串流引擎"), "{text}");
+
+        assert!(needs_gamepad_restart(false, &Ok(GamepadState::Ready)));
+        assert!(!needs_gamepad_restart(true, &Ok(GamepadState::Ready)));
+        assert!(!needs_gamepad_restart(false, &Ok(GamepadState::Starting)));
+        assert!(!needs_gamepad_restart(false, &Err("检查失败".to_owned())));
     }
 
     #[test]

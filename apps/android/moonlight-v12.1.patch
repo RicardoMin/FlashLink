@@ -1101,7 +1101,7 @@ index 42bc0c7..e5cb4b4 100644
      public void keyboardEvent(boolean buttonDown, short keyCode) {
          short keyMap = keyboardTranslator.translate(keyCode, -1);
 diff --git a/app/src/main/java/com/limelight/binding/input/ControllerHandler.java b/app/src/main/java/com/limelight/binding/input/ControllerHandler.java
-index afe989f..a3ef5e0 100644
+index afe989f..c86e3ba 100644
 --- a/app/src/main/java/com/limelight/binding/input/ControllerHandler.java
 +++ b/app/src/main/java/com/limelight/binding/input/ControllerHandler.java
 @@ -325,9 +325,25 @@ public class ControllerHandler implements InputManager.InputDeviceListener, UsbD
@@ -1147,7 +1147,7 @@ index afe989f..a3ef5e0 100644
      }
  
      public static short getAttachedControllerMask(Context context) {
-@@ -423,6 +444,77 @@ public class ControllerHandler implements InputManager.InputDeviceListener, UsbD
+@@ -423,6 +444,93 @@ public class ControllerHandler implements InputManager.InputDeviceListener, UsbD
          }
      }
  
@@ -1163,6 +1163,19 @@ index afe989f..a3ef5e0 100644
 +        }
 +
 +        return false;
++    }
++
++    private void releaseEmulatedMouseButtons(GenericControllerContext context) {
++        // A and B send left/right mouse buttons while mouse emulation is on. Clearing the bitmap
++        // first would leave the remote mouse button pressed, because releasing the physical
++        // button would no longer produce a change to report.
++        int pressed = context.mouseEmulationLastInputMap;
++        if ((pressed & ControllerPacket.A_FLAG) != 0) {
++            conn.sendMouseButtonUp(MouseButtonPacket.BUTTON_LEFT);
++        }
++        if ((pressed & ControllerPacket.B_FLAG) != 0) {
++            conn.sendMouseButtonUp(MouseButtonPacket.BUTTON_RIGHT);
++        }
 +    }
 +
 +    private static void clearControllerState(GenericControllerContext context) {
@@ -1197,6 +1210,7 @@ index afe989f..a3ef5e0 100644
 +            if (context.assignedControllerNumber && hasControllerState(context)) {
 +                releasedNumbers |= 1 << context.controllerNumber;
 +            }
++            releaseEmulatedMouseButtons(context);
 +            clearControllerState(context);
 +        }
 +        for (int i = 0; i < usbDeviceContexts.size(); i++) {
@@ -1204,11 +1218,13 @@ index afe989f..a3ef5e0 100644
 +            if (context.assignedControllerNumber && hasControllerState(context)) {
 +                releasedNumbers |= 1 << context.controllerNumber;
 +            }
++            releaseEmulatedMouseButtons(context);
 +            clearControllerState(context);
 +        }
 +        if (defaultContext.assignedControllerNumber && hasControllerState(defaultContext)) {
 +            releasedNumbers |= 1 << defaultContext.controllerNumber;
 +        }
++        releaseEmulatedMouseButtons(defaultContext);
 +        clearControllerState(defaultContext);
 +
 +        for (short controllerNumber = 0; controllerNumber < MAX_GAMEPADS; controllerNumber++) {
@@ -1226,7 +1242,7 @@ index afe989f..a3ef5e0 100644
          if (possibleAssociatedJoystick == null) {
              return false;
 diff --git a/app/src/main/java/com/limelight/binding/input/capture/AndroidNativePointerCaptureProvider.java b/app/src/main/java/com/limelight/binding/input/capture/AndroidNativePointerCaptureProvider.java
-index 589f413..da404a7 100644
+index 589f413..147c235 100644
 --- a/app/src/main/java/com/limelight/binding/input/capture/AndroidNativePointerCaptureProvider.java
 +++ b/app/src/main/java/com/limelight/binding/input/capture/AndroidNativePointerCaptureProvider.java
 @@ -4,19 +4,33 @@ import android.annotation.TargetApi;
@@ -1278,32 +1294,20 @@ index 589f413..da404a7 100644
                  continue;
              }
  
-@@ -61,6 +80,48 @@ public class AndroidNativePointerCaptureProvider extends AndroidPointerIconCaptu
+@@ -61,6 +80,44 @@ public class AndroidNativePointerCaptureProvider extends AndroidPointerIconCaptu
          return false;
      }
  
-+    private boolean requestCapture() {
-+        if (targetView.hasPointerCapture()) {
-+            captureAttempts = 0;
-+            return true;
-+        }
-+
-+        boolean captured = targetView.requestPointerCapture();
-+        if (captured) {
-+            captureAttempts = 0;
-+        }
-+        else {
-+            captureAttempts++;
-+            LimeLog.warning("Pointer capture request was rejected (attempt "+captureAttempts+")");
-+        }
-+
-+        return captured;
-+    }
-+
 +    private void requestCaptureWithRetries() {
 +        targetView.removeCallbacks(retryCapture);
 +
-+        if (!isCapturing || isCursorVisible || targetView.hasPointerCapture()) {
++        if (!isCapturing || isCursorVisible) {
++            captureAttempts = 0;
++            return;
++        }
++
++        if (targetView.hasPointerCapture()) {
++            // An earlier request was granted.
 +            captureAttempts = 0;
 +            return;
 +        }
@@ -1312,9 +1316,17 @@ index 589f413..da404a7 100644
 +            return;
 +        }
 +
-+        if (!requestCapture() && captureAttempts < MAX_CAPTURE_ATTEMPTS) {
-+            targetView.postDelayed(retryCapture, CAPTURE_RETRY_DELAY_MS);
++        if (captureAttempts >= MAX_CAPTURE_ATTEMPTS) {
++            LimeLog.warning("Pointer capture was not granted after "+MAX_CAPTURE_ATTEMPTS+" attempts");
++            return;
 +        }
++
++        // requestPointerCapture() returns void, and the request is rejected while a dialog or
++        // overlay owns window focus, so the outcome is only known from hasPointerCapture() on a
++        // later pass.
++        captureAttempts++;
++        targetView.requestPointerCapture();
++        targetView.postDelayed(retryCapture, CAPTURE_RETRY_DELAY_MS);
 +    }
 +
 +    @Override
@@ -1327,7 +1339,7 @@ index 589f413..da404a7 100644
      @Override
      public void showCursor() {
          super.showCursor();
-@@ -69,6 +130,8 @@ public class AndroidNativePointerCaptureProvider extends AndroidPointerIconCaptu
+@@ -69,6 +126,8 @@ public class AndroidNativePointerCaptureProvider extends AndroidPointerIconCaptu
          // because releasing pointer capture can cause an onInputDeviceChanged() callback
          // for devices with a touchpad (like a DS4 controller).
          inputManager.unregisterInputDeviceListener(this);
@@ -1336,7 +1348,7 @@ index 589f413..da404a7 100644
          targetView.releasePointerCapture();
      }
  
-@@ -77,12 +140,12 @@ public class AndroidNativePointerCaptureProvider extends AndroidPointerIconCaptu
+@@ -77,12 +136,12 @@ public class AndroidNativePointerCaptureProvider extends AndroidPointerIconCaptu
          super.hideCursor();
  
          // Listen for device events to enable/disable capture
@@ -1352,7 +1364,7 @@ index 589f413..da404a7 100644
      }
  
      @Override
-@@ -98,15 +161,9 @@ public class AndroidNativePointerCaptureProvider extends AndroidPointerIconCaptu
+@@ -98,15 +157,9 @@ public class AndroidNativePointerCaptureProvider extends AndroidPointerIconCaptu
          // we have to delay a bit before requesting capture because otherwise
          // we'll hit the "requestPointerCapture called for a window that has no focus"
          // error and it will not actually capture the cursor.
@@ -1371,7 +1383,7 @@ index 589f413..da404a7 100644
      }
  
      @Override
-@@ -145,7 +202,8 @@ public class AndroidNativePointerCaptureProvider extends AndroidPointerIconCaptu
+@@ -145,7 +198,8 @@ public class AndroidNativePointerCaptureProvider extends AndroidPointerIconCaptu
      public void onInputDeviceAdded(int deviceId) {
          // Check if we've added a capture-compatible device
          if (!targetView.hasPointerCapture() && hasCaptureCompatibleInputDevice()) {

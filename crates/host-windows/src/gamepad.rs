@@ -3,10 +3,13 @@
 //! Sunshine can only present a client gamepad to Windows through a virtual gamepad driver. ViGEmBus is
 //! the only driver that needs no license, so the host keeps `controller` enabled exactly while that
 //! driver is running. Everything here is opt-in: detection is read-only, and installation runs the
-//! official signed installer elevated, only after its pinned SHA-256 matches.
+//! official signed installer elevated, only after its pinned SHA-256 matches. The elevated step
+//! verifies the installer again inside an administrator-only directory and starts it from there,
+//! so nothing can swap the file between the check and the run.
+use base64::{engine::general_purpose::STANDARD, Engine};
 use sha2::{Digest, Sha256};
 use std::{
-    fs, io,
+    env, fs, io,
     mem::{size_of, size_of_val},
     os::windows::{
         ffi::OsStrExt,
@@ -240,11 +243,98 @@ fn download(directory: &Path) -> Result<PathBuf, String> {
     Ok(target)
 }
 
-/// Run the verified installer elevated and wait for it. Returns the installer's exit code.
+/// Exit codes the elevated script uses for its own failures, so they cannot be mistaken for the
+/// installer's own exit code.
+const PROTECTED_VERIFY_FAILED: u32 = 57005;
+const PROTECTED_SCRIPT_FAILED: u32 = 57006;
+
+/// Where the installer is verified and started from. Only SYSTEM and administrators may write
+/// here, so nothing can replace the file between the check and the elevated run.
+fn protected_dir() -> PathBuf {
+    env::var_os("ProgramData")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(r"C:\ProgramData"))
+        .join("FlashLink")
+        .join("gamepad")
+}
+
+/// A PowerShell single-quoted literal.
+fn ps_quote(value: &str) -> String {
+    format!("'{}'", value.replace('\'', "''"))
+}
+
+/// Copies the downloaded installer into an administrator-only directory, verifies it there and
+/// runs it from there. Everything the elevated script needs is baked into the script itself.
+const INSTALL_SCRIPT: &str = r#"
+$ErrorActionPreference = 'Stop'
+try {
+    $source = <SOURCE>
+    $target = <TARGET>
+    $log = <LOG>
+    $hash = <HASH>
+    $size = <SIZE>
+    $arguments = <ARGUMENTS> + ' "' + $log + '"'
+
+    $dir = Split-Path -Parent $target
+    if (-not (Test-Path -LiteralPath $dir)) {
+        New-Item -ItemType Directory -Force -Path $dir | Out-Null
+    }
+    if (((Get-Item -LiteralPath $dir -Force).Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) {
+        exit <SCRIPT_FAILED>
+    }
+    & icacls.exe $dir /inheritance:r /grant:r '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F' '*S-1-5-32-545:(OI)(CI)RX' | Out-Null
+    if ($LASTEXITCODE -ne 0) { exit <SCRIPT_FAILED> }
+
+    Copy-Item -LiteralPath $source -Destination $target -Force
+    $item = Get-Item -LiteralPath $target -Force
+    if (($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) { exit <VERIFY_FAILED> }
+    if ($item.Length -ne $size) { exit <VERIFY_FAILED> }
+    if ((Get-FileHash -LiteralPath $target -Algorithm SHA256).Hash.ToLowerInvariant() -ne $hash) {
+        Remove-Item -LiteralPath $target -Force -ErrorAction SilentlyContinue
+        exit <VERIFY_FAILED>
+    }
+
+    $process = Start-Process -FilePath $target -ArgumentList $arguments -Wait -PassThru
+    Remove-Item -LiteralPath $target -Force -ErrorAction SilentlyContinue
+    exit $process.ExitCode
+}
+catch {
+    exit <SCRIPT_FAILED>
+}
+"#;
+
+fn install_script(installer: &Path, log: &Path) -> String {
+    let target = protected_dir().join(INSTALLER_NAME);
+    INSTALL_SCRIPT
+        .replace("<SOURCE>", &ps_quote(&installer.to_string_lossy()))
+        .replace("<TARGET>", &ps_quote(&target.to_string_lossy()))
+        .replace("<LOG>", &ps_quote(&log.to_string_lossy()))
+        .replace("<HASH>", &ps_quote(INSTALLER_SHA256))
+        .replace("<SIZE>", &INSTALLER_SIZE.to_string())
+        .replace("<ARGUMENTS>", &ps_quote(INSTALLER_ARGUMENTS))
+        .replace("<VERIFY_FAILED>", &PROTECTED_VERIFY_FAILED.to_string())
+        .replace("<SCRIPT_FAILED>", &PROTECTED_SCRIPT_FAILED.to_string())
+}
+
+/// Verify the installer inside an administrator-only directory and run it elevated from there.
+/// Returns the installer's exit code, or one of the script's own failure codes.
 fn launch(installer: &Path, log: &Path, window: HWND) -> io::Result<u32> {
-    let file: Vec<u16> = installer.as_os_str().encode_wide().chain([0]).collect();
+    let encoded = STANDARD.encode(
+        install_script(installer, log)
+            .encode_utf16()
+            .flat_map(u16::to_le_bytes)
+            .collect::<Vec<_>>(),
+    );
+    let shell = env::var_os("SystemRoot")
+        .map(PathBuf::from)
+        .ok_or_else(|| io::Error::other("找不到 Windows 系统目录"))?
+        .join("System32")
+        .join("WindowsPowerShell/v1.0/powershell.exe");
+    let file: Vec<u16> = shell.as_os_str().encode_wide().chain([0]).collect();
     let verb = wide("runas");
-    let parameter = wide(&format!(r#"{INSTALLER_ARGUMENTS} "{}""#, log.display()));
+    let parameter = wide(&format!(
+        "-NoProfile -NonInteractive -WindowStyle Hidden -EncodedCommand {encoded}"
+    ));
     let mut info = SHELLEXECUTEINFOW {
         cbSize: size_of::<SHELLEXECUTEINFOW>() as _,
         fMask: SEE_MASK_NOCLOSEPROCESS | SEE_MASK_NOASYNC | SEE_MASK_FLAG_NO_UI,
@@ -311,7 +401,7 @@ pub fn install(directory: &Path, window: HWND) -> Result<State, String> {
         return Ok(State::Ready);
     }
     let installer = download(directory)?;
-    let log = installer.with_file_name("install.log");
+    let log = protected_dir().join("install.log");
     let code = launch(&installer, &log, window).map_err(|e| {
         if e.raw_os_error() == Some(ERROR_CANCELLED as i32) {
             "已取消管理员授权，未安装虚拟手柄驱动。".to_owned()
@@ -319,6 +409,18 @@ pub fn install(directory: &Path, window: HWND) -> Result<State, String> {
             format!("无法启动手柄驱动安装程序：{e}")
         }
     })?;
+    if code == PROTECTED_VERIFY_FAILED {
+        return Err(format!(
+            "安装包在受保护目录中未通过校验，已取消安装。日志：{}",
+            log.display()
+        ));
+    }
+    if code == PROTECTED_SCRIPT_FAILED {
+        return Err(format!(
+            "无法在受保护目录中准备手柄驱动安装程序。日志：{}",
+            log.display()
+        ));
+    }
     // The bus device can take a moment to start after the installer returns.
     let deadline = Instant::now() + STARTUP_GRACE;
     loop {
@@ -410,5 +512,43 @@ mod tests {
             "ViGEmBus: {state:?}, memory integrity: {}",
             memory_integrity()
         );
+    }
+
+    #[test]
+    fn the_elevated_script_runs_the_verified_copy_in_an_administrator_only_directory() {
+        // The file that gets elevated must be the copy inside the hardened directory, never the
+        // user-writable download.
+        assert!(INSTALL_SCRIPT.contains("Start-Process -FilePath $target"));
+        assert!(!INSTALL_SCRIPT.contains("Start-Process -FilePath $source"));
+        assert!(INSTALL_SCRIPT.contains("/inheritance:r"));
+        assert!(INSTALL_SCRIPT.contains("*S-1-5-32-544:(OI)(CI)F"));
+        assert!(INSTALL_SCRIPT.contains("Get-FileHash"));
+        assert!(INSTALL_SCRIPT.contains("ReparsePoint"));
+        assert!(INSTALL_SCRIPT.contains("exit <VERIFY_FAILED>"));
+    }
+
+    #[test]
+    fn every_placeholder_is_substituted_before_the_script_is_elevated() {
+        let script = install_script(
+            Path::new(r"C:\state\gamepad\ViGEmBus_1.22.0_x64_x86_arm64.exe"),
+            Path::new(r"C:\ProgramData\FlashLink\gamepad\install.log"),
+        );
+        for placeholder in [
+            "<SOURCE>",
+            "<TARGET>",
+            "<LOG>",
+            "<HASH>",
+            "<SIZE>",
+            "<ARGUMENTS>",
+            "<VERIFY_FAILED>",
+            "<SCRIPT_FAILED>",
+        ] {
+            assert!(!script.contains(placeholder), "{placeholder}");
+        }
+        assert!(script.contains(INSTALLER_SHA256));
+        assert!(script.contains(&INSTALLER_SIZE.to_string()));
+        assert!(script.contains(r"'C:\ProgramData\FlashLink\gamepad\ViGEmBus_1.22.0_x64_x86_arm64.exe'"));
+        assert!(script.contains(&PROTECTED_VERIFY_FAILED.to_string()));
+        assert_eq!(ps_quote("it's"), "'it''s'");
     }
 }
