@@ -32,6 +32,11 @@ final class FlashLinkTouchGesture {
     // Moonlight's native trackpad context holds the left button after 650 ms. Claim the
     // sequence earlier so a single recognizer owns the button events.
     private static final int MAX_TRACKPAD_LONG_PRESS_MS = 500;
+    // Moonlight's native trackpad context cancels its long-press drag once the finger leaves
+    // the tap bounds or travels too far. Keep the same rule so a nudge before the hold never
+    // presses the button, while the two-finger tap keeps its own tolerance.
+    private static final int NATIVE_TAP_MOVEMENT_THRESHOLD = 20;
+    private static final int NATIVE_TAP_DISTANCE_THRESHOLD = 25;
     private enum State { IDLE, TAP, MOVED, LONG_PRESS, NATIVE_SLIDE, MOUSE_DRAG, TRACKPAD_DRAG, TWO_FINGERS, LAST_FINGER, SCROLL, PAN, PINCH }
 
     private final Output output;
@@ -49,6 +54,7 @@ final class FlashLinkTouchGesture {
     private float previousX, previousY, startSpan, previousSpan;
     private float firstDownX, firstDownY, secondDownX, secondDownY;
     private float trackpadX, trackpadY, dragX, dragY;
+    private float holdTravel;
     private boolean trackpad, twoFingerTapPossible;
     private boolean longPressArmed;
     private long longPressAt, tapDeadline;
@@ -120,6 +126,7 @@ final class FlashLinkTouchGesture {
         startY = y;
         trackpadX = dragX = x;
         trackpadY = dragY = y;
+        holdTravel = 0;
         if (trackpad) {
             releaseButton();
             tapDeadline = time + TWO_FINGER_TAP_MS;
@@ -149,6 +156,12 @@ final class FlashLinkTouchGesture {
             return;
         }
         if (!trackpad) output.fingerContact(x, y, time, false);
+        if (state == State.TAP && trackpad && leftNativeTapBounds(x, y)) {
+            // The native context cancels its drag timer here, so a finger that nudged the
+            // pointer before the hold must not press the button either.
+            state = State.MOVED;
+            disarmLongPress();
+        }
         if (state == State.TAP && longPressArmed && time >= longPressAt) {
             longPress(); // The input event can arrive ahead of the timer callback.
             if (state == State.TRACKPAD_DRAG) dragTo(x, y);
@@ -157,13 +170,7 @@ final class FlashLinkTouchGesture {
         trackpadX = x;
         trackpadY = y;
         float dx = x - startX, dy = y - startY;
-        if (state == State.TAP && pastSlop(dx, dy)) {
-            if (trackpad) {
-                // Moving the pointer is the native context's job. Only a held finger drags.
-                state = State.MOVED;
-                disarmLongPress();
-            } else beginSlide();
-        }
+        if (state == State.TAP && !trackpad && pastSlop(dx, dy)) beginSlide();
         if (state == State.NATIVE_SLIDE && !sendContact(Contact.MOVE, x, y)) cancel();
         if (state == State.MOUSE_DRAG) position(x, y, false);
     }
@@ -258,7 +265,8 @@ final class FlashLinkTouchGesture {
 
     void secondDown(int otherId, float x1, float y1, float x2, float y2) {
         if ((state != State.TAP && state != State.MOVED && state != State.LONG_PRESS &&
-                state != State.NATIVE_SLIDE && state != State.MOUSE_DRAG) ||
+                state != State.NATIVE_SLIDE && state != State.MOUSE_DRAG &&
+                state != State.TRACKPAD_DRAG) ||
                 otherId == firstId ||
                 (!trackpad && (!view.contains(x1, y1) || !view.contains(x2, y2)))) {
             cancel();
@@ -293,6 +301,14 @@ final class FlashLinkTouchGesture {
     private boolean pastSlop(float dx, float dy) {
         float limit = movementSlop();
         return dx * dx + dy * dy > limit * limit;
+    }
+
+    /** Mirrors RelativeTouchContext.checkForConfirmedMove(): the bounds and the travelled distance. */
+    private boolean leftNativeTapBounds(float x, float y) {
+        if (Math.abs(x - startX) > NATIVE_TAP_MOVEMENT_THRESHOLD ||
+                Math.abs(y - startY) > NATIVE_TAP_MOVEMENT_THRESHOLD) return true;
+        holdTravel += (float)Math.hypot(x - trackpadX, y - trackpadY);
+        return holdTravel >= NATIVE_TAP_DISTANCE_THRESHOLD;
     }
 
     private boolean leftTapArea(int id, float x, float y) {

@@ -494,6 +494,30 @@ public final class FlashLinkTouchGestureTest {
 
         f = new Fixture(8, 2);
         f.touch.down(7, 400, 400, 0, true);
+        f.touch.move(7, 426, 400, 150); // 26 px leaves Moonlight's 20 px tap bounds.
+        f.advance(1000);
+        f.touch.up(7, 426, 400, 1000);
+        f.expect(); // A nudge before the hold must not press the button.
+
+        f = new Fixture(8, 2);
+        f.touch.down(7, 400, 400, 0, true);
+        f.touch.move(7, 410, 400, 100);
+        f.touch.move(7, 400, 400, 150); // Back inside the bounds, but 20 px of travel.
+        f.touch.move(7, 408, 400, 200); // 28 px of travel cancels the native drag timer.
+        f.advance(1000);
+        f.touch.up(7, 408, 400, 1000);
+        f.expect();
+
+        f = new Fixture(8, 2);
+        f.touch.down(7, 400, 400, 0, true);
+        f.touch.move(7, 412, 400, 100); // 12 px of travel stays inside both native limits.
+        f.advance(500);
+        f.expect("claim", "left down", "haptic");
+        f.touch.up(7, 412, 400, 520);
+        f.expect("left up");
+
+        f = new Fixture(8, 2);
+        f.touch.down(7, 400, 400, 0, true);
         f.touch.up(7, 400, 400, 120); // A tap still belongs to the native context.
         f.advance(1000);
         f.expect();
@@ -523,6 +547,28 @@ public final class FlashLinkTouchGestureTest {
         f.touch.pointerUp(2);
         f.touch.up(7, 400, 400, 600);
         f.advance(1000);
+        f.expect(); // The sequence cannot become a two-finger right click.
+
+        f = new Fixture(8, 2);
+        f.touch.down(7, 400, 400, 0, true);
+        f.advance(500);
+        f.expect("claim", "left down", "haptic");
+        f.touch.secondDown(2, 400, 400, 600, 400); // The drag hands over to two fingers.
+        f.expect("left up");
+        f.touch.twoMove(7, 400, 480, 2, 600, 480); // Both fingers move down 80 px.
+        f.expect("wheel 90");
+        f.touch.cancel();
+        f.expect();
+
+        f = new Fixture(8, 2);
+        f.touch.down(7, 400, 400, 0, true);
+        f.advance(500);
+        f.expect("claim", "left down", "haptic");
+        f.touch.secondDown(2, 400, 400, 600, 400);
+        f.expect("left up");
+        f.touch.twoMove(7, 300, 400, 2, 700, 400); // Spreading still zooms after a drag.
+        if (!f.touch.isTransforming()) throw new AssertionError("Pinch lost after a drag");
+        f.touch.cancel();
         f.expect();
 
         f = new Fixture(8, 2);
