@@ -11,7 +11,7 @@
 //!   and rejects all remote clients (`PIPE_REJECT_REMOTE_CLIENTS`).
 
 use super::{
-    bundle, privacy_driver,
+    bundle, privacy_driver, privacy_shutdown,
     privacy_vdd_protocol::{
         apply_service_update, format_request, format_response, is_helper_current, parse_request,
         parse_response, service_command_line, LeaseAction, LeaseTracker, RecoveryAction,
@@ -64,6 +64,9 @@ use windows_sys::Win32::{
         IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED},
     },
 };
+use windows_sys::Win32::{
+    System::RemoteDesktop::WTSSESSION_NOTIFICATION, UI::WindowsAndMessaging::WTS_SESSION_LOGOFF,
+};
 
 const CONFIGFLAG_DISABLED: u32 = 0x0000_0001;
 const SERVICE_ALL_ACCESS_MASK: u32 = 0x000F_01FF;
@@ -74,6 +77,9 @@ const CLIENT_OPEN_ACCESS: u32 =
 static STATUS_HANDLE: AtomicUsize = AtomicUsize::new(0);
 static STOP_EVENT_RAW: AtomicUsize = AtomicUsize::new(0);
 static STOPPING: AtomicBool = AtomicBool::new(false);
+/// Session the kernel identified on ACQUIRE, so another session's logoff cannot stop
+/// protecting the owner.
+static OWNER_SESSION: AtomicUsize = AtomicUsize::new(0);
 
 fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain([0]).collect()
@@ -204,7 +210,7 @@ fn report_service_status(state: u32, exit_code: u32, wait_hint: u32) {
         return;
     }
     let controls = if state == SERVICE_RUNNING {
-        SERVICE_ACCEPT_STOP | SERVICE_ACCEPT_SHUTDOWN
+        SERVICE_ACCEPT_STOP | SERVICE_ACCEPT_SHUTDOWN | SERVICE_ACCEPT_SESSIONCHANGE
     } else {
         0
     };
@@ -224,17 +230,37 @@ fn report_service_status(state: u32, exit_code: u32, wait_hint: u32) {
 
 unsafe extern "system" fn service_ctrl_handler(
     control: u32,
-    _event_type: u32,
-    _event_data: *mut c_void,
+    event_type: u32,
+    event_data: *mut c_void,
     _context: *mut c_void,
 ) -> u32 {
     match control {
         SERVICE_CONTROL_STOP | SERVICE_CONTROL_SHUTDOWN => {
+            // A system shutdown ends the owner's desktop with the system: never disconnect
+            // a session Windows is already closing.
+            if control == SERVICE_CONTROL_SHUTDOWN {
+                privacy_shutdown::mark_ending();
+            }
             STOPPING.store(true, Ordering::Release);
             report_service_status(SERVICE_STOP_PENDING, NO_ERROR, 5000);
             let ev = STOP_EVENT_RAW.load(Ordering::Acquire);
             if ev != 0 {
                 SetEvent(ev as HANDLE);
+            }
+            NO_ERROR
+        }
+        SERVICE_CONTROL_SESSIONCHANGE => {
+            // The owner's own logoff ends its desktop, so stop protecting it. A different
+            // session's logoff must not weaken the owner's protection.
+            let session = if event_data.is_null() {
+                u32::MAX
+            } else {
+                (*event_data.cast::<WTSSESSION_NOTIFICATION>()).dwSessionId
+            };
+            if event_type == WTS_SESSION_LOGOFF
+                && session as usize == OWNER_SESSION.load(Ordering::Acquire)
+            {
+                privacy_shutdown::mark_ending();
             }
             NO_ERROR
         }
@@ -412,6 +438,7 @@ fn disable_and_clear(tracker: &mut LeaseTracker) -> io::Result<()> {
     set_mttvdd_enabled(false)?;
     recovery::clear()?;
     tracker.disabled();
+    OWNER_SESSION.store(0, Ordering::Release);
     Ok(())
 }
 
@@ -445,6 +472,10 @@ fn acquire_display(raw: HANDLE, tracker: &mut LeaseTracker) -> Result<(), Respon
         return Err(Response::Unmanaged);
     }
     let owner = recovery::owner(raw).map_err(|e| Response::Err(e.to_string()))?;
+    // A live unlocked desktop proves Windows is not ending this session, even after an
+    // earlier owner logged off while this service kept running.
+    privacy_shutdown::reset_ending();
+    OWNER_SESSION.store(owner.session as usize, Ordering::Release);
     match tracker.acquire(owner) {
         Some(LeaseAction::Enable) => {
             if let Err(e) = recovery::save(owner) {
@@ -468,6 +499,22 @@ fn acquire_display(raw: HANDLE, tracker: &mut LeaseTracker) -> Result<(), Respon
     }
 }
 
+/// Windows ending the owner's session makes a disconnect pointless and harmful: it
+/// interrupts a shutdown and leaves the PC running behind the lock screen. Wait for the
+/// session to disappear instead, which releases the display through `hidden`.
+fn recovery_action(
+    watch: &mut RecoveryWatch,
+    generation: u64,
+    now: Instant,
+    hidden: Option<bool>,
+    ending: bool,
+) -> RecoveryAction {
+    match watch.poll(generation, now, hidden) {
+        RecoveryAction::Disconnect if ending => RecoveryAction::Wait,
+        action => action,
+    }
+}
+
 fn recover_abandoned(tracker: Arc<Mutex<LeaseTracker>>, changes: mpsc::Receiver<()>) {
     let mut watch = RecoveryWatch::default();
     while !STOPPING.load(Ordering::Acquire) {
@@ -479,7 +526,13 @@ fn recover_abandoned(tracker: Arc<Mutex<LeaseTracker>>, changes: mpsc::Receiver<
             }
             continue;
         };
-        match watch.poll(leases.generation, Instant::now(), recovery::hidden(owner)) {
+        match recovery_action(
+            &mut watch,
+            leases.generation,
+            Instant::now(),
+            recovery::hidden(owner),
+            privacy_shutdown::ending(),
+        ) {
             RecoveryAction::Disable => {
                 let _ = disable_and_clear(&mut leases);
             }
@@ -647,6 +700,9 @@ unsafe extern "system" fn service_main(_argc: u32, _argv: *mut *mut u16) {
         let _ = set_mttvdd_enabled(false);
     }
 
+    if let Some(owner) = pending {
+        OWNER_SESSION.store(owner.session as usize, Ordering::Release);
+    }
     let tracker = Arc::new(Mutex::new(LeaseTracker::recover(pending)));
     let first_pipe = match create_pipe_instance(true) {
         Ok(p) => p,
@@ -1191,6 +1247,45 @@ mod tests {
             assert_eq!(parse_request(&req), Some(Request::Status));
             write_all_overlapped(raw, reply.as_bytes(), stop).unwrap();
         })
+    }
+
+    #[test]
+    fn a_session_windows_is_ending_is_never_disconnected() {
+        use std::time::{Duration, Instant};
+        let start = Instant::now();
+        let later = start + Duration::from_secs(5);
+        // An unconfirmed visible desktop is never disconnected while Windows ends the
+        // session, even after the usual three seconds.
+        let mut ending_watch = RecoveryWatch::default();
+        assert_eq!(
+            recovery_action(&mut ending_watch, 1, start, Some(false), true),
+            RecoveryAction::Wait
+        );
+        assert_eq!(
+            recovery_action(&mut ending_watch, 1, later, Some(false), true),
+            RecoveryAction::Wait
+        );
+        // Outside a shutdown the same desktop still gets its one disconnect request.
+        let mut watch = RecoveryWatch::default();
+        assert_eq!(
+            recovery_action(&mut watch, 1, start, Some(false), false),
+            RecoveryAction::Wait
+        );
+        assert_eq!(
+            recovery_action(&mut watch, 1, later, Some(false), false),
+            RecoveryAction::Disconnect
+        );
+        // A hidden desktop is still released during a shutdown.
+        assert_eq!(
+            recovery_action(
+                &mut watch,
+                1,
+                later + Duration::from_secs(1),
+                Some(true),
+                true
+            ),
+            RecoveryAction::Disable
+        );
     }
 
     #[test]

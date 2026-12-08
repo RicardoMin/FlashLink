@@ -35,7 +35,9 @@ pub const PIPE_SDDL: &str = "D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;0x00100083;;;IU)";
 pub const MAX_LINE_BYTES: usize = 128;
 /// V3 distinguishes explicit release from loss of the guard process. A new guard
 /// uses ACQUIRE_PROTECTED so a helper replacement race cannot select v2 semantics.
-pub const HELPER_PROTOCOL_VERSION: u32 = 3;
+/// V4 never disconnects the owner's session while Windows ends it, so an installed V3
+/// helper must be replaced before a remote shutdown can complete.
+pub const HELPER_PROTOCOL_VERSION: u32 = 4;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Request {

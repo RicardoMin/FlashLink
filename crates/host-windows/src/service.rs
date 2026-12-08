@@ -210,6 +210,10 @@ fn wait_for_desktop(
     let mut last = None;
     let mut recovery: Option<Child> = None;
     loop {
+        if super::privacy_shutdown::ending() {
+            // Windows is ending this session: never start a recovery it will terminate.
+            return Ok(false);
+        }
         let pending = dir
             .join(super::privacy::MARKER)
             .try_exists()
@@ -304,6 +308,12 @@ fn run_engine(
         .map_err(|e| format!("无法初始化串流声音路由：{e}"))?;
     let deadline = Instant::now() + Duration::from_secs(60);
     let api = loop {
+        if super::privacy_shutdown::ending() {
+            // Windows is ending this session: stop the engine this host just started.
+            let _ = child.kill();
+            let _ = child.wait();
+            return Ok(Exit::Stop);
+        }
         if super::privacy::locked() != Some(false) {
             return pause_engine(&mut child);
         }
@@ -361,6 +371,14 @@ fn run_engine(
     let mut guard_outcome = None;
     let mut last_media = None;
     loop {
+        if super::privacy_shutdown::ending() {
+            // Windows is ending this session: stop the guard from protecting the desktop
+            // and leave the engine to Windows instead of pausing or restarting it.
+            if let Some(g) = privacy.guard.as_mut() {
+                g.end_for_shutdown(dir);
+            }
+            return Ok(Exit::Stop);
+        }
         if let Some(owner) = setup.poll(&mut privacy.requested_owner, ui) {
             privacy.setup_finished(owner, active.is_some());
         }

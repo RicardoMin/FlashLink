@@ -2,6 +2,7 @@
 //! closing the host drops the pipe, even when the GUI is killed before doing normal cleanup.
 use super::{
     privacy_display::{self, Target, Topology},
+    privacy_shutdown,
     privacy_time::{State, Timer},
     privacy_vdd_protocol, privacy_vdd_service,
 };
@@ -40,6 +41,12 @@ const MANUAL: &str = "privacy-local-restore.request";
 struct Journal {
     transaction: String,
     targets: Vec<Target>,
+    /// `LogonTime` of the Windows session that started this transaction. A completed
+    /// shutdown, logoff or reboot always starts a new logon, so a different value proves
+    /// the private desktop can no longer be on screen. `None` keeps journals written by
+    /// earlier versions protecting exactly as before.
+    #[serde(default)]
+    logon: Option<i64>,
 }
 impl Journal {
     fn read_from(dir: &Path, name: &str) -> Result<Self, String> {
@@ -147,6 +154,25 @@ pub(crate) fn session_details(session: u32) -> io::Result<WTSINFOEX_LEVEL1_W> {
             .ok_or_else(|| io::Error::other("无法确认桌面会话"))
     }
 }
+
+/// `LogonTime` of the session this process runs in.
+fn current_logon() -> Option<i64> {
+    let mut session = 0;
+    if unsafe { ProcessIdToSessionId(std::process::id(), &mut session) } == 0 {
+        return None;
+    }
+    session_details(session).ok().map(|d| d.LogonTime)
+}
+
+/// A lock only protects a private desktop that may still be on screen. Windows ending the
+/// session, or a new logon after a completed shutdown, logoff or reboot, means nothing
+/// private remains: locking then cancels a shutdown and strands a fresh logon on the lock
+/// screen. An unidentified owner or session keeps the original protection.
+fn needs_lock(owner_logon: Option<i64>, current_logon: Option<i64>, ending: bool) -> bool {
+    !ending
+        && !matches!((owner_logon, current_logon), (Some(owner), Some(current)) if owner != current)
+}
+
 fn restore(dir: &Path, journal: &Journal, original: Option<&Topology>) -> Result<(), String> {
     let mut reported = false;
     loop {
@@ -181,6 +207,34 @@ fn restore(dir: &Path, journal: &Journal, original: Option<&Topology>) -> Result
             reported = true;
         }
         thread::sleep(Duration::from_secs(1));
+    }
+}
+
+/// Windows is ending this session: never lock, never terminate the engine and never retry
+/// until Windows gives up. Restore what can be restored within a short deadline and leave
+/// any remainder to the next logon, which recovers it without locking.
+fn restore_for_ending(dir: &Path, journal: &Journal, original: Option<&Topology>) {
+    let deadline = Instant::now() + Duration::from_secs(4);
+    loop {
+        if journal.restored() {
+            let _ = journal.clear(dir);
+            return;
+        }
+        if let Some(topo) = original {
+            let _ = topo.restore(Some(dir));
+        }
+        if !journal.restored() {
+            let _ = privacy_display::restore_targets(Some(dir), &journal.targets);
+        }
+        if journal.restored() {
+            let _ = journal.clear(dir);
+            return;
+        }
+        if Instant::now() >= deadline {
+            record(dir, "restore_deferred_to_next_logon");
+            return;
+        }
+        thread::sleep(Duration::from_millis(500));
     }
 }
 
@@ -267,12 +321,21 @@ fn report(s: &str) {
 // physical display immediately, so wait for WTS confirmation while still holding its lease.
 fn lock_before_restore(dir: &Path, journal: &Journal) -> bool {
     let mut retry = Instant::now();
+    let current = current_logon();
     record(dir, "guard_waiting_for_lock");
     loop {
         let state = locked();
         if state == Some(true) {
             record(dir, "guard_lock_confirmed");
             return false;
+        }
+        // Windows is ending this session, or the session that started this transaction is
+        // already gone. LockWorkStation would cancel a shutdown and leave the PC running
+        // behind the lock screen, so restore without locking. Only a confirmed unlocked
+        // desktop may take the visible local recovery.
+        if !needs_lock(journal.logon, current, privacy_shutdown::ending()) {
+            record(dir, "guard_restore_without_lock");
+            return state == Some(false);
         }
         if state == Some(false)
             && fs::read_to_string(dir.join(MANUAL)).is_ok_and(|id| id == journal.transaction)
@@ -346,6 +409,12 @@ pub fn run(dir: &Path, engine: Option<u32>) -> Result<(), String> {
         if journal.restored() {
             return journal.clear(dir);
         }
+        if privacy_shutdown::ending() {
+            // Windows is ending this session: restore once and leave the remainder to the
+            // next logon instead of retrying until Windows terminates this process.
+            restore_for_ending(dir, &journal, None);
+            return Ok(());
+        }
         return restore(dir, &journal, None);
     }
     let Some(pid) = engine else {
@@ -364,6 +433,7 @@ pub fn run(dir: &Path, engine: Option<u32>) -> Result<(), String> {
     let journal = Journal {
         transaction: id.iter().map(|b| format!("{b:02x}")).collect(),
         targets: original.targets()?,
+        logon: current_logon(),
     };
     // Capture desktop icons and window layout BEFORE enabling dynamic MttVDD,
     // because enabling MttVDD can immediately load a saved virtual-only Set-A layout.
@@ -379,6 +449,11 @@ pub fn run(dir: &Path, engine: Option<u32>) -> Result<(), String> {
                 }
                 Ok(s) if s == "end" => {
                     let _ = tx.send(Control::End);
+                    break;
+                }
+                Ok(s) if s == "ending" => {
+                    // The host saw Windows end this session. Never lock afterwards.
+                    privacy_shutdown::mark_ending();
                     break;
                 }
                 _ => break,
@@ -399,6 +474,10 @@ pub fn run(dir: &Path, engine: Option<u32>) -> Result<(), String> {
     }
     if latest.elapsed() >= super::privacy_time::STALE {
         return Err("连接中断，请重新连接后开启隐私。".into());
+    }
+    if privacy_shutdown::ending() {
+        // Windows ended the session before any display changed.
+        return Ok(());
     }
     journal.save(dir)?;
     let mut vdd_lease = match privacy_vdd_service::VddLease::try_acquire() {
@@ -426,7 +505,19 @@ pub fn run(dir: &Path, engine: Option<u32>) -> Result<(), String> {
         }
     };
     let dynamic_vdd = vdd_lease.is_some();
+    // Windows is ending this session: never lock and never retry until Windows gives up.
+    // Release the virtual display, restore what can be restored, and leave the remainder
+    // to the next logon.
+    let ending = |lease: &mut Option<privacy_vdd_service::VddLease>| -> Result<(), String> {
+        record(dir, "guard_session_ending");
+        release_vdd_lease(dir, lease);
+        restore_for_ending(dir, &journal, Some(&original));
+        Ok(())
+    };
     let recover_locked = |lease: &mut Option<privacy_vdd_service::VddLease>| -> Result<(), String> {
+        if privacy_shutdown::ending() {
+            return ending(lease);
+        }
         stop_engine(&engine);
         report("RECOVERING");
         lock_before_restore(dir, &journal);
@@ -507,6 +598,9 @@ pub fn run(dir: &Path, engine: Option<u32>) -> Result<(), String> {
                 Duration::from_millis(250)
             };
             let received = rx.recv_timeout(poll);
+            if privacy_shutdown::ending() {
+                break;
+            }
             if matches!(received, Err(mpsc::RecvTimeoutError::Disconnected)) {
                 record(dir, "guard_pipe_closed");
                 break;
@@ -617,6 +711,9 @@ pub fn run(dir: &Path, engine: Option<u32>) -> Result<(), String> {
     } else {
         record(dir, "guard_display_changed");
     }
+    if privacy_shutdown::ending() {
+        return ending(&mut vdd_lease);
+    }
     if display_failed && current_intent(&mut latest) != GuardIntent::Lock {
         report("DISPLAY_UNSTABLE");
         release_vdd_lease(dir, &mut vdd_lease);
@@ -689,6 +786,14 @@ impl Guard {
             let _ = writeln!(pipe, "end");
         }
     }
+    /// Windows is ending this session: tell the guard to stop protecting the desktop before
+    /// its pipe closes, so it never locks the workstation in the middle of a shutdown.
+    pub fn end_for_shutdown(&mut self, dir: &Path) {
+        if let Some(mut pipe) = self.pipe.take() {
+            record(dir, "guard_session_ending");
+            let _ = writeln!(pipe, "ending");
+        }
+    }
     pub fn exited(&mut self) -> bool {
         if self.child.try_wait().is_ok_and(|v| v.is_some()) {
             if let Some(reader) = self.reader.take() {
@@ -703,6 +808,10 @@ impl Guard {
 /// Existing guards own the same lock across the display change and all restoration retries.
 /// If that guard died, start one replacement and let the supervisor observe its exit status.
 pub fn recover_if_abandoned(dir: &Path) -> Result<Option<Child>, String> {
+    // Windows is ending this session: never start a recovery process it will terminate.
+    if privacy_shutdown::ending() {
+        return Ok(None);
+    }
     if !dir.join(MARKER).try_exists().map_err(|e| e.to_string())? {
         return Ok(None);
     }
@@ -798,6 +907,29 @@ mod tests {
         tx.send(Control::End).unwrap();
         drop(tx);
         assert_eq!(pending_controls(&rx, &mut latest), GuardIntent::Restore);
+    }
+
+    #[test]
+    fn a_lock_only_protects_a_desktop_that_can_still_be_on_screen() {
+        // Windows is ending the session: never lock, whatever the session state is.
+        assert!(!needs_lock(Some(7), Some(7), true));
+        assert!(!needs_lock(None, None, true));
+        // A completed shutdown, logoff or reboot always starts a new logon.
+        assert!(!needs_lock(Some(7), Some(8), false));
+        // The same session, and any journal or session that cannot be identified, keep the
+        // original protection for a client disconnect or an abnormal host exit.
+        assert!(needs_lock(Some(7), Some(7), false));
+        assert!(needs_lock(None, Some(7), false));
+        assert!(needs_lock(Some(7), None, false));
+        assert!(needs_lock(None, None, false));
+    }
+
+    #[test]
+    fn journals_without_a_recorded_session_keep_protecting() {
+        let legacy: Journal =
+            serde_json::from_slice(br#"{"transaction":"abc123","targets":[]}"#).unwrap();
+        assert_eq!(legacy.logon, None);
+        assert!(needs_lock(legacy.logon, Some(7), false));
     }
 
     #[test]
