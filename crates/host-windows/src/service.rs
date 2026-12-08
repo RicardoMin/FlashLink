@@ -212,6 +212,7 @@ fn wait_for_desktop(
     loop {
         if super::privacy_shutdown::ending() {
             // Windows is ending this session: never start a recovery it will terminate.
+            super::privacy_vdd_service::notify_ending();
             return Ok(false);
         }
         let pending = dir
@@ -310,6 +311,7 @@ fn run_engine(
     let api = loop {
         if super::privacy_shutdown::ending() {
             // Windows is ending this session: stop the engine this host just started.
+            super::privacy_vdd_service::notify_ending();
             let _ = child.kill();
             let _ = child.wait();
             return Ok(Exit::Stop);
@@ -377,6 +379,8 @@ fn run_engine(
             if let Some(g) = privacy.guard.as_mut() {
                 g.end_for_shutdown(dir);
             }
+            // A guard that already exited cannot report this over its lease pipe.
+            super::privacy_vdd_service::notify_ending();
             return Ok(Exit::Stop);
         }
         if let Some(owner) = setup.poll(&mut privacy.requested_owner, ui) {

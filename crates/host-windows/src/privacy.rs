@@ -188,7 +188,7 @@ fn restore(dir: &Path, journal: &Journal, original: Option<&Topology>) -> Result
         if privacy_shutdown::ending() {
             // Windows ended the session while this recovery was already running. Retrying every
             // second until Windows terminates this process would only delay the shutdown.
-            restore_for_ending(dir, journal, original);
+            restore_for_ending(dir, journal, original, ending_deadline());
             return Ok(());
         }
         let manual = locked() == Some(false)
@@ -225,11 +225,63 @@ fn restore(dir: &Path, journal: &Journal, original: Option<&Topology>) -> Result
     }
 }
 
+/// One budget for everything Windows still lets this process do. Releasing the virtual
+/// display waits for the helper's reply, so a helper that stops the display driver slowly
+/// must not consume the whole budget and leave the physical restore no chance to start.
+const ENDING_BUDGET: Duration = Duration::from_secs(4);
+
+fn ending_deadline() -> Instant {
+    Instant::now() + ENDING_BUDGET
+}
+
+/// Tell the helper that Windows is ending this session, then release the virtual display.
+/// Both wait for the helper, so they run off this thread and share the ending budget: a
+/// stuck helper leaves the journal for the next logon instead of blocking the shutdown.
+fn finish_lease_for_ending(
+    dir: &Path,
+    lease: Option<privacy_vdd_service::VddLease>,
+    deadline: Instant,
+) {
+    let Some(mut active) = lease else {
+        return;
+    };
+    let log = dir.to_path_buf();
+    let (tx, rx) = mpsc::channel();
+    thread::spawn(move || {
+        // The notice comes first: a lease lost before its release must never disconnect a
+        // session Windows is already closing.
+        let ending = active.ending().is_ok();
+        privacy_display::log_vdd_lease(
+            &log,
+            "ending",
+            "dynamic",
+            if ending { "ok" } else { "err" },
+        );
+        let status = if active.release().is_ok() {
+            "ok"
+        } else {
+            "err"
+        };
+        privacy_display::log_vdd_lease(&log, "release", "dynamic", status);
+        let _ = privacy_display::wait_for_mttvdd_state(&log, false, Duration::from_secs(3));
+        let _ = tx.send(());
+    });
+    // Half the budget at most, so a stuck helper still leaves time to restore the display.
+    let budget = deadline.saturating_duration_since(Instant::now()) / 2;
+    if rx.recv_timeout(budget).is_err() {
+        record(dir, "lease_release_deferred");
+    }
+}
+
 /// Windows is ending this session: never lock, never terminate the engine and never retry
-/// until Windows gives up. Restore what can be restored within a short deadline and leave
-/// any remainder to the next logon, which recovers it without locking.
-fn restore_for_ending(dir: &Path, journal: &Journal, original: Option<&Topology>) {
-    let deadline = Instant::now() + Duration::from_secs(4);
+/// until Windows gives up. Restore what can be restored before `deadline` and leave any
+/// remainder to the next logon, which recovers it without locking.
+fn restore_for_ending(
+    dir: &Path,
+    journal: &Journal,
+    original: Option<&Topology>,
+    deadline: Instant,
+) {
     loop {
         if journal.restored() {
             let _ = journal.clear(dir);
@@ -427,7 +479,7 @@ pub fn run(dir: &Path, engine: Option<u32>) -> Result<(), String> {
         if privacy_shutdown::ending() {
             // Windows is ending this session: restore once and leave the remainder to the
             // next logon instead of retrying until Windows terminates this process.
-            restore_for_ending(dir, &journal, None);
+            restore_for_ending(dir, &journal, None, ending_deadline());
             return Ok(());
         }
         return restore(dir, &journal, None);
@@ -525,8 +577,9 @@ pub fn run(dir: &Path, engine: Option<u32>) -> Result<(), String> {
     // to the next logon.
     let ending = |lease: &mut Option<privacy_vdd_service::VddLease>| -> Result<(), String> {
         record(dir, "guard_session_ending");
-        release_vdd_lease(dir, lease);
-        restore_for_ending(dir, &journal, Some(&original));
+        let deadline = ending_deadline();
+        finish_lease_for_ending(dir, lease.take(), deadline);
+        restore_for_ending(dir, &journal, Some(&original), deadline);
         Ok(())
     };
     let recover_locked = |lease: &mut Option<privacy_vdd_service::VddLease>| -> Result<(), String> {
@@ -536,6 +589,10 @@ pub fn run(dir: &Path, engine: Option<u32>) -> Result<(), String> {
         stop_engine(&engine);
         report("RECOVERING");
         lock_before_restore(dir, &journal);
+        // Waiting for the lock confirmation can overlap the start of a shutdown.
+        if privacy_shutdown::ending() {
+            return ending(lease);
+        }
         release_vdd_lease(dir, lease);
         restore(dir, &journal, Some(&original))?;
         if !privacy_shutdown::ending() {

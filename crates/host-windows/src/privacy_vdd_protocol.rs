@@ -37,7 +37,9 @@ pub const MAX_LINE_BYTES: usize = 128;
 /// uses ACQUIRE_PROTECTED so a helper replacement race cannot select v2 semantics.
 /// V4 never disconnects the owner's session while Windows ends it, so an installed V3
 /// helper must be replaced before a remote shutdown can complete.
-pub const HELPER_PROTOCOL_VERSION: u32 = 4;
+/// V5 accepts ENDING from the owner's own session, so a lease lost before its release never
+/// disconnects a session Windows is already closing.
+pub const HELPER_PROTOCOL_VERSION: u32 = 5;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Request {
@@ -47,6 +49,7 @@ pub enum Request {
     Release,
     Disable,
     RestoreLocal,
+    Ending,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -66,6 +69,7 @@ pub fn parse_request(line: &str) -> Option<Request> {
         "RELEASE" => Some(Request::Release),
         "DISABLE" => Some(Request::Disable),
         "RESTORE_LOCAL" => Some(Request::RestoreLocal),
+        "ENDING" => Some(Request::Ending),
         _ => None,
     }
 }
@@ -78,6 +82,7 @@ pub fn format_request(req: Request) -> &'static str {
         Request::Release => "RELEASE\n",
         Request::Disable => "DISABLE\n",
         Request::RestoreLocal => "RESTORE_LOCAL\n",
+        Request::Ending => "ENDING\n",
     }
 }
 
@@ -362,6 +367,7 @@ mod tests {
             Request::Release,
             Request::Disable,
             Request::RestoreLocal,
+            Request::Ending,
         ] {
             assert_eq!(parse_request(format_request(req)), Some(req));
         }

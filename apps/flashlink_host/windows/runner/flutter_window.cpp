@@ -96,14 +96,15 @@ LRESULT FlutterWindow::MessageHandler(HWND hwnd,
                                       LPARAM const lparam) noexcept {
   // Windows ends a session with these two messages, not with WM_CLOSE. Never veto them.
   // Windows can still cancel a queried shutdown, so the window only stops hiding itself
-  // to the host tray once WM_ENDSESSION confirms the session is ending.
+  // to the host tray once WM_ENDSESSION confirms this app is closing.
   if (message == WM_QUERYENDSESSION) {
     return TRUE;
   }
   if (message == WM_ENDSESSION) {
-    // Restart Manager also closes a single app to replace its files while the user stays
-    // logged in; keep hiding to the tray then.
-    if (wparam && (lparam & ENDSESSION_CLOSEAPP) == 0) {
+    // Restart Manager also closes a single app to replace its files, then sends WM_CLOSE.
+    // Exiting normally keeps the installer from timing out or killing this process while
+    // it still holds the files being replaced.
+    if (wparam) {
       quitting_ = true;
     }
     return 0;
