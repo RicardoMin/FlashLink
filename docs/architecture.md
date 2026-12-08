@@ -77,6 +77,34 @@ Windows Desktop Duplication 在静止桌面上也会用缓存的画面重新合�
 
 声音心跳超出宽限期时，主机检查 Sunshine 是否仍持有媒体音频端口。媒体仍在线时保留当前路由。会话结束时，「跟随」把控制端最后上报的音量和静音状态应用到 Windows 默认输出，其余设备撤销本次临时静音。「保持电脑静音」使仅手机播放时在用的输出继续静音，并保留各端点音量。[媒体端口检查](../crates/host-windows/src/media_transport.cpp) · [Windows Core Audio](../crates/host-windows/src/audio_endpoint.cpp)
 
+## 外设输入链路（Android 控制端）
+
+蓝牙 / USB 键盘、鼠标和手柄由内嵌的 Moonlight 播放器处理，FlashLink 在集成补丁里修正了三类问题。[Moonlight 集成补丁](../apps/android/moonlight-v12.1.patch)
+
+**鼠标。** `Game.handleMotionEvent` 原本在指针捕获未生效时直接吞掉所有鼠标事件，包括按键和滚轮。现在未捕获时只记录一次告警并继续处理：事件带相对轴时按相对位移转发，否则依次尝试设备坐标范围、笔事件和视图坐标，Activity 级事件（`view == null`）改用窗口坐标映射到视频区域。`AndroidNativePointerCaptureProvider` 只跳过非外部的触屏设备，外部复合外设（例如带触控板的蓝牙键盘）可以正常捕获；`requestPointerCapture()` 被拒绝时记录日志并最多重试 4 次，`isCapturingActive()` 只在视图真正持有捕获时返回真。
+
+**键盘。** `ControllerHandler.isGameControllerDevice()` 原本把 `device == null` 和任何非字母布局的设备判成手柄：前者让按键在上下文缺失时被吞掉，后者会误伤报告为非字母布局的蓝牙键盘。现在无设备时按键盘处理，非字母布局但带打字键（A / Z / 0 / 9 / 空格 / 回车）的设备也交给键盘翻译器。
+
+**手柄与复位。** 新增 `ControllerHandler.releaseAll()`：对已上报给电脑的手柄清零按键、摇杆、扳机和组合键模拟状态，再发送一次归零报文；本来就是中性的手柄不会重复发送。`Game.setInputGrabState(false)`、失焦、暂停、打开控制中心和断开都会调用它，同时 `releaseMouseButtons()` 释放仍按住的鼠标按键。
+
+**焦点。** 控制中心、悬浮球和面板控件不再设置 `focusable`，物理键盘输入始终回到串流画面；面板收起、对话框关闭、首帧遮罩消失和 `onResume` 时显式调用 `restoreStreamFocus()`，把焦点交回 `StreamView` 并重新申请指针捕获。录制自定义按键和「输入文字」期间不抢输入框焦点。[播放器](../apps/android/src/main/java/com/limelight/FlashLinkGame.java) · [控制中心](../apps/android/src/main/java/com/limelight/FlashLinkStreamTools.java) · [悬浮球](../apps/android/src/main/java/com/limelight/FlashLinkControlDock.java)
+
+## 手柄转发
+
+控制端手柄输入由 Moonlight 原生通道上报，主机端由 Sunshine 写入虚拟手柄驱动。FlashLink 只负责让引擎在驱动可用时接受手柄，并在驱动缺失时保持普通串流可用。
+
+引擎配置在每次启动前决定。`profile.rs` 先用 `gamepad::detect()` 读取 ViGEmBus 设备节点状态，只有设备正在运行才写入 `controller=enabled`，否则写 `controller=disabled`。`gamepad_driver` 固定为 `vigembus`，避开 Virtual HID Driver 的许可与提示；`gamepad` 保持引擎默认的 `auto`，由控制端上报的类型决定虚拟手柄类型（PlayStation 风格、带陀螺仪或带触摸板 → DualShock 4，其余 → Xbox 360）。[引擎配置](../crates/host-windows/src/profile.rs) · [驱动检测](../crates/host-windows/src/gamepad.rs)
+
+检测是只读的。`gamepad.rs` 用 SetupDi 枚举当前设备，按硬件 ID 是否包含 `vigembus` 匹配（覆盖 `Root\ViGEmBus` 与 `Nefarius\ViGEmBus\Gen1`），再用 `CM_Get_DevNode_Status` 区分「正在运行」「正在启动」「需要重启」和「状态异常」。多台匹配设备同时存在时，正在运行的设备优先。
+
+安装只在用户点击后发生。主机用 `host_update::fetch`（沿用当前用户的系统代理）把官方 ViGEmBus v1.22.0 安装器下载到状态目录的 `gamepad/`，核对固定大小与 SHA-256 后，用 `ShellExecuteExW` 的 `runas` 提权执行 `/quiet /norestart /log`，结束后轮询设备状态最多 10 秒。取消授权、校验失败和安装器返回需要重启（3010）分别给出不同提示。
+
+`service.rs` 用 `GamepadSetup` 状态机在后台线程执行检测与安装，主循环只轮询结果，不会阻塞引擎或正在进行的串流。安装成功且没有活动会话、没有待授权请求、防窥未开启、媒体空闲时，主机结束并重启引擎，让 `controller=enabled` 生效；否则提示串流结束后自动重启。`ui_bridge.rs` 在快照里增加 `gamepad { control, message }`，并接受 `install_gamepad_driver` 命令。Flutter 控制面板在「常规设置」渲染手柄卡片，Win32 兜底窗口提供同一按钮。[主机状态机](../crates/host-windows/src/service.rs) · [界面桥接](../crates/host-windows/src/ui_bridge.rs) · [兜底窗口](../crates/host-windows/src/gui.rs) · [控制面板](../apps/flashlink_host/lib/pages/settings_page.dart)
+
+驱动就绪后，引擎为每个控制端手柄分配虚拟设备并注册震动通知，电脑端的震动与 DualShock 4 灯条颜色通过同一条加密控制通道回传。会话停止时引擎把键盘、鼠标和手柄状态一并归零，最后一个会话结束且没有运行应用时销毁虚拟手柄。这些行为来自固定版本的 Sunshine。[引擎构建](../crates/host-windows/build-sunshine.sh)
+
+ViGEmBus 是已归档的第三方项目，仓库不内置其二进制。主机检测到系统开启内存完整性（HVCI）时只在界面提示风险，不阻止安装。
+
 ## 构建
 
 Windows 构建脚本从 Sunshine `v2026.914.233613` 的固定提交编译带会话内画质调整补丁的引擎。打包工具校验官方资源包和引擎构建记录，将新引擎及归档的 SHA-256 编入 Rust 主程序，再生成离线单文件 EXE 和便携 ZIP。单文件版按引擎归档摘要缓存运行时，升级后会解包对应版本。两种发行格式的 FlashLink.exe 都内置同一套 Flutter 控制面板。主机在当前用户的本地目录按资源 SHA-256 解包，旧版便携更新器可继续通过原有文件清单升级。[Sunshine 构建](../crates/host-windows/build-sunshine.sh) · [Windows 打包](../crates/host-windows/bundle.py)

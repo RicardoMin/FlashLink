@@ -9,7 +9,10 @@ mod windows_job;
 #[cfg(windows)]
 mod bundle;
 #[cfg(windows)]
+#[cfg(windows)]
 mod desktop_icons;
+#[cfg(windows)]
+mod gamepad;
 #[cfg(windows)]
 mod gui;
 #[cfg(windows)]
