@@ -271,18 +271,35 @@ fn ending_deadline() -> Instant {
 }
 
 /// True when no dynamically managed virtual display can still switch this layout: either
-/// this host never managed one, or the device is confirmed gone. Windows switches the
-/// layout again when a still-enabled virtual display disappears, so a journal may only be
-/// retired once this holds. A device state that cannot be read never counts as gone.
+/// this host never managed one, or every `Root\MttVDD` device node is confirmed disabled.
+/// Windows switches the layout again when a still-enabled virtual display disappears, so a
+/// journal may only be retired once this holds.
+///
+/// The device node state is authoritative here. A display-path query depends on identifying
+/// every adapter, so one unrelated monitor whose hardware ID cannot be read would otherwise
+/// keep a completed recovery from ever retiring its journal. A state that cannot be read
+/// still never counts as off.
 fn virtual_display_off() -> bool {
     !privacy_driver::uses_flashlink_directory()
-        || Topology::privacy_target_available().is_ok_and(|available| available == Some(false))
+        || privacy_vdd_service::mttvdd_device_enabled().is_ok_and(|enabled| !enabled)
 }
 
 /// Wait up to `timeout` for [virtual_display_off].
 fn virtual_display_settled(dir: &Path, timeout: Duration) -> bool {
-    !privacy_driver::uses_flashlink_directory()
-        || privacy_display::wait_for_mttvdd_state(dir, false, timeout).is_ok()
+    if !privacy_driver::uses_flashlink_directory() {
+        return true;
+    }
+    let start = Instant::now();
+    loop {
+        if virtual_display_off() {
+            return true;
+        }
+        if start.elapsed() >= timeout {
+            privacy_display::log_vdd_lease(dir, "wait_off", "dynamic", "timeout");
+            return false;
+        }
+        thread::sleep(Duration::from_millis(100));
+    }
 }
 
 /// How long a normal recovery waits before asking the helper again.
@@ -365,7 +382,7 @@ fn finish_lease_for_ending(
         privacy_display::log_vdd_lease(&log, "release", "dynamic", status);
         // Give the device time to disappear before the restore starts: Windows switches the
         // layout again when it does, and only then may the journal be retired.
-        let _ = privacy_display::wait_for_mttvdd_state(&log, false, Duration::from_secs(3));
+        let _ = virtual_display_settled(&log, Duration::from_secs(3));
         let _ = tx.send(());
     });
     // Half the budget at most, so a stuck helper still leaves time to restore the display.
@@ -560,7 +577,7 @@ fn release_vdd_lease(dir: &Path, lease: &mut Option<privacy_vdd_service::VddLeas
         "err"
     };
     privacy_display::log_vdd_lease(dir, "release", "dynamic", status);
-    let _ = privacy_display::wait_for_mttvdd_state(dir, false, Duration::from_secs(3));
+    let _ = virtual_display_settled(dir, Duration::from_secs(3));
 }
 
 pub fn run(dir: &Path, engine: Option<u32>) -> Result<(), String> {

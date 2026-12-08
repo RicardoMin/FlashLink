@@ -124,6 +124,58 @@ fn is_dev_disabled(set: HDEVINFO, dev: &SP_DEVINFO_DATA) -> bool {
     ok != 0 && (flags & CONFIGFLAG_DISABLED != 0)
 }
 
+/// True while any `Root\MttVDD` device node is still enabled. Unlike a display-path query
+/// this never depends on identifying every adapter, so a monitor whose hardware ID cannot be
+/// read can never keep a recovery from confirming that the virtual display is gone. A failed
+/// enumeration stays an error: an unknown state must never count as disabled.
+pub fn mttvdd_device_enabled() -> io::Result<bool> {
+    unsafe {
+        let set = DeviceSet(SetupDiGetClassDevsW(
+            &GUID_DEVCLASS_DISPLAY,
+            ptr::null(),
+            ptr::null_mut(),
+            DIGCF_PRESENT,
+        ));
+        if set.0 == -1 {
+            return Err(io::Error::last_os_error());
+        }
+        for i in 0.. {
+            let mut dev = SP_DEVINFO_DATA {
+                cbSize: size_of::<SP_DEVINFO_DATA>() as u32,
+                ..Default::default()
+            };
+            if SetupDiEnumDeviceInfo(set.0, i, &mut dev) == 0 {
+                let err = io::Error::last_os_error();
+                if err.raw_os_error() == Some(ERROR_NO_MORE_ITEMS as i32) {
+                    break;
+                }
+                return Err(err);
+            }
+            let mut ids = [0u16; 2048];
+            let mut size = 0;
+            if SetupDiGetDeviceRegistryPropertyW(
+                set.0,
+                &dev,
+                SPDRP_HARDWAREID,
+                ptr::null_mut(),
+                ids.as_mut_ptr().cast(),
+                size_of_val(&ids) as u32,
+                &mut size,
+            ) == 0
+            {
+                continue;
+            }
+            let matches = ids[..(size as usize / 2).min(ids.len())]
+                .split(|&c| c == 0)
+                .any(|part| String::from_utf16_lossy(part).eq_ignore_ascii_case(r"Root\MttVDD"));
+            if matches && !is_dev_disabled(set.0, &dev) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+}
+
 /// Enable or disable FlashLink's managed `Root\MttVDD` display device(s).
 /// Returns `Ok(true)` if at least one managed `Root\MttVDD` device was found and
 /// brought into the requested state; `Ok(false)` if FlashLink does not manage
