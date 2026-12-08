@@ -182,14 +182,50 @@ fn needs_lock(owner_logon: Option<i64>, current_logon: Option<i64>, ending: bool
         && !matches!((owner_logon, current_logon), (Some(owner), Some(current)) if owner != current)
 }
 
-fn restore(dir: &Path, journal: &Journal, original: Option<&Topology>) -> Result<(), String> {
+fn restore(
+    dir: &Path,
+    journal: &Journal,
+    original: Option<&Topology>,
+    local_override: bool,
+) -> Result<(), String> {
     let mut reported = false;
+    // One disable request at a time, at a low rate: a helper that was busy or refused once may
+    // succeed later, and the journal cannot be retired before the display is off. The reply is
+    // awaited off this thread, so a helper that stopped answering cannot delay a shutdown.
+    let mut pending: Option<mpsc::Receiver<Option<privacy_vdd_protocol::Response>>> = None;
+    let mut next_disable = Instant::now();
     loop {
         if privacy_shutdown::ending() {
             // Windows ended the session while this recovery was already running. Retrying every
             // second until Windows terminates this process would only delay the shutdown.
             restore_for_ending(dir, journal, original, ending_deadline());
             return Ok(());
+        }
+        // A journal may only be retired once the managed virtual display is confirmed off:
+        // Windows switches the layout again when a still-enabled one disappears.
+        let off = virtual_display_off();
+        if !off {
+            if let Some(rx) = &pending {
+                match rx.try_recv() {
+                    Ok(outcome) => {
+                        privacy_display::log_vdd_lease(
+                            dir,
+                            "disable",
+                            "dynamic",
+                            disable_status(outcome.as_ref()),
+                        );
+                        pending = None;
+                    }
+                    Err(mpsc::TryRecvError::Empty) => {}
+                    Err(mpsc::TryRecvError::Disconnected) => pending = None,
+                }
+            }
+            if pending.is_none() && Instant::now() >= next_disable {
+                pending = Some(request_disable(local_override));
+                next_disable = Instant::now() + DISABLE_RETRY;
+            }
+        } else {
+            pending = None;
         }
         let manual = locked() == Some(false)
             && fs::read_to_string(dir.join(MANUAL)).is_ok_and(|s| s == journal.transaction);
@@ -205,9 +241,6 @@ fn restore(dir: &Path, journal: &Journal, original: Option<&Topology>) -> Result
                 let _ = privacy_display::restore_database(log_dir);
             }
         }
-        // A journal may only be retired once the managed virtual display is confirmed off:
-        // Windows switches the layout again when a still-enabled one disappears.
-        let off = virtual_display_off();
         if journal.restored() && off {
             if reported {
                 privacy_display::log_restore_recovered(dir, manual);
@@ -243,7 +276,7 @@ fn ending_deadline() -> Instant {
 /// retired once this holds. A device state that cannot be read never counts as gone.
 fn virtual_display_off() -> bool {
     !privacy_driver::uses_flashlink_directory()
-        || Topology::privacy_target_available().is_ok_and(|available| !available)
+        || Topology::privacy_target_available().is_ok_and(|available| available == Some(false))
 }
 
 /// Wait up to `timeout` for [virtual_display_off].
@@ -252,25 +285,50 @@ fn virtual_display_settled(dir: &Path, timeout: Duration) -> bool {
         || privacy_display::wait_for_mttvdd_state(dir, false, timeout).is_ok()
 }
 
-/// Ask the helper to disable the managed virtual display and wait for its reply off this
-/// thread: a helper that stops answering while Windows ends this session must not keep this
-/// recovery from noticing the shutdown and restoring what it can. Returns whether the
-/// helper answered before the session started ending.
-fn ensure_disabled_until_ending(dir: &Path, local_override: bool) -> bool {
+/// How long a normal recovery waits before asking the helper again.
+const DISABLE_RETRY: Duration = Duration::from_secs(3);
+
+/// One disable request whose reply is awaited off this thread, so a helper that stopped
+/// answering cannot keep this recovery from noticing a shutdown.
+fn request_disable(local_override: bool) -> mpsc::Receiver<Option<privacy_vdd_protocol::Response>> {
     let (tx, rx) = mpsc::channel();
     thread::spawn(move || {
-        privacy_vdd_service::ensure_disabled_if_managed(local_override);
-        let _ = tx.send(());
+        let _ = tx.send(privacy_vdd_service::ensure_disabled_if_managed(
+            local_override,
+        ));
     });
+    rx
+}
+
+fn disable_status(outcome: Option<&privacy_vdd_protocol::Response>) -> &'static str {
+    match outcome {
+        Some(privacy_vdd_protocol::Response::Ok) => "ok",
+        Some(privacy_vdd_protocol::Response::Busy) => "busy",
+        Some(privacy_vdd_protocol::Response::Unmanaged) => "unmanaged",
+        Some(privacy_vdd_protocol::Response::Err(_)) => "err",
+        Some(privacy_vdd_protocol::Response::Ready(_)) => "err",
+        None => "no_reply",
+    }
+}
+
+/// Ask the helper to disable the managed virtual display and wait for its reply off this
+/// thread: a helper that stops answering while Windows ends this session must not keep this
+/// recovery from noticing the shutdown and restoring what it can. Returns the helper's
+/// answer, or `None` when it did not answer before the session started ending.
+fn ensure_disabled_until_ending(
+    dir: &Path,
+    local_override: bool,
+) -> Option<privacy_vdd_protocol::Response> {
+    let rx = request_disable(local_override);
     loop {
         if privacy_shutdown::ending() {
             record(dir, "lease_disable_deferred");
-            return false;
+            return None;
         }
         match rx.recv_timeout(Duration::from_millis(200)) {
-            Ok(()) => return true,
+            Ok(outcome) => return outcome,
             // An unknown outcome must keep the journal, exactly like a missing reply.
-            Err(mpsc::RecvTimeoutError::Disconnected) => return false,
+            Err(mpsc::RecvTimeoutError::Disconnected) => return None,
             Err(mpsc::RecvTimeoutError::Timeout) => {}
         }
     }
@@ -523,7 +581,7 @@ pub fn run(dir: &Path, engine: Option<u32>) -> Result<(), String> {
         // login is locked, or its local user explicitly requests visible recovery.
         let local_override = lock_before_restore(dir, &journal);
         let answered = ensure_disabled_until_ending(dir, local_override);
-        let vdd_settled = answered
+        let vdd_settled = answered.is_some()
             && !privacy_shutdown::ending()
             && virtual_display_settled(dir, Duration::from_secs(2));
         if journal.restored() && vdd_settled {
@@ -535,7 +593,7 @@ pub fn run(dir: &Path, engine: Option<u32>) -> Result<(), String> {
             restore_for_ending(dir, &journal, None, ending_deadline());
             return Ok(());
         }
-        return restore(dir, &journal, None);
+        return restore(dir, &journal, None, local_override);
     }
     let Some(pid) = engine else {
         return Ok(());
@@ -647,7 +705,7 @@ pub fn run(dir: &Path, engine: Option<u32>) -> Result<(), String> {
             return ending(lease);
         }
         release_vdd_lease(dir, lease);
-        restore(dir, &journal, Some(&original))?;
+        restore(dir, &journal, Some(&original), false)?;
         if !privacy_shutdown::ending() {
             report("RESTORED");
         }
@@ -670,7 +728,7 @@ pub fn run(dir: &Path, engine: Option<u32>) -> Result<(), String> {
         }
         if !restore_while_connected(dir, &journal, &original, &icons)? {
             stop_engine(&engine);
-            restore(dir, &journal, Some(&original))?;
+            restore(dir, &journal, Some(&original), false)?;
         }
         Err(e)
     };

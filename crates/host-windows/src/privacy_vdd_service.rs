@@ -1191,19 +1191,21 @@ pub fn notify_ending() {
 }
 
 /// Best-effort recovery hook: if `FlashLinkVddHelper` is running and no active
-/// lease is held, ensure `Root\MttVDD` is disabled.
-pub fn ensure_disabled_if_managed(local_override: bool) {
-    if let Ok(Some(pipe)) = open_client_pipe() {
-        let raw = pipe.as_raw_handle();
-        let request = if local_override {
-            Request::RestoreLocal
-        } else {
-            Request::Disable
-        };
-        if write_sync(raw, format_request(request).as_bytes()).is_ok() {
-            let _ = read_line_sync(raw);
-        }
-    }
+/// lease is held, ensure `Root\MttVDD` is disabled. Returns the helper's answer, or `None`
+/// when no helper answered, so a caller can tell a refusal from a completed disable and
+/// retry a refusal instead of waiting forever for a device that never goes away.
+pub fn ensure_disabled_if_managed(local_override: bool) -> Option<Response> {
+    let pipe = open_client_pipe().ok().flatten()?;
+    let raw = pipe.as_raw_handle();
+    let request = if local_override {
+        Request::RestoreLocal
+    } else {
+        Request::Disable
+    };
+    write_sync(raw, format_request(request).as_bytes()).ok()?;
+    read_line_sync(raw)
+        .ok()
+        .and_then(|line| parse_response(&line))
 }
 
 #[cfg(test)]
