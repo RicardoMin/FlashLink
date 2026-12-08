@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
@@ -138,6 +139,60 @@ def check_flutter_payload(compiler, aar, apk, abi):
     print(f"Flutter AAR/APK build ID: {ids[0]}")
 
 
+RES_STRING_POOL = 0x0001
+RES_TABLE_PACKAGE = 0x0200
+MOONLIGHT_BRAND_RESOURCES = frozenset({
+    "app_icon", "atv_banner", "ic_channel", "ic_launcher", "ic_launcher_background",
+    "ic_launcher_foreground", "ic_pc_scut", "ic_pc_scut_background", "ic_pc_scut_foreground", "ouya_icon",
+})
+
+
+def string_pool(table, offset, header):
+    """Decode every string of one RES_STRING_POOL_TYPE chunk."""
+    count, _styles, flags, start, _styles_start = struct.unpack_from("<IIIII", table, offset + 8)
+    strings = []
+    for index in range(count):
+        position = offset + start + struct.unpack_from("<I", table, offset + header + 4 * index)[0]
+        if flags & 0x100:  # UTF-8 strings carry a UTF-16 length prefix first
+            position += 1 if table[position] < 0x80 else 2
+            length = table[position]
+            position += 1
+            if length & 0x80:
+                length = ((length & 0x7F) << 8) | table[position]
+                position += 1
+            strings.append(table[position:position + length].decode("utf-8", "replace"))
+        else:
+            length = struct.unpack_from("<H", table, position)[0]
+            position += 2
+            if length & 0x8000:
+                length = ((length & 0x7FFF) << 16) | struct.unpack_from("<H", table, position)[0]
+                position += 2
+            strings.append(table[position:position + 2 * length].decode("utf-16-le", "replace"))
+    return strings
+
+
+def string_pools(table, start, end):
+    """Yield the strings of every string pool inside a resources.arsc chunk range."""
+    offset = start
+    while offset + 8 <= end:
+        kind, header, size = struct.unpack_from("<HHI", table, offset)
+        if size < 8 or offset + size > end:
+            return
+        if kind == RES_STRING_POOL:
+            yield string_pool(table, offset, header)
+        elif kind == RES_TABLE_PACKAGE:
+            yield from string_pools(table, offset + header, offset + size)
+        offset += size
+
+
+def moonlight_brand_resources(table):
+    """Return the Moonlight brand resource names a resources.arsc table still declares."""
+    names = set()
+    for pool in string_pools(table, struct.unpack_from("<H", table, 2)[0], len(table)):
+        names.update(pool)
+    return MOONLIGHT_BRAND_RESOURCES & names
+
+
 def copy_apk(source, destination):
     destination.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=destination.parent) as staging:
@@ -234,6 +289,11 @@ def build(output, host, signing_config=None, official=False, abi="arm64-v8a", wa
         font_notice = f"assets/licenses/{PLEX_LICENSE.name}"
         if font_notice not in package.namelist() or package.read(font_notice) != PLEX_LICENSE.read_bytes():
             raise ValueError("APK is missing the complete IBM Plex copyright and font license")
+        if "resources.arsc" not in package.namelist():
+            raise ValueError("APK is missing its resource table")
+        leftovers = moonlight_brand_resources(package.read("resources.arsc"))
+        if leftovers:
+            raise ValueError("APK still packages Moonlight brand resources: " + ", ".join(sorted(leftovers)))
         check_flutter_payload(compiler, aar, package, abi)
     destination = output / f"flashlink-{suffix_arch}-{variant}.apk"
     if signing_config:
