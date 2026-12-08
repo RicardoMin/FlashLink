@@ -107,10 +107,12 @@ impl Drop for ServiceHandle {
     }
 }
 
-fn is_dev_disabled(set: HDEVINFO, dev: &SP_DEVINFO_DATA) -> bool {
+/// `CONFIGFLAG_DISABLED` of a device node. A failed read stays an error, so a caller that
+/// must never mistake an unknown state for "disabled" can keep it.
+fn device_disabled(set: HDEVINFO, dev: &SP_DEVINFO_DATA) -> io::Result<bool> {
     let mut flags: u32 = 0;
     let mut size: u32 = 0;
-    let ok = unsafe {
+    if unsafe {
         SetupDiGetDeviceRegistryPropertyW(
             set,
             dev,
@@ -120,8 +122,79 @@ fn is_dev_disabled(set: HDEVINFO, dev: &SP_DEVINFO_DATA) -> bool {
             size_of::<u32>() as u32,
             &mut size,
         )
-    };
-    ok != 0 && (flags & CONFIGFLAG_DISABLED != 0)
+    } == 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(flags & CONFIGFLAG_DISABLED != 0)
+}
+
+/// Device instance ID of a node, such as `ROOT\DISPLAY\0003`.
+fn device_instance_id(set: HDEVINFO, dev: &SP_DEVINFO_DATA) -> io::Result<String> {
+    let mut buffer = [0u16; 512];
+    let mut required = 0;
+    if unsafe {
+        SetupDiGetDeviceInstanceIdW(
+            set,
+            dev,
+            buffer.as_mut_ptr(),
+            buffer.len() as u32,
+            &mut required,
+        )
+    } == 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    let len = buffer.iter().position(|&c| c == 0).unwrap_or(buffer.len());
+    Ok(String::from_utf16_lossy(&buffer[..len]))
+}
+
+/// Hardware IDs of a node.
+fn device_hardware_ids(set: HDEVINFO, dev: &SP_DEVINFO_DATA) -> io::Result<Vec<String>> {
+    let mut buffer = [0u16; 2048];
+    let mut size = 0;
+    if unsafe {
+        SetupDiGetDeviceRegistryPropertyW(
+            set,
+            dev,
+            SPDRP_HARDWAREID,
+            ptr::null_mut(),
+            buffer.as_mut_ptr().cast(),
+            size_of_val(&buffer) as u32,
+            &mut size,
+        )
+    } == 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    let len = (size as usize / 2).min(buffer.len());
+    Ok(buffer[..len]
+        .split(|&c| c == 0)
+        .filter(|part| !part.is_empty())
+        .map(String::from_utf16_lossy)
+        .collect())
+}
+
+/// Whether this display-class node is FlashLink's virtual display.
+///
+/// Candidates are located by device instance ID: the virtual display is root-enumerated, so a
+/// PCI or USB adapter is ruled out even when its hardware ID cannot be read. On a candidate a
+/// failed query stays an error instead of skipping the node, because skipping a node whose
+/// hardware ID is unreadable would report a still-enabled virtual display as disabled.
+fn is_mttvdd_node(set: HDEVINFO, dev: &SP_DEVINFO_DATA) -> io::Result<bool> {
+    let instance = device_instance_id(set, dev)?;
+    let root_enumerated = instance
+        .split('\\')
+        .next()
+        .is_some_and(|enumerator| enumerator.eq_ignore_ascii_case("ROOT"));
+    match device_hardware_ids(set, dev) {
+        Ok(ids) => Ok(ids.iter().any(|id| id.eq_ignore_ascii_case(r"Root\MttVDD"))),
+        Err(e) if root_enumerated => Err(io::Error::new(
+            e.kind(),
+            format!("读取设备实例 {instance} 的硬件 ID 失败：{e}"),
+        )),
+        Err(_) => Ok(false),
+    }
 }
 
 /// True while any `Root\MttVDD` device node is still enabled. Unlike a display-path query
@@ -151,24 +224,11 @@ pub fn mttvdd_device_enabled() -> io::Result<bool> {
                 }
                 return Err(err);
             }
-            let mut ids = [0u16; 2048];
-            let mut size = 0;
-            if SetupDiGetDeviceRegistryPropertyW(
-                set.0,
-                &dev,
-                SPDRP_HARDWAREID,
-                ptr::null_mut(),
-                ids.as_mut_ptr().cast(),
-                size_of_val(&ids) as u32,
-                &mut size,
-            ) == 0
-            {
+            if !is_mttvdd_node(set.0, &dev)? {
                 continue;
             }
-            let matches = ids[..(size as usize / 2).min(ids.len())]
-                .split(|&c| c == 0)
-                .any(|part| String::from_utf16_lossy(part).eq_ignore_ascii_case(r"Root\MttVDD"));
-            if matches && !is_dev_disabled(set.0, &dev) {
+            // An unreadable state must never look disabled.
+            if !device_disabled(set.0, &dev)? {
                 return Ok(true);
             }
         }
@@ -207,28 +267,14 @@ pub fn set_mttvdd_enabled(enable: bool) -> io::Result<bool> {
                 }
                 return Err(err);
             }
-            let mut ids = [0u16; 2048];
-            let mut size = 0;
-            if SetupDiGetDeviceRegistryPropertyW(
-                set.0,
-                &dev,
-                SPDRP_HARDWAREID,
-                ptr::null_mut(),
-                ids.as_mut_ptr().cast(),
-                size_of_val(&ids) as u32,
-                &mut size,
-            ) == 0
-            {
-                continue;
-            }
-            let matches = ids[..(size as usize / 2).min(ids.len())]
-                .split(|&c| c == 0)
-                .any(|part| String::from_utf16_lossy(part).eq_ignore_ascii_case(r"Root\MttVDD"));
-            if !matches {
+            // Never skip a node that could be the virtual display: an identity that cannot be
+            // read would leave it enabled while the caller believes it was disabled.
+            if !is_mttvdd_node(set.0, &dev)? {
                 continue;
             }
             found = true;
-            let disabled = is_dev_disabled(set.0, &dev);
+            // An unreadable state counts as enabled, the safe direction for both directions.
+            let disabled = device_disabled(set.0, &dev).unwrap_or(false);
             if enable && !disabled || !enable && disabled {
                 continue;
             }
