@@ -101,7 +101,9 @@ LRESULT FlutterWindow::MessageHandler(HWND hwnd,
     return TRUE;
   }
   if (message == WM_ENDSESSION) {
-    if (wparam) {
+    // Restart Manager also closes a single app to replace its files while the user stays
+    // logged in; keep hiding to the tray then.
+    if (wparam && (lparam & ENDSESSION_CLOSEAPP) == 0) {
       quitting_ = true;
     }
     return 0;

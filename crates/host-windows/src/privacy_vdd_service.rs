@@ -14,10 +14,10 @@ use super::{
     bundle, privacy_driver, privacy_shutdown,
     privacy_vdd_protocol::{
         apply_service_update, format_request, format_response, is_helper_current, parse_request,
-        parse_response, service_command_line, LeaseAction, LeaseTracker, RecoveryAction,
-        RecoveryWatch, Request, Response, StopOutcome, HELPER_EXE_NAME, HELPER_PROTOCOL_VERSION,
-        MAX_LINE_BYTES, PIPE_NAME, PIPE_SDDL, SERVICE_DESCRIPTION, SERVICE_DISPLAY_NAME,
-        SERVICE_NAME,
+        parse_response, service_command_line, LeaseAction, LeaseOwner, LeaseTracker,
+        RecoveryAction, RecoveryWatch, Request, Response, StopOutcome, HELPER_EXE_NAME,
+        HELPER_PROTOCOL_VERSION, MAX_LINE_BYTES, PIPE_NAME, PIPE_SDDL, SERVICE_DESCRIPTION,
+        SERVICE_DISPLAY_NAME, SERVICE_NAME,
     },
 };
 #[path = "privacy_vdd_recovery.rs"]
@@ -472,11 +472,9 @@ fn acquire_display(raw: HANDLE, tracker: &mut LeaseTracker) -> Result<(), Respon
         return Err(Response::Unmanaged);
     }
     let owner = recovery::owner(raw).map_err(|e| Response::Err(e.to_string()))?;
-    // A live unlocked desktop proves Windows is not ending this session, even after an
-    // earlier owner logged off while this service kept running.
-    privacy_shutdown::reset_ending();
-    OWNER_SESSION.store(owner.session as usize, Ordering::Release);
-    match tracker.acquire(owner) {
+    let action = tracker.acquire(owner);
+    note_granted_lease(action, owner);
+    match action {
         Some(LeaseAction::Enable) => {
             if let Err(e) = recovery::save(owner) {
                 tracker.release(true);
@@ -496,6 +494,17 @@ fn acquire_display(raw: HANDLE, tracker: &mut LeaseTracker) -> Result<(), Respon
         }
         Some(LeaseAction::Noop) => Ok(()),
         _ => Err(Response::Busy),
+    }
+}
+
+/// A refused lease must leave the current owner's protection intact: only a granted lease
+/// may replace the tracked holder and clear the ending notice.
+fn note_granted_lease(action: Option<LeaseAction>, owner: LeaseOwner) {
+    if action.is_some() {
+        // A live unlocked desktop proves Windows is not ending this session, even after an
+        // earlier owner logged off while this service kept running.
+        privacy_shutdown::reset_ending();
+        OWNER_SESSION.store(owner.session as usize, Ordering::Release);
     }
 }
 
@@ -1247,6 +1256,29 @@ mod tests {
             assert_eq!(parse_request(&req), Some(Request::Status));
             write_all_overlapped(raw, reply.as_bytes(), stop).unwrap();
         })
+    }
+
+    #[test]
+    fn a_refused_lease_keeps_the_current_owner_protected() {
+        use crate::privacy_vdd_protocol::LeaseOwner;
+        note_granted_lease(
+            Some(LeaseAction::Enable),
+            LeaseOwner {
+                session: 42,
+                logon: 7,
+            },
+        );
+        assert_eq!(OWNER_SESSION.load(Ordering::Acquire), 42);
+        // A Busy reply from another session must not replace the tracked holder.
+        note_granted_lease(
+            None,
+            LeaseOwner {
+                session: 99,
+                logon: 8,
+            },
+        );
+        assert_eq!(OWNER_SESSION.load(Ordering::Acquire), 42);
+        OWNER_SESSION.store(0, Ordering::Release);
     }
 
     #[test]

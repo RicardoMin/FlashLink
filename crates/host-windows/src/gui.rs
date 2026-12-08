@@ -109,6 +109,13 @@ unsafe extern "system" fn button_wndproc(w: HWND, msg: u32, wp: WPARAM, lp: LPAR
     CallWindowProcW(BUTTON_PROC.with(Cell::get), w, msg, wp, lp)
 }
 
+/// `WM_ENDSESSION` also arrives when Restart Manager closes this app alone to replace its
+/// files. The user stays logged in then, so the privacy guard must keep protecting the
+/// desktop instead of restoring it in plain view.
+fn session_is_ending(wparam: WPARAM, lparam: LPARAM) -> bool {
+    wparam != 0 && (lparam & ENDSESSION_CLOSEAPP as isize) == 0
+}
+
 fn record_session_end(event: &str) {
     STATE_DIR.with(|d| {
         if let Some(dir) = d.borrow().as_deref() {
@@ -185,7 +192,7 @@ unsafe extern "system" fn wndproc(w: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             1
         }
         WM_ENDSESSION => {
-            if wp != 0 {
+            if session_is_ending(wp, lp) {
                 // The session is ending now: tell the worker and the privacy guard to stop
                 // protecting the desktop before Windows tears the session down.
                 super::privacy_shutdown::mark_ending();
@@ -1506,6 +1513,16 @@ pub(crate) fn firewall_setup(engine: &Path, base: u16) -> Result<String, String>
 mod tests {
     use super::*;
     use std::fs;
+
+    #[test]
+    fn closing_one_app_for_an_update_is_not_a_session_end() {
+        assert!(session_is_ending(1, 0));
+        assert!(session_is_ending(1, ENDSESSION_LOGOFF as isize));
+        // Restart Manager closes a single app while the user stays logged in.
+        assert!(!session_is_ending(1, ENDSESSION_CLOSEAPP as isize));
+        // A cancelled shutdown never ends the session.
+        assert!(!session_is_ending(0, 0));
+    }
 
     #[test]
     fn first_launch_is_acknowledged_once_and_skips_existing_profiles() {

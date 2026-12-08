@@ -155,13 +155,22 @@ pub(crate) fn session_details(session: u32) -> io::Result<WTSINFOEX_LEVEL1_W> {
     }
 }
 
+/// Only a positive `LogonTime` identifies a logon. WTS can report `0` for a session it
+/// cannot describe, and the helper service refuses such a session, so an unusable value must
+/// never look like a different logon.
+fn usable_logon(logon: i64) -> Option<i64> {
+    (logon > 0).then_some(logon)
+}
+
 /// `LogonTime` of the session this process runs in.
 fn current_logon() -> Option<i64> {
     let mut session = 0;
     if unsafe { ProcessIdToSessionId(std::process::id(), &mut session) } == 0 {
         return None;
     }
-    session_details(session).ok().map(|d| d.LogonTime)
+    session_details(session)
+        .ok()
+        .and_then(|d| usable_logon(d.LogonTime))
 }
 
 /// A lock only protects a private desktop that may still be on screen. Windows ending the
@@ -176,6 +185,12 @@ fn needs_lock(owner_logon: Option<i64>, current_logon: Option<i64>, ending: bool
 fn restore(dir: &Path, journal: &Journal, original: Option<&Topology>) -> Result<(), String> {
     let mut reported = false;
     loop {
+        if privacy_shutdown::ending() {
+            // Windows ended the session while this recovery was already running. Retrying every
+            // second until Windows terminates this process would only delay the shutdown.
+            restore_for_ending(dir, journal, original);
+            return Ok(());
+        }
         let manual = locked() == Some(false)
             && fs::read_to_string(dir.join(MANUAL)).is_ok_and(|s| s == journal.transaction);
         let log_dir = (!reported).then_some(dir);
@@ -523,7 +538,9 @@ pub fn run(dir: &Path, engine: Option<u32>) -> Result<(), String> {
         lock_before_restore(dir, &journal);
         release_vdd_lease(dir, lease);
         restore(dir, &journal, Some(&original))?;
-        report("RESTORED");
+        if !privacy_shutdown::ending() {
+            report("RESTORED");
+        }
         Ok(())
     };
     let rollback = |vdd_lease: &mut Option<privacy_vdd_service::VddLease>,
@@ -922,6 +939,16 @@ mod tests {
         assert!(needs_lock(None, Some(7), false));
         assert!(needs_lock(Some(7), None, false));
         assert!(needs_lock(None, None, false));
+    }
+
+    #[test]
+    fn an_unusable_logon_time_never_looks_like_a_new_session() {
+        assert_eq!(usable_logon(0), None);
+        assert_eq!(usable_logon(-1), None);
+        assert_eq!(usable_logon(7), Some(7));
+        // An unidentified session keeps the original lock protection on both sides.
+        assert!(needs_lock(Some(7), usable_logon(0), false));
+        assert!(needs_lock(usable_logon(0), Some(7), false));
     }
 
     #[test]
