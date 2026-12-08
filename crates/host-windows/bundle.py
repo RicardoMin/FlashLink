@@ -13,8 +13,6 @@ import tempfile
 import uuid
 import zipfile
 
-import service_runtime
-
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 ASSETS = pathlib.Path(__file__).resolve().parent / "assets"
 DEFAULT_UI_DIR = ROOT / "apps/flashlink_host/build/windows/x64/runner/Release"
@@ -121,9 +119,11 @@ def build_patched_host(original, engine_dir, target, ui_digest, bridge, wan_conf
     # Keep the pinned runtime assets and replace only the executable. The build
     # script records exactly which source revision and patch produced it.
     binary = (engine_dir / "sunshine.exe").read_bytes()
+    runner = (engine_dir / "sunshinesvc.exe").read_bytes()
+    runner_hash = hashlib.sha256(runner).hexdigest()
     exe_hash = hashlib.sha256(binary).hexdigest()
     patch_hash = hashlib.sha256(ENGINE_PATCH.read_bytes().replace(b"\r\n", b"\n")).hexdigest()
-    if (engine_dir / "flashlink-engine.txt").read_text().split() != [ENGINE_COMMIT, patch_hash, exe_hash]:
+    if (engine_dir / "flashlink-engine.txt").read_text().split() != [ENGINE_COMMIT, patch_hash, exe_hash, runner_hash]:
         raise ValueError("Sunshine build does not match the current FlashLink patch. Rebuild the engine.")
     output = io.BytesIO()
     wan = bridge.read_bytes()
@@ -133,6 +133,8 @@ def build_patched_host(original, engine_dir, target, ui_digest, bridge, wan_conf
         for item in base.infolist():
             if item.filename == LEGACY_MEMBER:
                 engine.writestr(zipfile.ZipInfo(ENGINE_MEMBER, item.date_time), binary, item.compress_type)
+            elif item.filename == "Sunshine/tools/sunshinesvc.exe":
+                engine.writestr(item, runner)
             else:
                 engine.writestr(item, base.read(item))
         info = zipfile.ZipInfo("Sunshine/flashlink-live-settings.patch", original_exe.date_time)
@@ -140,7 +142,8 @@ def build_patched_host(original, engine_dir, target, ui_digest, bridge, wan_conf
         engine.writestr(zipfile.ZipInfo("Sunshine/wan_bridge.exe", original_exe.date_time), wan, zipfile.ZIP_DEFLATED)
     version = json.loads((ROOT / "release/versions.json").read_text(encoding="utf-8"))["windows"]
     major, minor, _ = version["version"].split(".")
-    msi = service_runtime.build_msi(output.getvalue(), f"{major}.{minor}.{version['build']}")
+    from service_runtime import build_msi
+    msi = build_msi(output.getvalue(), f"{major}.{minor}.{version['build']}")
     with zipfile.ZipFile(output, "a") as engine:
         info = zipfile.ZipInfo("Sunshine/tools/flashlink-stream-runtime.msi", original_exe.date_time)
         engine.writestr(info, msi, zipfile.ZIP_STORED)

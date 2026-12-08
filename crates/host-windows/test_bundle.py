@@ -11,6 +11,8 @@ import tempfile
 import unittest
 import zipfile
 
+import service_runtime
+
 HERE = Path(__file__).resolve().parent
 SPEC = importlib.util.spec_from_file_location("host_bundle", HERE / "bundle.py")
 bundle = importlib.util.module_from_spec(SPEC)
@@ -64,7 +66,7 @@ class ServiceRuntime(unittest.TestCase):
             "Sunshine/flashlink-config/sunshine.conf": b"user config",
             "Sunshine/wan_bridge.exe": b"user WAN bridge",
         }
-        image = bundle.service_runtime.service_files(EngineLibraries.archive(files))
+        image = service_runtime.service_files(EngineLibraries.archive(files))
         self.assertEqual(set(image), {"sunshine.exe", "tools/sunshinesvc.exe", "zlib1.dll",
                                       "assets/desktop.png", "assets/apps.json"})
         self.assertEqual(image["sunshine.exe"], b"patched engine")
@@ -72,7 +74,7 @@ class ServiceRuntime(unittest.TestCase):
                          {"env": {}, "apps": [{"name": "Desktop", "image-path": "desktop.png"}]})
         del files[bundle.ENGINE_MEMBER]
         with self.assertRaisesRegex(ValueError, "Missing service runtime member"):
-            bundle.service_runtime.service_files(EngineLibraries.archive(files))
+            service_runtime.service_files(EngineLibraries.archive(files))
 
 
 class BundledDriver(unittest.TestCase):
