@@ -2,7 +2,6 @@
 use super::{Event, PrivacyControl, PrivacySetup, SetupAction};
 use crate::{
     lan::{Nearby, PrivacyOp, StreamOp},
-    lease::{ClientAuth, PairedClients},
     management::{Api, MediaSession},
     privacy::{self, Guard},
     privacy_driver::Readiness,
@@ -107,7 +106,10 @@ impl<'a> PrivacySession<'a> {
 
     fn running(&mut self) -> Result<Vec<MediaSession>, String> {
         let running = self.api.media_sessions()?;
-        let enabled = PairedClients(self.dir.join("flashlink-state.json"), ClientAuth::Paired)
+        let enabled = self
+            .nearby
+            .session_controls
+            .paired_clients()
             .enabled()
             .map_err(|_| "无法读取已授权设备列表。".to_owned())?
             .into_iter()

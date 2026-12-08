@@ -3,6 +3,7 @@
 import importlib.util
 import hashlib
 import io
+import json
 import struct
 from pathlib import Path
 import shutil
@@ -26,6 +27,29 @@ RELEASE_FILES = {
     "data/icudtl.dat": b"icu",
     "data/flutter_assets/AssetManifest.bin": b"manifest",
 }
+
+
+class EngineLibraries(unittest.TestCase):
+    @staticmethod
+    def archive(files):
+        out = io.BytesIO()
+        with zipfile.ZipFile(out, "w") as package:
+            for name, contents in files.items():
+                package.writestr(name, contents)
+        return out.getvalue()
+
+    def test_pins_nested_dlls_from_final_archive(self):
+        files = {"Sunshine/zlib1.dll": b"zip", "Sunshine/tools/Extra.DLL": b"dependency",
+                 "Sunshine/FlashLinkStream.exe": b"engine"}
+        manifest = json.loads(bundle.runtime_libraries(self.archive(files)))
+        self.assertEqual(manifest, {"zlib1.dll": hashlib.sha256(b"zip").hexdigest(),
+                                    "tools/extra.dll": hashlib.sha256(b"dependency").hexdigest()})
+
+    def test_rejects_missing_duplicate_and_traversing_dlls(self):
+        for files in [{}, {"Sunshine/ZLIB1.DLL": b"x", "Sunshine/zlib1.dll": b"y"},
+                      {"Sunshine/zlib1.dll": b"x", "Sunshine/../external.dll": b"y"}]:
+            with self.subTest(files=files), self.assertRaises(ValueError):
+                bundle.runtime_libraries(self.archive(files))
 
 
 class BundledDriver(unittest.TestCase):

@@ -338,7 +338,7 @@ fn run_engine(
             ));
         }
     };
-    let nearby = Nearby::start(base, &name, &cert, &key).map_err(|e| {
+    let nearby = Nearby::start(base, &name, &cert, &key, &profile.paired_devices).map_err(|e| {
         format!("无法开启附近发现或安全配对。请关闭另一个 FlashLink 后重试。\r\n{e}")
     })?;
     let mut audio =

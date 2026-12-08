@@ -75,6 +75,26 @@ def embed_ui(host, archive):
     return host + archive + footer
 
 
+def runtime_libraries(archive):
+    """Pin the DLLs from the final engine archive directly into the matching host."""
+    libraries = {}
+    with zipfile.ZipFile(io.BytesIO(archive)) as engine:
+        for item in engine.infolist():
+            if not item.filename.lower().endswith(".dll"):
+                continue
+            parts = item.filename.split("/")
+            if (parts[0] != "Sunshine" or len(parts) < 2
+                    or any(not part or part in (".", "..") or "\\" in part or ":" in part for part in parts)):
+                raise ValueError(f"Unexpected engine DLL path: {item.filename}")
+            relative = "/".join(parts[1:])
+            if relative.casefold() in libraries:
+                raise ValueError(f"Duplicate Windows engine DLL: {relative}")
+            libraries[relative.casefold()] = hashlib.sha256(engine.read(item)).hexdigest()
+    if "zlib1.dll" not in libraries:
+        raise ValueError("Engine archive is missing zlib1.dll")
+    return json.dumps(libraries, sort_keys=True, separators=(",", ":"))
+
+
 def build_wan_bridge(build_dir):
     source = ROOT / "tools/wan-probe/native"
     subprocess.run(["cmake", "-S", source, "-B", build_dir, "-DCMAKE_BUILD_TYPE=Release",
@@ -117,11 +137,13 @@ def build_patched_host(original, engine_dir, target, ui_digest, bridge, wan_conf
         engine.writestr(info, ENGINE_PATCH.read_bytes().replace(b"\r\n", b"\n"), zipfile.ZIP_DEFLATED)
         engine.writestr(zipfile.ZipInfo("Sunshine/wan_bridge.exe", original_exe.date_time), wan, zipfile.ZIP_DEFLATED)
     archive = output.getvalue()
+    dll_manifest = runtime_libraries(archive)
     zip_hash = hashlib.sha256(archive).hexdigest()
     env = {**os.environ, "FLASHLINK_UI_ZIP_SHA256": ui_digest, "FLASHLINK_ENGINE_EXE_SHA256": exe_hash,
            "FLASHLINK_WAN_BUILD_CONFIG": str(wan_config.resolve(strict=True)),
            "FLASHLINK_WAN_EXE_SHA256": wan_hash,
            "FLASHLINK_ENGINE_ZIP_SHA256": zip_hash, "FLASHLINK_ENGINE_ZIP_SIZE": str(len(archive))}
+    env["FLASHLINK_ENGINE_DLL_MANIFEST"] = dll_manifest
     build = subprocess.check_output(
         ["cargo", "build", "--locked", "--release", "--target", target, "-p", "flashlink-host",
          "--message-format=json-render-diagnostics"], cwd=ROOT, env=env, encoding="utf-8")
@@ -131,6 +153,8 @@ def build_patched_host(original, engine_dir, target, ui_digest, bridge, wan_conf
         if message.get("executable"):
             executables[message["target"]["name"]] = pathlib.Path(message["executable"])
     host = executables["flashlink-host"].read_bytes()
+    if dll_manifest.encode() not in host:
+        raise ValueError("Host does not contain the packaged DLL manifest")
     if wan_config.read_bytes() not in host:
         raise ValueError("Host does not contain the selected WAN service configuration")
     if any(digest.encode() not in host for digest in (zip_hash, exe_hash, ui_digest, wan_hash)):

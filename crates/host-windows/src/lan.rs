@@ -369,8 +369,14 @@ pub struct Nearby {
 }
 
 #[derive(Clone)]
+struct ControlCertificates {
+    host: CertificateDer<'static>,
+    paired_devices: PathBuf,
+}
+
+#[derive(Clone)]
 pub struct SessionControls {
-    cert: PathBuf,
+    cert: ControlCertificates,
     key: PathBuf,
     streams: Arc<Mutex<Streams>>,
     controls: SyncSender<StreamRequest>,
@@ -378,18 +384,17 @@ pub struct SessionControls {
 }
 
 fn control_tls(
-    cert_path: &Path,
+    cert: &ControlCertificates,
     key_path: &Path,
     auth: ClientAuth,
 ) -> io::Result<Arc<ServerConfig>> {
-    let cert = CertificateDer::from_pem_file(cert_path).map_err(io::Error::other)?;
     let key = PrivateKeyDer::from_pem_file(key_path).map_err(io::Error::other)?;
     let mut config = ServerConfig::builder()
         .with_client_cert_verifier(Arc::new(super::lease::PairedClients(
-            cert_path.with_file_name("flashlink-state.json"),
+            cert.paired_devices.clone(),
             auth,
         )))
-        .with_single_cert(vec![cert], key)
+        .with_single_cert(vec![cert.host.clone()], key)
         .map_err(io::Error::other)?;
     config.send_tls13_tickets = 0;
     config.session_storage = Arc::new(rustls::server::NoServerSessionStorage {});
@@ -406,6 +411,10 @@ pub struct SessionListener {
 }
 
 impl SessionControls {
+    pub(crate) fn paired_clients(&self) -> super::lease::PairedClients {
+        super::lease::PairedClients(self.cert.paired_devices.clone(), ClientAuth::Paired)
+    }
+
     pub fn listen(&self, owner: [u8; 32]) -> io::Result<SessionListener> {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
         listener.set_nonblocking(true)?;
@@ -473,7 +482,13 @@ fn control_listener(address: Ipv4Addr, port: u16) -> io::Result<TcpListener> {
 }
 
 impl Nearby {
-    pub fn start(base: u16, name: &str, cert_path: &Path, key_path: &Path) -> io::Result<Self> {
+    pub fn start(
+        base: u16,
+        name: &str,
+        cert_path: &Path,
+        key_path: &Path,
+        paired_devices: &Path,
+    ) -> io::Result<Self> {
         let discovery_port = DISCOVERY_PORT;
         #[cfg(test)]
         let discovery_port = std::env::var("FLASHLINK_WAN_TEST_DISCOVERY_PORT")
@@ -487,6 +502,7 @@ impl Nearby {
             name,
             cert_path,
             key_path,
+            paired_devices,
         )
     }
 
@@ -497,6 +513,7 @@ impl Nearby {
         name: &str,
         cert_path: &Path,
         key_path: &Path,
+        paired_devices: &Path,
     ) -> io::Result<Self> {
         let consent = base
             .checked_sub(8)
@@ -505,8 +522,12 @@ impl Nearby {
         let fingerprint = format!("{:x}", Sha256::digest(cert.as_ref()));
         let prefix = fingerprint[..12].to_ascii_uppercase();
         let host_code = format!("{} {} {}", &prefix[..4], &prefix[4..8], &prefix[8..12]);
-        let local_tls = control_tls(cert_path, key_path, ClientAuth::LocalPairing)?;
-        let remote_tls = control_tls(cert_path, key_path, ClientAuth::Paired)?;
+        let cert = ControlCertificates {
+            host: cert,
+            paired_devices: paired_devices.into(),
+        };
+        let local_tls = control_tls(&cert, key_path, ClientAuth::LocalPairing)?;
+        let remote_tls = control_tls(&cert, key_path, ClientAuth::Paired)?;
         let streams = Arc::new(Mutex::new(Streams::default()));
         let active_streams = streams.clone();
         let (control_tx, controls) = mpsc::sync_channel(8);
@@ -529,7 +550,7 @@ impl Nearby {
         let (queue, signal) = (inbox.clone(), stop.clone());
         let wallpapers = WallpaperCache::new(cert_path.parent().unwrap_or(Path::new(".")).into());
         let session_controls = SessionControls {
-            cert: cert_path.into(),
+            cert,
             key: key_path.into(),
             streams: streams.clone(),
             controls: control_tx.clone(),
