@@ -139,11 +139,13 @@ def check_flutter_payload(compiler, aar, apk, abi):
     print(f"Flutter AAR/APK build ID: {ids[0]}")
 
 
-RES_STRING_POOL = 0x0001
 RES_TABLE_PACKAGE = 0x0200
+RES_TABLE_TYPE = 0x0201
+BRAND_RESOURCE_TYPES = frozenset({"color", "drawable", "mipmap"})
 MOONLIGHT_BRAND_RESOURCES = frozenset({
     "app_icon", "atv_banner", "ic_channel", "ic_launcher", "ic_launcher_background",
-    "ic_launcher_foreground", "ic_pc_scut", "ic_pc_scut_background", "ic_pc_scut_foreground", "ouya_icon",
+    "ic_launcher_foreground", "ic_lime_layer", "ic_pc_scut", "ic_pc_scut_background",
+    "ic_pc_scut_foreground", "ouya_icon",
 })
 
 
@@ -171,26 +173,69 @@ def string_pool(table, offset, header):
     return strings
 
 
-def string_pools(table, start, end):
-    """Yield the strings of every string pool inside a resources.arsc chunk range."""
-    offset = start
-    while offset + 8 <= end:
-        kind, header, size = struct.unpack_from("<HHI", table, offset)
-        if size < 8 or offset + size > end:
-            return
-        if kind == RES_STRING_POOL:
-            yield string_pool(table, offset, header)
-        elif kind == RES_TABLE_PACKAGE:
-            yield from string_pools(table, offset + header, offset + size)
-        offset += size
+def entry_positions(table, chunk, header, flags, count, entries):
+    """Yield the offset of every present entry in one RES_TABLE_TYPE_TYPE chunk."""
+    base = chunk + entries
+    if flags & 0x01:  # sparse entries store (entry index, offset in 4 byte units) pairs
+        for index in range(count):
+            _entry, offset = struct.unpack_from("<HH", table, chunk + header + 4 * index)
+            yield base + 4 * offset
+    elif flags & 0x02:  # 16 bit offsets in 4 byte units
+        for index in range(count):
+            (offset,) = struct.unpack_from("<H", table, chunk + header + 2 * index)
+            if offset != 0xFFFF:
+                yield base + 4 * offset
+    else:
+        for index in range(count):
+            (offset,) = struct.unpack_from("<I", table, chunk + header + 4 * index)
+            if offset != 0xFFFFFFFF:
+                yield base + offset
+
+
+def package_resources(table, offset, header, size):
+    """Return the entry names of every resource type in one RES_TABLE_PACKAGE_TYPE chunk."""
+    # ResTable_package: chunk header, id, a 256 byte UTF-16 name, then the pool offsets.
+    type_pool = offset + struct.unpack_from("<I", table, offset + 268)[0]
+    key_pool = offset + struct.unpack_from("<I", table, offset + 276)[0]
+    types = string_pool(table, type_pool, struct.unpack_from("<H", table, type_pool + 2)[0])
+    keys = string_pool(table, key_pool, struct.unpack_from("<H", table, key_pool + 2)[0])
+    resources = {}
+    chunk = offset + header
+    while chunk + 8 <= offset + size:
+        kind, chunk_header, chunk_size = struct.unpack_from("<HHI", table, chunk)
+        if chunk_size < 8 or chunk + chunk_size > offset + size:
+            break
+        if kind == RES_TABLE_TYPE:
+            type_id, flags, _reserved, count, entries = struct.unpack_from("<BBHII", table, chunk + 8)
+            if 0 < type_id <= len(types):
+                names = resources.setdefault(types[type_id - 1], set())
+                for position in entry_positions(table, chunk, chunk_header, flags, count, entries):
+                    first, entry_flags = struct.unpack_from("<HH", table, position)
+                    # Compact entries keep the key index where the entry size would be.
+                    key = first if entry_flags & 0x0008 else struct.unpack_from("<I", table, position + 4)[0]
+                    if key >= len(keys):
+                        raise ValueError("Unsupported resources.arsc entry layout")
+                    names.add(keys[key])
+        chunk += chunk_size
+    return resources
 
 
 def moonlight_brand_resources(table):
-    """Return the Moonlight brand resource names a resources.arsc table still declares."""
-    names = set()
-    for pool in string_pools(table, struct.unpack_from("<H", table, 2)[0], len(table)):
-        names.update(pool)
-    return MOONLIGHT_BRAND_RESOURCES & names
+    """Return the Moonlight brand resources a resources.arsc table still declares."""
+    if len(table) < 12:
+        raise ValueError("Truncated resources.arsc table")
+    found = set()
+    offset = struct.unpack_from("<H", table, 2)[0]
+    while offset + 8 <= len(table):
+        kind, header, size = struct.unpack_from("<HHI", table, offset)
+        if size < 8 or offset + size > len(table):
+            break
+        if kind == RES_TABLE_PACKAGE:
+            for type_name, names in package_resources(table, offset, header, size).items():
+                if type_name in BRAND_RESOURCE_TYPES:
+                    found |= MOONLIGHT_BRAND_RESOURCES & names
+        offset += size
+    return found
 
 
 def copy_apk(source, destination):
