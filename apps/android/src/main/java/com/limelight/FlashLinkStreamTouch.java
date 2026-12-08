@@ -15,6 +15,8 @@ import com.limelight.nvstream.jni.MoonBridge;
 
 /** Keeps the video transform and touch mapping in the coordinate system of the fixed input layer. */
 final class FlashLinkStreamTouch implements FlashLinkTouchGesture.Output, FlashLinkThreeFingerGesture.Output {
+    // Moonlight scales relative trackpad input by Game's reference resolution.
+    private static final float REFERENCE_WIDTH = 1280, REFERENCE_HEIGHT = 720;
     private final FlashLinkGame game;
     private final View video, container;
     private final NvConnection connection;
@@ -41,6 +43,7 @@ final class FlashLinkStreamTouch implements FlashLinkTouchGesture.Output, FlashL
             public void remove(Runnable task) { handler.removeCallbacks(task); }
         }, config.getScaledTouchSlop(), ViewConfiguration.getLongPressTimeout(),
                 video.getResources().getDisplayMetrics().density);
+        refreshDragPreferences();
         View.OnLayoutChangeListener layout = (v, l, t, r, b, oldL, oldT, oldR, oldB) -> {
             if (l != oldL || t != oldT || r != oldR || b != oldB) threeFinger.cancel();
             updateViewport();
@@ -106,6 +109,25 @@ final class FlashLinkStreamTouch implements FlashLinkTouchGesture.Output, FlashL
 
     @Override public void relativeMove(int dx, int dy) { game.mouseMove(dx, dy); }
     @Override public void toggleKeyboard() { game.toggleKeyboard(); }
+
+    @Override public void claimTrackpad() {
+        // The native context owns its own drag timer and pointer scaling. Drop it before
+        // this gesture sends the button events for the rest of the sequence.
+        game.cancelNativeTouchContexts();
+        claimedTrackpadGesture = true;
+    }
+
+    @Override public void trackpadMove(float dx, float dy) {
+        int width = video.getWidth(), height = video.getHeight();
+        if (width <= 0 || height <= 0) return;
+        // Keep the pointer speed of the native context so starting a drag does not change it.
+        game.trackpadMotion.move(dx * REFERENCE_WIDTH / width, dy * REFERENCE_HEIGHT / height, this);
+    }
+
+    void refreshDragPreferences() {
+        gesture.setTrackpadDrag(FlashLinkTrackpadPreferences.longPressDrag(game));
+        threeFinger.setDragEnabled(FlashLinkTrackpadPreferences.threeFingerDrag(game));
+    }
 
     void cancel() {
         threeFinger.cancel();

@@ -14,6 +14,10 @@ final class FlashLinkTouchGesture {
         void fingerContact(float x, float y, long time, boolean start);
         void clearFeedback();
         void transform(float scale, float translationX, float translationY);
+        /** Takes the current single-finger trackpad sequence away from the native pointer context. */
+        void claimTrackpad();
+        /** Moves the pointer while a trackpad drag holds the left button. */
+        void trackpadMove(float dx, float dy);
     }
 
     interface Timer {
@@ -25,11 +29,16 @@ final class FlashLinkTouchGesture {
     // A polled game can miss a mouse-down and mouse-up sent in the same frame.
     private static final int CLICK_HOLD_MS = 50;
     private static final int TWO_FINGER_TAP_MS = 320;
-    private enum State { IDLE, TAP, MOVED, LONG_PRESS, NATIVE_SLIDE, MOUSE_DRAG, TWO_FINGERS, LAST_FINGER, SCROLL, PAN, PINCH }
+    // Moonlight's native trackpad context holds the left button after 650 ms. Claim the
+    // sequence earlier so a single recognizer owns the button events.
+    private static final int MAX_TRACKPAD_LONG_PRESS_MS = 500;
+    // With the drag setting off, the same claim keeps that native drag from starting at all.
+    private static final int NATIVE_DRAG_GUARD_MS = 550;
+    private enum State { IDLE, TAP, MOVED, LONG_PRESS, NATIVE_SLIDE, MOUSE_DRAG, TRACKPAD_DRAG, TRACKPAD_POINTER, TWO_FINGERS, LAST_FINGER, SCROLL, PAN, PINCH }
 
     private final Output output;
     private final Timer timer;
-    private final int slop, longPressMs;
+    private final int slop, longPressMs, trackpadLongPressMs;
     private final float trackpadSlop;
     private final float wheelUnitsPerPx;
     private final FlashLinkViewport view = new FlashLinkViewport();
@@ -41,8 +50,10 @@ final class FlashLinkTouchGesture {
     private float startX, startY, scrollY, wheelRemainder;
     private float previousX, previousY, startSpan, previousSpan;
     private float firstDownX, firstDownY, secondDownX, secondDownY;
+    private float trackpadX, trackpadY, dragX, dragY;
     private boolean trackpad, twoFingerTapPossible;
-    private long longPressAt, tapDeadline;
+    private boolean trackpadDrag = true, longPressArmed;
+    private long longPressAt, tapDeadline, downAt;
     private int activeContact = -1;
     private long retryUntil;
     private boolean buttonDown, rightButton;
@@ -54,6 +65,7 @@ final class FlashLinkTouchGesture {
         this.slop = slop;
         trackpadSlop = Math.max(slop, 16f * density);
         this.longPressMs = longPressMs;
+        trackpadLongPressMs = Math.min(longPressMs, MAX_TRACKPAD_LONG_PRESS_MS);
         wheelUnitsPerPx = 120f / (32f * density); // One Windows wheel detent per 32 dp.
     }
 
@@ -65,6 +77,16 @@ final class FlashLinkTouchGesture {
         cancel();
         view.reset();
         publishTransform();
+    }
+
+    /** Enables or disables the trackpad long-press drag. A running drag is released. */
+    void setTrackpadDrag(boolean enabled) {
+        if (trackpadDrag == enabled) return;
+        trackpadDrag = enabled;
+        if (enabled) return;
+        disarmLongPress();
+        if (state == State.TRACKPAD_DRAG) cancel();
+        else if (state == State.TAP && trackpad) armLongPress(downAt + NATIVE_DRAG_GUARD_MS);
     }
 
     private void publishTransform() {
@@ -81,22 +103,43 @@ final class FlashLinkTouchGesture {
         }
     }
 
+    private void armLongPress(long at) {
+        longPressAt = at;
+        longPressArmed = true;
+        timer.at(at, hold);
+    }
+
+    private void disarmLongPress() {
+        timer.remove(hold);
+        longPressArmed = false;
+    }
+
+    private void dragTo(float x, float y) {
+        output.trackpadMove(x - dragX, y - dragY);
+        dragX = x;
+        dragY = y;
+    }
+
     void down(int id, float x, float y, long time, boolean trackpadMode) {
         if (state != State.IDLE || trackpad != trackpadMode) cancel();
         else if (activeContact >= 0) endNativeSlide(); // Retry a previous release before any new input.
+        disarmLongPress();
         trackpad = trackpadMode;
         if (!trackpad && !view.contains(x, y)) return;
         state = State.TAP;
         firstId = id;
         startX = x;
         startY = y;
+        trackpadX = dragX = x;
+        trackpadY = dragY = y;
+        downAt = time;
         if (trackpad) {
             releaseButton();
             tapDeadline = time + TWO_FINGER_TAP_MS;
+            armLongPress(time + (trackpadDrag ? trackpadLongPressMs : NATIVE_DRAG_GUARD_MS));
         } else {
             output.fingerContact(x, y, time, true);
-            longPressAt = time + longPressMs;
-            timer.at(longPressAt, hold);
+            armLongPress(time + longPressMs);
         }
     }
 
@@ -105,27 +148,41 @@ final class FlashLinkTouchGesture {
             if (id != remainingId || leftTapArea(id, x, y)) cancel();
             return;
         }
+        if (state == State.TRACKPAD_DRAG || state == State.TRACKPAD_POINTER) {
+            if (id != firstId) {
+                cancel();
+                return;
+            }
+            dragTo(x, y);
+            return;
+        }
         if (state != State.TAP && state != State.MOVED && state != State.NATIVE_SLIDE && state != State.MOUSE_DRAG) return;
         if (firstId != id || (!trackpad && !view.contains(x, y))) {
             cancel();
             return;
         }
         if (!trackpad) output.fingerContact(x, y, time, false);
-        if (state == State.TAP && !trackpad && time >= longPressAt) {
+        if (state == State.TAP && longPressArmed && time >= longPressAt) {
             longPress(); // The input event can arrive ahead of the timer callback.
+            if (state == State.TRACKPAD_DRAG || state == State.TRACKPAD_POINTER) dragTo(x, y);
             return;
         }
+        trackpadX = x;
+        trackpadY = y;
         float dx = x - startX, dy = y - startY;
         if (state == State.TAP && pastSlop(dx, dy)) {
-            if (trackpad) state = State.MOVED;
-            else beginSlide();
+            if (trackpad) {
+                // Moving the pointer is the native context's job. Only a held finger drags.
+                state = State.MOVED;
+                disarmLongPress();
+            } else beginSlide();
         }
         if (state == State.NATIVE_SLIDE && !sendContact(Contact.MOVE, x, y)) cancel();
         if (state == State.MOUSE_DRAG) position(x, y, false);
     }
 
     void up(int id, float x, float y, long time) {
-        timer.remove(hold);
+        timer.remove(hold); // A late sample may still promote the hold before the timer runs.
         move(id, x, y, time);
         if (state == State.LAST_FINGER && time <= tapDeadline) {
             clickAt(startX, startY, true);
@@ -134,15 +191,31 @@ final class FlashLinkTouchGesture {
         } else if (state == State.NATIVE_SLIDE) {
             if (sendContact(Contact.UP, x, y)) activeContact = -1;
             else endNativeSlide();
-        } else if (state == State.MOUSE_DRAG) {
+        } else if (state == State.MOUSE_DRAG || state == State.TRACKPAD_DRAG || state == State.TRACKPAD_POINTER) {
             releaseButton();
         }
         state = State.IDLE;
+        longPressArmed = false;
     }
 
     private void longPress() {
-        if (trackpad || state != State.TAP) return;
-        timer.remove(hold);
+        if (state != State.TAP || !longPressArmed) return;
+        disarmLongPress();
+        if (trackpad) {
+            // The native context has moved the pointer so far. Take the sequence over
+            // before it can hold the left button, and continue from the last sample.
+            dragX = trackpadX;
+            dragY = trackpadY;
+            output.claimTrackpad();
+            if (!trackpadDrag) {
+                state = State.TRACKPAD_POINTER; // The setting is off: keep moving the pointer only.
+                return;
+            }
+            state = State.TRACKPAD_DRAG;
+            pressAt(trackpadX, trackpadY, false);
+            output.longPressFeedback();
+            return;
+        }
         state = State.LONG_PRESS;
         clickAt(startX, startY, true);
         output.longPressFeedback();
@@ -153,7 +226,7 @@ final class FlashLinkTouchGesture {
     }
 
     private void beginSlide() {
-        timer.remove(hold);
+        disarmLongPress();
         releaseButton();
         cancelContact();
         if (activeContact < 0 && sendContact(Contact.DOWN, startX, startY)) {
@@ -210,7 +283,7 @@ final class FlashLinkTouchGesture {
         }
         boolean firstFingerStill = state == State.TAP && !pastSlop(x1 - startX, y1 - startY);
         output.clearFeedback();
-        timer.remove(hold);
+        disarmLongPress();
         endNativeSlide();
         releaseButton();
         state = State.TWO_FINGERS;
@@ -337,7 +410,7 @@ final class FlashLinkTouchGesture {
         output.clearFeedback();
         state = State.IDLE;
         endNativeSlide();
-        timer.remove(hold);
+        disarmLongPress();
         releaseButton();
     }
 

@@ -237,6 +237,11 @@ final class FlashLinkStreamTools {
                 FlashLinkDesign.alpha(palette.danger, 0.20f), game));
         footer.addView(leave, new LinearLayout.LayoutParams(dp(76), dp(48)));
     }
+            panel.addView(dragToggle("单指长按拖动", FlashLinkTrackpadPreferences.longPressDrag(game), true));
+            panel.addView(dragToggle("三指拖动", FlashLinkTrackpadPreferences.threeFingerDrag(game), false));
+            TextView dragHint = label("部分系统会拦截三指手势，可关闭三指拖动后改用单指长按拖动。", 12, palette.muted);
+            dragHint.setPadding(dp(4), 0, dp(4), dp(5));
+            panel.addView(dragHint);
 
     void refreshDisplays() {
         if (displayChoices == null) return;
@@ -310,6 +315,21 @@ final class FlashLinkStreamTools {
         cursorSwitch.setOnCheckedChangeListener(null);
         cursorSwitch.setEnabled(cursor.supported());
         cursorSwitch.setChecked(cursor.shown());
+    private CheckBox dragToggle(String title, boolean checked, boolean longPress) {
+        CheckBox toggle = new CheckBox(game);
+        toggle.setText(title);
+        toggle.setTextSize(14);
+        toggle.setTextColor(palette.ink);
+        toggle.setButtonTintList(controlTint());
+        toggle.setMinHeight(dp(48));
+        toggle.setChecked(checked);
+        toggle.setOnCheckedChangeListener((v, enabled) -> {
+            if (longPress) FlashLinkTrackpadPreferences.writeLongPressDrag(game, enabled);
+            else FlashLinkTrackpadPreferences.writeThreeFingerDrag(game, enabled);
+        });
+        return toggle;
+    }
+
         String label = "显示鼠标指针";
         if (!cursor.supported()) label += cursor.checking() ? "（检测中）" : "（电脑端暂不支持）";
         cursorSwitch.setText(label);

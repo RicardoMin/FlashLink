@@ -64,6 +64,9 @@ public final class FlashLinkGame extends Game {
         if (key == null || FlashLinkTrackpadPreferences.KEY.equals(key)) {
             trackpadMotion.setSensitivity(FlashLinkTrackpadPreferences.read(this));
         }
+        if (streamTouch != null && (key == null || FlashLinkTrackpadPreferences.isDragKey(key))) {
+            streamTouch.refreshDragPreferences();
+        }
     };
     private FlashLinkPrivacyLease privacyLease;
     // A delayed privacy reply must not stall the periodic audio/stream heartbeat.
