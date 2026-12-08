@@ -450,8 +450,7 @@ pub fn run(options: Options) -> Result<(), String> {
     let _ = action_tx.send(Action::Stop);
     let _ = service_worker.join();
     if let Some((mut child, guard)) = ui_child {
-        let pgid = guard.pgid();
-        ProcessGuard::terminate_child(&mut child, pgid, Duration::from_secs(1));
+        guard.terminate_child(&mut child, Duration::from_secs(1));
     }
     Ok(())
 }
