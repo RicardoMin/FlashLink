@@ -52,6 +52,29 @@ class EngineLibraries(unittest.TestCase):
                 bundle.runtime_libraries(self.archive(files))
 
 
+class ServiceRuntime(unittest.TestCase):
+    def test_runner_resolves_the_patched_engine_without_packaging_the_ui_or_user_profile(self):
+        files = {
+            bundle.ENGINE_MEMBER: b"patched engine",
+            bundle.LEGACY_MEMBER: b"portable UI launcher",
+            "Sunshine/tools/sunshinesvc.exe": b"upstream service",
+            "Sunshine/zlib1.dll": b"zlib",
+            "Sunshine/assets/desktop.png": b"desktop image",
+            "Sunshine/assets/apps.json": b"upstream app launch commands",
+            "Sunshine/flashlink-config/sunshine.conf": b"user config",
+            "Sunshine/wan_bridge.exe": b"user WAN bridge",
+        }
+        image = bundle.service_runtime.service_files(EngineLibraries.archive(files))
+        self.assertEqual(set(image), {"sunshine.exe", "tools/sunshinesvc.exe", "zlib1.dll",
+                                      "assets/desktop.png", "assets/apps.json"})
+        self.assertEqual(image["sunshine.exe"], b"patched engine")
+        self.assertEqual(json.loads(image["assets/apps.json"]),
+                         {"env": {}, "apps": [{"name": "Desktop", "image-path": "desktop.png"}]})
+        del files[bundle.ENGINE_MEMBER]
+        with self.assertRaisesRegex(ValueError, "Missing service runtime member"):
+            bundle.service_runtime.service_files(EngineLibraries.archive(files))
+
+
 class BundledDriver(unittest.TestCase):
     def test_embedded_driver_assets_match_release_digests(self):
         for name, digest in bundle.VDD_DIGESTS.items():

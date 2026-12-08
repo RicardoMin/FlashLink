@@ -3,7 +3,7 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
 pub const ENGINE_NAME: &str = "FlashLink";
-const APPS: &str = r#"{"env":{},"apps":[{"name":"Desktop","image-path":"desktop.png"}]}"#;
+const APPS: &str = include_str!("../assets/desktop-apps.json");
 
 pub struct Profile {
     pub config: PathBuf,

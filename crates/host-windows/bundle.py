@@ -13,6 +13,8 @@ import tempfile
 import uuid
 import zipfile
 
+import service_runtime
+
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 ASSETS = pathlib.Path(__file__).resolve().parent / "assets"
 DEFAULT_UI_DIR = ROOT / "apps/flashlink_host/build/windows/x64/runner/Release"
@@ -136,6 +138,12 @@ def build_patched_host(original, engine_dir, target, ui_digest, bridge, wan_conf
         info = zipfile.ZipInfo("Sunshine/flashlink-live-settings.patch", original_exe.date_time)
         engine.writestr(info, ENGINE_PATCH.read_bytes().replace(b"\r\n", b"\n"), zipfile.ZIP_DEFLATED)
         engine.writestr(zipfile.ZipInfo("Sunshine/wan_bridge.exe", original_exe.date_time), wan, zipfile.ZIP_DEFLATED)
+    version = json.loads((ROOT / "release/versions.json").read_text(encoding="utf-8"))["windows"]
+    major, minor, _ = version["version"].split(".")
+    msi = service_runtime.build_msi(output.getvalue(), f"{major}.{minor}.{version['build']}")
+    with zipfile.ZipFile(output, "a") as engine:
+        info = zipfile.ZipInfo("Sunshine/tools/flashlink-stream-runtime.msi", original_exe.date_time)
+        engine.writestr(info, msi, zipfile.ZIP_STORED)
     archive = output.getvalue()
     dll_manifest = runtime_libraries(archive)
     zip_hash = hashlib.sha256(archive).hexdigest()

@@ -234,6 +234,8 @@ cd ../..
 
 构建产物位于 `apps/flashlink_host/build/windows/x64/runner/Release`。打包脚本会将它嵌入两种发行格式的主程序，也可以用 `--ui-dir` 指定其他构建目录；缺少 `flashlink_host.exe`、`data/app.so`、Flutter 资源或 VC++ 运行库 时会直接报错。[Sunshine 发行包](https://github.com/SunshineStream/Sunshine/releases/tag/v2026.914.233613)
 
+Windows 发行构建使用 WiX 3.14 制作内置串流运行时。构建机的 `WIX` 环境变量应指向含有 `bin/candle.exe` 和 `bin/light.exe` 的安装目录。
+
 ```powershell
 python crates/host-windows/bundle.py --engine-dir target/sunshine/engine --sunshine-zip "$env:USERPROFILE\Downloads\Sunshine-Windows-AMD64-lite.zip" --sunshine-license target/sunshine/engine/Sunshine-LICENSE --ui-dir apps/flashlink_host/build/windows/x64/runner/Release
 ```
