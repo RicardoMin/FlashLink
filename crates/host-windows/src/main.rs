@@ -48,7 +48,7 @@ mod windows_job;
 pub(crate) use flashlink_host_core::{lan, lease, management, profile, wan_http};
 #[cfg(windows)]
 pub(crate) use flashlink_host_core::profile::{
-    check_legacy_recovery, check_ports, ready, select_port, Options,
+    check_legacy_recovery, check_ports, ready, select_port, Options, AUTOMATIC_PORTS,
 };
 use flashlink_host_core::profile::parse_args;
 #[cfg(windows)]
