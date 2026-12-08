@@ -883,7 +883,8 @@ public final class FlashLinkGame extends Game {
         if (virtualKeyboard != null) virtualKeyboard.releaseAll();
     }
 
-    private void releasePhysicalKeys() {
+    /** Also used by the control center, which opens without taking window focus. */
+    void releasePhysicalKeys() {
         // A matching physical UP may go to another window after focus loss.
         for (KeyEvent press : streamKeyPresses.values()) {
             super.handleKeyUp(KeyEvent.changeAction(press, KeyEvent.ACTION_UP));

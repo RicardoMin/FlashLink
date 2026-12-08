@@ -245,6 +245,32 @@ impl GamepadSetup {
     }
 }
 
+/// Keeps what the host is asked to do while the engine is still coming up. The native window
+/// disables its install button as soon as it sends the request, so a request that was merely
+/// dropped would leave the user without a prompt and without a way to ask again.
+#[derive(Default)]
+struct StartupCommands {
+    install_gamepad: bool,
+}
+
+impl StartupCommands {
+    /// Returns true when the host has to stop.
+    fn take(&mut self, command: Result<Action, RecvTimeoutError>) -> bool {
+        match command {
+            Ok(Action::Stop) | Err(RecvTimeoutError::Disconnected) => true,
+            Ok(Action::InstallGamepad) => {
+                self.install_gamepad = true;
+                false
+            }
+            _ => false,
+        }
+    }
+
+    fn install_requested(&self) -> bool {
+        self.install_gamepad
+    }
+}
+
 /// A driver that only became ready after the engine started takes effect on the next engine start.
 fn needs_gamepad_restart(
     engine_forwards_gamepads: bool,
@@ -430,6 +456,7 @@ fn run_engine(
     let capture_event = crate::audio::capture_event(child.id())
         .map_err(|e| format!("无法初始化串流声音路由：{e}"))?;
     let deadline = Instant::now() + Duration::from_secs(60);
+    let mut startup = StartupCommands::default();
     let api = loop {
         if super::privacy::locked() != Some(false) {
             return pause_engine(&mut child);
@@ -440,10 +467,7 @@ fn run_engine(
                 log_note(&profile.log)
             ));
         }
-        if matches!(
-            commands.recv_timeout(Duration::from_millis(210)),
-            Ok(Action::Stop) | Err(RecvTimeoutError::Disconnected)
-        ) {
+        if startup.take(commands.recv_timeout(Duration::from_millis(210))) {
             return Ok(Exit::Stop);
         }
         if ready(base).unwrap_or(false) {
@@ -465,6 +489,12 @@ fn run_engine(
             ));
         }
     };
+    // A request that arrived during the wait is honoured as soon as the engine is up, so the
+    // button the window already disabled still leads to an install.
+    if startup.install_requested() {
+        gamepad.install(dir);
+        gamepad.show(ui, engine_forwards_gamepads);
+    }
     let nearby = Nearby::start(base, &name, &cert, &key).map_err(|e| {
         format!("无法开启附近发现或安全配对。请关闭另一个 FlashLink 后重试。\r\n{e}")
     })?;
@@ -859,6 +889,22 @@ mod tests {
         installing.begin_session(&Ok(GamepadState::Missing));
         done.send(Err("安装失败".to_owned())).unwrap();
         assert_eq!(installing.poll(), Some(Err("安装失败".to_owned())));
+    }
+
+    #[test]
+    fn an_install_request_survives_the_engine_startup_wait() {
+        let mut startup = StartupCommands::default();
+        assert!(!startup.take(Err(RecvTimeoutError::Timeout)));
+        assert!(!startup.install_requested());
+        // The window already disabled its button, so the request must not be dropped.
+        assert!(!startup.take(Ok(Action::InstallGamepad)));
+        assert!(startup.install_requested());
+        assert!(!startup.take(Err(RecvTimeoutError::Timeout)));
+        assert!(startup.install_requested());
+        // Anything else keeps waiting; a stop still ends the host.
+        assert!(!startup.take(Ok(Action::ListDevices)));
+        assert!(startup.take(Ok(Action::Stop)));
+        assert!(startup.take(Err(RecvTimeoutError::Disconnected)));
     }
 
     #[test]

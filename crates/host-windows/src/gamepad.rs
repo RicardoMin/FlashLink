@@ -29,6 +29,8 @@ use windows_sys::Win32::{
         ERROR_CANCELLED, ERROR_NO_MORE_ITEMS, ERROR_SUCCESS_REBOOT_REQUIRED, HWND, LocalFree,
         WAIT_OBJECT_0,
     },
+    Security::SECURITY_ATTRIBUTES,
+    Storage::FileSystem::CreateDirectoryW,
     System::{
         Com::{
             CoInitializeEx, CoTaskMemFree, CoUninitialize, COINIT_APARTMENTTHREADED,
@@ -306,16 +308,15 @@ fn is_fresh_dir_name(name: &OsStr) -> bool {
     })
 }
 
-/// Replaces the inherited access list of a directory this process just created with the explicit
-/// owner and complete list described by `descriptor`.
-fn apply_security(dir: &Path, descriptor: &str) -> io::Result<()> {
+/// Creates `dir` with the owner and the access list of `descriptor` applied in the very same
+/// call, so the directory never exists with the permissions it would inherit from its parent. A
+/// descriptor without an access list is refused, because Windows would then hand the directory
+/// the caller's default list. The owner travels inside the descriptor, so nothing has to decide
+/// separately whether to apply it.
+fn create_directory_with(dir: &Path, descriptor: &str) -> io::Result<()> {
     use windows_sys::Win32::Security::{
-        Authorization::{
-            ConvertStringSecurityDescriptorToSecurityDescriptorW, SetNamedSecurityInfoW,
-            SDDL_REVISION_1, SE_FILE_OBJECT,
-        },
-        GetSecurityDescriptorDacl, GetSecurityDescriptorOwner, ACL, DACL_SECURITY_INFORMATION,
-        OWNER_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION, PSID,
+        Authorization::{ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1},
+        GetSecurityDescriptorDacl, ACL,
     };
     let text = wide(descriptor);
     let path: Vec<u16> = dir.as_os_str().encode_wide().chain([0]).collect();
@@ -330,36 +331,34 @@ fn apply_security(dir: &Path, descriptor: &str) -> io::Result<()> {
         {
             return Err(io::Error::last_os_error());
         }
-        let mut owner: PSID = ptr::null_mut();
-        let mut has_owner = 0;
-        GetSecurityDescriptorOwner(parsed, &mut owner, &mut has_owner);
         let mut dacl: *mut ACL = ptr::null_mut();
         let (mut has_dacl, mut dacl_defaulted) = (0, 0);
         GetSecurityDescriptorDacl(parsed, &mut has_dacl, &mut dacl, &mut dacl_defaulted);
-        // A missing list would leave the directory open to everyone, so never apply one.
         if has_dacl == 0 || dacl.is_null() {
             LocalFree(parsed);
             return Err(io::Error::other("受保护目录的访问列表无效"));
         }
-        let mut information = DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION;
-        if has_owner != 0 && !owner.is_null() {
-            information |= OWNER_SECURITY_INFORMATION;
-        }
-        let code = SetNamedSecurityInfoW(
-            path.as_ptr(),
-            SE_FILE_OBJECT,
-            information,
-            owner,
-            ptr::null_mut(),
-            dacl,
-            ptr::null_mut(),
-        );
+        let attributes = SECURITY_ATTRIBUTES {
+            nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
+            lpSecurityDescriptor: parsed,
+            bInheritHandle: 0,
+        };
+        let created = CreateDirectoryW(path.as_ptr(), &attributes);
+        let error = io::Error::last_os_error();
         LocalFree(parsed);
-        if code != 0 {
-            return Err(io::Error::from_raw_os_error(code as i32));
+        if created == 0 {
+            return Err(error);
         }
         Ok(())
     }
+}
+
+/// Creates the directory the installer is verified and started from. Both the owner and the
+/// complete access list are part of the creation call, so no other account can write into it even
+/// for a moment. A token that may not assign the Administrators group as owner fails the whole
+/// creation: the elevated copy never falls back to a weaker descriptor.
+fn create_protected_directory(dir: &Path) -> io::Result<()> {
+    create_directory_with(dir, &format!("{PROTECTED_OWNER}{PROTECTED_DACL}"))
 }
 
 /// Lets the elevated copy name an owner other than itself. An administrator token already allows
@@ -417,23 +416,25 @@ pub fn install_elevated(source: &OsStr, dir_name: &OsStr) -> u32 {
     }
 }
 
-/// Creates a brand new directory below ProgramData, gives it an explicit owner and access list,
-/// copies the downloaded installer into it, verifies that copy and starts it from there, so
-/// nothing can swap the file between the check and the run.
+/// Creates a brand new directory below ProgramData with its final owner and access list, copies
+/// the downloaded installer into it, verifies that copy and starts it from there, so nothing can
+/// swap the file between the check and the run. An elevated process must never delete what it did
+/// not create, so both the directory and the copy are only removed when this run made them.
 fn install_in_protected_directory(source: &OsStr, dir_name: &OsStr) -> Result<u32, Failure> {
     if !is_fresh_dir_name(dir_name) {
         return Err(Failure::Setup);
     }
     let dir = program_data().map_err(|_| Failure::Setup)?.join(dir_name);
     let copy = dir.join(INSTALLER_NAME);
+    // A directory that already exists belongs to someone else, and so does everything in it, so
+    // the creation either succeeds as a whole or nothing below is touched at all.
+    enable_take_ownership();
+    create_protected_directory(&dir).map_err(|_| Failure::Setup)?;
+    let mut copy_created = false;
     let outcome = (|| {
-        // A directory that already exists could carry another account's access list.
-        fs::create_dir(&dir).map_err(|_| Failure::Setup)?;
-        enable_take_ownership();
-        apply_security(&dir, &format!("{PROTECTED_OWNER}{PROTECTED_DACL}"))
-            .map_err(|_| Failure::Setup)?;
         let mut input = fs::File::open(source).map_err(|_| Failure::Setup)?;
         let mut output = fs::File::create_new(&copy).map_err(|_| Failure::Setup)?;
+        copy_created = true;
         io::copy(&mut input, &mut output).map_err(|_| Failure::Setup)?;
         drop(output);
         if !verified(&copy) {
@@ -451,7 +452,9 @@ fn install_in_protected_directory(source: &OsStr, dir_name: &OsStr) -> Result<u3
             .map(|status| status.code().unwrap_or(PROTECTED_SETUP_FAILED as i32) as u32)
     })();
     // The log stays for diagnosis; the installer itself must not outlive the run.
-    let _ = fs::remove_file(&copy);
+    if copy_created {
+        let _ = fs::remove_file(&copy);
+    }
     if outcome.is_err() {
         let _ = fs::remove_dir(&dir);
     }
@@ -755,26 +758,27 @@ mod tests {
         }
     }
 
-    #[test]
-    fn applying_the_protected_list_removes_inheritance_from_a_new_directory() {
+    /// The owner and the access entries Windows actually stored on `dir`, read back from disk.
+    fn read_security(dir: &Path) -> (String, Vec<(u32, String)>, bool) {
         use windows_sys::Win32::Security::{
-            Authorization::{GetNamedSecurityInfoW, SE_FILE_OBJECT},
-            GetAclInformation, GetSecurityDescriptorControl, AclSizeInformation,
-            ACL_SIZE_INFORMATION, DACL_SECURITY_INFORMATION, SE_DACL_PROTECTED,
+            Authorization::{ConvertSidToStringSidW, GetNamedSecurityInfoW, SE_FILE_OBJECT},
+            GetAce, GetAclInformation, GetSecurityDescriptorControl, ACCESS_ALLOWED_ACE, ACL,
+            ACL_SIZE_INFORMATION, AclSizeInformation, DACL_SECURITY_INFORMATION, INHERITED_ACE,
+            OWNER_SECURITY_INFORMATION, PSID, SE_DACL_PROTECTED,
         };
-        let dir = env::temp_dir().join(format!("flashlink-gamepad-acl-{}", std::process::id()));
-        fs::create_dir(&dir).unwrap();
-        apply_security(&dir, PROTECTED_DACL).unwrap();
+        // ACCESS_ALLOWED_ACE_TYPE, which windows-sys does not export.
+        const ACCESS_ALLOWED: u8 = 0;
         let path: Vec<u16> = dir.as_os_str().encode_wide().chain([0]).collect();
         unsafe {
             let mut descriptor = ptr::null_mut();
-            let mut dacl = ptr::null_mut();
+            let mut owner: PSID = ptr::null_mut();
+            let mut dacl: *mut ACL = ptr::null_mut();
             assert_eq!(
                 GetNamedSecurityInfoW(
                     path.as_ptr(),
                     SE_FILE_OBJECT,
-                    DACL_SECURITY_INFORMATION,
-                    ptr::null_mut(),
+                    OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
+                    &mut owner,
                     ptr::null_mut(),
                     &mut dacl,
                     ptr::null_mut(),
@@ -782,16 +786,24 @@ mod tests {
                 ),
                 0
             );
+            assert!(!owner.is_null());
             assert!(!dacl.is_null());
+            let sid_text = |sid: PSID| {
+                let mut text: *mut u16 = ptr::null_mut();
+                assert_ne!(ConvertSidToStringSidW(sid, &mut text), 0);
+                let mut len = 0;
+                while *text.add(len) != 0 {
+                    len += 1;
+                }
+                let owned = String::from_utf16_lossy(std::slice::from_raw_parts(text, len));
+                LocalFree(text.cast());
+                owned
+            };
+            let owner = sid_text(owner);
             let (mut control, mut revision) = (0u16, 0u32);
             assert_ne!(
                 GetSecurityDescriptorControl(descriptor, &mut control, &mut revision),
                 0
-            );
-            assert_ne!(
-                control & SE_DACL_PROTECTED,
-                0,
-                "inherited entries must be gone"
             );
             let mut size = ACL_SIZE_INFORMATION::default();
             assert_ne!(
@@ -803,9 +815,54 @@ mod tests {
                 ),
                 0
             );
-            assert_eq!(size.AceCount, 3);
+            let mut entries = Vec::new();
+            for index in 0..size.AceCount {
+                let mut ace: *mut core::ffi::c_void = ptr::null_mut();
+                assert_ne!(GetAce(dacl, index, &mut ace), 0);
+                let ace = &*(ace as *const ACCESS_ALLOWED_ACE);
+                assert_eq!(ace.Header.AceType, ACCESS_ALLOWED);
+                // An inherited entry would mean the list of the parent survived the creation.
+                assert_eq!(ace.Header.AceFlags & INHERITED_ACE as u8, 0);
+                let entry_sid: PSID = (&ace.SidStart as *const u32).cast_mut().cast();
+                entries.push((ace.Mask, sid_text(entry_sid)));
+            }
             LocalFree(descriptor);
+            (owner, entries, control & SE_DACL_PROTECTED != 0)
         }
+    }
+
+    #[test]
+    fn a_new_directory_is_created_with_its_final_owner_and_access_list() {
+        use windows_sys::Win32::Foundation::ERROR_INVALID_OWNER;
+        let dir = env::temp_dir().join(format!("flashlink-gamepad-acl-{}", std::process::id()));
+        let _ = fs::remove_dir(&dir);
+        // An administrator may name the Administrators group as owner. A filtered token may not,
+        // and then the creation has to fail outright instead of leaving a directory behind that
+        // still carries the inherited list of its parent.
+        let owned = match create_protected_directory(&dir) {
+            Ok(()) => true,
+            Err(e) => {
+                assert_eq!(e.raw_os_error(), Some(ERROR_INVALID_OWNER as i32), "{e}");
+                assert!(!dir.exists(), "a refused creation must leave nothing behind");
+                create_directory_with(&dir, PROTECTED_DACL).expect("access list alone");
+                false
+            }
+        };
+        let (owner, mut entries, protected) = read_security(&dir);
+        println!("protected directory: owner {owner}, named administrators: {owned}, entries {entries:?}");
+        if owned {
+            assert_eq!(owner, "S-1-5-32-544", "the administrators must own the directory");
+        }
+        entries.sort();
+        assert_eq!(
+            entries,
+            vec![
+                (0x1200A9, "S-1-5-32-545".to_owned()),
+                (0x1F01FF, "S-1-5-18".to_owned()),
+                (0x1F01FF, "S-1-5-32-544".to_owned()),
+            ]
+        );
+        assert!(protected, "the inherited list of the parent must be gone");
         let _ = fs::remove_dir(&dir);
     }
 }

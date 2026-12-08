@@ -87,7 +87,7 @@ Windows Desktop Duplication 在静止桌面上也会用缓存的画面重新合�
 
 **手柄与复位。** 新增 `ControllerHandler.releaseAll()`：对已上报给电脑的手柄清零按键、摇杆、扳机和组合键模拟状态，再发送一次归零报文；本来就是中性的手柄不会重复发送。`Game.setInputGrabState(false)`、失焦、暂停、打开控制中心和断开都会调用它，同时 `releaseMouseButtons()` 释放仍按住的鼠标按键。USB 手柄由驱动线程上报完整状态、不经窗口焦点分发，因此新增 `ControllerHandler.setUsbGamepadForwarding()`：失去输入焦点、进入后台或画中画时暂停上报，重新获得焦点后恢复。
 
-**焦点。** 控制中心、悬浮球和面板控件不再设置 `focusable`，物理键盘输入始终回到串流画面；面板收起、对话框关闭、首帧遮罩消失和 `onResume` 时显式调用 `restoreStreamFocus()`，把焦点交回 `StreamView` 并重新申请指针捕获。录制自定义按键和「输入文字」期间不抢输入框焦点。[播放器](../apps/android/src/main/java/com/limelight/FlashLinkGame.java) · [控制中心](../apps/android/src/main/java/com/limelight/FlashLinkStreamTools.java) · [悬浮球](../apps/android/src/main/java/com/limelight/FlashLinkControlDock.java)
+**焦点。** 控制中心、悬浮球和面板控件不再设置 `focusable`，物理键盘输入始终回到串流画面；面板收起、对话框关闭、首帧遮罩消失和 `onResume` 时显式调用 `restoreStreamFocus()`，把焦点交回 `StreamView` 并重新申请指针捕获。控制中心是同一窗口内的浮层，打开时不会触发失焦，所以 `open()` 先调用 `releasePhysicalKeys()` 释放已转发的物理按键，再按现有逻辑处理后续按下与松开。录制自定义按键和「输入文字」期间不抢输入框焦点。[播放器](../apps/android/src/main/java/com/limelight/FlashLinkGame.java) · [控制中心](../apps/android/src/main/java/com/limelight/FlashLinkStreamTools.java) · [悬浮球](../apps/android/src/main/java/com/limelight/FlashLinkControlDock.java)
 
 ## 手柄转发
 
@@ -97,9 +97,9 @@ Windows Desktop Duplication 在静止桌面上也会用缓存的画面重新合�
 
 检测是只读的。`gamepad.rs` 用 SetupDi 枚举当前设备，按硬件 ID 是否包含 `vigembus` 匹配（覆盖 `Root\ViGEmBus` 与 `Nefarius\ViGEmBus\Gen1`），再用 `CM_Get_DevNode_Status` 区分「正在运行」「正在启动」「需要重启」和「状态异常」。多台匹配设备同时存在时，正在运行的设备优先。
 
-安装只在用户点击后发生。主机用 `host_update::fetch`（沿用当前用户的系统代理）把官方 ViGEmBus v1.22.0 安装器下载到状态目录的 `gamepad/`，核对固定大小与 SHA-256 后，用 `ShellExecuteExW` 的 `runas` 提权启动自身的 `--install-gamepad-driver` 子命令；下载路径和目录名作为普通命令行参数传入，不拼进任何脚本源码。提权进程在 `%ProgramData%` 下新建一个无法猜测的目录，显式把所有者设为 Administrators 并写入完整访问列表（移除继承，只有 SYSTEM 与 Administrators 可写，其他用户只读），再把安装器复制进去、校验大小与 SHA-256、从该目录执行 `/quiet /norestart /log`，结束后删除副本并保留 `install.log`；随后主机轮询设备状态最多 10 秒。取消授权、校验失败和安装器返回需要重启（3010）分别给出不同提示。
+安装只在用户点击后发生。主机用 `host_update::fetch`（沿用当前用户的系统代理）把官方 ViGEmBus v1.22.0 安装器下载到状态目录的 `gamepad/`，核对固定大小与 SHA-256 后，用 `ShellExecuteExW` 的 `runas` 提权启动自身的 `--install-gamepad-driver` 子命令；下载路径和目录名作为普通命令行参数传入，不拼进任何脚本源码。提权进程在 `%ProgramData%` 下新建一个无法猜测的目录，`CreateDirectoryW` 在同一次调用里带上完整安全描述符（所有者 Administrators，移除继承，只有 SYSTEM 与 Administrators 可写，其他用户只读），目录因此从未以继承权限存在过；无法指定该所有者时整次创建失败，不会退回更弱的描述符。再把安装器复制进去、校验大小与 SHA-256、从该目录执行 `/quiet /norestart /log`，结束时只删除本次自己创建的副本和目录，保留 `install.log`；随后主机轮询设备状态最多 10 秒。取消授权、校验失败和安装器返回需要重启（3010）分别给出不同提示。
 
-`service.rs` 用 `GamepadSetup` 状态机在后台线程执行安装，主循环只轮询结果，不会阻塞引擎或正在进行的串流；每次启动引擎时，界面直接采用引擎配置所用的那一次 `gamepad::detect()` 结果，不会沿用上一轮会话的旧结论。安装成功且没有活动会话、没有待授权请求、防窥未开启、媒体空闲时，主机结束并重启引擎，让 `controller=enabled` 生效；否则提示串流结束后自动重启。`ui_bridge.rs` 在快照里增加 `gamepad { control, message }`，并接受 `install_gamepad_driver` 命令。Flutter 控制面板在「常规设置」渲染手柄卡片，Win32 兜底窗口提供同一按钮。[主机状态机](../crates/host-windows/src/service.rs) · [界面桥接](../crates/host-windows/src/ui_bridge.rs) · [兜底窗口](../crates/host-windows/src/gui.rs) · [控制面板](../apps/flashlink_host/lib/pages/settings_page.dart)
+`service.rs` 用 `GamepadSetup` 状态机在后台线程执行安装，主循环只轮询结果，不会阻塞引擎或正在进行的串流；每次启动引擎时，界面直接采用引擎配置所用的那一次 `gamepad::detect()` 结果，不会沿用上一轮会话的旧结论。引擎就绪等待期间收到的安装请求由 `StartupCommands` 保留，引擎就绪后立即执行——原生窗口发出请求后就禁用按钮，请求不能被静默丢弃。安装成功且没有活动会话、没有待授权请求、防窥未开启、媒体空闲时，主机结束并重启引擎，让 `controller=enabled` 生效；否则提示串流结束后自动重启。`ui_bridge.rs` 在快照里增加 `gamepad { control, message }`，并接受 `install_gamepad_driver` 命令。Flutter 控制面板在「常规设置」渲染手柄卡片，Win32 兜底窗口提供同一按钮。[主机状态机](../crates/host-windows/src/service.rs) · [界面桥接](../crates/host-windows/src/ui_bridge.rs) · [兜底窗口](../crates/host-windows/src/gui.rs) · [控制面板](../apps/flashlink_host/lib/pages/settings_page.dart)
 
 驱动就绪后，引擎为每个控制端手柄分配虚拟设备并注册震动通知，电脑端的震动与 DualShock 4 灯条颜色通过同一条加密控制通道回传。会话停止时引擎把键盘、鼠标和手柄状态一并归零，最后一个会话结束且没有运行应用时销毁虚拟手柄。这些行为来自固定版本的 Sunshine。[引擎构建](../crates/host-windows/build-sunshine.sh)
 

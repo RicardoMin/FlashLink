@@ -89,6 +89,9 @@ final class FlashLinkStreamTools {
     }
 
     private void open(Page page) {
+        // The panel opens inside the same window, so a key that is already down keeps driving
+        // the game while the panel is up.
+        game.releasePhysicalKeys();
         game.releaseControls();
         stopRecording();
         customOverlay.setEditing(false);
