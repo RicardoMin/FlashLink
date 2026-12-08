@@ -364,6 +364,11 @@ fn wait_for_desktop(
     let mut last = None;
     let mut recovery: Option<Child> = None;
     loop {
+        if super::privacy_shutdown::ending() {
+            // Windows is ending this session: never start a recovery it will terminate.
+            super::privacy_vdd_service::notify_ending();
+            return Ok(false);
+        }
         let pending = dir
             .join(super::privacy::MARKER)
             .try_exists()
@@ -417,7 +422,14 @@ fn start_runtime(
 ) -> Result<Option<(stream_runtime::Lease, Api, u32, OwnedHandle)>, String> {
     let lease = runtime.start(base, gamepad)?;
     let deadline = Instant::now() + Duration::from_secs(60);
-    while super::privacy::locked() == Some(false) && Instant::now() < deadline {
+    while Instant::now() < deadline {
+        if super::privacy_shutdown::ending() {
+            super::privacy_vdd_service::notify_ending();
+            return Ok(None);
+        }
+        if super::privacy::locked() != Some(false) {
+            break;
+        }
         if ready(base).unwrap_or(false) {
             let api = runtime.api(base)?;
             let pid = api.secure_desktop_process()?;
@@ -466,6 +478,10 @@ fn run_engine(
     let mut runtime = supports_runtime
         .then(|| Runtime::prepare(&engine.path, dir))
         .flatten();
+    if super::privacy_shutdown::ending() {
+        super::privacy_vdd_service::notify_ending();
+        return Ok(Exit::Stop);
+    }
     runtime = runtime.filter(|runtime| runtime.matches_profile(dir));
     let machine = match runtime.as_ref() {
         Some(runtime) => match start_runtime(
@@ -487,6 +503,10 @@ fn run_engine(
         },
         None => None,
     };
+    if super::privacy_shutdown::ending() {
+        super::privacy_vdd_service::notify_ending();
+        return Ok(Exit::Stop);
+    }
     if machine.is_none() && super::privacy::locked() != Some(false) {
         return Ok(Exit::DesktopChanged);
     }
@@ -548,6 +568,11 @@ fn run_engine(
             .map_err(|e| format!("无法初始化串流声音路由：{e}"))?;
         let deadline = Instant::now() + Duration::from_secs(60);
         api = loop {
+            if super::privacy_shutdown::ending() {
+                super::privacy_vdd_service::notify_ending();
+                let _ = end_engine(&engine_handle, Exit::Stop);
+                return Ok(Exit::Stop);
+            }
             if super::privacy::locked() != Some(false) {
                 return pause_engine(&engine_handle);
             }
@@ -624,6 +649,16 @@ fn run_engine(
     let mut restart_for_gamepad = false;
     let mut gamepad_deferred = false;
     loop {
+        if super::privacy_shutdown::ending() {
+            // Windows is ending this session: stop the guard from protecting the desktop
+            // and leave the engine to Windows instead of pausing or restarting it.
+            if let Some(g) = privacy.guard.as_mut() {
+                g.end_for_shutdown(dir);
+            }
+            // A guard that already exited cannot report this over its lease pipe.
+            super::privacy_vdd_service::notify_ending();
+            return Ok(Exit::Stop);
+        }
         if let Some(owner) = setup.poll(&mut privacy.requested_owner, ui) {
             privacy.setup_finished(owner, active.is_some());
         }
