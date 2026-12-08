@@ -142,8 +142,11 @@ def build_patched_host(original, engine_dir, target, ui_digest, bridge, wan_conf
         engine.writestr(zipfile.ZipInfo("Sunshine/wan_bridge.exe", original_exe.date_time), wan, zipfile.ZIP_DEFLATED)
     version = json.loads((ROOT / "release/versions.json").read_text(encoding="utf-8"))["windows"]
     major, minor, _ = version["version"].split(".")
-    from service_runtime import build_msi
-    msi = build_msi(output.getvalue(), f"{major}.{minor}.{version['build']}")
+    from service_runtime import build_msi, product_code, service_files
+    runtime_version = f"{major}.{minor}.{version['build']}"
+    runtime_archive = output.getvalue()
+    msi = build_msi(runtime_archive, runtime_version)
+    msi_hash = hashlib.sha256(msi).hexdigest()
     with zipfile.ZipFile(output, "a") as engine:
         info = zipfile.ZipInfo("Sunshine/tools/flashlink-stream-runtime.msi", original_exe.date_time)
         engine.writestr(info, msi, zipfile.ZIP_STORED)
@@ -155,6 +158,9 @@ def build_patched_host(original, engine_dir, target, ui_digest, bridge, wan_conf
            "FLASHLINK_WAN_EXE_SHA256": wan_hash,
            "FLASHLINK_ENGINE_ZIP_SHA256": zip_hash, "FLASHLINK_ENGINE_ZIP_SIZE": str(len(archive))}
     env["FLASHLINK_ENGINE_DLL_MANIFEST"] = dll_manifest
+    env["FLASHLINK_STREAM_RUNTIME_SHA256"] = msi_hash
+    env["FLASHLINK_STREAM_RUNNER_SHA256"] = runner_hash
+    env["FLASHLINK_STREAM_RUNTIME_PRODUCT"] = product_code(runtime_version, service_files(runtime_archive))
     build = subprocess.check_output(
         ["cargo", "build", "--locked", "--release", "--target", target, "-p", "flashlink-host",
          "--message-format=json-render-diagnostics"], cwd=ROOT, env=env, encoding="utf-8")
@@ -168,7 +174,7 @@ def build_patched_host(original, engine_dir, target, ui_digest, bridge, wan_conf
         raise ValueError("Host does not contain the packaged DLL manifest")
     if wan_config.read_bytes() not in host:
         raise ValueError("Host does not contain the selected WAN service configuration")
-    if any(digest.encode() not in host for digest in (zip_hash, exe_hash, ui_digest, wan_hash)):
+    if any(digest.encode() not in host for digest in (zip_hash, exe_hash, ui_digest, wan_hash, msi_hash, runner_hash)):
         raise ValueError("Host does not contain the expected runtime digests")
     return archive, host, executables["portable-launcher"].read_bytes()
 

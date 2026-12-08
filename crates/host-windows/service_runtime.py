@@ -18,6 +18,14 @@ ENGINE = "Sunshine/FlashLinkStream.exe"
 RUNNER = "Sunshine/tools/sunshinesvc.exe"
 RESERVED = re.compile(r"^(?:CON|PRN|AUX|NUL|COM[1-9¹²³]|LPT[1-9¹²³])(?:\.|$)", re.IGNORECASE)
 
+def product_code(version, files):
+    # A rebuilt binary can differ within the same release number. Give that
+    # payload an upgrade identity so Installer will replace the previous files.
+    payload = hashlib.sha256()
+    for name, data in sorted(files.items()):
+        payload.update(name.encode() + b"\0" + hashlib.sha256(data).digest())
+    return "{" + str(uuid.uuid5(uuid.UUID(UPGRADE_CODE), f"{version}:{payload.hexdigest()}")).upper() + "}"
+
 
 def service_files(archive):
     # SunshineSvc resolves sunshine.exe one directory above tools. The portable
@@ -48,7 +56,9 @@ def service_files(archive):
     if len({name.casefold() for name in files}) != len(files):
         raise ValueError("Service runtime contains colliding Windows paths")
     # The machine runtime only offers the same desktop entry as the user host.
-    files["assets/apps.json"] = (Path(__file__).parent / "assets/desktop-apps.json").read_bytes()
+    assets = Path(__file__).parent / "assets"
+    files["assets/apps.json"] = (assets / "desktop-apps.json").read_bytes()
+    files["machine-stream.conf"] = (assets / "machine-stream.conf").read_bytes()
     return files
 
 
@@ -63,14 +73,15 @@ def build_msi(archive, version, wix_bin=None):
     with tempfile.TemporaryDirectory() as temp:
         work = Path(temp)
         root = ET.Element("Wix", xmlns=WIX)
-        product_id = str(uuid.uuid5(uuid.UUID(UPGRADE_CODE), version))
+        product_id = product_code(version, files)
         product = ET.SubElement(root, "Product", Id=product_id, Name="FlashLink Stream Runtime",
                                 Language="1033", Version=version, Manufacturer="FlashLink",
                                 UpgradeCode=UPGRADE_CODE)
         ET.SubElement(product, "Package", InstallerVersion="500", Compressed="yes",
                       InstallScope="perMachine", Platform="x64")
         # One product identity per published build allows repair/reinstall of the same version.
-        ET.SubElement(product, "MajorUpgrade", DowngradeErrorMessage="A newer FlashLink runtime is installed.")
+        ET.SubElement(product, "MajorUpgrade", AllowSameVersionUpgrades="yes",
+                      DowngradeErrorMessage="A newer FlashLink runtime is installed.")
         ET.SubElement(product, "MediaTemplate", EmbedCab="yes")
         drive = ET.SubElement(product, "Directory", Id="TARGETDIR", Name="SourceDir")
         program_files = ET.SubElement(drive, "Directory", Id="ProgramFiles64Folder")

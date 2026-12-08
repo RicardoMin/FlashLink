@@ -82,12 +82,12 @@ fn appdata() -> io::Result<PathBuf> {
         .map(|d| PathBuf::from(d).join("FlashLink"))
         .ok_or_else(|| io::Error::other("缺少当前用户的本地目录"))
 }
-fn nonce() -> io::Result<String> {
+pub(crate) fn nonce() -> io::Result<String> {
     let mut bytes = [0u8; 12];
     getrandom::fill(&mut bytes).map_err(|e| io::Error::other(e.to_string()))?;
     Ok(bytes.iter().map(|b| format!("{b:02x}")).collect())
 }
-fn hash_file(path: &Path) -> io::Result<String> {
+pub(crate) fn hash_file(path: &Path) -> io::Result<String> {
     let mut file = fs::File::open(path)?;
     let mut hash = Sha256::new();
     io::copy(&mut file, &mut hash)?;
@@ -113,7 +113,7 @@ fn verify_libraries(directory: &Path, manifest: &str) -> io::Result<()> {
     Ok(())
 }
 
-fn verify_bundled_engine(exe: &Path) -> io::Result<()> {
+pub(crate) fn verify_bundled_engine(exe: &Path) -> io::Result<()> {
     if hash_file(exe)? != EXE_HASH {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,

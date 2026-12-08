@@ -8,6 +8,7 @@ use super::{
     privacy_time::{desktop_state, Desktop},
     profile::Profile,
     ready,
+    stream_runtime::{self, Runtime},
     windows_job::KillOnClose,
     Options,
 };
@@ -15,7 +16,10 @@ use service_privacy::PrivacySession;
 use std::{
     env, fs,
     net::UdpSocket,
-    os::windows::{io::AsHandle, process::CommandExt},
+    os::windows::{
+        io::{AsHandle, OwnedHandle},
+        process::CommandExt,
+    },
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, TryRecvError},
@@ -245,12 +249,36 @@ fn wait_for_desktop(
 }
 
 /// Finish tearing down the old instance before reusing its ports and profile on unlock.
-fn pause_engine(child: &mut Child) -> Result<Exit, String> {
-    if child.try_wait().map_err(|e| e.to_string())?.is_none() {
-        child.kill().map_err(|e| e.to_string())?;
-        child.wait().map_err(|e| e.to_string())?;
-    }
+fn pause_engine(handle: &OwnedHandle) -> Result<Exit, String> {
+    stream_runtime::kill(handle).map_err(|e| e.to_string())?;
     Ok(Exit::DesktopChanged)
+}
+
+fn start_runtime(
+    runtime: &Runtime,
+    base: u16,
+    commands: &Receiver<Action>,
+) -> Result<Option<(stream_runtime::Lease, Api, u32, OwnedHandle)>, String> {
+    let lease = runtime.start(base)?;
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while super::privacy::locked() == Some(false) && Instant::now() < deadline {
+        if ready(base).unwrap_or(false) {
+            let api = runtime.api(base)?;
+            let pid = api.secure_desktop_process()?;
+            let handle = stream_runtime::process(pid).map_err(|e| e.to_string())?;
+            return Ok(Some((lease, api, pid, handle)));
+        }
+        if lease.stopped().map_err(|e| e.to_string())? {
+            return Err("Windows 已停止系统串流组件".into());
+        }
+        if matches!(
+            commands.recv_timeout(Duration::from_millis(150)),
+            Ok(Action::Stop) | Err(RecvTimeoutError::Disconnected)
+        ) {
+            return Ok(None);
+        }
+    }
+    Err("系统串流引擎未就绪".into())
 }
 
 fn run_engine(
@@ -273,85 +301,138 @@ fn run_engine(
         setup.start(SetupAction::Startup);
         setup.show(ui);
     }
-    let cert = dir.join("flashlink-cert.pem");
-    let key = dir.join("flashlink-key.pem");
-    let creds = Credentials::create(&profile.auth)?;
+    let supports_runtime = options.sunshine.is_none() && options.state_dir.is_none();
+    let mut runtime = supports_runtime
+        .then(|| Runtime::prepare(&engine.path, dir))
+        .flatten();
+    runtime = runtime.filter(|runtime| runtime.matches_profile(dir));
+    let machine = match runtime.as_ref() {
+        Some(runtime) => match start_runtime(runtime, base, commands) {
+            Ok(Some(session)) => Some(session),
+            Ok(None) => return Ok(Exit::Stop),
+            Err(error) => {
+                super::privacy::record(dir, &format!("stream_runtime_start_failed {error}"));
+                let _ = ui.send(Event::Status(format!(
+                    "系统串流组件未就绪，正在启动普通串流：{error}"
+                )));
+                None
+            }
+        },
+        None => None,
+    };
+    if machine.is_none() && super::privacy::locked() != Some(false) {
+        return Ok(Exit::DesktopChanged);
+    }
+    let mut ordinary_job = None;
+    let mut machine_lease = None;
+    let cert;
+    let key;
+    let roster;
+    let engine_path;
+    let api;
+    let engine_pid;
+    let engine_handle;
+    let capture_event;
+    if let Some((lease, manager, pid, handle)) = machine {
+        let runtime = runtime.as_ref().unwrap();
+        machine_lease = Some(lease);
+        cert = runtime.dir.join("host.pem");
+        key = runtime.dir.join("host.key");
+        roster = runtime.dir.join("state.json");
+        engine_path = runtime.exe.clone();
+        api = manager;
+        engine_pid = pid;
+        engine_handle = handle;
+        capture_event = crate::audio::capture_event(pid).map_err(|e| e.to_string())?;
+        runtime.mirror_roster(dir);
+    } else {
+        cert = dir.join("flashlink-cert.pem");
+        key = dir.join("flashlink-key.pem");
+        roster = profile.paired_devices.clone();
+        engine_path = engine.path.clone();
+        let needs_identity = !cert.is_file();
+        let credentials = Credentials::create(&profile.auth)?;
+        let job = KillOnClose::new().map_err(|e| format!("创建进程管理器失败：{e}"))?;
+        profile.remember_stream_log();
+        let mut child = Command::new(&engine.path)
+            .current_dir(engine_dir)
+            .env("FLASHLINK_ENGINE_STATE_DIR", dir)
+            .arg(&profile.config)
+            .args(&profile.overrides)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .creation_flags(0x08000000)
+            .spawn()
+            .map_err(|e| format!("启动串流引擎 {} 失败：{e}", engine.path.display()))?;
+        if let Err(e) = job.attach(&child) {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(format!("无法管理串流进程：{e}"));
+        }
+        ordinary_job = Some(job);
+        engine_pid = child.id();
+        engine_handle = child
+            .as_handle()
+            .try_clone_to_owned()
+            .map_err(|e| e.to_string())?;
+        // Create the route event before advertising the engine to clients.
+        capture_event = crate::audio::capture_event(engine_pid)
+            .map_err(|e| format!("无法初始化串流声音路由：{e}"))?;
+        let deadline = Instant::now() + Duration::from_secs(60);
+        api = loop {
+            if super::privacy::locked() != Some(false) {
+                return pause_engine(&engine_handle);
+            }
+            if let Some(exit) = child.try_wait().map_err(|e| e.to_string())? {
+                return Err(format!(
+                    "串流引擎在端口 {base} 就绪前退出（{exit}）。\r\n{}",
+                    log_note(&profile.log)
+                ));
+            }
+            if matches!(
+                commands.recv_timeout(Duration::from_millis(210)),
+                Ok(Action::Stop) | Err(RecvTimeoutError::Disconnected)
+            ) {
+                return Ok(Exit::Stop);
+            }
+            if ready(base).unwrap_or(false) {
+                let api = Api::new(base, &cert, credentials)?;
+                api.pending().map_err(|e| {
+                    format!(
+                        "引擎已监听，但本机管理验证失败：{e}\r\n{}",
+                        log_note(&profile.log)
+                    )
+                })?;
+                break api;
+            }
+            if Instant::now() >= deadline {
+                return Err(format!(
+                    "等待串流引擎在端口 {base} 就绪超时。\r\n{}",
+                    log_note(&profile.log)
+                ));
+            }
+        };
+        if supports_runtime && needs_identity && Runtime::prepare(&engine.path, dir).is_some() {
+            return pause_engine(&engine_handle);
+        }
+        runtime = None;
+    }
+    let _ordinary_job = ordinary_job;
+    let _machine_lease = machine_lease;
     let name = env::var("COMPUTERNAME")
         .ok()
         .filter(|v| !v.is_empty())
         .unwrap_or_else(|| "FlashLink PC".into());
-    let job = KillOnClose::new().map_err(|e| format!("创建进程管理器失败：{e}"))?;
-    profile.remember_stream_log();
-    let mut child = Command::new(&engine.path)
-        .current_dir(engine_dir)
-        .env("FLASHLINK_ENGINE_STATE_DIR", dir)
-        .arg(&profile.config)
-        .args(&profile.overrides)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .creation_flags(0x08000000)
-        .spawn()
-        .map_err(|e| format!("启动串流引擎 {} 失败：{e}", engine.path.display()))?;
-    if let Err(e) = job.attach(&child) {
-        let _ = child.kill();
-        let _ = child.wait();
-        return Err(format!("无法管理串流进程：{e}"));
-    }
-    // A paired client can reconnect as soon as the engine starts listening.
-    // Give its first capture object the route event before waiting for readiness.
-    let capture_event = crate::audio::capture_event(child.id())
-        .map_err(|e| format!("无法初始化串流声音路由：{e}"))?;
-    let deadline = Instant::now() + Duration::from_secs(60);
-    let api = loop {
-        if super::privacy::locked() != Some(false) {
-            return pause_engine(&mut child);
-        }
-        if let Some(exit) = child.try_wait().map_err(|e| e.to_string())? {
-            return Err(format!(
-                "串流引擎在端口 {base} 就绪前退出（{exit}）。\r\n{}",
-                log_note(&profile.log)
-            ));
-        }
-        if matches!(
-            commands.recv_timeout(Duration::from_millis(210)),
-            Ok(Action::Stop) | Err(RecvTimeoutError::Disconnected)
-        ) {
-            return Ok(Exit::Stop);
-        }
-        if ready(base).unwrap_or(false) {
-            // Authenticate against the private TLS certificate and freshly generated manager
-            // credentials before advertising the host or calling it ready.
-            let api = Api::new(base, &cert, creds)?;
-            api.pending().map_err(|e| {
-                format!(
-                    "引擎已监听，但本机管理验证失败：{e}\r\n{}",
-                    log_note(&profile.log)
-                )
-            })?;
-            break api;
-        }
-        if Instant::now() >= deadline {
-            return Err(format!(
-                "等待串流引擎在端口 {base} 就绪超时。\r\n{}",
-                log_note(&profile.log)
-            ));
-        }
-    };
-    let nearby = Nearby::start(
-        base,
-        &name,
-        &cert,
-        &key,
-        &profile.paired_devices,
-        api.secure_desktop_available(),
-    )
-    .map_err(|e| format!("无法开启附近发现或安全配对。请关闭另一个 FlashLink 后重试。\r\n{e}"))?;
+    let nearby =
+        Nearby::start(base, &name, &cert, &key, &roster, runtime.is_some()).map_err(|e| {
+            format!("无法开启附近发现或安全配对。请关闭另一个 FlashLink 后重试。\r\n{e}")
+        })?;
     let mut audio =
-        crate::audio::Playback::new(&nearby, &api, ui, child.id(), base, dir, capture_event);
+        crate::audio::Playback::new(&nearby, &api, ui, engine_pid, base, dir, capture_event);
     let _ = ui.send(Event::Online {
         base,
-        exe: engine.path.clone(),
+        exe: engine_path,
         address: lan_address().unwrap_or_else(|| "等待局域网连接".into()),
     });
     let start_wan =
@@ -363,11 +444,13 @@ fn run_engine(
     let mut next_audio_poll = next_poll;
     let mut next_deferred = Instant::now();
     let mut failures = 0;
-    let engine_handle = child
-        .as_handle()
-        .try_clone_to_owned()
-        .map_err(|e| e.to_string())?;
-    let mut privacy = PrivacySession::new(dir, &nearby, &api, ui, engine_handle);
+    let mut privacy = PrivacySession::new(
+        dir,
+        &nearby,
+        &api,
+        ui,
+        engine_handle.try_clone().map_err(|e| e.to_string())?,
+    );
     let mut guard_outcome = None;
     let mut last_media = None;
     loop {
@@ -424,10 +507,14 @@ fn run_engine(
                 .try_exists()
                 .map_err(|e| e.to_string())?;
             if ending
-                || (pending && (exited || child.try_wait().map_err(|e| e.to_string())?.is_some()))
+                || (pending
+                    && (exited
+                        || stream_runtime::exit_status(&engine_handle)
+                            .map_err(|e| e.to_string())?
+                            .is_some()))
             {
                 let _ = ui.send(Event::Paused(Desktop::Recovering));
-                return pause_engine(&mut child);
+                return pause_engine(&engine_handle);
             }
             if exited {
                 privacy.guard = None;
@@ -439,10 +526,13 @@ fn run_engine(
                 ));
             }
         }
-        if let Some(exit) = child.try_wait().map_err(|e| e.to_string())? {
+        if let Some(exit) =
+            stream_runtime::exit_status(&engine_handle).map_err(|e| e.to_string())?
+        {
             // The guard marks its own process exit. This also covers the race where the child
             // exits after try_wait above but before RECOVERING arrives on the guard's stdout pipe.
             if exit.code() == Some(super::privacy::ENGINE_EXIT as i32)
+                || super::privacy::locked() != Some(false)
                 || (privacy.guard.is_some() && dir.join(super::privacy::MARKER).exists())
             {
                 let _ = ui.send(Event::Paused(Desktop::Recovering));
@@ -473,6 +563,9 @@ fn run_engine(
                     Ok(()) => "已移除设备，下次连接需要重新授权。".into(),
                     Err(error) => format!("移除设备时出错：{error}"),
                 };
+                if let Some(runtime) = &runtime {
+                    runtime.mirror_roster(dir);
+                }
                 let _ = ui.send(Event::Status(status));
             }
             Ok(Action::Stop) | Err(RecvTimeoutError::Disconnected) => return Ok(Exit::Stop),
@@ -484,10 +577,16 @@ fn run_engine(
                 let (_, approval, deadline) = active.take().unwrap();
                 let _ = ui.send(Event::Dismiss);
                 let valid = Instant::now() < deadline;
-                let result = api.respond(
-                    &id,
-                    (allow && valid).then_some((approval.pin.as_str(), approval.name.as_str())),
-                );
+                let requested =
+                    (allow && valid).then_some((approval.pin.as_str(), approval.name.as_str()));
+                let result = match (&runtime, requested) {
+                    (Some(runtime), Some((pin, name))) => {
+                        let result = stream_runtime::approve_pair(base, &id, pin, name);
+                        runtime.mirror_roster(dir);
+                        result
+                    }
+                    _ => api.respond(&id, requested),
+                };
                 let status = match result {
                     Ok(true) if allow && valid => "设备已配对，可以开始串流。".into(),
                     Ok(_) if !allow || !valid => "连接请求已拒绝或过期。".into(),
@@ -512,7 +611,7 @@ fn run_engine(
             if let Some(g) = privacy.guard.as_mut() {
                 g.finish(dir, "guard_desktop_unavailable");
             }
-            return pause_engine(&mut child);
+            return pause_engine(&engine_handle);
         }
         privacy.heartbeat();
         if privacy.guard.is_none()

@@ -55,6 +55,15 @@ class EngineLibraries(unittest.TestCase):
 
 
 class ServiceRuntime(unittest.TestCase):
+    def test_rebuilt_runtime_has_an_upgrade_product_code(self):
+        version = "1.2.326"
+        original = {"sunshine.exe": b"engine", "tools/sunshinesvc.exe": b"service"}
+        rebuilt = {**original, "tools/sunshinesvc.exe": b"updated service"}
+        self.assertEqual(service_runtime.product_code(version, original),
+                         service_runtime.product_code(version, dict(reversed(list(original.items())))))
+        self.assertNotEqual(service_runtime.product_code(version, original),
+                            service_runtime.product_code(version, rebuilt))
+
     def test_runner_resolves_the_patched_engine_without_packaging_the_ui_or_user_profile(self):
         files = {
             bundle.ENGINE_MEMBER: b"patched engine",
@@ -64,12 +73,19 @@ class ServiceRuntime(unittest.TestCase):
             "Sunshine/assets/desktop.png": b"desktop image",
             "Sunshine/assets/apps.json": b"upstream app launch commands",
             "Sunshine/flashlink-config/sunshine.conf": b"user config",
+            "Sunshine/machine-stream.conf": b"prep_cmd = unwanted",
             "Sunshine/wan_bridge.exe": b"user WAN bridge",
         }
         image = service_runtime.service_files(EngineLibraries.archive(files))
         self.assertEqual(set(image), {"sunshine.exe", "tools/sunshinesvc.exe", "zlib1.dll",
-                                      "assets/desktop.png", "assets/apps.json"})
+                                      "assets/desktop.png", "assets/apps.json", "machine-stream.conf"})
         self.assertEqual(image["sunshine.exe"], b"patched engine")
+        settings = dict(line.split(" = ") for line in image["machine-stream.conf"].decode().splitlines()
+                        if line and not line.startswith("#"))
+        self.assertEqual(settings["file_apps"], "../assets/apps.json")
+        self.assertEqual(settings["capture"], "ddx")
+        self.assertEqual(settings["credentials_file"], "auth.json")
+        self.assertNotIn("prep_cmd", settings)
         self.assertEqual(json.loads(image["assets/apps.json"]),
                          {"env": {}, "apps": [{"name": "Desktop", "image-path": "desktop.png"}]})
         del files[bundle.ENGINE_MEMBER]
