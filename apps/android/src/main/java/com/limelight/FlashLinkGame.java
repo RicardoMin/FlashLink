@@ -923,6 +923,7 @@ public final class FlashLinkGame extends Game {
     @Override protected void onResume() {
         super.onResume();
         foreground = true;
+        setUsbGamepadForwarding(hasWindowFocus());
         if (returnInterruptedPlayback()) return;
         controlMenuChanged();
         refreshStatusOverlay();
@@ -931,6 +932,8 @@ public final class FlashLinkGame extends Game {
     }
     @Override public void onWindowFocusChanged(boolean focus) {
         super.onWindowFocusChanged(focus);
+        // USB gamepads report from their own thread, so they need an explicit pause.
+        setUsbGamepadForwarding(focus);
         if (!focus) {
             releasePhysicalKeys();
             releaseControls();
@@ -945,6 +948,7 @@ public final class FlashLinkGame extends Game {
         refreshStatusOverlay();
         if (pendingSurface != null) closeLease(false);
         releasePhysicalKeys();
+        setUsbGamepadForwarding(false);
         releaseControls();
         super.onPause();
     }
@@ -954,7 +958,10 @@ public final class FlashLinkGame extends Game {
     }
     @Override public void onPictureInPictureModeChanged(boolean active, Configuration config) {
         super.onPictureInPictureModeChanged(active, config);
-        if (active) releaseControls();
+        if (active) {
+            releaseControls();
+            setUsbGamepadForwarding(false);
+        }
         if (virtualKeyboard != null && Build.VERSION.SDK_INT >= 26) virtualKeyboard.setLayerVisible(!active);
         if (tools != null && Build.VERSION.SDK_INT >= 26) tools.setVisible(!active);
         refreshStatusOverlay();

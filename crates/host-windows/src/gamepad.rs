@@ -6,16 +6,19 @@
 //! official signed installer elevated, only after its pinned SHA-256 matches. The elevated step
 //! verifies the installer again inside an administrator-only directory and starts it from there,
 //! so nothing can swap the file between the check and the run.
-use base64::{engine::general_purpose::STANDARD, Engine};
 use sha2::{Digest, Sha256};
 use std::{
-    env, fs, io,
+    env,
+    ffi::{OsStr, OsString},
+    fs, io,
     mem::{size_of, size_of_val},
     os::windows::{
-        ffi::OsStrExt,
+        ffi::{OsStrExt, OsStringExt},
         io::{AsRawHandle, FromRawHandle, OwnedHandle},
+        process::CommandExt,
     },
     path::{Path, PathBuf},
+    process::{Command, Stdio},
     ptr,
     thread,
     time::{Duration, Instant},
@@ -23,11 +26,13 @@ use std::{
 use windows_sys::Win32::{
     Devices::DeviceAndDriverInstallation::*,
     Foundation::{
-        ERROR_CANCELLED, ERROR_NO_MORE_ITEMS, ERROR_SUCCESS_REBOOT_REQUIRED, HWND, WAIT_OBJECT_0,
+        ERROR_CANCELLED, ERROR_NO_MORE_ITEMS, ERROR_SUCCESS_REBOOT_REQUIRED, HWND, LocalFree,
+        WAIT_OBJECT_0,
     },
     System::{
         Com::{
-            CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE,
+            CoInitializeEx, CoTaskMemFree, CoUninitialize, COINIT_APARTMENTTHREADED,
+            COINIT_DISABLE_OLE1DDE,
         },
         Registry::*,
         Threading::{GetExitCodeProcess, WaitForSingleObject, INFINITE},
@@ -44,7 +49,8 @@ pub const INSTALLER_SHA256: &str =
 pub const INSTALLER_SIZE: u64 = 6_278_576;
 const INSTALLER_NAME: &str = "ViGEmBus_1.22.0_x64_x86_arm64.exe";
 /// Advanced Installer bootstrapper: no UI, never restart, and keep a log for diagnosis.
-const INSTALLER_ARGUMENTS: &str = "/quiet /norestart /log";
+const INSTALLER_ARGUMENTS: &[&str] = &["/quiet", "/norestart", "/log"];
+const NO_WINDOW: u32 = 0x08000000;
 const STARTUP_GRACE: Duration = Duration::from_secs(10);
 
 /// Whether Windows can currently attach a virtual gamepad for a streamed client.
@@ -243,98 +249,250 @@ fn download(directory: &Path) -> Result<PathBuf, String> {
     Ok(target)
 }
 
-/// Exit codes the elevated script uses for its own failures, so they cannot be mistaken for the
-/// installer's own exit code.
+/// Exit codes the elevated copy of this executable uses for its own failures, so they cannot be
+/// mistaken for the installer's own exit code.
 const PROTECTED_VERIFY_FAILED: u32 = 57005;
-const PROTECTED_SCRIPT_FAILED: u32 = 57006;
+const PROTECTED_SETUP_FAILED: u32 = 57006;
 
-/// Where the installer is verified and started from. Only SYSTEM and administrators may write
-/// here, so nothing can replace the file between the check and the elevated run.
-fn protected_dir() -> PathBuf {
-    env::var_os("ProgramData")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(r"C:\ProgramData"))
-        .join("FlashLink")
-        .join("gamepad")
-}
+/// The elevated entry point. The downloaded installer and the name of the directory to create
+/// arrive as ordinary command line arguments, so no path ever becomes script source.
+pub const INSTALL_ARGUMENT: &str = "--install-gamepad-driver";
 
-/// A PowerShell single-quoted literal.
-fn ps_quote(value: &str) -> String {
-    format!("'{}'", value.replace('\'', "''"))
-}
+/// The directory the installer is verified and started from belongs to the administrators and
+/// gives everyone else read access only, so nothing can replace the file before it runs.
+const PROTECTED_OWNER: &str = "O:BA";
+const PROTECTED_DACL: &str = "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1200a9;;;BU)";
 
-/// Copies the downloaded installer into an administrator-only directory, verifies it there and
-/// runs it from there. Everything the elevated script needs is baked into the script itself.
-const INSTALL_SCRIPT: &str = r#"
-$ErrorActionPreference = 'Stop'
-try {
-    $source = <SOURCE>
-    $target = <TARGET>
-    $log = <LOG>
-    $hash = <HASH>
-    $size = <SIZE>
-    $arguments = <ARGUMENTS> + ' "' + $log + '"'
-
-    $dir = Split-Path -Parent $target
-    if (-not (Test-Path -LiteralPath $dir)) {
-        New-Item -ItemType Directory -Force -Path $dir | Out-Null
+/// ProgramData is the one directory every account may create children in while only
+/// administrators can rewrite them, so a brand new directory below it cannot be swapped in.
+fn program_data() -> io::Result<PathBuf> {
+    unsafe {
+        let mut path = ptr::null_mut();
+        if SHGetKnownFolderPath(&FOLDERID_ProgramData, 0, ptr::null_mut(), &mut path) < 0
+            || path.is_null()
+        {
+            return Err(io::Error::other("无法定位 ProgramData 目录"));
+        }
+        let mut len = 0;
+        while *path.add(len) != 0 {
+            len += 1;
+        }
+        let owned = OsString::from_wide(std::slice::from_raw_parts(path, len));
+        CoTaskMemFree(path.cast());
+        Ok(owned.into())
     }
-    if (((Get-Item -LiteralPath $dir -Force).Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) {
-        exit <SCRIPT_FAILED>
-    }
-    & icacls.exe $dir /inheritance:r /grant:r '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F' '*S-1-5-32-545:(OI)(CI)RX' | Out-Null
-    if ($LASTEXITCODE -ne 0) { exit <SCRIPT_FAILED> }
-
-    Copy-Item -LiteralPath $source -Destination $target -Force
-    $item = Get-Item -LiteralPath $target -Force
-    if (($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) { exit <VERIFY_FAILED> }
-    if ($item.Length -ne $size) { exit <VERIFY_FAILED> }
-    if ((Get-FileHash -LiteralPath $target -Algorithm SHA256).Hash.ToLowerInvariant() -ne $hash) {
-        Remove-Item -LiteralPath $target -Force -ErrorAction SilentlyContinue
-        exit <VERIFY_FAILED>
-    }
-
-    $process = Start-Process -FilePath $target -ArgumentList $arguments -Wait -PassThru
-    Remove-Item -LiteralPath $target -Force -ErrorAction SilentlyContinue
-    exit $process.ExitCode
 }
-catch {
-    exit <SCRIPT_FAILED>
-}
-"#;
 
-fn install_script(installer: &Path, log: &Path) -> String {
-    let target = protected_dir().join(INSTALLER_NAME);
-    INSTALL_SCRIPT
-        .replace("<SOURCE>", &ps_quote(&installer.to_string_lossy()))
-        .replace("<TARGET>", &ps_quote(&target.to_string_lossy()))
-        .replace("<LOG>", &ps_quote(&log.to_string_lossy()))
-        .replace("<HASH>", &ps_quote(INSTALLER_SHA256))
-        .replace("<SIZE>", &INSTALLER_SIZE.to_string())
-        .replace("<ARGUMENTS>", &ps_quote(INSTALLER_ARGUMENTS))
-        .replace("<VERIFY_FAILED>", &PROTECTED_VERIFY_FAILED.to_string())
-        .replace("<SCRIPT_FAILED>", &PROTECTED_SCRIPT_FAILED.to_string())
+/// A directory name no other account can guess, so nothing can be planted in its place.
+fn fresh_dir_name() -> io::Result<String> {
+    let mut random = [0u8; 16];
+    getrandom::fill(&mut random).map_err(|e| io::Error::other(e.to_string()))?;
+    Ok(format!(
+        "FlashLink-gamepad-{:032x}",
+        u128::from_le_bytes(random)
+    ))
+}
+
+/// The elevated copy only accepts the exact directory name shape it generates itself.
+fn is_fresh_dir_name(name: &OsStr) -> bool {
+    name.to_str().is_some_and(|name| {
+        name.strip_prefix("FlashLink-gamepad-")
+            .is_some_and(|suffix| {
+                suffix.len() == 32
+                    && suffix
+                        .bytes()
+                        .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
+            })
+    })
+}
+
+/// Replaces the inherited access list of a directory this process just created with the explicit
+/// owner and complete list described by `descriptor`.
+fn apply_security(dir: &Path, descriptor: &str) -> io::Result<()> {
+    use windows_sys::Win32::Security::{
+        Authorization::{
+            ConvertStringSecurityDescriptorToSecurityDescriptorW, SetNamedSecurityInfoW,
+            SDDL_REVISION_1, SE_FILE_OBJECT,
+        },
+        GetSecurityDescriptorDacl, GetSecurityDescriptorOwner, ACL, DACL_SECURITY_INFORMATION,
+        OWNER_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION, PSID,
+    };
+    let text = wide(descriptor);
+    let path: Vec<u16> = dir.as_os_str().encode_wide().chain([0]).collect();
+    unsafe {
+        let mut parsed = ptr::null_mut();
+        if ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            text.as_ptr(),
+            SDDL_REVISION_1,
+            &mut parsed,
+            ptr::null_mut(),
+        ) == 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        let mut owner: PSID = ptr::null_mut();
+        let mut has_owner = 0;
+        GetSecurityDescriptorOwner(parsed, &mut owner, &mut has_owner);
+        let mut dacl: *mut ACL = ptr::null_mut();
+        let (mut has_dacl, mut dacl_defaulted) = (0, 0);
+        GetSecurityDescriptorDacl(parsed, &mut has_dacl, &mut dacl, &mut dacl_defaulted);
+        // A missing list would leave the directory open to everyone, so never apply one.
+        if has_dacl == 0 || dacl.is_null() {
+            LocalFree(parsed);
+            return Err(io::Error::other("受保护目录的访问列表无效"));
+        }
+        let mut information = DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION;
+        if has_owner != 0 && !owner.is_null() {
+            information |= OWNER_SECURITY_INFORMATION;
+        }
+        let code = SetNamedSecurityInfoW(
+            path.as_ptr(),
+            SE_FILE_OBJECT,
+            information,
+            owner,
+            ptr::null_mut(),
+            dacl,
+            ptr::null_mut(),
+        );
+        LocalFree(parsed);
+        if code != 0 {
+            return Err(io::Error::from_raw_os_error(code as i32));
+        }
+        Ok(())
+    }
+}
+
+/// Lets the elevated copy name an owner other than itself. An administrator token already allows
+/// this for the Administrators group; the privilege removes any doubt.
+fn enable_take_ownership() {
+    use windows_sys::Win32::{
+        Foundation::{CloseHandle, LUID},
+        Security::{
+            AdjustTokenPrivileges, LookupPrivilegeValueA, LUID_AND_ATTRIBUTES,
+            SE_PRIVILEGE_ENABLED, TOKEN_ADJUST_PRIVILEGES, TOKEN_PRIVILEGES, TOKEN_QUERY,
+        },
+        System::Threading::{GetCurrentProcess, OpenProcessToken},
+    };
+    let name = c"SeTakeOwnershipPrivilege";
+    unsafe {
+        let mut token = ptr::null_mut();
+        if OpenProcessToken(
+            GetCurrentProcess(),
+            TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY,
+            &mut token,
+        ) == 0
+        {
+            return;
+        }
+        let mut luid = LUID {
+            LowPart: 0,
+            HighPart: 0,
+        };
+        if LookupPrivilegeValueA(ptr::null(), name.as_ptr().cast(), &mut luid) != 0 {
+            let privileges = TOKEN_PRIVILEGES {
+                PrivilegeCount: 1,
+                Privileges: [LUID_AND_ATTRIBUTES {
+                    Luid: luid,
+                    Attributes: SE_PRIVILEGE_ENABLED,
+                }],
+            };
+            AdjustTokenPrivileges(token, 0, &privileges, 0, ptr::null_mut(), ptr::null_mut());
+        }
+        CloseHandle(token);
+    }
+}
+
+enum Failure {
+    Setup,
+    Verify,
+}
+
+/// Runs inside the elevated copy of this executable and returns the installer's exit code, or one
+/// of the `PROTECTED_*` codes when it could not prepare or verify the copy.
+pub fn install_elevated(source: &OsStr, dir_name: &OsStr) -> u32 {
+    match install_in_protected_directory(source, dir_name) {
+        Ok(code) => code,
+        Err(Failure::Verify) => PROTECTED_VERIFY_FAILED,
+        Err(Failure::Setup) => PROTECTED_SETUP_FAILED,
+    }
+}
+
+/// Creates a brand new directory below ProgramData, gives it an explicit owner and access list,
+/// copies the downloaded installer into it, verifies that copy and starts it from there, so
+/// nothing can swap the file between the check and the run.
+fn install_in_protected_directory(source: &OsStr, dir_name: &OsStr) -> Result<u32, Failure> {
+    if !is_fresh_dir_name(dir_name) {
+        return Err(Failure::Setup);
+    }
+    let dir = program_data().map_err(|_| Failure::Setup)?.join(dir_name);
+    let copy = dir.join(INSTALLER_NAME);
+    let outcome = (|| {
+        // A directory that already exists could carry another account's access list.
+        fs::create_dir(&dir).map_err(|_| Failure::Setup)?;
+        enable_take_ownership();
+        apply_security(&dir, &format!("{PROTECTED_OWNER}{PROTECTED_DACL}"))
+            .map_err(|_| Failure::Setup)?;
+        let mut input = fs::File::open(source).map_err(|_| Failure::Setup)?;
+        let mut output = fs::File::create_new(&copy).map_err(|_| Failure::Setup)?;
+        io::copy(&mut input, &mut output).map_err(|_| Failure::Setup)?;
+        drop(output);
+        if !verified(&copy) {
+            return Err(Failure::Verify);
+        }
+        Command::new(&copy)
+            .args(INSTALLER_ARGUMENTS)
+            .arg(dir.join("install.log"))
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .creation_flags(NO_WINDOW)
+            .status()
+            .map_err(|_| Failure::Setup)
+            .map(|status| status.code().unwrap_or(PROTECTED_SETUP_FAILED as i32) as u32)
+    })();
+    // The log stays for diagnosis; the installer itself must not outlive the run.
+    let _ = fs::remove_file(&copy);
+    if outcome.is_err() {
+        let _ = fs::remove_dir(&dir);
+    }
+    outcome
+}
+
+/// CommandLineToArgvW quoting for one argument, keeping every UTF-16 code unit of a path intact.
+fn quote_arg(arg: &OsStr, out: &mut Vec<u16>) {
+    let (quote, backslash) = (b'"' as u16, b'\\' as u16);
+    out.push(quote);
+    let mut slashes = 0usize;
+    for unit in arg.encode_wide() {
+        if unit == backslash {
+            slashes += 1;
+            continue;
+        }
+        let escaped = unit == quote;
+        out.extend(std::iter::repeat_n(
+            backslash,
+            if escaped { slashes * 2 + 1 } else { slashes },
+        ));
+        out.push(unit);
+        slashes = 0;
+    }
+    out.extend(std::iter::repeat_n(backslash, slashes * 2));
+    out.push(quote);
 }
 
 /// Verify the installer inside an administrator-only directory and run it elevated from there.
-/// Returns the installer's exit code, or one of the script's own failure codes.
-fn launch(installer: &Path, log: &Path, window: HWND) -> io::Result<u32> {
-    let encoded = STANDARD.encode(
-        install_script(installer, log)
-            .encode_utf16()
-            .flat_map(u16::to_le_bytes)
-            .collect::<Vec<_>>(),
-    );
-    let shell = env::var_os("SystemRoot")
-        .map(PathBuf::from)
-        .ok_or_else(|| io::Error::other("找不到 Windows 系统目录"))?
-        .join("System32")
-        .join("WindowsPowerShell/v1.0/powershell.exe");
-    let file: Vec<u16> = shell.as_os_str().encode_wide().chain([0]).collect();
+/// Returns the installer's exit code, or one of this executable's own failure codes.
+fn launch(installer: &Path, dir_name: &str, window: HWND) -> io::Result<u32> {
+    let exe = env::current_exe()?;
+    let file: Vec<u16> = exe.as_os_str().encode_wide().chain([0]).collect();
     let verb = wide("runas");
-    let parameter = wide(&format!(
-        "-NoProfile -NonInteractive -WindowStyle Hidden -EncodedCommand {encoded}"
-    ));
+    // Both values travel as arguments of a fixed operation, never as source of a script.
+    let mut parameter: Vec<u16> = INSTALL_ARGUMENT.encode_utf16().collect();
+    parameter.push(b' ' as u16);
+    quote_arg(installer.as_os_str(), &mut parameter);
+    parameter.push(b' ' as u16);
+    quote_arg(OsStr::new(dir_name), &mut parameter);
+    parameter.push(0);
     let mut info = SHELLEXECUTEINFOW {
         cbSize: size_of::<SHELLEXECUTEINFOW>() as _,
         fMask: SEE_MASK_NOCLOSEPROCESS | SEE_MASK_NOASYNC | SEE_MASK_FLAG_NO_UI,
@@ -401,8 +559,12 @@ pub fn install(directory: &Path, window: HWND) -> Result<State, String> {
         return Ok(State::Ready);
     }
     let installer = download(directory)?;
-    let log = protected_dir().join("install.log");
-    let code = launch(&installer, &log, window).map_err(|e| {
+    let dir_name = fresh_dir_name().map_err(|e| format!("无法准备受保护目录：{e}"))?;
+    let log = program_data()
+        .map_err(|e| format!("无法准备受保护目录：{e}"))?
+        .join(&dir_name)
+        .join("install.log");
+    let code = launch(&installer, &dir_name, window).map_err(|e| {
         if e.raw_os_error() == Some(ERROR_CANCELLED as i32) {
             "已取消管理员授权，未安装虚拟手柄驱动。".to_owned()
         } else {
@@ -415,7 +577,7 @@ pub fn install(directory: &Path, window: HWND) -> Result<State, String> {
             log.display()
         ));
     }
-    if code == PROTECTED_SCRIPT_FAILED {
+    if code == PROTECTED_SETUP_FAILED {
         return Err(format!(
             "无法在受保护目录中准备手柄驱动安装程序。日志：{}",
             log.display()
@@ -515,40 +677,135 @@ mod tests {
     }
 
     #[test]
-    fn the_elevated_script_runs_the_verified_copy_in_an_administrator_only_directory() {
-        // The file that gets elevated must be the copy inside the hardened directory, never the
-        // user-writable download.
-        assert!(INSTALL_SCRIPT.contains("Start-Process -FilePath $target"));
-        assert!(!INSTALL_SCRIPT.contains("Start-Process -FilePath $source"));
-        assert!(INSTALL_SCRIPT.contains("/inheritance:r"));
-        assert!(INSTALL_SCRIPT.contains("*S-1-5-32-544:(OI)(CI)F"));
-        assert!(INSTALL_SCRIPT.contains("Get-FileHash"));
-        assert!(INSTALL_SCRIPT.contains("ReparsePoint"));
-        assert!(INSTALL_SCRIPT.contains("exit <VERIFY_FAILED>"));
+    fn the_installer_path_reaches_the_elevated_process_as_an_argument() {
+        let path = OsStr::new(r"C:\Users\O’Connor\state\gamepad\ViGEmBus_1.22.0_x64_x86_arm64.exe");
+        let mut command: Vec<u16> = INSTALL_ARGUMENT.encode_utf16().collect();
+        command.push(b' ' as u16);
+        quote_arg(path, &mut command);
+        command.push(0);
+        unsafe {
+            let mut count = 0;
+            let argv = CommandLineToArgvW(command.as_ptr(), &mut count);
+            assert!(!argv.is_null(), "the elevated command line must parse");
+            let args: Vec<OsString> = (0..count as usize)
+                .map(|i| {
+                    let arg = *argv.add(i);
+                    let mut len = 0;
+                    while *arg.add(len) != 0 {
+                        len += 1;
+                    }
+                    OsString::from_wide(std::slice::from_raw_parts(arg, len))
+                })
+                .collect();
+            LocalFree(argv.cast());
+            assert_eq!(args, vec![OsString::from(INSTALL_ARGUMENT), path.to_owned()]);
+        }
     }
 
     #[test]
-    fn every_placeholder_is_substituted_before_the_script_is_elevated() {
-        let script = install_script(
-            Path::new(r"C:\state\gamepad\ViGEmBus_1.22.0_x64_x86_arm64.exe"),
-            Path::new(r"C:\ProgramData\FlashLink\gamepad\install.log"),
-        );
-        for placeholder in [
-            "<SOURCE>",
-            "<TARGET>",
-            "<LOG>",
-            "<HASH>",
-            "<SIZE>",
-            "<ARGUMENTS>",
-            "<VERIFY_FAILED>",
-            "<SCRIPT_FAILED>",
+    fn command_line_quoting_follows_the_windows_rules() {
+        let quoted = |arg: &str| {
+            let mut out = Vec::new();
+            quote_arg(OsStr::new(arg), &mut out);
+            String::from_utf16(&out).unwrap()
+        };
+        assert_eq!(quoted(r"C:\state folder\"), "\"C:\\state folder\\\\\"");
+        assert_eq!(quoted("a\"b"), "\"a\\\"b\"");
+    }
+
+    #[test]
+    fn only_a_fresh_directory_name_below_program_data_is_accepted() {
+        let name = fresh_dir_name().unwrap();
+        assert!(is_fresh_dir_name(OsStr::new(&name)), "{name}");
+        assert_ne!(name, fresh_dir_name().unwrap());
+        for rejected in [
+            "FlashLink-gamepad-",
+            "FlashLink-gamepad-..\\..\\Windows",
+            "gamepad",
+            "FlashLink-gamepad-0000000000000000000000000000000",
         ] {
-            assert!(!script.contains(placeholder), "{placeholder}");
+            assert!(!is_fresh_dir_name(OsStr::new(rejected)), "{rejected}");
         }
-        assert!(script.contains(INSTALLER_SHA256));
-        assert!(script.contains(&INSTALLER_SIZE.to_string()));
-        assert!(script.contains(r"'C:\ProgramData\FlashLink\gamepad\ViGEmBus_1.22.0_x64_x86_arm64.exe'"));
-        assert!(script.contains(&PROTECTED_VERIFY_FAILED.to_string()));
-        assert_eq!(ps_quote("it's"), "'it''s'");
+        assert!(!is_fresh_dir_name(OsStr::new(&format!(
+            "FlashLink-gamepad-{}",
+            "A".repeat(32)
+        ))));
+    }
+
+    #[test]
+    fn the_protected_directory_is_writable_by_system_and_administrators_only() {
+        assert_eq!(PROTECTED_OWNER, "O:BA");
+        let grants: Vec<&str> = PROTECTED_DACL
+            .strip_prefix("D:P")
+            .expect("inheritance must be removed")
+            .split('(')
+            .filter(|entry| !entry.is_empty())
+            .collect();
+        assert_eq!(
+            grants,
+            [
+                "A;OICI;FA;;;SY)",
+                "A;OICI;FA;;;BA)",
+                "A;OICI;0x1200a9;;;BU)",
+            ]
+        );
+        // Ordinary users may read the log and nothing else.
+        for bit in [0x2u32, 0x4, 0x10, 0x100, 0x10000, 0x40000, 0x80000] {
+            assert_eq!(0x1200a9 & bit, 0, "users must not get {bit:#x}");
+        }
+    }
+
+    #[test]
+    fn applying_the_protected_list_removes_inheritance_from_a_new_directory() {
+        use windows_sys::Win32::Security::{
+            Authorization::{GetNamedSecurityInfoW, SE_FILE_OBJECT},
+            GetAclInformation, GetSecurityDescriptorControl, AclSizeInformation,
+            ACL_SIZE_INFORMATION, DACL_SECURITY_INFORMATION, SE_DACL_PROTECTED,
+        };
+        let dir = env::temp_dir().join(format!("flashlink-gamepad-acl-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        apply_security(&dir, PROTECTED_DACL).unwrap();
+        let path: Vec<u16> = dir.as_os_str().encode_wide().chain([0]).collect();
+        unsafe {
+            let mut descriptor = ptr::null_mut();
+            let mut dacl = ptr::null_mut();
+            assert_eq!(
+                GetNamedSecurityInfoW(
+                    path.as_ptr(),
+                    SE_FILE_OBJECT,
+                    DACL_SECURITY_INFORMATION,
+                    ptr::null_mut(),
+                    ptr::null_mut(),
+                    &mut dacl,
+                    ptr::null_mut(),
+                    &mut descriptor,
+                ),
+                0
+            );
+            assert!(!dacl.is_null());
+            let (mut control, mut revision) = (0u16, 0u32);
+            assert_ne!(
+                GetSecurityDescriptorControl(descriptor, &mut control, &mut revision),
+                0
+            );
+            assert_ne!(
+                control & SE_DACL_PROTECTED,
+                0,
+                "inherited entries must be gone"
+            );
+            let mut size = ACL_SIZE_INFORMATION::default();
+            assert_ne!(
+                GetAclInformation(
+                    dacl,
+                    (&mut size as *mut ACL_SIZE_INFORMATION).cast(),
+                    size_of::<ACL_SIZE_INFORMATION>() as u32,
+                    AclSizeInformation,
+                ),
+                0
+            );
+            assert_eq!(size.AceCount, 3);
+            LocalFree(descriptor);
+        }
+        let _ = fs::remove_dir(&dir);
     }
 }

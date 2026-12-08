@@ -151,62 +151,48 @@ pub enum GamepadControl {
     Busy,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum GamepadAction {
-    Detect,
-    Install,
-}
-
 /// Tracks the virtual gamepad driver without ever blocking the engine or a running stream.
 enum GamepadSetup {
     New,
-    Working(GamepadAction, Receiver<Result<GamepadState, String>>),
+    Installing(Receiver<Result<GamepadState, String>>),
     Checked(Result<GamepadState, String>),
 }
 
 impl GamepadSetup {
-    fn start(&mut self, action: GamepadAction, dir: &Path) {
-        if matches!(self, Self::Working(..)) {
+    fn install(&mut self, dir: &Path) {
+        if matches!(self, Self::Installing(..)) {
             return;
         }
         let (tx, rx) = mpsc::channel();
         let dir = dir.to_path_buf();
         std::thread::spawn(move || {
-            let result = match action {
-                GamepadAction::Detect => {
-                    super::gamepad::detect().map_err(|e| format!("无法检查虚拟手柄驱动：{e}"))
-                }
-                GamepadAction::Install => super::gamepad::install(&dir, std::ptr::null_mut()),
-            };
-            let _ = tx.send(result);
+            let _ = tx.send(super::gamepad::install(&dir, std::ptr::null_mut()));
         });
-        *self = Self::Working(action, rx);
+        *self = Self::Installing(rx);
     }
 
-    /// Re-check the driver for a new engine session unless it is already known to work.
-    fn refresh(&mut self, dir: &Path) {
-        if matches!(
-            self,
-            Self::Working(..) | Self::Checked(Ok(GamepadState::Ready))
-        ) {
+    /// Starts a new engine session from the detection the engine itself was configured with, so an
+    /// answer left over from a previous session can never strand the card without a retry.
+    fn begin_session(&mut self, state: &Result<GamepadState, String>) {
+        if matches!(self, Self::Installing(..)) {
+            // A running install must keep its receiver, or its result would be lost.
             return;
         }
-        self.start(GamepadAction::Detect, dir);
+        *self = Self::Checked(state.clone());
     }
 
-    /// Returns the action that just finished together with its result.
-    fn poll(&mut self) -> Option<(GamepadAction, Result<GamepadState, String>)> {
-        let Self::Working(action, rx) = self else {
+    /// Returns the result of the install that just finished.
+    fn poll(&mut self) -> Option<Result<GamepadState, String>> {
+        let Self::Installing(rx) = self else {
             return None;
         };
         let outcome = match rx.try_recv() {
             Ok(outcome) => outcome,
             Err(TryRecvError::Empty) => return None,
-            Err(TryRecvError::Disconnected) => Err("手柄驱动检查意外中断。".into()),
+            Err(TryRecvError::Disconnected) => Err("手柄驱动安装意外中断。".into()),
         };
-        let action = *action;
         *self = Self::Checked(outcome.clone());
-        Some((action, outcome))
+        Some(outcome)
     }
 
     /// `engine_forwards_gamepads` is what the running engine was started with: a driver that only
@@ -220,10 +206,8 @@ impl GamepadSetup {
             ""
         };
         let (control, message) = match self {
-            Self::New | Self::Working(GamepadAction::Detect, _) => {
-                (Busy, "正在检查虚拟手柄驱动…".to_owned())
-            }
-            Self::Working(GamepadAction::Install, _) => (
+            Self::New => (Busy, "正在检查虚拟手柄驱动…".to_owned()),
+            Self::Installing(_) => (
                 Busy,
                 "正在下载并安装虚拟手柄驱动。若 Windows 请求管理员授权，请确认。".to_owned(),
             ),
@@ -404,17 +388,17 @@ fn run_engine(
         let program_data = env::var_os("ProgramData").map(PathBuf::from);
         check_legacy_recovery(engine_dir, program_data.as_deref())?;
     }
-    // Sunshine forwards client gamepads only while Windows can attach a virtual gamepad.
-    let driver = super::gamepad::detect().unwrap_or(GamepadState::Missing);
-    // Sunshine only forwards client gamepads when this engine instance was started with them.
-    let engine_forwards_gamepads = driver == GamepadState::Ready;
+    // Sunshine forwards client gamepads only while Windows can attach a virtual gamepad, and only
+    // when this engine instance was started with them. The card reports the same detection.
+    let driver = super::gamepad::detect().map_err(|e| format!("无法检查虚拟手柄驱动：{e}"));
+    let engine_forwards_gamepads = matches!(driver, Ok(GamepadState::Ready));
     let profile = Profile::prepare(dir, base, engine_forwards_gamepads)
         .map_err(|e| format!("无法打开主机配置。请确认 FlashLink 只运行了一次。\r\n{e}"))?;
     if matches!(setup, PrivacySetup::New) {
         setup.start(SetupAction::Startup);
         setup.show(ui);
     }
-    gamepad.refresh(dir);
+    gamepad.begin_session(&driver);
     gamepad.show(ui, engine_forwards_gamepads);
     let cert = dir.join("flashlink-cert.pem");
     let key = dir.join("flashlink-key.pem");
@@ -509,7 +493,7 @@ fn run_engine(
         if let Some(owner) = setup.poll(&mut privacy.requested_owner, ui) {
             privacy.setup_finished(owner, active.is_some());
         }
-        if let Some((_, outcome)) = gamepad.poll() {
+        if let Some(outcome) = gamepad.poll() {
             if needs_gamepad_restart(engine_forwards_gamepads, &outcome) {
                 restart_for_gamepad = true;
             }
@@ -607,7 +591,7 @@ fn run_engine(
             }
             Ok(Action::SetPrivacy(enable)) => privacy.local(enable, setup, active.is_some()),
             Ok(Action::InstallGamepad) => {
-                gamepad.start(GamepadAction::Install, dir);
+                gamepad.install(dir);
                 gamepad.show(ui, engine_forwards_gamepads);
             }
             Ok(Action::ListDevices) => {
@@ -812,15 +796,13 @@ mod tests {
     }
 
     #[test]
-    fn gamepad_setup_reports_the_finished_action_and_keeps_its_result() {
+    fn an_install_keeps_its_result_and_a_finished_one_stays_retryable() {
         let (ui, events) = mpsc::channel();
         let (done, task) = mpsc::channel();
-        let mut setup = GamepadSetup::Working(GamepadAction::Detect, task);
+        let mut setup = GamepadSetup::Installing(task);
         assert_eq!(setup.poll(), None);
         done.send(Ok(GamepadState::Missing)).unwrap();
-        let (action, outcome) = setup.poll().unwrap();
-        assert_eq!(action, GamepadAction::Detect);
-        assert_eq!(outcome, Ok(GamepadState::Missing));
+        assert_eq!(setup.poll(), Some(Ok(GamepadState::Missing)));
         assert_eq!(setup.poll(), None);
         setup.show(&ui, false);
         let Event::Gamepad(control, text) = events.recv().unwrap() else {
@@ -846,10 +828,37 @@ mod tests {
             };
             assert_eq!(shown, control);
         }
-        // A finished check must not be replaced by a new one while the answer is still valid.
-        let mut ready = GamepadSetup::Checked(Ok(GamepadState::Ready));
-        ready.refresh(Path::new("."));
-        assert!(matches!(ready, GamepadSetup::Checked(Ok(GamepadState::Ready))));
+    }
+
+    #[test]
+    fn a_new_engine_session_starts_from_the_detection_the_engine_used() {
+        let (ui, events) = mpsc::channel();
+        // The previous session ended with a running driver; this one starts without it, so the
+        // card has to offer the install again instead of waiting for a restart that cannot help.
+        let mut stale = GamepadSetup::Checked(Ok(GamepadState::Ready));
+        stale.begin_session(&Ok(GamepadState::Missing));
+        stale.show(&ui, false);
+        let Event::Gamepad(control, text) = events.recv().unwrap() else {
+            panic!("missing gamepad state");
+        };
+        assert_eq!(control, GamepadControl::Install);
+        assert!(text.contains("未安装"), "{text}");
+
+        // A driver that is ready again is reported as ready, not as waiting for a restart.
+        let mut ready = GamepadSetup::Checked(Ok(GamepadState::Missing));
+        ready.begin_session(&Ok(GamepadState::Ready));
+        ready.show(&ui, true);
+        let Event::Gamepad(control, _) = events.recv().unwrap() else {
+            panic!("missing gamepad state");
+        };
+        assert_eq!(control, GamepadControl::Ready);
+
+        // A running install keeps its receiver, so its result is never dropped.
+        let (done, task) = mpsc::channel();
+        let mut installing = GamepadSetup::Installing(task);
+        installing.begin_session(&Ok(GamepadState::Missing));
+        done.send(Err("安装失败".to_owned())).unwrap();
+        assert_eq!(installing.poll(), Some(Err("安装失败".to_owned())));
     }
 
     #[test]

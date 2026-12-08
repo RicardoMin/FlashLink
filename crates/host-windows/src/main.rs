@@ -204,6 +204,15 @@ fn main() -> ExitCode {
                 Err(_) => ExitCode::FAILURE,
             };
         }
+        if op.as_deref() == Some(std::ffi::OsStr::new(gamepad::INSTALL_ARGUMENT)) {
+            // The elevated copy only accepts the downloaded installer and the name of the
+            // directory it has to create; both arrive as plain arguments.
+            let (Some(source), Some(dir), None) = (args.next(), args.next(), args.next()) else {
+                return ExitCode::FAILURE;
+            };
+            // ExitCode::from(u8) cannot carry the installer's own exit code.
+            std::process::exit(gamepad::install_elevated(&source, &dir) as i32);
+        }
         if op.as_deref() == Some(std::ffi::OsStr::new(privacy_driver::SETUP_ARGUMENT)) {
             if args.next().is_some() {
                 return ExitCode::FAILURE;
