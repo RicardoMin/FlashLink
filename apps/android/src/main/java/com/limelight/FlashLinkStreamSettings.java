@@ -130,16 +130,6 @@ public final class FlashLinkStreamSettings {
             sensitivity.setPersistent(false);
             ((PreferenceCategory) input).addPreference(sensitivity);
         }
-        Preference advanced = screen.findPreference("category_advanced_settings");
-        if (advanced instanceof PreferenceCategory && screen.findPreference("flashlink_sunshine_service") == null) {
-            Preference service = new Preference(screen.getContext());
-            service.setKey("flashlink_sunshine_service");
-            service.setPersistent(false);
-            service.setTitle(R.string.fl_sunshine_service);
-            service.setSummary(R.string.fl_sunshine_service_summary);
-            service.setIntent(new android.content.Intent(screen.getContext(), PcView.class));
-            ((PreferenceCategory) advanced).addPreference(service);
-        }
         Preference uiCategory = screen.findPreference("category_ui_settings");
         if (uiCategory instanceof PreferenceCategory) {
             Preference smallIcons = ((PreferenceCategory) uiCategory).findPreference("checkbox_small_icon_mode");

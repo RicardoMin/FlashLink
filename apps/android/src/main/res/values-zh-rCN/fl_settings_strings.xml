@@ -4,6 +4,4 @@
     <string name="fl_settings_title">播放设置</string>
     <string name="fl_settings_back">返回</string>
     <string name="fl_desktop_restricted">Windows 已切换桌面。如有管理员授权提示（UAC），请在电脑上确认或取消。</string>
-    <string name="fl_sunshine_service">连接 Sunshine 系统服务</string>
-    <string name="fl_sunshine_service_summary">单独配对已安装 Sunshine 服务的电脑，可远程处理 Windows 管理员授权。</string>
 </resources>
