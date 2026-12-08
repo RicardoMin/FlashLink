@@ -143,7 +143,7 @@ fn handle_stream_requests(nearby: &Nearby, api: &Api) {
     for req in nearby.control_requests() {
         let reply = match req.op {
             StreamOp::Privacy(_) => {
-                "PRIVACY/1 UNAVAILABLE macOS 端暂不启用防窥模式，插电合盖即可熄屏远程使用\n"
+                "PRIVACY/1 UNAVAILABLE macOS 第一阶段不支持防窥模式\n"
                     .to_owned()
             }
             StreamOp::Displays(selection) => match api.media_sessions() {
@@ -199,7 +199,6 @@ fn run_engine(
         .stderr(Stdio::null());
     let (mut child, guard) = ProcessGuard::spawn(&mut cmd)
         .map_err(|e| format!("启动串流引擎 {} 失败：{e}", engine.path.display()))?;
-    let pgid = guard.pgid();
     let result = supervise_engine(
         engine,
         dir,
@@ -213,8 +212,7 @@ fn run_engine(
         ui,
         commands,
     );
-    ProcessGuard::terminate_child(&mut child, pgid, Duration::from_secs(2));
-    drop(guard);
+    guard.terminate_child(&mut child, Duration::from_secs(2));
     result
 }
 

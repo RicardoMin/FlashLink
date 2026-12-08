@@ -4,6 +4,8 @@ mod engine;
 mod native;
 mod process_guard;
 mod service;
+#[cfg(any(target_os = "macos", all(unix, test)))]
+mod shutdown;
 mod ui_bridge;
 
 use flashlink_host_core::profile::{parse_args, Options};
@@ -52,21 +54,31 @@ fn parse_cli(args: impl IntoIterator<Item = OsString>) -> Result<Option<Cli>, St
 
 #[cfg(target_os = "macos")]
 fn run_interactive(options: Options) -> Result<(), String> {
+    run_cli(move |events, actions| service::serve(&options, events, actions))
+}
+
+#[cfg(any(target_os = "macos", all(unix, test)))]
+fn run_cli(
+    serve: impl FnOnce(
+            &std::sync::mpsc::Sender<service::Event>,
+            &std::sync::mpsc::Receiver<service::Action>,
+        ) -> Result<(), String>
+        + Send
+        + 'static,
+) -> Result<(), String> {
     use service::{Action, DesktopState, Event};
     use std::io::{self, BufRead, Write};
     use std::sync::mpsc;
     use std::thread;
     use std::time::Duration;
 
+    shutdown::install().map_err(|e| format!("无法注册退出信号：{e}"))?;
+
     let (event_tx, event_rx) = mpsc::channel();
     let (action_tx, action_rx) = mpsc::channel();
     let worker = thread::Builder::new()
         .name("FlashLink macOS service".into())
-        .spawn(move || {
-            if let Err(err) = service::serve(&options, &event_tx, &action_rx) {
-                let _ = event_tx.send(Event::Failed(err));
-            }
-        })
+        .spawn(move || serve(&event_tx, &action_rx))
         .map_err(|e| e.to_string())?;
 
     let (stdin_tx, stdin_rx) = mpsc::channel::<String>();
@@ -85,11 +97,17 @@ fn run_interactive(options: Options) -> Result<(), String> {
     println!("FlashLink macOS Host (Phase 1) 已启动。输入 `d` 查看已配对设备，`q` 退出。");
     let mut pending_id: Option<String> = None;
 
-    loop {
+    let event_result = 'cli: loop {
+        if shutdown::requested() {
+            break Ok(());
+        }
         match event_rx.recv_timeout(Duration::from_millis(100)) {
             Ok(Event::Status(msg)) => println!("[状态] {msg}"),
             Ok(Event::Online { base, address, exe }) => {
-                println!("[就绪] 局域网地址: {address} | 基准端口: {base} | 引擎: {}", exe.display());
+                println!(
+                    "[就绪] 局域网地址: {address} | 基准端口: {base} | 引擎: {}",
+                    exe.display()
+                );
                 println!("       使用 FlashLink Android 端即可自动发现此 Mac 并配对连接。");
             }
             Ok(Event::Wan(status)) => {
@@ -138,39 +156,43 @@ fn run_interactive(options: Options) -> Result<(), String> {
                 }
             }
             Ok(Event::Devices(Err(err))) => eprintln!("[设备] 读取失败: {err}"),
-            Ok(Event::Failed(err)) => {
-                eprintln!("[错误] {err}");
-                break;
-            }
-            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            Ok(Event::Failed(err)) => break Err(err),
+            Err(mpsc::RecvTimeoutError::Disconnected) => break Ok(()),
             Err(mpsc::RecvTimeoutError::Timeout) => {}
         }
 
-        while let Ok(line) = stdin_rx.try_recv() {
+        for line in stdin_rx.try_iter().take(32) {
+            if shutdown::requested() {
+                break 'cli Ok(());
+            }
             let trimmed = line.trim();
             if trimmed.eq_ignore_ascii_case("q") || trimmed.eq_ignore_ascii_case("quit") {
-                let _ = action_tx.send(Action::Stop);
-                let _ = worker.join();
-                return Ok(());
+                break 'cli Ok(());
             }
             if trimmed.eq_ignore_ascii_case("d") || trimmed.eq_ignore_ascii_case("devices") {
                 let _ = action_tx.send(Action::ListDevices);
                 continue;
             }
-            if let Some(uuid) = trimmed.strip_prefix("revoke ").or_else(|| trimmed.strip_prefix("r ")) {
+            if let Some(uuid) = trimmed
+                .strip_prefix("revoke ")
+                .or_else(|| trimmed.strip_prefix("r "))
+            {
                 let _ = action_tx.send(Action::Revoke(uuid.trim().to_owned()));
                 continue;
             }
             if let Some(id) = pending_id.take() {
-                let allow = trimmed.eq_ignore_ascii_case("y") || trimmed.eq_ignore_ascii_case("yes");
+                let allow =
+                    trimmed.eq_ignore_ascii_case("y") || trimmed.eq_ignore_ascii_case("yes");
                 let _ = action_tx.send(Action::Answer(id, allow));
             }
         }
-    }
+    };
 
     let _ = action_tx.send(Action::Stop);
-    let _ = worker.join();
-    Ok(())
+    let worker_result = worker
+        .join()
+        .map_err(|_| "macOS 被控端服务线程异常退出".to_owned());
+    event_result.and(worker_result?)
 }
 
 fn main() -> ExitCode {
@@ -203,11 +225,19 @@ fn main() -> ExitCode {
             };
             println!(
                 "屏幕录制 (Screen Recording): {}",
-                if perms.screen_recording { "已授权" } else { "未授权" }
+                if perms.screen_recording {
+                    "已授权"
+                } else {
+                    "未授权"
+                }
             );
             println!(
                 "辅助功能 (Accessibility)   : {}",
-                if perms.accessibility { "已授权" } else { "未授权" }
+                if perms.accessibility {
+                    "已授权"
+                } else {
+                    "未授权"
+                }
             );
             return if perms.all_granted() {
                 ExitCode::SUCCESS
@@ -215,8 +245,8 @@ fn main() -> ExitCode {
                 ExitCode::from(2)
             };
         }
-        let use_bridge =
-            cli.ui_bridge || std::env::var_os(flashlink_host_core::ui_protocol::ENV_FRONTEND).is_some();
+        let use_bridge = cli.ui_bridge
+            || std::env::var_os(flashlink_host_core::ui_protocol::ENV_FRONTEND).is_some();
         let result = if use_bridge {
             ui_bridge::run(cli.options)
         } else {
@@ -225,7 +255,7 @@ fn main() -> ExitCode {
         match result {
             Ok(()) => ExitCode::SUCCESS,
             Err(error) => {
-                eprintln!("FlashLink macOS 被控端启动失败：{error}");
+                eprintln!("FlashLink macOS 被控端错误：{error}");
                 ExitCode::FAILURE
             }
         }
@@ -260,5 +290,80 @@ mod tests {
         assert_eq!(cli.options.port, Some(49000));
         assert!(cli.ui_bridge);
         assert!(!cli.check_permissions);
+    }
+
+    // Run in a fresh process so signal handlers never affect the test harness.
+    #[cfg(unix)]
+    #[test]
+    #[ignore = "subprocess fixture for cli_exit_paths"]
+    fn cli_probe() {
+        let mode = std::env::var("FLASHLINK_CLI_TEST_MODE").unwrap();
+        let result = run_cli(move |_, actions| {
+            if mode == "error" {
+                return Err("simulated engine failure".into());
+            }
+            println!("CLI_TEST_READY");
+            match actions.recv_timeout(std::time::Duration::from_secs(5)) {
+                Ok(service::Action::Stop) => Ok(()),
+                _ => Err("expected Stop to reach the worker".into()),
+            }
+        });
+        if std::env::var("FLASHLINK_CLI_TEST_MODE").as_deref() == Ok("error") {
+            assert_eq!(result, Err("simulated engine failure".into()));
+        } else {
+            assert_eq!(result, Ok(()));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cli_exit_paths() {
+        use std::{
+            io::{BufRead, BufReader, Write},
+            process::{Command, Stdio},
+            sync::mpsc,
+            thread,
+            time::Duration,
+        };
+
+        for (mode, signal) in [
+            ("error", None),
+            ("quit", None),
+            ("interrupt", Some(libc::SIGINT)),
+            ("terminate", Some(libc::SIGTERM)),
+        ] {
+            let mut child = Command::new(std::env::current_exe().unwrap())
+                .args(["--ignored", "--exact", "tests::cli_probe", "--nocapture"])
+                .env("FLASHLINK_CLI_TEST_MODE", mode)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .spawn()
+                .unwrap();
+            let (ready_tx, ready_rx) = mpsc::channel();
+            let stdout = child.stdout.take().unwrap();
+            let reader = thread::spawn(move || {
+                for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+                    if line.contains("CLI_TEST_READY") {
+                        let _ = ready_tx.send(());
+                    }
+                }
+            });
+            if mode != "error" {
+                if ready_rx.recv_timeout(Duration::from_secs(5)).is_err() {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    panic!("CLI fixture did not become ready: {mode}");
+                }
+                if let Some(signal) = signal {
+                    // SAFETY: this PID belongs to the live subprocess spawned above.
+                    assert_eq!(unsafe { libc::kill(child.id() as libc::pid_t, signal) }, 0);
+                } else {
+                    child.stdin.take().unwrap().write_all(b"q\n").unwrap();
+                }
+            }
+            let status = child.wait().unwrap();
+            reader.join().unwrap();
+            assert!(status.success(), "CLI fixture failed: {mode}: {status}");
+        }
     }
 }

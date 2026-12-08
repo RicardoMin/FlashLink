@@ -69,7 +69,7 @@ impl HostState {
             engine: EngineInfo {
                 state: EngineState::Starting,
                 title: "正在启动 macOS 串流引擎…".into(),
-                details: "支持 macOS 14.2+，插电合盖即可熄屏远程连接。".into(),
+                details: "支持 macOS 14.2+，第一阶段请保持 Mac 唤醒。".into(),
             },
             address: None,
             port: None,
@@ -92,7 +92,7 @@ impl HostState {
             privacy: PrivacyInfo {
                 control: ControlKind::Busy,
                 active: false,
-                message: "macOS 端无需防窥模式；MacBook 插电合盖即可熄屏远程使用。".into(),
+                message: "macOS 第一阶段不支持防窥模式或合盖串流。".into(),
             },
             gamepad: GamepadInfo {
                 control: GamepadKind::Busy,
