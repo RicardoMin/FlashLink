@@ -276,6 +276,11 @@ impl Api {
             .ok_or_else(|| "本机引擎未确认配对结果".into())
     }
 
+    pub fn secure_desktop_available(&self) -> bool {
+        self.request("GET", "/api/clients/list", Value::Null)
+            .is_ok_and(|response| response["secure_desktop"] == true)
+    }
+
     pub fn devices(&self) -> Result<Vec<PairedDevice>, String> {
         #[derive(serde::Deserialize)]
         struct List {

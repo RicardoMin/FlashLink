@@ -74,6 +74,7 @@ fn direct_control_authenticates_paired_clients_and_refuses_remote_enrollment() {
         &cert,
         &key,
         &paired_devices,
+        true,
     )
     .unwrap();
     let request =
@@ -110,6 +111,12 @@ fn direct_control_authenticates_paired_clients_and_refuses_remote_enrollment() {
     let phone: Option<(&Path, &Path)> = Some((&paired, &paired_key));
     assert_eq!(request(local, None, pair).unwrap(), "OK\n");
     assert_eq!(request(external, phone, caps).unwrap(), "OK\n");
+    for address in [local, external] {
+        assert_eq!(
+            request(address, phone, "FLASHLINK_STREAM/3\n").unwrap(),
+            "READY OK\n"
+        );
+    }
     assert_eq!(request(external, phone, pair).unwrap(), "NO\n");
     assert!(request(external, None, caps).is_err());
     assert!(request(external, Some((&unknown, &unknown_key)), caps).is_err());

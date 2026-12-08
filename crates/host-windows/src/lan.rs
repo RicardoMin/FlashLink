@@ -271,9 +271,7 @@ fn receive(
     stream: TcpStream,
     tls: Arc<ServerConfig>,
     pairing: Option<(&Mutex<Inbox>, &str)>,
-    streams: &Mutex<Streams>,
-    controls: &SyncSender<StreamRequest>,
-    wallpapers: &WallpaperCache,
+    session: &SessionControls,
 ) -> io::Result<()> {
     let peer = stream.peer_addr()?.ip().to_canonical();
     let received_at = Instant::now();
@@ -288,11 +286,11 @@ fn receive(
         .and_then(|c| c.first())
         .map(|cert| <[u8; 32]>::from(Sha256::digest(cert.as_ref())));
     if let Some(request) = wallpaper_wire::Request::parse(&line) {
-        request.respond(&mut encrypted, owner.is_some(), || wallpapers.get())?;
+        request.respond(&mut encrypted, owner.is_some(), || session.wallpapers.get())?;
         return encrypted.flush();
     }
     if let Some(op) = StreamOp::parse(&line) {
-        let reply = stream_response(owner, op, received_at, controls);
+        let reply = stream_response(owner, op, received_at, &session.controls);
         encrypted.write_all(reply.as_bytes())?;
         return encrypted.flush();
     }
@@ -303,7 +301,7 @@ fn receive(
     } else if line == b"FLASHLINK_STREAM/1\n" || line == b"FLASHLINK_STREAM/3\n" {
         live = true;
         owner.is_some_and(|id| {
-            streams.lock().is_ok_and(|mut s| {
+            session.streams.lock().is_ok_and(|mut s| {
                 let now = Instant::now();
                 s.privacy_beat(id, received_at);
                 s.legacy(id, now);
@@ -312,7 +310,7 @@ fn receive(
         })
     } else if let Some(report) = Report::parse(&line) {
         owner.is_some_and(|id| {
-            let Ok(mut state) = streams.lock() else {
+            let Ok(mut state) = session.streams.lock() else {
                 return false;
             };
             let now = Instant::now();
@@ -340,7 +338,8 @@ fn receive(
     let report_desktop = live && line.starts_with(b"FLASHLINK_STREAM/3") && owner.is_some();
     if report_desktop {
         #[cfg(windows)]
-        let restricted = super::privacy::input_desktop_restricted();
+        let restricted =
+            !session.secure_desktop_available && super::privacy::input_desktop_restricted();
         #[cfg(not(windows))]
         let restricted = false;
         encrypted.write_all(if restricted {
@@ -381,6 +380,8 @@ pub struct SessionControls {
     streams: Arc<Mutex<Streams>>,
     controls: SyncSender<StreamRequest>,
     wallpapers: WallpaperCache,
+    #[cfg_attr(not(windows), allow(dead_code))]
+    secure_desktop_available: bool,
 }
 
 fn control_tls(
@@ -442,14 +443,7 @@ impl SessionListener {
             if thread::Builder::new()
                 .name("FlashLink WAN control".into())
                 .spawn(move || {
-                    let _ = receive(
-                        stream,
-                        tls,
-                        None,
-                        &data.streams,
-                        &data.controls,
-                        &data.wallpapers,
-                    );
+                    let _ = receive(stream, tls, None, &data);
                     count.fetch_sub(1, Ordering::AcqRel);
                 })
                 .is_err()
@@ -488,6 +482,7 @@ impl Nearby {
         cert_path: &Path,
         key_path: &Path,
         paired_devices: &Path,
+        secure_desktop_available: bool,
     ) -> io::Result<Self> {
         let discovery_port = DISCOVERY_PORT;
         #[cfg(test)]
@@ -503,6 +498,7 @@ impl Nearby {
             cert_path,
             key_path,
             paired_devices,
+            secure_desktop_available,
         )
     }
 
@@ -514,6 +510,7 @@ impl Nearby {
         cert_path: &Path,
         key_path: &Path,
         paired_devices: &Path,
+        secure_desktop_available: bool,
     ) -> io::Result<Self> {
         let consent = base
             .checked_sub(8)
@@ -529,7 +526,6 @@ impl Nearby {
         let local_tls = control_tls(&cert, key_path, ClientAuth::LocalPairing)?;
         let remote_tls = control_tls(&cert, key_path, ClientAuth::Paired)?;
         let streams = Arc::new(Mutex::new(Streams::default()));
-        let active_streams = streams.clone();
         let (control_tx, controls) = mpsc::sync_channel(8);
         let udp = UdpSocket::bind((bind_address, discovery_port))
             .map_err(|e| io::Error::new(e.kind(), format!("设备发现 UDP {discovery_port}: {e}")))?;
@@ -553,9 +549,11 @@ impl Nearby {
             cert,
             key: key_path.into(),
             streams: streams.clone(),
-            controls: control_tx.clone(),
-            wallpapers: wallpapers.clone(),
+            controls: control_tx,
+            wallpapers,
+            secure_desktop_available,
         };
+        let lan_controls = session_controls.clone();
         let worker = thread::Builder::new()
             .name("FlashLink nearby".into())
             .spawn(move || {
@@ -591,9 +589,7 @@ impl Nearby {
                         active.fetch_add(1, Ordering::AcqRel);
                         let (queue, count) = (queue.clone(), active.clone());
                         let host_code = host_code.clone();
-                        let reports = active_streams.clone();
-                        let controls = control_tx.clone();
-                        let wallpapers = wallpapers.clone();
+                        let data = lan_controls.clone();
                         if thread::Builder::new()
                             .name("FlashLink control".into())
                             .spawn(move || {
@@ -601,9 +597,7 @@ impl Nearby {
                                     stream,
                                     tls,
                                     local.then_some((&queue, &host_code)),
-                                    &reports,
-                                    &controls,
-                                    &wallpapers,
+                                    &data,
                                 );
                                 count.fetch_sub(1, Ordering::AcqRel);
                             })
