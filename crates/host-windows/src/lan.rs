@@ -297,9 +297,11 @@ fn receive(
         return encrypted.flush();
     }
     let mut audio_route_in_use = false;
+    let mut live = false;
     let accepted = if line == b"FLASHLINK_AUDIO_CAPS/1\n" || line == b"FLASHLINK_AUDIO_CAPS/2\n" {
         owner.is_some()
-    } else if line == b"FLASHLINK_STREAM/1\n" {
+    } else if line == b"FLASHLINK_STREAM/1\n" || line == b"FLASHLINK_STREAM/3\n" {
+        live = true;
         owner.is_some_and(|id| {
             streams.lock().is_ok_and(|mut s| {
                 let now = Instant::now();
@@ -314,7 +316,8 @@ fn receive(
                 return false;
             };
             let now = Instant::now();
-            if report.phase == Phase::Live {
+            live = report.phase == Phase::Live;
+            if live {
                 state.privacy_beat(id, received_at);
             }
             if state.route_conflict(id, &report, now) {
@@ -334,6 +337,18 @@ fn receive(
                 .is_some_and(|p| inbox.lock().is_ok_and(|mut q| q.store(p)))
         })
     };
+    let report_desktop = live && line.starts_with(b"FLASHLINK_STREAM/3") && owner.is_some();
+    if report_desktop {
+        #[cfg(windows)]
+        let restricted = super::privacy::input_desktop_restricted();
+        #[cfg(not(windows))]
+        let restricted = false;
+        encrypted.write_all(if restricted {
+            b"RESTRICTED "
+        } else {
+            b"READY "
+        })?;
+    }
     encrypted.write_all(if accepted {
         b"OK\n"
     } else if audio_route_in_use {

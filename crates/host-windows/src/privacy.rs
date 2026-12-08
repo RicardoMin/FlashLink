@@ -103,6 +103,26 @@ pub fn record(dir: &Path, event: &str) {
         let _ = writeln!(file, "{secs} {event}");
     }
 }
+/// UOI_IO checks whether our own desktop receives input, including while Windows
+/// is displaying consent on another desktop. The thread owns the borrowed handle.
+pub fn input_desktop_restricted() -> bool {
+    use windows_sys::Win32::System::{
+        StationsAndDesktops::{GetThreadDesktop, GetUserObjectInformationW, UOI_IO},
+        Threading::GetCurrentThreadId,
+    };
+    let mut receives_input: i32 = 0;
+    let ok = unsafe {
+        GetUserObjectInformationW(
+            GetThreadDesktop(GetCurrentThreadId()),
+            UOI_IO,
+            (&raw mut receives_input).cast(),
+            size_of::<i32>() as u32,
+            ptr::null_mut(),
+        )
+    };
+    ok != 0 && receives_input == 0 && locked() == Some(false)
+}
+
 pub fn locked() -> Option<bool> {
     let mut session = 0;
     if unsafe { ProcessIdToSessionId(std::process::id(), &mut session) } == 0 {
