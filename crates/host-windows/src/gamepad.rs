@@ -260,10 +260,15 @@ const PROTECTED_SETUP_FAILED: u32 = 57006;
 /// arrive as ordinary command line arguments, so no path ever becomes script source.
 pub const INSTALL_ARGUMENT: &str = "--install-gamepad-driver";
 
-/// The directory the installer is verified and started from belongs to the administrators and
-/// gives everyone else read access only, so nothing can replace the file before it runs.
+/// The directory the installer is copied into, verified in and started from. Only SYSTEM and the
+/// administrators may touch it, so content that has not been verified yet is never readable by
+/// another account.
 const PROTECTED_OWNER: &str = "O:BA";
-const PROTECTED_DACL: &str = "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1200a9;;;BU)";
+const PROTECTED_DACL: &str = "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)";
+/// Once the installer copy is gone, the directory and the log left in it open up for reading, so
+/// the user can open the log path the host reports.
+const LOG_READABLE_DACL: &str = "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1200a9;;;BU)";
+const LOG_NAME: &str = "install.log";
 
 /// ProgramData is the one directory every account may create children in while only
 /// administrators can rewrite them, so a brand new directory below it cannot be swapped in.
@@ -361,6 +366,68 @@ fn create_protected_directory(dir: &Path) -> io::Result<()> {
     create_directory_with(dir, &format!("{PROTECTED_OWNER}{PROTECTED_DACL}"))
 }
 
+/// Copies at most the pinned installer size into the staging directory, so a source that changed
+/// between the two opens can never push more than the verified amount of content in there.
+fn copy_pinned(input: fs::File, output: &mut fs::File) -> io::Result<u64> {
+    io::copy(&mut io::Read::take(input, INSTALLER_SIZE), output)
+}
+
+/// Replaces the access list of `path` with the complete list in `descriptor`. Only the list is
+/// replaced; the owner stays the one the path already has, so nothing here has to decide about an
+/// owner.
+fn replace_access_list(path: &Path, descriptor: &str) -> io::Result<()> {
+    use windows_sys::Win32::Security::{
+        Authorization::{
+            ConvertStringSecurityDescriptorToSecurityDescriptorW, SetNamedSecurityInfoW,
+            SDDL_REVISION_1, SE_FILE_OBJECT,
+        },
+        GetSecurityDescriptorDacl, ACL, DACL_SECURITY_INFORMATION,
+        PROTECTED_DACL_SECURITY_INFORMATION,
+    };
+    let text = wide(descriptor);
+    let name: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
+    unsafe {
+        let mut parsed = ptr::null_mut();
+        if ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            text.as_ptr(),
+            SDDL_REVISION_1,
+            &mut parsed,
+            ptr::null_mut(),
+        ) == 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        let mut dacl: *mut ACL = ptr::null_mut();
+        let (mut has_dacl, mut dacl_defaulted) = (0, 0);
+        GetSecurityDescriptorDacl(parsed, &mut has_dacl, &mut dacl, &mut dacl_defaulted);
+        if has_dacl == 0 || dacl.is_null() {
+            LocalFree(parsed);
+            return Err(io::Error::other("日志目录的访问列表无效"));
+        }
+        let code = SetNamedSecurityInfoW(
+            name.as_ptr(),
+            SE_FILE_OBJECT,
+            DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+            ptr::null_mut(),
+            ptr::null_mut(),
+            dacl,
+            ptr::null_mut(),
+        );
+        LocalFree(parsed);
+        if code != 0 {
+            return Err(io::Error::from_raw_os_error(code as i32));
+        }
+        Ok(())
+    }
+}
+
+/// Opens the directory and the install log left in it for reading. Replacing the list of the
+/// directory does not reach a file that already exists, so the log needs its own list.
+fn open_log_for_reading(dir: &Path) {
+    let _ = replace_access_list(dir, LOG_READABLE_DACL);
+    let _ = replace_access_list(&dir.join(LOG_NAME), LOG_READABLE_DACL);
+}
+
 /// Lets the elevated copy name an owner other than itself. An administrator token already allows
 /// this for the Administrators group; the privilege removes any doubt.
 fn enable_take_ownership() {
@@ -418,8 +485,10 @@ pub fn install_elevated(source: &OsStr, dir_name: &OsStr) -> u32 {
 
 /// Creates a brand new directory below ProgramData with its final owner and access list, copies
 /// the downloaded installer into it, verifies that copy and starts it from there, so nothing can
-/// swap the file between the check and the run. An elevated process must never delete what it did
-/// not create, so both the directory and the copy are only removed when this run made them.
+/// swap the file between the check and the run. The directory stays closed to every other account
+/// for the whole copy and verification, and only opens up for reading once the copy is gone and
+/// just the install log is left. An elevated process must never delete what it did not create, so
+/// both the directory and the copy are only removed when this run made them.
 fn install_in_protected_directory(source: &OsStr, dir_name: &OsStr) -> Result<u32, Failure> {
     if !is_fresh_dir_name(dir_name) {
         return Err(Failure::Setup);
@@ -432,17 +501,17 @@ fn install_in_protected_directory(source: &OsStr, dir_name: &OsStr) -> Result<u3
     create_protected_directory(&dir).map_err(|_| Failure::Setup)?;
     let mut copy_created = false;
     let outcome = (|| {
-        let mut input = fs::File::open(source).map_err(|_| Failure::Setup)?;
+        let input = fs::File::open(source).map_err(|_| Failure::Setup)?;
         let mut output = fs::File::create_new(&copy).map_err(|_| Failure::Setup)?;
         copy_created = true;
-        io::copy(&mut input, &mut output).map_err(|_| Failure::Setup)?;
+        let copied = copy_pinned(input, &mut output).map_err(|_| Failure::Setup)?;
         drop(output);
-        if !verified(&copy) {
+        if copied != INSTALLER_SIZE || !verified(&copy) {
             return Err(Failure::Verify);
         }
         Command::new(&copy)
             .args(INSTALLER_ARGUMENTS)
-            .arg(dir.join("install.log"))
+            .arg(dir.join(LOG_NAME))
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -451,9 +520,10 @@ fn install_in_protected_directory(source: &OsStr, dir_name: &OsStr) -> Result<u3
             .map_err(|_| Failure::Setup)
             .map(|status| status.code().unwrap_or(PROTECTED_SETUP_FAILED as i32) as u32)
     })();
-    // The log stays for diagnosis; the installer itself must not outlive the run.
-    if copy_created {
-        let _ = fs::remove_file(&copy);
+    // The log stays for diagnosis; the installer itself must not outlive the run. Only once the
+    // copy is really gone may the directory open up, so nothing unverified is ever readable.
+    if copy_created && fs::remove_file(&copy).is_ok() {
+        open_log_for_reading(&dir);
     }
     if outcome.is_err() {
         let _ = fs::remove_dir(&dir);
@@ -566,7 +636,7 @@ pub fn install(directory: &Path, window: HWND) -> Result<State, String> {
     let log = program_data()
         .map_err(|e| format!("无法准备受保护目录：{e}"))?
         .join(&dir_name)
-        .join("install.log");
+        .join(LOG_NAME);
     let code = launch(&installer, &dir_name, window).map_err(|e| {
         if e.raw_os_error() == Some(ERROR_CANCELLED as i32) {
             "已取消管理员授权，未安装虚拟手柄驱动。".to_owned()
@@ -736,26 +806,49 @@ mod tests {
     }
 
     #[test]
-    fn the_protected_directory_is_writable_by_system_and_administrators_only() {
+    fn the_staging_directory_is_closed_to_everyone_but_system_and_administrators() {
         assert_eq!(PROTECTED_OWNER, "O:BA");
-        let grants: Vec<&str> = PROTECTED_DACL
-            .strip_prefix("D:P")
-            .expect("inheritance must be removed")
-            .split('(')
-            .filter(|entry| !entry.is_empty())
-            .collect();
+        fn grants(list: &str) -> Vec<&str> {
+            list.strip_prefix("D:P")
+                .expect("inheritance must be removed")
+                .split('(')
+                .filter(|entry| !entry.is_empty())
+                .collect()
+        }
+        // Content that has not been verified yet must not be readable by another account.
         assert_eq!(
-            grants,
+            grants(PROTECTED_DACL),
+            ["A;OICI;FA;;;SY)", "A;OICI;FA;;;BA)"]
+        );
+        // Only the log the host points at opens up afterwards, and only for reading.
+        assert_eq!(
+            grants(LOG_READABLE_DACL),
             [
                 "A;OICI;FA;;;SY)",
                 "A;OICI;FA;;;BA)",
                 "A;OICI;0x1200a9;;;BU)",
             ]
         );
-        // Ordinary users may read the log and nothing else.
         for bit in [0x2u32, 0x4, 0x10, 0x100, 0x10000, 0x40000, 0x80000] {
             assert_eq!(0x1200a9 & bit, 0, "users must not get {bit:#x}");
         }
+    }
+
+    #[test]
+    fn the_copy_into_the_staging_directory_stops_at_the_pinned_size() {
+        let dir = env::temp_dir().join(format!("flashlink-gamepad-copy-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        // A source that grew between the two opens must not reach the staging directory past the
+        // size the host pinned.
+        let source = dir.join("source.bin");
+        fs::write(&source, vec![0x5Au8; INSTALLER_SIZE as usize + 4096]).unwrap();
+        let mut output = fs::File::create(dir.join("copy.bin")).unwrap();
+        let copied = copy_pinned(fs::File::open(&source).unwrap(), &mut output).unwrap();
+        drop(output);
+        assert_eq!(copied, INSTALLER_SIZE);
+        assert_eq!(fs::metadata(dir.join("copy.bin")).unwrap().len(), INSTALLER_SIZE);
+        let _ = fs::remove_dir_all(&dir);
     }
 
     /// The owner and the access entries Windows actually stored on `dir`, read back from disk.
@@ -857,12 +950,43 @@ mod tests {
         assert_eq!(
             entries,
             vec![
-                (0x1200A9, "S-1-5-32-545".to_owned()),
                 (0x1F01FF, "S-1-5-18".to_owned()),
                 (0x1F01FF, "S-1-5-32-544".to_owned()),
-            ]
+            ],
+            "no ordinary account may read the staging directory"
         );
         assert!(protected, "the inherited list of the parent must be gone");
         let _ = fs::remove_dir(&dir);
+    }
+
+    #[test]
+    fn the_install_log_opens_up_for_reading_after_the_run() {
+        // A closed directory cannot even be written to by a standard user, so the log is created
+        // first and the closed list is applied afterwards, exactly as the staging run leaves it.
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = env::temp_dir().join(format!("flashlink-gamepad-log-{stamp}"));
+        fs::create_dir(&dir).unwrap();
+        let log = dir.join(LOG_NAME);
+        fs::write(&log, b"log").unwrap();
+        replace_access_list(&dir, PROTECTED_DACL).unwrap();
+        replace_access_list(&log, PROTECTED_DACL).unwrap();
+        assert_eq!(read_security(&log).1.len(), 2);
+        open_log_for_reading(&dir);
+        let (_, entries, protected) = read_security(&dir);
+        assert!(protected);
+        assert_eq!(entries.len(), 3);
+        // Replacing the list of the directory does not reach a file that already exists, so the
+        // log has to be readable on its own.
+        let (_, log_entries, _) = read_security(&log);
+        assert!(
+            log_entries
+                .iter()
+                .any(|(mask, sid)| *mask == 0x1200A9 && sid == "S-1-5-32-545"),
+            "{log_entries:?}"
+        );
+        let _ = fs::remove_dir_all(&dir);
     }
 }
