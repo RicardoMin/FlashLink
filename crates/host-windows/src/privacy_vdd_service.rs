@@ -14,10 +14,10 @@ use super::{
     bundle, privacy_driver, privacy_shutdown,
     privacy_vdd_protocol::{
         apply_service_update, format_request, format_response, is_helper_current, parse_request,
-        parse_response, service_command_line, LeaseAction, LeaseOwner, LeaseTracker,
-        RecoveryAction, RecoveryWatch, Request, Response, StopOutcome, HELPER_EXE_NAME,
-        HELPER_PROTOCOL_VERSION, MAX_LINE_BYTES, PIPE_NAME, PIPE_SDDL, SERVICE_DESCRIPTION,
-        SERVICE_DISPLAY_NAME, SERVICE_NAME,
+        parse_response, service_command_line, LeaseAction, LeaseTracker, RecoveryAction,
+        RecoveryWatch, Request, Response, StopOutcome, HELPER_EXE_NAME, HELPER_PROTOCOL_VERSION,
+        MAX_LINE_BYTES, PIPE_NAME, PIPE_SDDL, SERVICE_DESCRIPTION, SERVICE_DISPLAY_NAME,
+        SERVICE_NAME,
     },
 };
 #[path = "privacy_vdd_recovery.rs"]
@@ -77,9 +77,9 @@ const CLIENT_OPEN_ACCESS: u32 =
 static STATUS_HANDLE: AtomicUsize = AtomicUsize::new(0);
 static STOP_EVENT_RAW: AtomicUsize = AtomicUsize::new(0);
 static STOPPING: AtomicBool = AtomicBool::new(false);
-/// Session the kernel identified on ACQUIRE, so another session's logoff cannot stop
-/// protecting the owner.
-static OWNER_SESSION: AtomicUsize = AtomicUsize::new(0);
+/// Lease record the service control handler consults for session changes. One reference is
+/// intentionally leaked: the handler may run until this service process exits.
+static TRACKER_RAW: AtomicUsize = AtomicUsize::new(0);
 
 fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain([0]).collect()
@@ -257,10 +257,12 @@ unsafe extern "system" fn service_ctrl_handler(
             } else {
                 (*event_data.cast::<WTSSESSION_NOTIFICATION>()).dwSessionId
             };
-            if event_type == WTS_SESSION_LOGOFF
-                && session as usize == OWNER_SESSION.load(Ordering::Acquire)
-            {
-                privacy_shutdown::mark_ending();
+            let raw = TRACKER_RAW.load(Ordering::Acquire);
+            if event_type == WTS_SESSION_LOGOFF && raw != 0 {
+                (*(raw as *const Mutex<LeaseTracker>))
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .note_session_ending(session);
             }
             NO_ERROR
         }
@@ -438,7 +440,6 @@ fn disable_and_clear(tracker: &mut LeaseTracker) -> io::Result<()> {
     set_mttvdd_enabled(false)?;
     recovery::clear()?;
     tracker.disabled();
-    OWNER_SESSION.store(0, Ordering::Release);
     Ok(())
 }
 
@@ -472,8 +473,10 @@ fn acquire_display(raw: HANDLE, tracker: &mut LeaseTracker) -> Result<(), Respon
         return Err(Response::Unmanaged);
     }
     let owner = recovery::owner(raw).map_err(|e| Response::Err(e.to_string()))?;
-    let action = tracker.acquire(owner);
-    note_granted_lease(action, owner);
+    // Bind the lease to the process the kernel identified on this connection, so a notice
+    // arriving on a separate connection can be verified against it.
+    let image = recovery::pipe_image(raw).map_err(|e| Response::Err(e.to_string()))?;
+    let action = tracker.acquire(owner, &image);
     match action {
         Some(LeaseAction::Enable) => {
             if let Err(e) = recovery::save(owner) {
@@ -494,17 +497,6 @@ fn acquire_display(raw: HANDLE, tracker: &mut LeaseTracker) -> Result<(), Respon
         }
         Some(LeaseAction::Noop) => Ok(()),
         _ => Err(Response::Busy),
-    }
-}
-
-/// A refused lease must leave the current owner's protection intact: only a granted lease
-/// may replace the tracked holder and clear the ending notice.
-fn note_granted_lease(action: Option<LeaseAction>, owner: LeaseOwner) {
-    if action.is_some() {
-        // A live unlocked desktop proves Windows is not ending this session, even after an
-        // earlier owner logged off while this service kept running.
-        privacy_shutdown::reset_ending();
-        OWNER_SESSION.store(owner.session as usize, Ordering::Release);
     }
 }
 
@@ -540,7 +532,8 @@ fn recover_abandoned(tracker: Arc<Mutex<LeaseTracker>>, changes: mpsc::Receiver<
             leases.generation,
             Instant::now(),
             recovery::hidden(owner),
-            privacy_shutdown::ending(),
+            // The lease's own confirmed notice and the system's own shutdown notice apply.
+            leases.ending() || privacy_shutdown::ending(),
         ) {
             RecoveryAction::Disable => {
                 let _ = disable_and_clear(&mut leases);
@@ -578,13 +571,11 @@ struct LeaseRequests {
     ending: bool,
 }
 
-/// Only the session that owns the lease may declare that Windows is ending it. Another
-/// session must not weaken the owner's protection.
-fn ending_notice_allowed(caller_session: u32, owner_session: usize) -> bool {
-    owner_session != 0 && caller_session as usize == owner_session
-}
-
-fn requested_release(pipe: HANDLE, stop: HANDLE) -> LeaseRequests {
+fn requested_release(
+    pipe: HANDLE,
+    stop: HANDLE,
+    tracker: &Arc<Mutex<LeaseTracker>>,
+) -> LeaseRequests {
     let mut requests = LeaseRequests::default();
     while !STOPPING.load(Ordering::Acquire) {
         match read_line_overlapped(pipe, stop) {
@@ -593,9 +584,12 @@ fn requested_release(pipe: HANDLE, stop: HANDLE) -> LeaseRequests {
                 return requests;
             }
             Ok(Some(line)) if parse_request(&line) == Some(Request::Ending) => {
-                // The holder confirmed Windows is ending its session. Record it before
-                // replying: the lease may be lost before its release arrives.
-                privacy_shutdown::mark_ending();
+                // The holder confirmed Windows is ending its session over the lease it holds.
+                // Record it before replying: the lease may be lost before its release arrives.
+                tracker
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .note_lease_ending();
                 requests.ending = true;
                 if write_all_overlapped(pipe, b"OK\n", stop).is_err() {
                     break;
@@ -673,7 +667,7 @@ fn handle_client(
                             stop_raw,
                         )
                         .is_ok()
-                            && requested_release(raw, stop_raw).released
+                            && requested_release(raw, stop_raw, &tracker).released
                         {
                             let resp = match lease_guard.release() {
                                 Ok(()) => Response::Ok,
@@ -694,14 +688,19 @@ fn handle_client(
             }
             Some(Request::Ending) => {
                 // A guard that already exited cannot notice its lease pipe. Its host reports
-                // the confirmed session end here instead, and only for the owner's session.
-                let resp = if recovery::pipe_session(raw).is_ok_and(|id| {
-                    ending_notice_allowed(id, OWNER_SESSION.load(Ordering::Acquire))
-                }) {
-                    privacy_shutdown::mark_ending();
-                    Response::Ok
-                } else {
-                    Response::Busy
+                // the confirmed session end here instead, and only the process that holds the
+                // lease may say so: any other program in the owner's session must not weaken
+                // the protection a lost lease still owes that desktop.
+                let resp = match (recovery::pipe_session(raw), recovery::pipe_image(raw)) {
+                    (Ok(session), Ok(image)) => {
+                        let mut guard = tracker.lock().unwrap_or_else(|e| e.into_inner());
+                        if guard.note_ending(session, &image) {
+                            Response::Ok
+                        } else {
+                            Response::Busy
+                        }
+                    }
+                    _ => Response::Busy,
                 };
                 let _ = write_all_overlapped(raw, format_response(&resp).as_bytes(), stop_raw);
             }
@@ -751,10 +750,13 @@ unsafe extern "system" fn service_main(_argc: u32, _argv: *mut *mut u16) {
         let _ = set_mttvdd_enabled(false);
     }
 
-    if let Some(owner) = pending {
-        OWNER_SESSION.store(owner.session as usize, Ordering::Release);
-    }
     let tracker = Arc::new(Mutex::new(LeaseTracker::recover(pending)));
+    // The control handler may run until this process exits, so this reference is leaked on
+    // purpose and never reclaimed.
+    TRACKER_RAW.store(
+        Arc::into_raw(Arc::clone(&tracker)) as usize,
+        Ordering::Release,
+    );
     let first_pipe = match create_pipe_instance(true) {
         Ok(p) => p,
         Err(e) => {
@@ -1200,6 +1202,7 @@ pub fn ensure_disabled_if_managed(local_override: bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::privacy_vdd_protocol::LeaseOwner;
     use windows_sys::Win32::{
         Foundation::{GENERIC_ALL, GENERIC_WRITE},
         Security::{
@@ -1289,13 +1292,13 @@ mod tests {
         assert!(found_iu, "PIPE_SDDL must contain an Interactive Users ACE");
     }
 
-    fn serve_test_connection(
+    fn serve_test_connection_owned(
         pipe_name: &str,
         sddl: &str,
-        connected_client: impl FnOnce(HANDLE, HANDLE) + Send + 'static,
+        connected_client: impl FnOnce(OwnedHandle, Arc<OwnedHandle>) + Send + 'static,
     ) -> thread::JoinHandle<()> {
         let server = create_pipe_instance_named(pipe_name, sddl, true).unwrap();
-        let stop_event = create_event(true).unwrap();
+        let stop_event = Arc::new(create_event(true).unwrap());
         thread::spawn(move || {
             let raw = server.as_raw_handle();
             let stop_raw = stop_event.as_raw_handle();
@@ -1311,9 +1314,19 @@ mod tests {
                     _ => false,
                 };
             assert!(connected);
-            connected_client(raw, stop_raw);
+            connected_client(server, stop_event);
+        })
+    }
+
+    fn serve_test_connection(
+        pipe_name: &str,
+        sddl: &str,
+        connected_client: impl FnOnce(HANDLE, HANDLE) + Send + 'static,
+    ) -> thread::JoinHandle<()> {
+        serve_test_connection_owned(pipe_name, sddl, move |pipe, stop| {
+            connected_client(pipe.as_raw_handle(), stop.as_raw_handle());
             unsafe {
-                DisconnectNamedPipe(raw);
+                DisconnectNamedPipe(pipe.as_raw_handle());
             }
         })
     }
@@ -1330,36 +1343,100 @@ mod tests {
         })
     }
 
+    const IMAGE: &str = r"C:\Program Files\FlashLink\flashlink_host.exe";
+
+    /// Session and image the kernel reports for this test process, which is also the client
+    /// of every pipe these tests open.
+    fn this_process() -> (u32, String) {
+        let mut session = 0;
+        assert_ne!(
+            unsafe {
+                windows_sys::Win32::System::RemoteDesktop::ProcessIdToSessionId(
+                    std::process::id(),
+                    &mut session,
+                )
+            },
+            0
+        );
+        (
+            session,
+            std::env::current_exe()
+                .unwrap()
+                .to_string_lossy()
+                .into_owned(),
+        )
+    }
+
+    fn ending_over_a_separate_connection(
+        pipe_name: &str,
+        tracker: Arc<Mutex<LeaseTracker>>,
+    ) -> (Response, thread::JoinHandle<()>) {
+        let server = serve_test_connection_owned(pipe_name, PIPE_SDDL, move |pipe, stop| {
+            handle_client(pipe, tracker, stop, mpsc::channel().0);
+        });
+        let client = open_client_pipe_named(pipe_name).unwrap().unwrap();
+        write_sync(
+            client.as_raw_handle(),
+            format_request(Request::Ending).as_bytes(),
+        )
+        .unwrap();
+        let resp = parse_response(&read_line_sync(client.as_raw_handle()).unwrap()).unwrap();
+        (resp, server)
+    }
+
     #[test]
-    fn only_the_owner_session_may_declare_a_session_end() {
-        assert!(ending_notice_allowed(42, 42));
-        // No owner, or another session, must not weaken anyone's protection.
-        assert!(!ending_notice_allowed(42, 0));
-        assert!(!ending_notice_allowed(42, 99));
+    fn a_separate_connection_may_end_only_the_lease_it_holds() {
+        let (session, image) = this_process();
+        let owner = LeaseOwner { session, logon: 7 };
+
+        // A lease granted to another program cannot be ended from this connection, even
+        // though it runs in the owner's own session.
+        let foreign = Arc::new(Mutex::new(LeaseTracker::default()));
+        foreign.lock().unwrap().acquire(owner, IMAGE).unwrap();
+        let (resp, server) = ending_over_a_separate_connection(
+            &format!(
+                r"\\.\pipe\FlashLinkEndingForeignTest-{}",
+                std::process::id()
+            ),
+            Arc::clone(&foreign),
+        );
+        assert_eq!(resp, Response::Busy);
+        assert!(!foreign.lock().unwrap().ending());
+        server.join().unwrap();
+
+        // The holder's own host may report the confirmed session end.
+        let own = Arc::new(Mutex::new(LeaseTracker::default()));
+        own.lock().unwrap().acquire(owner, &image).unwrap();
+        let (resp, server) = ending_over_a_separate_connection(
+            &format!(r"\\.\pipe\FlashLinkEndingHolderTest-{}", std::process::id()),
+            Arc::clone(&own),
+        );
+        assert_eq!(resp, Response::Ok);
+        assert!(own.lock().unwrap().ending());
+        server.join().unwrap();
     }
 
     #[test]
     fn a_session_end_confirmed_over_the_lease_pipe_never_disconnects_the_owner() {
-        use crate::privacy_vdd_protocol::LeaseOwner;
         use std::time::{Duration, Instant};
         let owner = LeaseOwner {
             session: 42,
             logon: 7,
         };
         let tracker = Arc::new(Mutex::new(LeaseTracker::default()));
-        tracker.lock().unwrap().acquire(owner).unwrap();
+        tracker.lock().unwrap().acquire(owner, IMAGE).unwrap();
         let pipe_name = format!(r"\\.\pipe\FlashLinkGuardEndingTest-{}", std::process::id());
         let service = Arc::clone(&tracker);
         let server = serve_test_connection(&pipe_name, PIPE_SDDL, move |pipe, stop| {
             let _guard = ServerLeaseGuard {
-                tracker: service,
+                tracker: Arc::clone(&service),
                 wake: mpsc::channel().0,
                 active: true,
             };
             write_all_overlapped(pipe, b"OK\n", stop).unwrap();
             // The notice arrives while the lease is still held, before the guard dies.
             assert_eq!(
-                requested_release(pipe, stop),
+                requested_release(pipe, stop, &service),
                 LeaseRequests {
                     released: false,
                     ending: true,
@@ -1374,12 +1451,14 @@ mod tests {
         // Windows is already closing.
         drop(VddLease { pipe });
         server.join().unwrap();
-        let mut tracker = tracker.lock().unwrap();
+        let tracker = tracker.lock().unwrap();
         assert_eq!(tracker.pending(), Some(owner));
+        assert!(tracker.ending());
         let mut watch = RecoveryWatch::default();
         let start = Instant::now();
+        let ending = tracker.ending();
         assert_eq!(
-            recovery_action(&mut watch, tracker.generation, start, Some(false), true),
+            recovery_action(&mut watch, tracker.generation, start, Some(false), ending),
             RecoveryAction::Wait
         );
         assert_eq!(
@@ -1388,33 +1467,32 @@ mod tests {
                 tracker.generation,
                 start + Duration::from_secs(5),
                 Some(false),
-                true
+                ending
             ),
             RecoveryAction::Wait
         );
-    }
-
-    #[test]
-    fn a_refused_lease_keeps_the_current_owner_protected() {
-        use crate::privacy_vdd_protocol::LeaseOwner;
-        note_granted_lease(
-            Some(LeaseAction::Enable),
-            LeaseOwner {
-                session: 42,
-                logon: 7,
-            },
+        // Without the confirmed notice the same lost lease still protects the desktop.
+        let mut unconfirmed = RecoveryWatch::default();
+        assert_eq!(
+            recovery_action(
+                &mut unconfirmed,
+                tracker.generation,
+                start,
+                Some(false),
+                false
+            ),
+            RecoveryAction::Wait
         );
-        assert_eq!(OWNER_SESSION.load(Ordering::Acquire), 42);
-        // A Busy reply from another session must not replace the tracked holder.
-        note_granted_lease(
-            None,
-            LeaseOwner {
-                session: 99,
-                logon: 8,
-            },
+        assert_eq!(
+            recovery_action(
+                &mut unconfirmed,
+                tracker.generation,
+                start + Duration::from_secs(5),
+                Some(false),
+                false
+            ),
+            RecoveryAction::Disconnect
         );
-        assert_eq!(OWNER_SESSION.load(Ordering::Acquire), 42);
-        OWNER_SESSION.store(0, Ordering::Release);
     }
 
     #[test]
@@ -1458,23 +1536,25 @@ mod tests {
 
     #[test]
     fn guard_pipe_eof_retains_display_until_confirmed_recovery() {
-        use crate::privacy_vdd_protocol::LeaseOwner;
         let owner = LeaseOwner {
             session: 42,
             logon: 7,
         };
         let tracker = Arc::new(Mutex::new(LeaseTracker::default()));
-        tracker.lock().unwrap().acquire(owner).unwrap();
+        tracker.lock().unwrap().acquire(owner, IMAGE).unwrap();
         let pipe_name = format!(r"\\.\pipe\FlashLinkGuardCrashTest-{}", std::process::id());
         let service = Arc::clone(&tracker);
         let server = serve_test_connection(&pipe_name, PIPE_SDDL, move |pipe, stop| {
             let _guard = ServerLeaseGuard {
-                tracker: service,
+                tracker: Arc::clone(&service),
                 wake: mpsc::channel().0,
                 active: true,
             };
             write_all_overlapped(pipe, b"OK\n", stop).unwrap();
-            assert_eq!(requested_release(pipe, stop), LeaseRequests::default());
+            assert_eq!(
+                requested_release(pipe, stop, &service),
+                LeaseRequests::default()
+            );
         });
         let pipe = open_client_pipe_named(&pipe_name).unwrap().unwrap();
         assert_eq!(read_line_sync(pipe.as_raw_handle()).unwrap(), "OK");
@@ -1485,7 +1565,8 @@ mod tests {
         server.join().unwrap();
         let mut tracker = tracker.lock().unwrap();
         assert_eq!(tracker.pending(), Some(owner));
-        assert_eq!(tracker.acquire(owner), None);
+        assert!(!tracker.ending());
+        assert_eq!(tracker.acquire(owner, IMAGE), None);
         let mut watch = RecoveryWatch::default();
         assert_eq!(
             watch.poll(tracker.generation, Instant::now(), Some(false)),

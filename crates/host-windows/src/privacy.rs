@@ -2,7 +2,7 @@
 //! closing the host drops the pipe, even when the GUI is killed before doing normal cleanup.
 use super::{
     privacy_display::{self, Target, Topology},
-    privacy_shutdown,
+    privacy_driver, privacy_shutdown,
     privacy_time::{State, Timer},
     privacy_vdd_protocol, privacy_vdd_service,
 };
@@ -234,6 +234,39 @@ fn ending_deadline() -> Instant {
     Instant::now() + ENDING_BUDGET
 }
 
+/// True when no dynamically managed virtual display can still switch this layout: either
+/// this host never managed one, or the device is confirmed gone. Windows switches the
+/// layout again when a still-enabled virtual display disappears, so a journal may only be
+/// retired once this holds.
+fn virtual_display_settled(dir: &Path, timeout: Duration) -> bool {
+    !privacy_driver::uses_flashlink_directory()
+        || privacy_display::wait_for_mttvdd_state(dir, false, timeout).is_ok()
+}
+
+/// Ask the helper to disable the managed virtual display and wait for its reply off this
+/// thread: a helper that stops answering while Windows ends this session must not keep this
+/// recovery from noticing the shutdown and restoring what it can. Returns whether the
+/// helper answered before the session started ending.
+fn ensure_disabled_until_ending(dir: &Path, local_override: bool) -> bool {
+    let (tx, rx) = mpsc::channel();
+    thread::spawn(move || {
+        privacy_vdd_service::ensure_disabled_if_managed(local_override);
+        let _ = tx.send(());
+    });
+    loop {
+        if privacy_shutdown::ending() {
+            record(dir, "lease_disable_deferred");
+            return false;
+        }
+        match rx.recv_timeout(Duration::from_millis(200)) {
+            Ok(()) => return true,
+            // An unknown outcome must keep the journal, exactly like a missing reply.
+            Err(mpsc::RecvTimeoutError::Disconnected) => return false,
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+        }
+    }
+}
+
 /// Tell the helper that Windows is ending this session, then release the virtual display.
 /// Both wait for the helper, so they run off this thread and share the ending budget: a
 /// stuck helper leaves the journal for the next logon instead of blocking the shutdown.
@@ -263,6 +296,8 @@ fn finish_lease_for_ending(
             "err"
         };
         privacy_display::log_vdd_lease(&log, "release", "dynamic", status);
+        // Give the device time to disappear before the restore starts: Windows switches the
+        // layout again when it does, and only then may the journal be retired.
         let _ = privacy_display::wait_for_mttvdd_state(&log, false, Duration::from_secs(3));
         let _ = tx.send(());
     });
@@ -276,6 +311,11 @@ fn finish_lease_for_ending(
 /// Windows is ending this session: never lock, never terminate the engine and never retry
 /// until Windows gives up. Restore what can be restored before `deadline` and leave any
 /// remainder to the next logon, which recovers it without locking.
+///
+/// The journal is retired only while the managed virtual display is confirmed off and the
+/// active layout matches it. Windows switches the layout again when a still-enabled virtual
+/// display disappears, so a release that never completed keeps the journal for the next
+/// logon instead of retiring it on a layout that is about to change.
 fn restore_for_ending(
     dir: &Path,
     journal: &Journal,
@@ -283,19 +323,21 @@ fn restore_for_ending(
     deadline: Instant,
 ) {
     loop {
-        if journal.restored() {
+        if virtual_display_settled(dir, Duration::ZERO) && journal.restored() {
             let _ = journal.clear(dir);
             return;
-        }
-        if let Some(topo) = original {
-            let _ = topo.restore(Some(dir));
         }
         if !journal.restored() {
-            let _ = privacy_display::restore_targets(Some(dir), &journal.targets);
-        }
-        if journal.restored() {
-            let _ = journal.clear(dir);
-            return;
+            if let Some(topo) = original {
+                let _ = topo.restore(Some(dir));
+            }
+            if !journal.restored() {
+                let _ = privacy_display::restore_targets(Some(dir), &journal.targets);
+            }
+            if virtual_display_settled(dir, Duration::ZERO) && journal.restored() {
+                let _ = journal.clear(dir);
+                return;
+            }
         }
         if Instant::now() >= deadline {
             record(dir, "restore_deferred_to_next_logon");
@@ -471,9 +513,11 @@ pub fn run(dir: &Path, engine: Option<u32>) -> Result<(), String> {
         // The service keeps the virtual output on an abandoned lease until this
         // login is locked, or its local user explicitly requests visible recovery.
         let local_override = lock_before_restore(dir, &journal);
-        privacy_vdd_service::ensure_disabled_if_managed(local_override);
-        let _ = privacy_display::wait_for_mttvdd_state(dir, false, Duration::from_secs(2));
-        if journal.restored() {
+        let answered = ensure_disabled_until_ending(dir, local_override);
+        let vdd_settled = answered
+            && !privacy_shutdown::ending()
+            && virtual_display_settled(dir, Duration::from_secs(2));
+        if journal.restored() && vdd_settled {
             return journal.clear(dir);
         }
         if privacy_shutdown::ending() {

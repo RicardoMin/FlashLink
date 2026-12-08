@@ -18,13 +18,6 @@ pub fn mark_ending() {
     ENDING.store(true, Ordering::Release);
 }
 
-/// Clears the early notice once a live unlocked desktop starts a new privacy
-/// transaction. `WTS_SESSION_LOGOFF` outlives the session it ends inside a long-running
-/// service, so the next owner must be protected again.
-pub fn reset_ending() {
-    ENDING.store(false, Ordering::Release);
-}
-
 /// True while Windows is ending this session or the whole system.
 pub fn ending() -> bool {
     ENDING.load(Ordering::Acquire) || unsafe { GetSystemMetrics(SM_SHUTTINGDOWN) != 0 }
