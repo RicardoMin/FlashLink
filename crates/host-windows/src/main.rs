@@ -45,7 +45,7 @@ mod windows_job;
 
 #[cfg(any(windows, test))]
 #[cfg_attr(not(windows), allow(unused_imports))]
-pub(crate) use flashlink_host_core::{lan, lease, management, profile, wan_http};
+pub(crate) use flashlink_host_core::{lan, management, profile, wan_http};
 #[cfg(windows)]
 pub(crate) use flashlink_host_core::profile::{
     check_legacy_recovery, check_ports, ready, select_port, Options, AUTOMATIC_PORTS,
