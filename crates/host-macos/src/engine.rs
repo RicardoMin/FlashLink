@@ -25,7 +25,21 @@ pub fn profile_dir(options: &Options) -> Result<PathBuf, String> {
 }
 
 fn is_executable_file(path: &Path) -> bool {
-    path.is_file()
+    let Ok(meta) = std::fs::metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        meta.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
 }
 
 fn candidate_engine_paths(exe_dir: Option<&Path>) -> Vec<(PathBuf, bool)> {
@@ -69,7 +83,7 @@ fn candidate_engine_paths(exe_dir: Option<&Path>) -> Vec<(PathBuf, bool)> {
 pub fn resolve_engine(explicit: Option<&Path>) -> Result<Engine, String> {
     if let Some(path) = explicit {
         if !is_executable_file(path) {
-            return Err(format!("指定的串流引擎不存在：{}", path.display()));
+            return Err(format!("指定的串流引擎不存在或不可执行：{}", path.display()));
         }
         let path = std::path::absolute(path).map_err(|e| e.to_string())?;
         return Ok(Engine {
@@ -142,5 +156,23 @@ mod tests {
             .err()
             .unwrap();
         assert!(err.contains("不存在"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rejects_non_executable_engine_file() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let path = std::env::temp_dir().join(format!(
+            "flashlink-engine-mode-test-{}",
+            std::process::id()
+        ));
+        std::fs::write(&path, b"#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(resolve_engine(Some(&path)).is_err());
+
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(resolve_engine(Some(&path)).is_ok());
+        std::fs::remove_file(path).unwrap();
     }
 }

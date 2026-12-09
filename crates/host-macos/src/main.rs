@@ -54,6 +54,17 @@ fn parse_cli(args: impl IntoIterator<Item = OsString>) -> Result<Option<Cli>, St
     Ok(Some(cli))
 }
 
+#[cfg(any(target_os = "macos", test))]
+fn parse_pairing_reply(input: &str) -> Option<bool> {
+    if input.eq_ignore_ascii_case("y") || input.eq_ignore_ascii_case("yes") {
+        Some(true)
+    } else if input.eq_ignore_ascii_case("n") || input.eq_ignore_ascii_case("no") {
+        Some(false)
+    } else {
+        None
+    }
+}
+
 #[cfg(target_os = "macos")]
 fn run_interactive(options: Options, experimental_wan: bool) -> Result<(), String> {
     run_cli(move |events, actions| service::serve(&options, experimental_wan, events, actions))
@@ -182,10 +193,17 @@ fn run_cli(
                 let _ = action_tx.send(Action::Revoke(uuid.trim().to_owned()));
                 continue;
             }
-            if let Some(id) = pending_id.take() {
-                let allow =
-                    trimmed.eq_ignore_ascii_case("y") || trimmed.eq_ignore_ascii_case("yes");
-                let _ = action_tx.send(Action::Answer(id, allow));
+            if pending_id.is_some() {
+                match parse_pairing_reply(trimmed) {
+                    Some(allow) => {
+                        let id = pending_id.take().unwrap();
+                        let _ = action_tx.send(Action::Answer(id, allow));
+                    }
+                    None => {
+                        print!("请输入 `y` 允许或 `n` 拒绝 > ");
+                        let _ = io::stdout().flush();
+                    }
+                }
             }
         }
     };
@@ -299,6 +317,19 @@ mod tests {
             .unwrap()
             .unwrap();
         assert!(wan_cli.experimental_wan);
+    }
+
+    #[test]
+    fn pairing_reply_requires_explicit_yes_or_no() {
+        for yes in ["y", "Y", "yes", "YES", "Yes"] {
+            assert_eq!(parse_pairing_reply(yes), Some(true));
+        }
+        for no in ["n", "N", "no", "NO", "No"] {
+            assert_eq!(parse_pairing_reply(no), Some(false));
+        }
+        for other in ["", " ", "yy", "nn", "maybe", "1"] {
+            assert_eq!(parse_pairing_reply(other), None);
+        }
     }
 
     // Run in a fresh process so signal handlers never affect the test harness.

@@ -288,9 +288,10 @@ fn read_logs(dir: &std::path::Path) -> (String, bool) {
 }
 
 #[cfg(target_os = "macos")]
-fn read_hello_line(
-    reader: &mut BufReader<TcpStream>,
+fn read_hello_from<R: Read>(
+    reader: &mut R,
     deadline: Instant,
+    mut set_timeout: impl FnMut(Duration) -> io::Result<()>,
     should_stop: impl Fn() -> bool,
 ) -> Result<Option<String>, String> {
     let mut buf = Vec::new();
@@ -302,10 +303,7 @@ fn read_hello_line(
         let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
             return Err("读取界面握手超时。".into());
         };
-        reader
-            .get_ref()
-            .set_read_timeout(Some(remaining.min(Duration::from_millis(100))))
-            .map_err(|e| e.to_string())?;
+        set_timeout(remaining.min(Duration::from_millis(100))).map_err(|e| e.to_string())?;
         match reader.read(&mut byte) {
             Ok(0) => break,
             Ok(_) => {
@@ -314,7 +312,14 @@ fn read_hello_line(
                     break;
                 }
             }
-            Err(e) if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut) => {
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::WouldBlock
+                        | io::ErrorKind::TimedOut
+                        | io::ErrorKind::Interrupted
+                ) =>
+            {
                 continue;
             }
             Err(e) => return Err(format!("读取界面握手失败：{e}")),
@@ -323,6 +328,21 @@ fn read_hello_line(
     String::from_utf8(buf)
         .map(Some)
         .map_err(|e| format!("界面握手编码无效：{e}"))
+}
+
+#[cfg(target_os = "macos")]
+fn read_hello_line(
+    reader: &mut BufReader<TcpStream>,
+    deadline: Instant,
+    should_stop: impl Fn() -> bool,
+) -> Result<Option<String>, String> {
+    let socket = reader.get_ref().try_clone().map_err(|e| e.to_string())?;
+    read_hello_from(
+        reader,
+        deadline,
+        |timeout| socket.set_read_timeout(Some(timeout)),
+        should_stop,
+    )
 }
 
 #[cfg(target_os = "macos")]
@@ -388,7 +408,7 @@ pub fn run(options: Options, experimental_wan: bool) -> Result<(), String> {
         }
         match listener.accept() {
             Ok((stream, _)) => break stream,
-            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+            Err(e) if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted) => {
                 if ui_child.is_some() && Instant::now() >= accept_deadline {
                     return Err("等待 Flutter 控制面板连接超时。".into());
                 }
@@ -593,5 +613,34 @@ mod tests {
         let rc = unsafe { libc::kill(-pid, 0) };
         assert_eq!(rc, -1);
         assert_eq!(io::Error::last_os_error().raw_os_error(), Some(libc::ESRCH));
+    }
+
+    #[test]
+    fn read_hello_exits_cleanly_when_interrupted_by_shutdown_signal() {
+        struct InterruptingReader {
+            stopped: Arc<AtomicBool>,
+        }
+
+        impl Read for InterruptingReader {
+            fn read(&mut self, _buf: &mut [u8]) -> io::Result<usize> {
+                self.stopped.store(true, Ordering::Release);
+                Err(io::Error::new(
+                    io::ErrorKind::Interrupted,
+                    "interrupted by signal",
+                ))
+            }
+        }
+
+        let stopped = Arc::new(AtomicBool::new(false));
+        let mut reader = InterruptingReader {
+            stopped: stopped.clone(),
+        };
+        let result = read_hello_from(
+            &mut reader,
+            Instant::now() + Duration::from_secs(2),
+            |_| Ok(()),
+            || stopped.load(Ordering::Acquire),
+        );
+        assert_eq!(result, Ok(None));
     }
 }

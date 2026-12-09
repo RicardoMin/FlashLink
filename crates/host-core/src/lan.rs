@@ -477,6 +477,8 @@ pub fn dual_stack_socket() -> io::Result<socket2::Socket> {
 fn control_listener(address: Ipv4Addr, port: u16) -> io::Result<TcpListener> {
     if address.is_unspecified() {
         if let Ok(socket) = dual_stack_socket() {
+            #[cfg(unix)]
+            socket.set_reuse_address(true)?;
             socket.bind(&SocketAddr::from((Ipv6Addr::UNSPECIFIED, port)).into())?;
             socket.listen(128)?;
             return Ok(socket.into());
@@ -893,5 +895,27 @@ mod tests {
         assert!(subnets.contains("192.168.4.19".parse().unwrap()));
         assert!(!subnets.contains("192.168.5.19".parse().unwrap()));
         assert!(!subnets.contains("0.0.0.0".parse().unwrap()));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn control_listener_rebinds_while_previous_connection_is_in_time_wait() {
+        let listener = control_listener(Ipv4Addr::UNSPECIFIED, 0).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let mut client = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).unwrap();
+        let (server, _) = listener.accept().unwrap();
+        // Close the server side first so the OS retains a TIME_WAIT entry on this port.
+        drop(server);
+        drop(listener);
+        let mut eof = [0u8; 1];
+        assert_eq!(client.read(&mut eof).unwrap(), 0);
+        drop(client);
+
+        let rebound = control_listener(Ipv4Addr::UNSPECIFIED, port);
+        assert!(
+            rebound.is_ok(),
+            "control_listener failed to rebind port {port} during TIME_WAIT: {:?}",
+            rebound.err()
+        );
     }
 }
