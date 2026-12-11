@@ -104,6 +104,23 @@ void WasapiAudioRenderer::cleanup() {
     }
 }
 
+void WasapiAudioRenderer::set_muted(bool muted) {
+    muted_.store(muted, std::memory_order_release);
+}
+
+bool WasapiAudioRenderer::muted() const {
+    return muted_.load(std::memory_order_acquire);
+}
+
+void WasapiAudioRenderer::set_volume(float volume) {
+    const float clamped = std::max(0.0f, std::min(1.0f, volume));
+    volume_.store(clamped, std::memory_order_release);
+}
+
+float WasapiAudioRenderer::volume() const {
+    return volume_.load(std::memory_order_acquire);
+}
+
 void WasapiAudioRenderer::decode_and_play(const char* sample_data, int sample_length) {
     std::lock_guard<std::mutex> lock(mutex_);
     if (!decoder_ || !client_ || !render_ || !started_) {
@@ -132,8 +149,20 @@ void WasapiAudioRenderer::decode_and_play(const char* sample_data, int sample_le
 
     BYTE* out_buf = nullptr;
     if (SUCCEEDED(render_->GetBuffer(static_cast<UINT32>(decoded), &out_buf)) && out_buf) {
-        std::memcpy(out_buf, pcm_.data(),
-                    static_cast<size_t>(decoded) * static_cast<size_t>(channels_) * sizeof(float));
+        const size_t sample_count = static_cast<size_t>(decoded) * static_cast<size_t>(channels_);
+        const size_t byte_count = sample_count * sizeof(float);
+        const bool is_muted = muted_.load(std::memory_order_acquire);
+        const float gain = is_muted ? 0.0f : volume_.load(std::memory_order_acquire);
+        if (gain <= 0.0001f) {
+            std::memset(out_buf, 0, byte_count);
+        } else if (gain >= 0.999f) {
+            std::memcpy(out_buf, pcm_.data(), byte_count);
+        } else {
+            auto* dst = reinterpret_cast<float*>(out_buf);
+            for (size_t i = 0; i < sample_count; ++i) {
+                dst[i] = pcm_[i] * gain;
+            }
+        }
         render_->ReleaseBuffer(static_cast<UINT32>(decoded), 0);
     }
 }

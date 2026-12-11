@@ -238,6 +238,17 @@ class HostUiController extends ChangeNotifier {
   Future<void> clientRemovePaired(String id) =>
       send(HostCommand.clientRemovePaired(id));
 
+  Future<void> clientRenamePaired(String id, String name) =>
+      send(HostCommand.clientRenamePaired(id, name));
+
+  Future<void> clientFocusPlayer() => send(HostCommand.clientFocusPlayer);
+
+  Future<void> clientSetAppearance({
+    required String accent,
+    required bool dark,
+  }) =>
+      send(HostCommand.clientSetAppearance(accent: accent, dark: dark));
+
   Future<void> clientSavePersonalTurn({
     required String address,
     required String username,

@@ -5,145 +5,195 @@ import 'package:flutter/material.dart';
 
 import '../controller.dart';
 import '../protocol.dart';
+import 'common.dart';
 
 Future<void> showPersonalTurnDialog(
   BuildContext context,
   HostUiController controller,
   ClientTurnInfo info,
 ) async {
-  final addressController = TextEditingController(text: info.address);
-  final userController = TextEditingController(text: info.username);
-  final passController = TextEditingController();
-  var enabled = info.configured ? info.enabled : true;
-  var relayOnly = info.relayOnly;
-  String? error;
-
-  final saved = await showDialog<bool>(
+  final result = await showDialog<({String address, String username, String? password, bool enabled, bool relayOnly})>(
     context: context,
-    builder: (dialog) => StatefulBuilder(
-      builder: (_, update) => AlertDialog(
-        title: const Text('自建 TURN 中继（Windows 控制端）'),
-        content: SizedBox(
-          width: 420,
-          child: SingleChildScrollView(
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                const Text(
-                  '官方服务器仅提供信令与 STUN，不提供中转。若跨网环境存在对称型 NAT 或防火墙拦截，可填写自己的 TURN/UDP 服务器作为兜底，凭据仅保存在本机。',
-                ),
-                const SizedBox(height: 14),
-                TextField(
-                  controller: addressController,
-                  autofocus: !info.configured,
-                  autocorrect: false,
-                  enableSuggestions: false,
-                  decoration: const InputDecoration(
-                    labelText: 'TURN/UDP 服务器地址',
-                    hintText: '例如 turn.example.org:3478',
-                    border: OutlineInputBorder(),
-                    isDense: true,
-                  ),
-                ),
-                const SizedBox(height: 12),
-                TextField(
-                  controller: userController,
-                  autocorrect: false,
-                  enableSuggestions: false,
-                  decoration: const InputDecoration(
-                    labelText: '用户名',
-                    border: OutlineInputBorder(),
-                    isDense: true,
-                  ),
-                ),
-                const SizedBox(height: 12),
-                TextField(
-                  controller: passController,
-                  obscureText: true,
-                  autocorrect: false,
-                  enableSuggestions: false,
-                  decoration: InputDecoration(
-                    labelText: info.configured ? '密码（留空沿用已保存密码）' : '密码',
-                    border: const OutlineInputBorder(),
-                    isDense: true,
-                  ),
-                ),
-                const SizedBox(height: 10),
-                SwitchListTile(
-                  contentPadding: EdgeInsets.zero,
-                  title: const Text('启用个人中继'),
-                  subtitle: const Text('直连可用时优先直连，失败时自动经个人中继转发'),
-                  value: enabled,
-                  onChanged: (value) => update(() {
-                    enabled = value;
-                    if (!enabled) relayOnly = false;
-                  }),
-                ),
-                SwitchListTile(
-                  contentPadding: EdgeInsets.zero,
-                  title: const Text('始终使用此中继'),
-                  subtitle: const Text('跳过局域网与直连探测，强制全部流量走自建中继'),
-                  value: relayOnly,
-                  onChanged: enabled
-                      ? (value) => update(() => relayOnly = value)
-                      : null,
-                ),
-                if (error != null) ...[
-                  const SizedBox(height: 8),
-                  Text(
-                    error!,
-                    style: TextStyle(
-                      color: FlPalette.of(dialog).danger,
-                      fontSize: 12.5,
-                    ),
-                  ),
-                ],
-              ],
-            ),
-          ),
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(dialog, false),
-            child: const Text('取消'),
-          ),
-          FilledButton(
-            onPressed: () {
-              final address = addressController.text.trim();
-              final user = userController.text.trim();
-              final pass = passController.text;
-              if (address.isEmpty || user.isEmpty) {
-                update(() => error = '请填写 TURN 服务器地址与用户名。');
-                return;
-              }
-              if (!info.configured && pass.isEmpty) {
-                update(() => error = '首次配置请填写 TURN 密码。');
-                return;
-              }
-              Navigator.pop(dialog, true);
-            },
-            child: const Text('保存'),
-          ),
-        ],
-      ),
-    ),
+    builder: (_) => _PersonalTurnDialog(info: info),
   );
-
-  final address = addressController.text.trim();
-  final user = userController.text.trim();
-  final pass = passController.text;
-  addressController.dispose();
-  userController.dispose();
-  passController.dispose();
-
-  if (saved == true) {
+  if (result != null) {
     await controller.clientSavePersonalTurn(
+      address: result.address,
+      username: result.username,
+      password: result.password,
+      enabled: result.enabled,
+      relayOnly: result.relayOnly,
+    );
+  }
+}
+
+class _PersonalTurnDialog extends StatefulWidget {
+  const _PersonalTurnDialog({required this.info});
+  final ClientTurnInfo info;
+
+  @override
+  State<_PersonalTurnDialog> createState() => _PersonalTurnDialogState();
+}
+
+class _PersonalTurnDialogState extends State<_PersonalTurnDialog> {
+  late final _addressController = TextEditingController(text: widget.info.address);
+  late final _userController = TextEditingController(text: widget.info.username);
+  final _passController = TextEditingController();
+  late bool _enabled = widget.info.configured ? widget.info.enabled : true;
+  late bool _relayOnly = widget.info.relayOnly;
+  String? _error;
+
+  @override
+  void dispose() {
+    _addressController.dispose();
+    _userController.dispose();
+    _passController.dispose();
+    super.dispose();
+  }
+
+  void _submit() {
+    final address = _addressController.text.trim();
+    final user = _userController.text.trim();
+    final pass = _passController.text;
+    if (address.isEmpty || user.isEmpty) {
+      setState(() => _error = '请填写 TURN 服务器地址与用户名。');
+      return;
+    }
+    if (!widget.info.configured && pass.isEmpty) {
+      setState(() => _error = '首次配置请填写 TURN 密码。');
+      return;
+    }
+    Navigator.pop(context, (
       address: address,
       username: user,
       password: pass.isEmpty ? null : pass,
-      enabled: enabled,
-      relayOnly: relayOnly,
+      enabled: _enabled,
+      relayOnly: _relayOnly,
+    ));
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final palette = FlPalette.of(context);
+    return FlModalDialog(
+      icon: Icons.swap_horiz_rounded,
+      title: '自建 TURN 中继',
+      subtitle: '仅本机控制端跨网兜底使用，凭据不出本机',
+      maxWidth: 460,
+      actions: [
+        OutlinedButton(
+          onPressed: () => Navigator.pop(context),
+          child: const Text('取消'),
+        ),
+        FilledButton.icon(
+          onPressed: _submit,
+          icon: const Icon(Icons.check_rounded, size: 18),
+          label: const Text('保存配置'),
+        ),
+      ],
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Text(
+            '官方服务仅提供信令与 STUN 协助直连，不经手任何中转流量。若跨网环境存在对称型 NAT 或严格防火墙，可填写自己的 TURN/UDP 服务器作为兜底。',
+            style: TextStyle(
+              fontSize: 13,
+              color: palette.muted,
+              height: 1.5,
+            ),
+          ),
+          const SizedBox(height: 16),
+          TextField(
+            controller: _addressController,
+            autofocus: !widget.info.configured,
+            autocorrect: false,
+            enableSuggestions: false,
+            decoration: flInputDecoration(
+              context,
+              labelText: 'TURN/UDP 服务器地址',
+              hintText: '例如 turn.example.org:3478',
+              prefixIcon: const Icon(Icons.dns_outlined, size: 18),
+            ),
+          ),
+          const SizedBox(height: 12),
+          TextField(
+            controller: _userController,
+            autocorrect: false,
+            enableSuggestions: false,
+            decoration: flInputDecoration(
+              context,
+              labelText: '用户名',
+              prefixIcon: const Icon(Icons.person_outline_rounded, size: 18),
+            ),
+          ),
+          const SizedBox(height: 12),
+          TextField(
+            controller: _passController,
+            obscureText: true,
+            autocorrect: false,
+            enableSuggestions: false,
+            decoration: flInputDecoration(
+              context,
+              labelText: widget.info.configured ? '密码（留空沿用已保存密码）' : '密码',
+              prefixIcon: const Icon(Icons.lock_outline_rounded, size: 18),
+            ),
+          ),
+          const SizedBox(height: 14),
+          Container(
+            decoration: BoxDecoration(
+              color: palette.paper,
+              borderRadius: BorderRadius.circular(FlRadius.sm),
+              border: Border.all(color: palette.outline),
+            ),
+            child: Column(
+              children: [
+                SwitchListTile(
+                  title: const Text(
+                    '启用个人中继',
+                    style: TextStyle(fontSize: 14, fontWeight: FontWeight.w600),
+                  ),
+                  subtitle: Text(
+                    '直连可用时优先 P2P，失败时自动经个人中继转发',
+                    style: TextStyle(fontSize: 12, color: palette.muted),
+                  ),
+                  value: _enabled,
+                  onChanged: (value) => setState(() {
+                    _enabled = value;
+                    if (!_enabled) _relayOnly = false;
+                  }),
+                ),
+                Divider(height: 1, color: palette.outline),
+                SwitchListTile(
+                  title: const Text(
+                    '始终使用此中继',
+                    style: TextStyle(fontSize: 14, fontWeight: FontWeight.w600),
+                  ),
+                  subtitle: Text(
+                    '跳过局域网与直连探测，强制全部流量走自建中继',
+                    style: TextStyle(fontSize: 12, color: palette.muted),
+                  ),
+                  value: _relayOnly,
+                  onChanged: _enabled
+                      ? (value) => setState(() => _relayOnly = value)
+                      : null,
+                ),
+              ],
+            ),
+          ),
+          if (_error != null) ...[
+            const SizedBox(height: 10),
+            Text(
+              _error!,
+              style: TextStyle(
+                color: palette.danger,
+                fontSize: 12.5,
+                fontWeight: FontWeight.w500,
+              ),
+            ),
+          ],
+        ],
+      ),
     );
   }
 }
@@ -160,39 +210,77 @@ class ClientTurnSettingsCard extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final subtitle = !info.configured
-        ? '未配置 · 仅使用 P2P 直连'
+    final palette = FlPalette.of(context);
+    final statusLabel = !info.configured
+        ? '未配置'
         : !info.enabled
-            ? '已保存但未启用 · ${info.address}'
+            ? '已停用'
             : info.relayOnly
-                ? '始终使用个人中继 · ${info.address}'
-                : '已启用兜底中继 · ${info.address}';
+                ? '始终中继'
+                : '兜底中继已开启';
+    final subtitle = !info.configured
+        ? '当前仅使用局域网与跨网 P2P 直连。对称 NAT 环境下可配置自己的 TURN 服务器。'
+        : '${info.address} · 账号 ${info.username}';
 
     return FlCard(
-      padding: EdgeInsets.zero,
-      child: ExpansionTile(
-        key: const PageStorageKey<String>('client-turn-settings'),
-        leading: FlIconBadge(Icons.swap_horiz_rounded, pink: info.enabled),
-        title: const Text('控制端自建 TURN 中继'),
-        subtitle: Text(subtitle),
-        expandedCrossAxisAlignment: CrossAxisAlignment.start,
-        childrenPadding: const EdgeInsets.fromLTRB(20, 0, 20, 12),
+      padding: const EdgeInsets.all(22),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          const Text(
-            '用于本机作为控制端跨网配对和连接其他 Windows 电脑。凭据仅保存在本机，官方服务只提供信令不经手任何中继流量。',
-          ),
-          const SizedBox(height: 6),
-          Wrap(
-            crossAxisAlignment: WrapCrossAlignment.center,
-            spacing: 8,
+          Row(
             children: [
-              TextButton(
+              FlIconBadge(
+                Icons.swap_horiz_rounded,
+                size: 44,
+                pink: info.enabled,
+              ),
+              const SizedBox(width: 14),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      '控制端自建 TURN 中继',
+                      style: Theme.of(context).textTheme.titleMedium,
+                    ),
+                    const SizedBox(height: 3),
+                    Text(
+                      subtitle,
+                      style: TextStyle(
+                        fontSize: 12.5,
+                        color: palette.muted,
+                        height: 1.4,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+              const SizedBox(width: 12),
+              FlChip(
+                label: statusLabel,
+                icon: info.enabled
+                    ? Icons.check_circle_outline_rounded
+                    : Icons.public_rounded,
+                pink: info.enabled,
+              ),
+            ],
+          ),
+          const SizedBox(height: 16),
+          Wrap(
+            spacing: 10,
+            runSpacing: 10,
+            children: [
+              FilledButton.tonalIcon(
                 onPressed: () =>
                     unawaited(showPersonalTurnDialog(context, controller, info)),
-                child: Text(info.configured ? '编辑中继配置' : '配置自建 TURN'),
+                icon: Icon(
+                  info.configured ? Icons.tune_rounded : Icons.add_rounded,
+                  size: 18,
+                ),
+                label: Text(info.configured ? '编辑中继配置' : '配置自建 TURN'),
               ),
               if (info.configured)
-                TextButton(
+                OutlinedButton.icon(
                   onPressed: () => unawaited(
                     controller.clientSavePersonalTurn(
                       address: info.address,
@@ -201,13 +289,27 @@ class ClientTurnSettingsCard extends StatelessWidget {
                       relayOnly: !info.enabled ? info.relayOnly : false,
                     ),
                   ),
-                  child: Text(info.enabled ? '停用中继' : '启用中继'),
+                  icon: Icon(
+                    info.enabled
+                        ? Icons.pause_circle_outline_rounded
+                        : Icons.play_circle_outline_rounded,
+                    size: 18,
+                  ),
+                  label: Text(info.enabled ? '停用中继' : '启用中继'),
                 ),
               if (info.configured)
-                TextButton(
+                TextButton.icon(
                   onPressed: () =>
                       unawaited(controller.clientClearPersonalTurn()),
-                  child: const Text('移除中继'),
+                  icon: Icon(
+                    Icons.delete_outline_rounded,
+                    size: 18,
+                    color: palette.danger,
+                  ),
+                  label: Text(
+                    '移除中继',
+                    style: TextStyle(color: palette.danger),
+                  ),
                 ),
             ],
           ),
@@ -227,229 +329,437 @@ class ClientStreamSettingsCard extends StatelessWidget {
   final ClientStreamSettings settings;
   final HostUiController controller;
 
+  static const _presets = <(String, String, int, int, int, int)>[
+    ('流畅', '1080p · 60fps · 10M', 1920, 1080, 60, 10000),
+    ('高清', '1080p · 60fps · 20M', 1920, 1080, 60, 20000),
+    ('超清', '2K · 120fps · 40M', 2560, 1440, 120, 40000),
+  ];
+
   static const _resolutions = <(int, int, String)>[
-    (1280, 720, '1280×720 (720p)'),
-    (1600, 900, '1600×900 (900p)'),
-    (1920, 1080, '1920×1080 (1080p)'),
-    (2560, 1440, '2560×1440 (2K)'),
-    (3840, 2160, '3840×2160 (4K)'),
+    (1280, 720, '720p'),
+    (1600, 900, '900p'),
+    (1920, 1080, '1080p'),
+    (2560, 1440, '2K'),
+    (3840, 2160, '4K'),
   ];
 
   static const _fpsOptions = <int>[30, 60, 90, 120, 144];
-  static const _directBitrates = <int>[6000, 10000, 15000, 20000, 30000, 50000];
-  static const _relayBitrates = <int>[2000, 4000, 6000, 8000, 12000, 20000];
 
   void _save(ClientStreamSettings next) {
     unawaited(controller.clientSaveStreamSettings(next));
   }
 
+  String _activePresetName() {
+    for (final (name, _, w, h, fps, kbps) in _presets) {
+      if (settings.width == w &&
+          settings.height == h &&
+          settings.fps == fps &&
+          settings.bitrateKbps == kbps) {
+        return name;
+      }
+    }
+    return '自定义';
+  }
+
   @override
   Widget build(BuildContext context) {
-    final directMbps = (settings.bitrateKbps / 1000).round();
-    final relayMbps = (settings.relayBitrateKbps / 1000).round();
-    final subtitle =
-        '${settings.width}×${settings.height} · ${settings.fps} FPS · 直连 ${directMbps}M / 中继 ${relayMbps}M';
+    final palette = FlPalette.of(context);
+    final directMbps = (settings.bitrateKbps / 1000).clamp(2.0, 80.0);
+    final relayMbps = (settings.relayBitrateKbps / 1000).clamp(1.0, 30.0);
+    final activePreset = _activePresetName();
 
     return FlCard(
-      padding: EdgeInsets.zero,
-      child: ExpansionTile(
-        key: const PageStorageKey<String>('client-stream-settings'),
-        leading: const FlIconBadge(Icons.desktop_windows_rounded),
-        title: const Text('控制端串流画质与键鼠'),
-        subtitle: Text(subtitle),
-        expandedCrossAxisAlignment: CrossAxisAlignment.start,
-        childrenPadding: const EdgeInsets.fromLTRB(20, 4, 20, 16),
+      padding: const EdgeInsets.all(22),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          Wrap(
-            spacing: 12,
-            runSpacing: 12,
+          Row(
             children: [
-              SizedBox(
-                width: 210,
-                child: InputDecorator(
-                  decoration: const InputDecoration(
-                    labelText: '目标分辨率',
-                    border: OutlineInputBorder(),
-                    isDense: true,
-                    contentPadding:
-                        EdgeInsets.symmetric(horizontal: 12, vertical: 4),
-                  ),
-                  child: DropdownButtonHideUnderline(
-                    child: DropdownButton<String>(
-                      isExpanded: true,
-                      isDense: true,
-                      value: '${settings.width}x${settings.height}',
-                      items: [
-                        for (final (w, h, label) in _resolutions)
-                          DropdownMenuItem(value: '${w}x$h', child: Text(label)),
-                        if (!_resolutions.any((r) =>
-                            r.$1 == settings.width && r.$2 == settings.height))
-                          DropdownMenuItem(
-                            value: '${settings.width}x${settings.height}',
-                            child: Text('${settings.width}×${settings.height}'),
-                          ),
-                      ],
-                      onChanged: (value) {
-                        if (value == null) return;
-                        final parts = value.split('x');
-                        if (parts.length != 2) return;
-                        final w = int.tryParse(parts[0]);
-                        final h = int.tryParse(parts[1]);
-                        if (w == null || h == null) return;
-                        _save(ClientStreamSettings(
-                          width: w,
-                          height: h,
-                          fps: settings.fps,
-                          bitrateKbps: settings.bitrateKbps,
-                          relayBitrateKbps: settings.relayBitrateKbps,
-                          captureSystemKeys: settings.captureSystemKeys,
-                        ));
-                      },
+              const FlIconBadge(Icons.desktop_windows_rounded, size: 44, pink: true),
+              const SizedBox(width: 14),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      '画面清晰度与串流参数',
+                      style: Theme.of(context).textTheme.titleMedium,
                     ),
-                  ),
+                    const SizedBox(height: 3),
+                    Text(
+                      '${settings.width}×${settings.height} · ${settings.fps} FPS · 直连 ${directMbps.round()} Mbps / 中继 ${relayMbps.round()} Mbps',
+                      style: TextStyle(fontSize: 12.5, color: palette.muted),
+                    ),
+                  ],
                 ),
               ),
-              SizedBox(
-                width: 130,
-                child: InputDecorator(
-                  decoration: const InputDecoration(
-                    labelText: '帧率',
-                    border: OutlineInputBorder(),
-                    isDense: true,
-                    contentPadding:
-                        EdgeInsets.symmetric(horizontal: 12, vertical: 4),
-                  ),
-                  child: DropdownButtonHideUnderline(
-                    child: DropdownButton<int>(
-                      isExpanded: true,
-                      isDense: true,
-                      value: _fpsOptions.contains(settings.fps)
-                          ? settings.fps
-                          : 60,
-                      items: [
-                        for (final fps in _fpsOptions)
-                          DropdownMenuItem(value: fps, child: Text('$fps FPS')),
-                      ],
-                      onChanged: (fps) {
-                        if (fps == null) return;
-                        _save(ClientStreamSettings(
-                          width: settings.width,
-                          height: settings.height,
-                          fps: fps,
-                          bitrateKbps: settings.bitrateKbps,
-                          relayBitrateKbps: settings.relayBitrateKbps,
-                          captureSystemKeys: settings.captureSystemKeys,
-                        ));
-                      },
-                    ),
-                  ),
-                ),
-              ),
-              SizedBox(
-                width: 150,
-                child: InputDecorator(
-                  decoration: const InputDecoration(
-                    labelText: '直连码率',
-                    border: OutlineInputBorder(),
-                    isDense: true,
-                    contentPadding:
-                        EdgeInsets.symmetric(horizontal: 12, vertical: 4),
-                  ),
-                  child: DropdownButtonHideUnderline(
-                    child: DropdownButton<int>(
-                      isExpanded: true,
-                      isDense: true,
-                      value: settings.bitrateKbps,
-                      items: [
-                        for (final kbps in _directBitrates)
-                          DropdownMenuItem(
-                            value: kbps,
-                            child: Text('${kbps ~/ 1000} Mbps'),
-                          ),
-                        if (!_directBitrates.contains(settings.bitrateKbps))
-                          DropdownMenuItem(
-                            value: settings.bitrateKbps,
-                            child: Text('${settings.bitrateKbps} Kbps'),
-                          ),
-                      ],
-                      onChanged: (kbps) {
-                        if (kbps == null) return;
-                        _save(ClientStreamSettings(
-                          width: settings.width,
-                          height: settings.height,
-                          fps: settings.fps,
-                          bitrateKbps: kbps,
-                          relayBitrateKbps: settings.relayBitrateKbps,
-                          captureSystemKeys: settings.captureSystemKeys,
-                        ));
-                      },
-                    ),
-                  ),
-                ),
-              ),
-              SizedBox(
-                width: 150,
-                child: InputDecorator(
-                  decoration: const InputDecoration(
-                    labelText: '中继码率上限',
-                    border: OutlineInputBorder(),
-                    isDense: true,
-                    contentPadding:
-                        EdgeInsets.symmetric(horizontal: 12, vertical: 4),
-                  ),
-                  child: DropdownButtonHideUnderline(
-                    child: DropdownButton<int>(
-                      isExpanded: true,
-                      isDense: true,
-                      value: settings.relayBitrateKbps,
-                      items: [
-                        for (final kbps in _relayBitrates)
-                          DropdownMenuItem(
-                            value: kbps,
-                            child: Text('${kbps ~/ 1000} Mbps'),
-                          ),
-                        if (!_relayBitrates.contains(settings.relayBitrateKbps))
-                          DropdownMenuItem(
-                            value: settings.relayBitrateKbps,
-                            child: Text('${settings.relayBitrateKbps} Kbps'),
-                          ),
-                      ],
-                      onChanged: (kbps) {
-                        if (kbps == null) return;
-                        _save(ClientStreamSettings(
-                          width: settings.width,
-                          height: settings.height,
-                          fps: settings.fps,
-                          bitrateKbps: settings.bitrateKbps,
-                          relayBitrateKbps: kbps,
-                          captureSystemKeys: settings.captureSystemKeys,
-                        ));
-                      },
-                    ),
-                  ),
-                ),
+              FlChip(
+                label: activePreset,
+                icon: Icons.auto_awesome_rounded,
+                pink: true,
               ),
             ],
           ),
+          const SizedBox(height: 18),
+          _SectionLabel('快捷画质预设'),
           const SizedBox(height: 8),
-          SwitchListTile(
-            contentPadding: EdgeInsets.zero,
-            title: const Text('窗口聚焦时透传系统快捷键'),
-            subtitle: const Text(
-              '将 Win 键、Alt+Tab、Alt+F4、PrintScreen 原汁原味发往被控电脑（串流中可按 Ctrl+Alt+Shift+K 临时切换）',
+          Wrap(
+            spacing: 10,
+            runSpacing: 10,
+            children: [
+              for (final (name, desc, w, h, fps, kbps) in _presets)
+                _PresetCard(
+                  title: name,
+                  subtitle: desc,
+                  selected: activePreset == name,
+                  onTap: () => _save(
+                    settings.copyWith(
+                      width: w,
+                      height: h,
+                      fps: fps,
+                      bitrateKbps: kbps,
+                    ),
+                  ),
+                ),
+            ],
+          ),
+          const SizedBox(height: 18),
+          _SectionLabel('目标分辨率'),
+          const SizedBox(height: 8),
+          Wrap(
+            spacing: 8,
+            runSpacing: 8,
+            children: [
+              for (final (w, h, label) in _resolutions)
+                _PillOption(
+                  label: '$label ($w×$h)',
+                  selected: settings.width == w && settings.height == h,
+                  onTap: () => _save(settings.copyWith(width: w, height: h)),
+                ),
+            ],
+          ),
+          const SizedBox(height: 16),
+          _SectionLabel('目标帧率'),
+          const SizedBox(height: 8),
+          Wrap(
+            spacing: 8,
+            runSpacing: 8,
+            children: [
+              for (final fps in _fpsOptions)
+                _PillOption(
+                  label: '$fps FPS',
+                  selected: settings.fps == fps,
+                  onTap: () => _save(settings.copyWith(fps: fps)),
+                ),
+            ],
+          ),
+          const SizedBox(height: 18),
+          Container(
+            padding: const EdgeInsets.fromLTRB(16, 12, 16, 10),
+            decoration: BoxDecoration(
+              color: palette.paper,
+              borderRadius: BorderRadius.circular(FlRadius.sm),
+              border: Border.all(color: palette.outline),
             ),
-            value: settings.captureSystemKeys,
-            onChanged: (value) => _save(ClientStreamSettings(
-              width: settings.width,
-              height: settings.height,
-              fps: settings.fps,
-              bitrateKbps: settings.bitrateKbps,
-              relayBitrateKbps: settings.relayBitrateKbps,
-              captureSystemKeys: value,
-            )),
+            child: Column(
+              children: [
+                _BitrateSliderRow(
+                  label: '直连目标码率',
+                  valueMbps: directMbps.round(),
+                  minMbps: 4,
+                  maxMbps: 50,
+                  divisions: 23,
+                  onChanged: (mbps) =>
+                      _save(settings.copyWith(bitrateKbps: mbps * 1000)),
+                ),
+                Divider(height: 14, color: palette.outline),
+                _BitrateSliderRow(
+                  label: '中继码率上限',
+                  valueMbps: relayMbps.round(),
+                  minMbps: 2,
+                  maxMbps: 20,
+                  divisions: 18,
+                  onChanged: (mbps) =>
+                      _save(settings.copyWith(relayBitrateKbps: mbps * 1000)),
+                ),
+              ],
+            ),
+          ),
+          const SizedBox(height: 18),
+          _SectionLabel('默认画面适配'),
+          const SizedBox(height: 8),
+          SegmentedButton<String>(
+            showSelectedIcon: false,
+            segments: const [
+              ButtonSegment<String>(
+                value: 'fit',
+                icon: Icon(Icons.fit_screen_rounded, size: 17),
+                label: Text('等比自适应'),
+              ),
+              ButtonSegment<String>(
+                value: 'fill',
+                icon: Icon(Icons.aspect_ratio_rounded, size: 17),
+                label: Text('铺满窗口'),
+              ),
+              ButtonSegment<String>(
+                value: 'original',
+                icon: Icon(Icons.crop_free_rounded, size: 17),
+                label: Text('1:1 原尺寸'),
+              ),
+            ],
+            selected: <String>{settings.scaleMode},
+            onSelectionChanged: (selection) =>
+                _save(settings.copyWith(scaleMode: selection.first)),
+          ),
+          const SizedBox(height: 18),
+          _SectionLabel('窗口与操控偏好'),
+          const SizedBox(height: 8),
+          Container(
+            decoration: BoxDecoration(
+              color: palette.paper,
+              borderRadius: BorderRadius.circular(FlRadius.sm),
+              border: Border.all(color: palette.outline),
+            ),
+            child: Column(
+              children: [
+                SwitchListTile(
+                  title: const Text(
+                    '窗口聚焦时透传系统快捷键',
+                    style: TextStyle(fontSize: 14, fontWeight: FontWeight.w600),
+                  ),
+                  subtitle: Text(
+                    '将 Win 键、Alt+Tab、Alt+F4、PrintScreen 发送至被控电脑（串流中可在悬浮栏或按 Ctrl+Alt+Shift+K 切换）',
+                    style: TextStyle(fontSize: 12, color: palette.muted),
+                  ),
+                  value: settings.captureSystemKeys,
+                  onChanged: (value) =>
+                      _save(settings.copyWith(captureSystemKeys: value)),
+                ),
+                Divider(height: 1, color: palette.outline),
+                SwitchListTile(
+                  title: const Text(
+                    '连接后自动全屏',
+                    style: TextStyle(fontSize: 14, fontWeight: FontWeight.w600),
+                  ),
+                  subtitle: Text(
+                    '进入远程桌面时自动切换为无边框全屏，移至屏幕顶部边缘即可展开悬浮控制栏',
+                    style: TextStyle(fontSize: 12, color: palette.muted),
+                  ),
+                  value: settings.startFullscreen,
+                  onChanged: (value) =>
+                      _save(settings.copyWith(startFullscreen: value)),
+                ),
+                Divider(height: 1, color: palette.outline),
+                SwitchListTile(
+                  title: const Text(
+                    '默认显示角落性能监控',
+                    style: TextStyle(fontSize: 14, fontWeight: FontWeight.w600),
+                  ),
+                  subtitle: Text(
+                    '常驻显示实时延迟（ms）、渲染帧率（FPS）与当前连接路线',
+                    style: TextStyle(fontSize: 12, color: palette.muted),
+                  ),
+                  value: settings.showStatsHud,
+                  onChanged: (value) =>
+                      _save(settings.copyWith(showStatsHud: value)),
+                ),
+              ],
+            ),
           ),
         ],
       ),
+    );
+  }
+}
+
+class _SectionLabel extends StatelessWidget {
+  const _SectionLabel(this.text);
+  final String text;
+
+  @override
+  Widget build(BuildContext context) {
+    final palette = FlPalette.of(context);
+    return Text(
+      text,
+      style: TextStyle(
+        fontSize: 12.5,
+        fontWeight: FontWeight.w600,
+        color: palette.muted,
+      ),
+    );
+  }
+}
+
+class _PresetCard extends StatelessWidget {
+  const _PresetCard({
+    required this.title,
+    required this.subtitle,
+    required this.selected,
+    required this.onTap,
+  });
+
+  final String title;
+  final String subtitle;
+  final bool selected;
+  final VoidCallback onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    final palette = FlPalette.of(context);
+    return FlPressable(
+      child: Material(
+        color: selected ? palette.pinkSoft : palette.paper,
+        shape: RoundedRectangleBorder(
+          borderRadius: BorderRadius.circular(FlRadius.sm),
+          side: BorderSide(
+            color: selected ? palette.pink : palette.outline,
+            width: selected ? 1.5 : 1,
+          ),
+        ),
+        clipBehavior: Clip.antiAlias,
+        child: InkWell(
+          onTap: onTap,
+          child: Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Text(
+                      title,
+                      style: TextStyle(
+                        fontSize: 14,
+                        fontWeight: FontWeight.w700,
+                        color: selected ? palette.ink : palette.ink,
+                      ),
+                    ),
+                    if (selected) ...[
+                      const SizedBox(width: 6),
+                      Icon(Icons.check_circle_rounded,
+                          size: 15, color: palette.pink),
+                    ],
+                  ],
+                ),
+                const SizedBox(height: 2),
+                Text(
+                  subtitle,
+                  style: TextStyle(fontSize: 11.5, color: palette.muted),
+                ),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class _PillOption extends StatelessWidget {
+  const _PillOption({
+    required this.label,
+    required this.selected,
+    required this.onTap,
+  });
+
+  final String label;
+  final bool selected;
+  final VoidCallback onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    final palette = FlPalette.of(context);
+    return FlPressable(
+      child: Material(
+        color: selected ? palette.pinkSoft : palette.paper,
+        shape: RoundedRectangleBorder(
+          borderRadius: BorderRadius.circular(FlRadius.pill),
+          side: BorderSide(
+            color: selected ? palette.pink : palette.outline,
+            width: selected ? 1.4 : 1,
+          ),
+        ),
+        clipBehavior: Clip.antiAlias,
+        child: InkWell(
+          onTap: onTap,
+          child: Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 13, vertical: 7),
+            child: Text(
+              label,
+              style: TextStyle(
+                fontSize: 13,
+                fontWeight: selected ? FontWeight.w700 : FontWeight.w500,
+                color: selected ? palette.ink : palette.muted,
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class _BitrateSliderRow extends StatelessWidget {
+  const _BitrateSliderRow({
+    required this.label,
+    required this.valueMbps,
+    required this.minMbps,
+    required this.maxMbps,
+    required this.divisions,
+    required this.onChanged,
+  });
+
+  final String label;
+  final int valueMbps;
+  final int minMbps;
+  final int maxMbps;
+  final int divisions;
+  final ValueChanged<int> onChanged;
+
+  @override
+  Widget build(BuildContext context) {
+    final palette = FlPalette.of(context);
+    final clamped = valueMbps.clamp(minMbps, maxMbps).toDouble();
+    return Row(
+      children: [
+        SizedBox(
+          width: 110,
+          child: Text(
+            label,
+            style: TextStyle(
+              fontSize: 13.5,
+              fontWeight: FontWeight.w600,
+              color: palette.ink,
+            ),
+          ),
+        ),
+        Expanded(
+          child: Slider(
+            value: clamped,
+            min: minMbps.toDouble(),
+            max: maxMbps.toDouble(),
+            divisions: divisions,
+            activeColor: palette.pink,
+            onChanged: (v) => onChanged(v.round()),
+          ),
+        ),
+        SizedBox(
+          width: 68,
+          child: Text(
+            '$valueMbps Mbps',
+            textAlign: TextAlign.right,
+            style: TextStyle(
+              fontFamily: FlTheme.monoFontFamily,
+              fontFamilyFallback: FlTheme.monoFontFamilyFallback,
+              fontSize: 13,
+              fontWeight: FontWeight.w700,
+              color: palette.ink,
+            ),
+          ),
+        ),
+      ],
     );
   }
 }

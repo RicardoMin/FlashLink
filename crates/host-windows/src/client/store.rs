@@ -70,6 +70,27 @@ impl PairedHostStore {
         Ok(hosts)
     }
 
+    pub fn rename(&self, id: &str, name: &str) -> io::Result<Vec<PairedHost>> {
+        let trimmed = name.trim();
+        if trimmed.is_empty() || trimmed.chars().count() > 64 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "设备名称须为 1 至 64 个字符。",
+            ));
+        }
+        let _guard = STORE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut hosts = self.load_locked()?;
+        let Some(host) = hosts.iter_mut().find(|h| h.id == id) else {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                "未找到对应的已配对设备。",
+            ));
+        };
+        host.name = trimmed.to_owned();
+        self.save_locked(&hosts)?;
+        Ok(hosts)
+    }
+
     pub fn find(&self, id: &str) -> io::Result<Option<PairedHost>> {
         Ok(self.load()?.into_iter().find(|h| h.id == id))
     }
@@ -138,6 +159,10 @@ mod tests {
         let host = sample_host('a', "Home Desktop");
         store.upsert(host.clone()).unwrap();
         assert_eq!(store.find(&host.id).unwrap(), Some(host.clone()));
+        assert!(store.rename(&host.id, "   ").is_err());
+        let renamed = store.rename(&host.id, "  工作室主力机  ").unwrap();
+        assert_eq!(renamed[0].name, "工作室主力机");
+        assert_eq!(store.find(&host.id).unwrap().unwrap().name, "工作室主力机");
         store.remove(&host.id).unwrap();
         assert!(store.load().unwrap().is_empty());
         let _ = fs::remove_dir_all(&dir);

@@ -113,11 +113,25 @@ bool probe_decoder_subtype(const GUID& subtype) {
     return supported;
 }
 
-VideoRect compute_letterbox(int canvas_w, int canvas_h, int content_w, int content_h) {
+VideoRect compute_video_rect(int canvas_w, int canvas_h, int content_w, int content_h, ScaleMode mode) {
     VideoRect r{};
     if (canvas_w <= 0 || canvas_h <= 0 || content_w <= 0 || content_h <= 0) {
         r.width = std::max(1, canvas_w);
         r.height = std::max(1, canvas_h);
+        return r;
+    }
+    if (mode == ScaleMode::Fill) {
+        r.left = 0;
+        r.top = 0;
+        r.width = canvas_w;
+        r.height = canvas_h;
+        return r;
+    }
+    if (mode == ScaleMode::Original && content_w <= canvas_w && content_h <= canvas_h) {
+        r.width = content_w;
+        r.height = content_h;
+        r.left = (canvas_w - content_w) / 2;
+        r.top = (canvas_h - content_h) / 2;
         return r;
     }
     const double canvas_aspect = static_cast<double>(canvas_w) / static_cast<double>(canvas_h);
@@ -134,6 +148,12 @@ VideoRect compute_letterbox(int canvas_w, int canvas_h, int content_w, int conte
         r.top = (canvas_h - r.height) / 2;
     }
     return r;
+}
+
+const char* codec_label(int video_format) {
+    if (video_format & VIDEO_FORMAT_MASK_AV1) return "AV1";
+    if (video_format & VIDEO_FORMAT_MASK_H265) return "HEVC";
+    return "H.264";
 }
 
 } // namespace
@@ -195,11 +215,23 @@ bool D3D11VideoRenderer::initialize(HWND hwnd, int video_format, int width, int 
         GetClientRect(hwnd, &rc);
         client_width_ = std::max(1, static_cast<int>(rc.right - rc.left));
         client_height_ = std::max(1, static_cast<int>(rc.bottom - rc.top));
+        window_size_.store(SIZE{client_width_, client_height_});
+        has_last_frame_ = false;
+        {
+            std::lock_guard<std::mutex> s_lock(stats_mutex_);
+            stats_window_start_ = std::chrono::steady_clock::now();
+            stats_frames_in_window_ = 0;
+            stats_bytes_in_window_ = 0;
+            last_rendered_fps_ = 0;
+            last_bitrate_kbps_ = 0;
+            last_frame_at_ = {};
+        }
 
         if (SUCCEEDED(MFStartup(MF_VERSION, MFSTARTUP_NOSOCKET))) {
             mf_started_ = true;
             if (create_device_and_swapchain(hwnd, client_width_, client_height_) &&
                 create_decoder(video_format_, stream_width_, stream_height_, stream_fps_, false)) {
+                init_d2d();
                 ok = true;
             }
         }
@@ -315,6 +347,10 @@ void D3D11VideoRenderer::shutdown() {
     dxgi_manager_.Reset();
     staging_nv12_.Reset();
     release_swapchain_views();
+    d2d_context_.Reset();
+    d2d_device_.Reset();
+    d2d_factory_.Reset();
+    dwrite_factory_.Reset();
     vp_.Reset();
     vp_enum_.Reset();
     swapchain_.Reset();
@@ -329,7 +365,144 @@ void D3D11VideoRenderer::shutdown() {
 }
 
 void D3D11VideoRenderer::release_swapchain_views() {
+    if (d2d_context_) {
+        d2d_context_->SetTarget(nullptr);
+    }
+    d2d_target_.Reset();
+    last_frame_copy_.Reset();
+    has_last_frame_ = false;
     vp_output_view_.Reset();
+}
+
+void D3D11VideoRenderer::set_scale_mode(ScaleMode mode) {
+    scale_mode_.store(static_cast<int>(mode), std::memory_order_release);
+}
+
+ScaleMode D3D11VideoRenderer::scale_mode() const {
+    return static_cast<ScaleMode>(scale_mode_.load(std::memory_order_acquire));
+}
+
+void D3D11VideoRenderer::set_overlay_callback(OverlayDrawCallback cb) {
+    std::lock_guard<std::mutex> lock(overlay_mutex_);
+    overlay_cb_ = std::move(cb);
+}
+
+bool D3D11VideoRenderer::init_d2d() {
+    if (!device_) return false;
+    if (d2d_context_ && dwrite_factory_) return true;
+    D2D1_FACTORY_OPTIONS opts{};
+    if (FAILED(D2D1CreateFactory(D2D1_FACTORY_TYPE_MULTI_THREADED, __uuidof(ID2D1Factory1), &opts,
+                                 reinterpret_cast<void**>(d2d_factory_.GetAddressOf())))) {
+        return false;
+    }
+    ComPtr<IDXGIDevice> dxgi_device;
+    if (FAILED(device_.As(&dxgi_device))) return false;
+    if (FAILED(d2d_factory_->CreateDevice(dxgi_device.Get(), &d2d_device_))) return false;
+    if (FAILED(d2d_device_->CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE, &d2d_context_))) {
+        return false;
+    }
+    if (FAILED(DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED, __uuidof(IDWriteFactory),
+                                   reinterpret_cast<IUnknown**>(dwrite_factory_.GetAddressOf())))) {
+        return false;
+    }
+    return true;
+}
+
+bool D3D11VideoRenderer::ensure_d2d_target() {
+    if (!d2d_context_ || !swapchain_) return false;
+    if (d2d_target_) return true;
+    ComPtr<IDXGISurface> surface;
+    if (FAILED(swapchain_->GetBuffer(0, IID_PPV_ARGS(&surface)))) return false;
+    D2D1_BITMAP_PROPERTIES1 props = D2D1::BitmapProperties1(
+        D2D1_BITMAP_OPTIONS_TARGET | D2D1_BITMAP_OPTIONS_CANNOT_DRAW,
+        D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED));
+    if (FAILED(d2d_context_->CreateBitmapFromDxgiSurface(surface.Get(), &props, &d2d_target_))) {
+        return false;
+    }
+    return true;
+}
+
+void D3D11VideoRenderer::draw_overlay_locked() {
+    OverlayDrawCallback cb;
+    {
+        std::lock_guard<std::mutex> lock(overlay_mutex_);
+        cb = overlay_cb_;
+    }
+    if (!cb || !d2d_context_ || !dwrite_factory_ || !ensure_d2d_target()) {
+        return;
+    }
+    float dpi_scale = 1.0f;
+    if (hwnd_) {
+        const UINT dpi = GetDpiForWindow(hwnd_);
+        if (dpi > 0) dpi_scale = static_cast<float>(dpi) / 96.0f;
+    }
+    d2d_context_->SetTarget(d2d_target_.Get());
+    d2d_context_->SetDpi(96.0f * dpi_scale, 96.0f * dpi_scale);
+    d2d_context_->BeginDraw();
+    cb(d2d_context_.Get(), dwrite_factory_.Get(), client_width_, client_height_, dpi_scale);
+    const HRESULT hr = d2d_context_->EndDraw();
+    d2d_context_->SetTarget(nullptr);
+    if (hr == D2DERR_RECREATE_TARGET) {
+        d2d_target_.Reset();
+    }
+}
+
+void D3D11VideoRenderer::redraw_overlay() {
+    if (shutting_down_.load(std::memory_order_acquire)) return;
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (!swapchain_ || !context_ || !device_ || !apply_pending_resize()) {
+        return;
+    }
+    ComPtr<ID3D11Texture2D> backbuffer;
+    if (FAILED(swapchain_->GetBuffer(0, IID_PPV_ARGS(&backbuffer)))) {
+        return;
+    }
+    if (has_last_frame_ && last_frame_copy_) {
+        context_->CopyResource(backbuffer.Get(), last_frame_copy_.Get());
+    } else {
+        ComPtr<ID3D11RenderTargetView> rtv;
+        if (SUCCEEDED(device_->CreateRenderTargetView(backbuffer.Get(), nullptr, &rtv))) {
+            const float bg[4] = {0.047f, 0.047f, 0.07f, 1.0f};
+            context_->ClearRenderTargetView(rtv.Get(), bg);
+        }
+    }
+    draw_overlay_locked();
+    swapchain_->Present(0, 0);
+}
+
+void D3D11VideoRenderer::record_rendered_frame_locked() {
+    const auto now = std::chrono::steady_clock::now();
+    std::lock_guard<std::mutex> s_lock(stats_mutex_);
+    ++stats_frames_in_window_;
+    last_frame_at_ = now;
+    const auto elapsed_ms =
+        std::chrono::duration_cast<std::chrono::milliseconds>(now - stats_window_start_).count();
+    if (elapsed_ms >= 1000) {
+        last_rendered_fps_ = static_cast<int>((stats_frames_in_window_ * 1000LL + elapsed_ms / 2) / elapsed_ms);
+        last_bitrate_kbps_ = static_cast<int>((stats_bytes_in_window_ * 8ULL) / static_cast<uint64_t>(elapsed_ms));
+        stats_frames_in_window_ = 0;
+        stats_bytes_in_window_ = 0;
+        stats_window_start_ = now;
+    }
+}
+
+VideoStats D3D11VideoRenderer::stats() const {
+    VideoStats out{};
+    const auto now = std::chrono::steady_clock::now();
+    {
+        std::lock_guard<std::mutex> s_lock(stats_mutex_);
+        const auto idle_ms = last_frame_at_.time_since_epoch().count() == 0
+            ? 9999LL
+            : std::chrono::duration_cast<std::chrono::milliseconds>(now - last_frame_at_).count();
+        out.rendered_fps = (idle_ms > 2000) ? 0 : last_rendered_fps_;
+        out.bitrate_kbps = (idle_ms > 2000) ? 0 : last_bitrate_kbps_;
+    }
+    const SIZE content = content_size_.load();
+    out.stream_width = content.cx;
+    out.stream_height = content.cy;
+    out.hw_decoder = hw_decoder_;
+    out.codec_name = codec_label(video_format_);
+    return out;
 }
 
 void D3D11VideoRenderer::resize(int client_width, int client_height) {
@@ -360,7 +533,7 @@ bool D3D11VideoRenderer::apply_pending_resize() {
 VideoRect D3D11VideoRenderer::current_video_rect() const {
     const SIZE canvas = window_size_.load();
     const SIZE content = content_size_.load();
-    return compute_letterbox(canvas.cx, canvas.cy, content.cx, content.cy);
+    return compute_video_rect(canvas.cx, canvas.cy, content.cx, content.cy, scale_mode());
 }
 
 bool D3D11VideoRenderer::create_device_and_swapchain(HWND hwnd, int width, int height) {
@@ -644,6 +817,10 @@ int D3D11VideoRenderer::submit_frame(const uint8_t* data, size_t size, int64_t p
     if (!data || size == 0 || shutting_down_.load(std::memory_order_acquire) ||
         fatal_error_.load(std::memory_order_acquire)) {
         return DR_OK;
+    }
+    {
+        std::lock_guard<std::mutex> s_lock(stats_mutex_);
+        stats_bytes_in_window_ += static_cast<uint64_t>(size);
     }
 
     ComPtr<IMFMediaBuffer> buffer;
@@ -973,7 +1150,8 @@ bool D3D11VideoRenderer::render_texture(ID3D11Texture2D* tex, UINT subresource_i
         return false;
     }
 
-    const VideoRect dst = compute_letterbox(client_width_, client_height_, stream_width_, stream_height_);
+    const VideoRect dst = compute_video_rect(
+        client_width_, client_height_, stream_width_, stream_height_, scale_mode());
     RECT src_rect{0, 0, src_width, src_height};
     RECT dst_rect{dst.left, dst.top, dst.left + dst.width, dst.top + dst.height};
     D3D11_VIDEO_COLOR bg{};
@@ -988,10 +1166,30 @@ bool D3D11VideoRenderer::render_texture(ID3D11Texture2D* tex, UINT subresource_i
     if (FAILED(video_context_->VideoProcessorBlt(vp_.Get(), vp_output_view_.Get(), 0, 1, &stream))) {
         return false;
     }
+    // Snapshot clean video frame before drawing D2D UI so hover/menu redraws stay crisp on static desktops.
+    ComPtr<ID3D11Texture2D> backbuffer;
+    if (SUCCEEDED(swapchain_->GetBuffer(0, IID_PPV_ARGS(&backbuffer)))) {
+        if (!last_frame_copy_) {
+            D3D11_TEXTURE2D_DESC bb_desc{};
+            backbuffer->GetDesc(&bb_desc);
+            bb_desc.BindFlags = 0;
+            bb_desc.MiscFlags = 0;
+            bb_desc.Usage = D3D11_USAGE_DEFAULT;
+            bb_desc.CPUAccessFlags = 0;
+            device_->CreateTexture2D(&bb_desc, nullptr, &last_frame_copy_);
+        }
+        if (last_frame_copy_) {
+            context_->CopyResource(last_frame_copy_.Get(), backbuffer.Get());
+            has_last_frame_ = true;
+        }
+    }
+    draw_overlay_locked();
+
     const HRESULT present = swapchain_->Present(0, 0);
     if (FAILED(present)) return false;
     if (present == DXGI_STATUS_OCCLUDED) return true;
     recovery_attempts_.store(0, std::memory_order_release);
+    record_rendered_frame_locked();
 
     if (!first_frame_emitted_.exchange(true, std::memory_order_acq_rel) && on_first_frame_) {
         on_first_frame_();

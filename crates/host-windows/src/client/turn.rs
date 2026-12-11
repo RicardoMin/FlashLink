@@ -353,6 +353,9 @@ mod tests {
             bitrate_kbps: 30000,
             relay_bitrate_kbps: 8000,
             capture_system_keys: false,
+            start_fullscreen: true,
+            show_stats_hud: true,
+            scale_mode: "fill".into(),
         };
         store.save_stream_settings(custom.clone()).unwrap();
         assert_eq!(store.load_stream_settings(), custom);

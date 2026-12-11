@@ -389,9 +389,24 @@ void main() {
           bitrateKbps: 15000,
           relayBitrateKbps: 6000,
           captureSystemKeys: true,
+          startFullscreen: true,
+          showStatsHud: true,
+          scaleMode: 'fill',
         ),
       ).encode(),
-      '{"type":"client_save_stream_settings","width":1920,"height":1080,"fps":60,"bitrate_kbps":15000,"relay_bitrate_kbps":6000,"capture_system_keys":true}\n',
+      '{"type":"client_save_stream_settings","width":1920,"height":1080,"fps":60,"bitrate_kbps":15000,"relay_bitrate_kbps":6000,"capture_system_keys":true,"start_fullscreen":true,"show_stats_hud":true,"scale_mode":"fill"}\n',
+    );
+    expect(
+      HostCommand.clientRenamePaired('host-1', '工作室台式机').encode(),
+      '{"type":"client_rename_paired","id":"host-1","name":"工作室台式机"}\n',
+    );
+    expect(
+      HostCommand.clientFocusPlayer.encode(),
+      '{"type":"client_focus_player"}\n',
+    );
+    expect(
+      HostCommand.clientSetAppearance(accent: 'blue', dark: true).encode(),
+      '{"type":"client_set_appearance","accent":"blue","dark":true}\n',
     );
   });
 }

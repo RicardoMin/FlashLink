@@ -520,10 +520,16 @@ class ClientStreamSettings {
     this.bitrateKbps = 15000,
     this.relayBitrateKbps = 6000,
     this.captureSystemKeys = true,
+    this.startFullscreen = false,
+    this.showStatsHud = false,
+    this.scaleMode = 'fit',
   });
 
   factory ClientStreamSettings.fromJson(Map<String, Object?>? data) {
     final map = data ?? const <String, Object?>{};
+    final rawScale = _string(map['scale_mode']);
+    final scaleMode =
+        rawScale == 'fill' || rawScale == 'original' ? rawScale : 'fit';
     return ClientStreamSettings(
       width: _intOrNull(map['width']) ?? 1920,
       height: _intOrNull(map['height']) ?? 1080,
@@ -533,6 +539,9 @@ class ClientStreamSettings {
       captureSystemKeys: map.containsKey('capture_system_keys')
           ? _bool(map['capture_system_keys'])
           : true,
+      startFullscreen: _bool(map['start_fullscreen']),
+      showStatsHud: _bool(map['show_stats_hud']),
+      scaleMode: scaleMode,
     );
   }
 
@@ -542,6 +551,32 @@ class ClientStreamSettings {
   final int bitrateKbps;
   final int relayBitrateKbps;
   final bool captureSystemKeys;
+  final bool startFullscreen;
+  final bool showStatsHud;
+  final String scaleMode;
+
+  ClientStreamSettings copyWith({
+    int? width,
+    int? height,
+    int? fps,
+    int? bitrateKbps,
+    int? relayBitrateKbps,
+    bool? captureSystemKeys,
+    bool? startFullscreen,
+    bool? showStatsHud,
+    String? scaleMode,
+  }) =>
+      ClientStreamSettings(
+        width: width ?? this.width,
+        height: height ?? this.height,
+        fps: fps ?? this.fps,
+        bitrateKbps: bitrateKbps ?? this.bitrateKbps,
+        relayBitrateKbps: relayBitrateKbps ?? this.relayBitrateKbps,
+        captureSystemKeys: captureSystemKeys ?? this.captureSystemKeys,
+        startFullscreen: startFullscreen ?? this.startFullscreen,
+        showStatsHud: showStatsHud ?? this.showStatsHud,
+        scaleMode: scaleMode ?? this.scaleMode,
+      );
 }
 
 class ClientSnapshot {
@@ -949,6 +984,21 @@ class HostCommand {
       HostCommand('client_cancel_session');
   factory HostCommand.clientRemovePaired(String id) =>
       HostCommand('client_remove_paired', <String, Object?>{'id': id});
+  factory HostCommand.clientRenamePaired(String id, String name) =>
+      HostCommand('client_rename_paired', <String, Object?>{
+        'id': id,
+        'name': name,
+      });
+  static const HostCommand clientFocusPlayer =
+      HostCommand('client_focus_player');
+  factory HostCommand.clientSetAppearance({
+    required String accent,
+    required bool dark,
+  }) =>
+      HostCommand('client_set_appearance', <String, Object?>{
+        'accent': accent,
+        'dark': dark,
+      });
   factory HostCommand.clientSavePersonalTurn({
     required String address,
     required String username,
@@ -973,6 +1023,9 @@ class HostCommand {
         'bitrate_kbps': s.bitrateKbps,
         'relay_bitrate_kbps': s.relayBitrateKbps,
         'capture_system_keys': s.captureSystemKeys,
+        'start_fullscreen': s.startFullscreen,
+        'show_stats_hud': s.showStatsHud,
+        'scale_mode': s.scaleMode,
       });
   static const HostCommand quitHost = HostCommand('quit_host');
 

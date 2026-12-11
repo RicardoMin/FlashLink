@@ -571,6 +571,9 @@ pub fn run(options: Options, experimental_wan: bool) -> Result<(), String> {
                 | ClientMsg::ClientRetrySession
                 | ClientMsg::ClientCancelSession
                 | ClientMsg::ClientRemovePaired { .. }
+                | ClientMsg::ClientRenamePaired { .. }
+                | ClientMsg::ClientFocusPlayer
+                | ClientMsg::ClientSetAppearance { .. }
                 | ClientMsg::ClientSavePersonalTurn { .. }
                 | ClientMsg::ClientClearPersonalTurn
                 | ClientMsg::ClientSaveStreamSettings { .. }

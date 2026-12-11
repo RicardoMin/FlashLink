@@ -15,7 +15,7 @@ use std::io::{BufRead, BufReader, Write};
 use std::net::Ipv4Addr;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{ChildStdin, Command, Stdio};
 use std::sync::{
     atomic::{AtomicBool, Ordering},
     mpsc, Arc, Mutex,
@@ -73,6 +73,11 @@ struct PlayerLaunchPayload {
     host_name: String,
     route_label: String,
     capture_system_keys: bool,
+    accent: String,
+    dark: bool,
+    start_fullscreen: bool,
+    show_stats_hud: bool,
+    scale_mode: String,
 }
 
 #[derive(Deserialize)]
@@ -100,6 +105,8 @@ struct ClientInner {
     stream_settings: ClientStreamSettings,
     cancel: Option<Arc<AtomicBool>>,
     active_player_pid: Option<u32>,
+    active_player_stdin: Option<ChildStdin>,
+    appearance: (String, bool),
     own_host_id: Option<String>,
     retry: Option<ClientAction>,
 }
@@ -133,6 +140,8 @@ impl ClientManager {
                 stream_settings,
                 cancel: None,
                 active_player_pid: None,
+                active_player_stdin: None,
+                appearance: ("pink".to_owned(), false),
                 own_host_id,
                 retry: None,
             })),
@@ -181,6 +190,56 @@ impl ClientManager {
         }
         (self.on_change)();
         Ok(())
+    }
+
+    pub fn rename_paired(&self, id: &str, name: &str) -> Result<(), String> {
+        let store = PairedHostStore::new(&self.client_dir);
+        let paired = store
+            .rename(id, name)
+            .map_err(|e| format!("重命名设备失败：{e}"))?;
+        {
+            let mut guard = self.state.lock().unwrap();
+            guard.paired = paired;
+        }
+        (self.on_change)();
+        Ok(())
+    }
+
+    pub fn set_appearance(&self, accent: String, dark: bool) {
+        let normalized = match accent.trim() {
+            "blue" => "blue",
+            "yellow" => "yellow",
+            "green" => "green",
+            "mono" | "black" | "white" => "mono",
+            _ => "pink",
+        }
+        .to_owned();
+        if let Ok(mut guard) = self.state.lock() {
+            guard.appearance = (normalized.clone(), dark);
+            if let Some(stdin) = guard.active_player_stdin.as_mut() {
+                let line = serde_json::json!({
+                    "cmd": "set_theme",
+                    "accent": normalized,
+                    "dark": dark,
+                });
+                let _ = writeln!(stdin, "{line}");
+                let _ = stdin.flush();
+            }
+        }
+    }
+
+    pub fn focus_player(&self) {
+        if let Ok(mut guard) = self.state.lock() {
+            if let Some(pid) = guard.active_player_pid {
+                unsafe {
+                    windows_sys::Win32::UI::WindowsAndMessaging::AllowSetForegroundWindow(pid);
+                }
+            }
+            if let Some(stdin) = guard.active_player_stdin.as_mut() {
+                let _ = writeln!(stdin, "{{\"cmd\":\"focus_window\"}}");
+                let _ = stdin.flush();
+            }
+        }
     }
 
     pub fn snapshot(&self) -> ClientSnapshot {
@@ -1379,6 +1438,11 @@ impl SessionContext {
             return Ok(());
         }
 
+        let (accent, dark) = self
+            .state
+            .lock()
+            .map(|g| g.appearance.clone())
+            .unwrap_or_else(|_| ("pink".to_owned(), false));
         let payload = PlayerLaunchPayload {
             address: connect_host.to_owned(),
             rtsp_url: launch.rtsp_session_url,
@@ -1395,6 +1459,11 @@ impl SessionContext {
             host_name: host_name.to_owned(),
             route_label: route_label.to_owned(),
             capture_system_keys: settings.capture_system_keys,
+            accent,
+            dark,
+            start_fullscreen: settings.start_fullscreen,
+            show_stats_hud: settings.show_stats_hud,
+            scale_mode: settings.scale_mode,
         };
 
         self.run_player(player_exe, &payload, record, route_label)
@@ -1465,14 +1534,15 @@ impl SessionContext {
             return Ok(());
         }
         let player_pid = child.id();
+        let mut stdin = child.stdin.take();
+        if let Some(stdin_pipe) = stdin.as_mut() {
+            let line = serde_json::to_string(payload).unwrap_or_default();
+            let _ = writeln!(stdin_pipe, "{line}");
+            let _ = stdin_pipe.flush();
+        }
         if let Ok(mut guard) = self.state.lock() {
             guard.active_player_pid = Some(player_pid);
-        }
-
-        if let Some(mut stdin) = child.stdin.take() {
-            let line = serde_json::to_string(payload).unwrap_or_default();
-            let _ = writeln!(stdin, "{line}");
-            let _ = stdin.flush();
+            guard.active_player_stdin = stdin;
         }
 
         let stdout = child.stdout.take().expect("piped player stdout");
@@ -1508,7 +1578,7 @@ impl SessionContext {
                     s.phase = ClientSessionPhase::Streaming;
                     s.route = Some(route_label.to_owned());
                     s.stage = format!(
-                        "已连接（{route_label}）· Alt+Enter 切换全屏 · Ctrl+Alt+Shift+Q 退出"
+                        "正在串流（{route_label}）· 移至窗口顶部边缘可展开悬浮控制栏"
                     );
                 });
             }
@@ -1564,6 +1634,7 @@ impl SessionContext {
         if let Ok(mut guard) = self.state.lock() {
             if guard.active_player_pid == Some(player_pid) {
                 guard.active_player_pid = None;
+                guard.active_player_stdin = None;
             }
         }
 

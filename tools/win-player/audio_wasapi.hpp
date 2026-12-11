@@ -7,6 +7,7 @@
 #include <opus_multistream.h>
 #include <wrl/client.h>
 
+#include <atomic>
 #include <mutex>
 #include <vector>
 
@@ -21,6 +22,11 @@ public:
     void cleanup();
     void decode_and_play(const char* sample_data, int sample_length);
 
+    void set_muted(bool muted);
+    bool muted() const;
+    void set_volume(float volume);
+    float volume() const;
+
 private:
     std::mutex mutex_;
     OpusMSDecoder* decoder_ = nullptr;
@@ -29,6 +35,8 @@ private:
     int samples_per_frame_ = 240;
     UINT32 buffer_frames_ = 0;
     bool started_ = false;
+    std::atomic<bool> muted_{false};
+    std::atomic<float> volume_{1.0f};
 
     Microsoft::WRL::ComPtr<IMMDeviceEnumerator> enumerator_;
     Microsoft::WRL::ComPtr<IMMDevice> device_;

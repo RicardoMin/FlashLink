@@ -48,7 +48,7 @@ class _FlashLinkHostAppState extends State<FlashLinkHostApp> {
     return ValueListenableBuilder<FlAccent>(
       valueListenable: accentController,
       builder: (context, accent, _) => MaterialApp(
-        title: 'FlashLink 主机',
+        title: 'FlashLink',
         debugShowCheckedModeBanner: false,
         theme: FlTheme.light(accent: accent),
         darkTheme: FlTheme.dark(accent: accent),
@@ -93,9 +93,9 @@ const List<_RailItem> _railItems = [
   _RailItem(
     _HostSection.connect,
     HostPage.connect,
-    Icons.cast_connected_outlined,
-    Icons.cast_connected_rounded,
-    '连接其他电脑',
+    Icons.desktop_windows_outlined,
+    Icons.desktop_windows_rounded,
+    '远程桌面',
   ),
   _RailItem(
     _HostSection.console,
@@ -139,6 +139,8 @@ class _HostHomeState extends State<HostHome> {
   var _seenNotice = 0;
   late HostPage _lastPage;
   var _settingsTab = HostSettingsTab.general;
+  (String, bool)? _lastSyncedAppearance;
+  bool _wasOnline = false;
 
   @override
   void initState() {
@@ -171,9 +173,28 @@ class _HostHomeState extends State<HostHome> {
     if (page == HostPage.logs) {
       _settingsTab = HostSettingsTab.logs;
     } else if (page == HostPage.update &&
-        _settingsTab != HostSettingsTab.licenses) {
+        _settingsTab != HostSettingsTab.licenses &&
+        _settingsTab != HostSettingsTab.remote) {
       _settingsTab = HostSettingsTab.general;
     }
+  }
+
+  void _maybeSyncAppearance(BuildContext context) {
+    final online = widget.controller.link == HostLinkState.online;
+    if (!online) {
+      _wasOnline = false;
+      return;
+    }
+    final accent = (widget.accent ?? flAccent).value.storageKey;
+    final dark = Theme.of(context).brightness == Brightness.dark;
+    final current = (accent, dark);
+    if (_wasOnline && _lastSyncedAppearance == current) return;
+    _wasOnline = true;
+    _lastSyncedAppearance = current;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) return;
+      unawaited(widget.controller.clientSetAppearance(accent: accent, dark: dark));
+    });
   }
 
   void _handleControllerChange() {
@@ -256,6 +277,7 @@ class _HostHomeState extends State<HostHome> {
       );
 
   Widget _buildShell(BuildContext context) {
+    _maybeSyncAppearance(context);
     final controller = widget.controller;
     final consent = controller.consent;
     final offer = controller.offer;
@@ -336,7 +358,7 @@ class _HostHeaderBar extends StatelessWidget {
     switch (section) {
       case _HostSection.connect:
         final pairedCount = snapshot?.client?.paired.length ?? 0;
-        title = '连接其他电脑';
+        title = '远程桌面';
         trailing = [
           FlChip(
             label: '$pairedCount 台已配对',
@@ -346,7 +368,7 @@ class _HostHeaderBar extends StatelessWidget {
           HostLinkChip(state: controller.link),
         ];
       case _HostSection.console:
-        title = '主机控制台';
+        title = '本机被控';
         trailing = [
           if (snapshot != null) ...[
             FlChip(
@@ -495,7 +517,7 @@ class _HostRail extends StatelessWidget {
                         ),
                         const SizedBox(height: 2),
                         Text(
-                          '主机控制台',
+                          '桌面远控中心',
                           style: TextStyle(
                             fontSize: 11.5,
                             color: palette.muted,
@@ -649,53 +671,140 @@ class _RailStatus extends StatelessWidget {
         ? controller.link == HostLinkState.connecting
             ? ('正在连接', palette.blue)
             : ('未连接', palette.offline)
-        : (
-            engineLabel(snapshot.engine.state),
-            snapshot.engine.state == EngineState.online
-                ? palette.online
-                : engineColor(snapshot.engine.state, palette),
-          );
+        : !snapshot.hostEnabled
+            ? ('仅控制端', palette.offline)
+            : (
+                engineLabel(snapshot.engine.state),
+                snapshot.engine.state == EngineState.online
+                    ? palette.online
+                    : engineColor(snapshot.engine.state, palette),
+              );
+    final pair = snapshot?.wanPair;
+    final online = snapshot != null &&
+        snapshot.hostEnabled &&
+        snapshot.engine.state == EngineState.online;
+
     return Tooltip(
-      message: '引擎状态：$label',
+      message: '本机被控状态：$label',
       child: Container(
         margin: EdgeInsets.symmetric(horizontal: extended ? 14 : 12),
         padding: EdgeInsets.symmetric(
           horizontal: extended ? 12 : 0,
-          vertical: 11,
+          vertical: 10,
         ),
         decoration: BoxDecoration(
           color: palette.paper,
           borderRadius: BorderRadius.circular(FlRadius.sm),
-          border: Border.all(color: palette.outline),
+          border: Border.all(
+            color: pair != null
+                ? palette.pink.withValues(alpha: .45)
+                : palette.outline,
+          ),
         ),
-        child: Row(
-          mainAxisAlignment: extended
-              ? MainAxisAlignment.start
-              : MainAxisAlignment.center,
-          children: [
-            AnimatedContainer(
-              duration: FlMotion.of(context, FlMotion.medium),
-              width: 8,
-              height: 8,
-              decoration: BoxDecoration(shape: BoxShape.circle, color: color),
-            ),
-            if (extended) ...[
-              const SizedBox(width: 8),
-              Expanded(
-                child: Text(
-                  label,
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: TextStyle(
-                    fontSize: 12,
-                    fontWeight: FontWeight.w600,
-                    color: palette.ink,
+        child: extended
+            ? Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  Row(
+                    children: [
+                      AnimatedContainer(
+                        duration: FlMotion.of(context, FlMotion.medium),
+                        width: 8,
+                        height: 8,
+                        decoration:
+                            BoxDecoration(shape: BoxShape.circle, color: color),
+                      ),
+                      const SizedBox(width: 8),
+                      Expanded(
+                        child: Text(
+                          '本机 · $label',
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: TextStyle(
+                            fontSize: 12,
+                            fontWeight: FontWeight.w600,
+                            color: palette.ink,
+                          ),
+                        ),
+                      ),
+                    ],
                   ),
-                ),
+                  if (pair != null) ...[
+                    const SizedBox(height: 8),
+                    InkWell(
+                      borderRadius: BorderRadius.circular(8),
+                      onTap: () async {
+                        await Clipboard.setData(ClipboardData(text: pair.code));
+                        if (!context.mounted) return;
+                        ScaffoldMessenger.of(context)
+                          ..hideCurrentSnackBar()
+                          ..showSnackBar(
+                            const SnackBar(content: Text('已复制跨网配对码')),
+                          );
+                      },
+                      child: Container(
+                        padding: const EdgeInsets.symmetric(
+                            horizontal: 8, vertical: 6),
+                        decoration: BoxDecoration(
+                          color: palette.pinkSoft,
+                          borderRadius: BorderRadius.circular(8),
+                        ),
+                        child: Row(
+                          children: [
+                            Expanded(
+                              child: Text(
+                                pair.code,
+                                style: TextStyle(
+                                  fontFamily: FlTheme.monoFontFamily,
+                                  fontFamilyFallback:
+                                      FlTheme.monoFontFamilyFallback,
+                                  fontSize: 12.5,
+                                  fontWeight: FontWeight.w700,
+                                  letterSpacing: 0.8,
+                                  color: palette.ink,
+                                ),
+                              ),
+                            ),
+                            Icon(Icons.copy_rounded,
+                                size: 14, color: palette.pink),
+                          ],
+                        ),
+                      ),
+                    ),
+                  ] else if (online) ...[
+                    const SizedBox(height: 8),
+                    SizedBox(
+                      height: 30,
+                      child: OutlinedButton.icon(
+                        style: OutlinedButton.styleFrom(
+                          padding: const EdgeInsets.symmetric(horizontal: 10),
+                          textStyle: const TextStyle(
+                            fontSize: 12,
+                            fontWeight: FontWeight.w600,
+                          ),
+                        ),
+                        onPressed: () =>
+                            unawaited(controller.generateWanPairCode()),
+                        icon: const Icon(Icons.key_rounded, size: 14),
+                        label: const Text('生成跨网配对码'),
+                      ),
+                    ),
+                  ],
+                ],
+              )
+            : Row(
+                mainAxisAlignment: MainAxisAlignment.center,
+                children: [
+                  AnimatedContainer(
+                    duration: FlMotion.of(context, FlMotion.medium),
+                    width: 8,
+                    height: 8,
+                    decoration:
+                        BoxDecoration(shape: BoxShape.circle, color: color),
+                  ),
+                ],
               ),
-            ],
-          ],
-        ),
       ),
     );
   }
@@ -832,7 +941,7 @@ class ConsentOverlay extends StatelessWidget {
                             _OverlayHeader(
                               icon: Icons.phonelink_lock_rounded,
                               title: '首次连接请求',
-                              subtitle: '来自新的手机或平板',
+                              subtitle: '来自新的远程控制设备',
                             ),
                             Padding(
                               padding: const EdgeInsets.fromLTRB(22, 18, 22, 20),

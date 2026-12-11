@@ -78,7 +78,7 @@ void main() {
       (tester) async {
     final (_, bridge) = await _pumpConnected(tester, sampleSnapshot());
 
-    expect(find.text('主机控制台'), findsWidgets);
+    expect(find.text('本机被控'), findsWidgets);
     expect(find.text('DESKTOP-TEST'), findsOneWidget);
     expect(find.text('192.168.1.5:47989'), findsOneWidget);
     expect(find.text('防窥虚拟屏'), findsOneWidget);
@@ -344,7 +344,7 @@ void main() {
 
     await _pumpConnected(tester, sampleSnapshot());
 
-    final heading = find.text('主机控制台').first;
+    final heading = find.text('本机被控').first;
     expect(Theme.of(tester.element(heading)).brightness, Brightness.dark);
 
     await tester.pumpWidget(const SizedBox());
@@ -436,17 +436,17 @@ void main() {
       ),
     );
 
-    // Console shows host toggle & active WAN pairing code.
+    // Console shows host toggle & active WAN pairing code (also echoed in sidebar mini card).
     expect(find.text('允许其他设备连接本机'), findsOneWidget);
-    expect(find.text('AB34-CD56'), findsOneWidget);
+    expect(find.text('AB34-CD56'), findsWidgets);
 
-    // Navigate to "连接其他电脑".
+    // Navigate to "远程桌面".
     await tester.tap(find.byKey(const ValueKey<String>('nav-connect')));
     await tester.pumpAndSettle();
 
-    expect(find.text('跨网络首次配对'), findsOneWidget);
     expect(find.text('Studio-PC'), findsOneWidget);
     expect(find.text('Home-Desktop'), findsOneWidget);
+    expect(find.text('进入桌面'), findsOneWidget);
     expect(find.text('无法建立点对点直连'), findsOneWidget);
     expect(find.text('重试连接'), findsOneWidget);
     await tester.tap(find.text('重试连接'));
@@ -456,14 +456,81 @@ void main() {
       HostCommand.clientRetrySession.toJson(),
     );
 
-    // Submitting WAN pairing code sends client_pair_wan_code.
-    await tester.enterText(find.byType(TextField), 'XY78-ZW99');
-    await tester.tap(find.text('跨网配对并连接'));
-    await tester.pump();
+    // Open the unified "连接新电脑" modal and submit a WAN pairing code.
+    await tester.tap(find.byKey(const ValueKey<String>('connect-new-pc')));
+    await tester.pumpAndSettle();
+    await tester.enterText(
+      find.byKey(const ValueKey<String>('wan-pair-code-input')),
+      'XY78-ZW99',
+    );
+    await tester.tap(find.byKey(const ValueKey<String>('connect-new-submit')));
+    await tester.pumpAndSettle();
     expect(
       bridge.commands.last.toJson(),
       HostCommand.clientPairWanCode('XY78-ZW99').toJson(),
     );
+
+    // When streaming, clicking "回到串流窗口" sends client_focus_player.
+    bridge.emit(
+      SnapshotMessage(
+        snapshot: sampleSnapshot(
+          client: const ClientSnapshot(
+            deviceName: 'FlashLink Windows LAPTOP',
+            paired: <PairedHostInfo>[
+              PairedHostInfo(
+                id: 'host-paired-1',
+                name: 'Studio-PC',
+                address: '192.168.1.60',
+                port: 47989,
+                lastRoute: '局域网直连',
+                onlineLan: true,
+              ),
+            ],
+            session: ClientSessionInfo(
+              phase: ClientSessionPhase.streaming,
+              hostId: 'host-paired-1',
+              hostName: 'Studio-PC',
+              route: '局域网直连',
+              stage: '正在串流（局域网直连）',
+            ),
+          ),
+        ),
+      ),
+    );
+    await tester.idle();
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const ValueKey<String>('focus-player')));
+    await tester.pump();
+    expect(
+      bridge.commands.last.toJson(),
+      HostCommand.clientFocusPlayer.toJson(),
+    );
+
+    await tester.pumpWidget(const SizedBox());
+  });
+
+  testWidgets('settings remote tab renders quality presets and preferences',
+      (tester) async {
+    final (_, bridge) = await _pumpConnected(
+      tester,
+      sampleSnapshot(client: const ClientSnapshot()),
+    );
+    await tester.tap(find.byKey(const ValueKey<String>('nav-settings')));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('远控设置'));
+    await tester.pumpAndSettle();
+
+    expect(find.text('画面清晰度与串流参数'), findsOneWidget);
+    expect(find.text('控制端自建 TURN 中继'), findsOneWidget);
+
+    await tester.tap(find.text('超清'));
+    await tester.pump();
+    final saved = bridge.commands
+        .lastWhere((c) => c.type == 'client_save_stream_settings');
+    expect(saved.args['width'], 2560);
+    expect(saved.args['height'], 1440);
+    expect(saved.args['fps'], 120);
+    expect(saved.args['bitrate_kbps'], 40000);
 
     await tester.pumpWidget(const SizedBox());
   });

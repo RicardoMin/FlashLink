@@ -57,6 +57,15 @@ pub enum ClientMsg {
     ClientRemovePaired {
         id: String,
     },
+    ClientRenamePaired {
+        id: String,
+        name: String,
+    },
+    ClientFocusPlayer,
+    ClientSetAppearance {
+        accent: String,
+        dark: bool,
+    },
     ClientSavePersonalTurn {
         address: String,
         username: String,
@@ -74,6 +83,12 @@ pub enum ClientMsg {
         bitrate_kbps: u32,
         relay_bitrate_kbps: u32,
         capture_system_keys: bool,
+        #[serde(default)]
+        start_fullscreen: bool,
+        #[serde(default)]
+        show_stats_hud: bool,
+        #[serde(default = "default_scale_mode")]
+        scale_mode: String,
     },
     WindowVisibility { visible: bool },
     QuitHost,
@@ -319,6 +334,12 @@ pub struct ClientStreamSettings {
     pub relay_bitrate_kbps: u32,
     #[serde(default = "default_true")]
     pub capture_system_keys: bool,
+    #[serde(default)]
+    pub start_fullscreen: bool,
+    #[serde(default)]
+    pub show_stats_hud: bool,
+    #[serde(default = "default_scale_mode")]
+    pub scale_mode: String,
 }
 
 fn default_stream_width() -> u32 {
@@ -339,6 +360,9 @@ fn default_stream_relay_bitrate_kbps() -> u32 {
 fn default_true() -> bool {
     true
 }
+fn default_scale_mode() -> String {
+    "fit".into()
+}
 
 impl Default for ClientStreamSettings {
     fn default() -> Self {
@@ -349,6 +373,9 @@ impl Default for ClientStreamSettings {
             bitrate_kbps: default_stream_bitrate_kbps(),
             relay_bitrate_kbps: default_stream_relay_bitrate_kbps(),
             capture_system_keys: true,
+            start_fullscreen: false,
+            show_stats_hud: false,
+            scale_mode: default_scale_mode(),
         }
     }
 }
@@ -366,6 +393,9 @@ impl ClientStreamSettings {
         }
         if !(1000..=30000).contains(&self.relay_bitrate_kbps) {
             return Err("中继码率须在 1000 至 30000 Kbps 之间。".into());
+        }
+        if !matches!(self.scale_mode.as_str(), "fit" | "fill" | "original") {
+            return Err("画面缩放模式仅支持 fit / fill / original。".into());
         }
         Ok(())
     }

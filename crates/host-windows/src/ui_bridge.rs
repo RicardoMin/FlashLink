@@ -1112,6 +1112,17 @@ impl Session {
                 self.client
                     .dispatch(crate::client::ClientAction::RemovePaired { id });
             }
+            ClientMsg::ClientRenamePaired { id, name } => {
+                if let Err(message) = self.client.rename_paired(&id, &name) {
+                    self.error("client_rename", &message);
+                }
+            }
+            ClientMsg::ClientFocusPlayer => {
+                self.client.focus_player();
+            }
+            ClientMsg::ClientSetAppearance { accent, dark } => {
+                self.client.set_appearance(accent, dark);
+            }
             ClientMsg::ClientSavePersonalTurn {
                 address,
                 username,
@@ -1141,6 +1152,9 @@ impl Session {
                 bitrate_kbps,
                 relay_bitrate_kbps,
                 capture_system_keys,
+                start_fullscreen,
+                show_stats_hud,
+                scale_mode,
             } => {
                 let settings = crate::client::turn::ClientStreamSettings {
                     width,
@@ -1149,6 +1163,9 @@ impl Session {
                     bitrate_kbps,
                     relay_bitrate_kbps,
                     capture_system_keys,
+                    start_fullscreen,
+                    show_stats_hud,
+                    scale_mode,
                 };
                 if let Err(message) = self.client.save_stream_settings(settings) {
                     self.error("client_stream_settings", &message);

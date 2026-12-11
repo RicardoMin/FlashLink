@@ -80,6 +80,7 @@ FetchContent_MakeAvailable(opus)
 
 add_executable(flashlink-player WIN32
     main.cpp
+    overlay_d2d.cpp
     video_d3d11.cpp
     audio_wasapi.cpp
 )
@@ -97,6 +98,8 @@ target_link_libraries(flashlink-player PRIVATE
     opus
     mbedcrypto
     d3d11
+    d2d1
+    dwrite
     dxgi
     mfplat
     mfuuid

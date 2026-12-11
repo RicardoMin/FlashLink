@@ -10,7 +10,7 @@ import '../widgets/common.dart';
 import '../widgets/signaling_settings.dart';
 
 /// Sub-sections inside the unified host Settings page.
-enum HostSettingsTab { general, logs, licenses }
+enum HostSettingsTab { general, remote, logs, licenses }
 
 /// Unified settings page: software updates, host utilities, runtime logs and
 /// open-source licenses.
@@ -98,6 +98,11 @@ class _SettingsPageState extends State<SettingsPage> {
                         label: Text('常规设置'),
                       ),
                       ButtonSegment<HostSettingsTab>(
+                        value: HostSettingsTab.remote,
+                        icon: Icon(Icons.desktop_windows_rounded, size: 17),
+                        label: Text('远控设置'),
+                      ),
+                      ButtonSegment<HostSettingsTab>(
                         value: HostSettingsTab.logs,
                         icon: Icon(Icons.article_outlined, size: 17),
                         label: Text('运行日志'),
@@ -148,6 +153,9 @@ class _SettingsPageState extends State<SettingsPage> {
                           controller: controller,
                           layout: widget.layout,
                           accent: widget.accent,
+                        ),
+                      HostSettingsTab.remote => _RemoteSettingsTab(
+                          controller: controller,
                         ),
                       HostSettingsTab.logs => _DocumentTab(
                           text: controller.logs,
@@ -211,18 +219,6 @@ class _GeneralSettingsTab extends StatelessWidget {
               SignalingSettingsCard(info: signaling, controller: controller),
               const SizedBox(height: FlSpace.lg),
             ],
-            if (snapshot.client case final client?) ...[
-              ClientTurnSettingsCard(
-                info: client.turn,
-                controller: controller,
-              ),
-              const SizedBox(height: FlSpace.lg),
-              ClientStreamSettingsCard(
-                settings: client.streamSettings,
-                controller: controller,
-              ),
-              const SizedBox(height: FlSpace.lg),
-            ],
             if (snapshot.wan case final wan?) ...[
               _WanSettingsCard(info: wan, port: snapshot.port),
               const SizedBox(height: FlSpace.lg),
@@ -261,6 +257,49 @@ class _GeneralSettingsTab extends StatelessWidget {
               ),
             ),
           ],
+        ],
+      ),
+    );
+  }
+}
+
+class _RemoteSettingsTab extends StatelessWidget {
+  const _RemoteSettingsTab({required this.controller});
+
+  final HostUiController controller;
+
+  @override
+  Widget build(BuildContext context) {
+    final client = controller.snapshot?.client;
+    if (client == null) {
+      return const FlEntrance(
+        index: 0,
+        child: FlEmptyState(
+          icon: Icons.desktop_windows_rounded,
+          title: '正在准备远控配置',
+          message: '连接主机后端后，可在此配置 Windows 控制端的默认画面清晰度、操控偏好与自建中继。',
+        ),
+      );
+    }
+    return SingleChildScrollView(
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          FlEntrance(
+            index: 0,
+            child: ClientStreamSettingsCard(
+              settings: client.streamSettings,
+              controller: controller,
+            ),
+          ),
+          const SizedBox(height: FlSpace.lg),
+          FlEntrance(
+            index: 1,
+            child: ClientTurnSettingsCard(
+              info: client.turn,
+              controller: controller,
+            ),
+          ),
         ],
       ),
     );

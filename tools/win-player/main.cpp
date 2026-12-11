@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
 #include "audio_wasapi.hpp"
+#include "overlay_d2d.hpp"
 #include "video_d3d11.hpp"
 
 #include <Limelight.h>
@@ -24,6 +25,9 @@ namespace {
 constexpr UINT WM_APP_STREAM_ENDED = WM_APP + 1;
 constexpr UINT WM_APP_FIRST_FRAME = WM_APP + 2;
 constexpr UINT WM_APP_PLAYER_STOPPED = WM_APP + 3;
+constexpr UINT WM_APP_FOCUS_WINDOW = WM_APP + 4;
+constexpr UINT WM_APP_APPLY_THEME = WM_APP + 5;
+constexpr UINT_PTR TIMER_OVERLAY_TICK = 1;
 
 struct LaunchConfig {
     std::string address;
@@ -41,6 +45,11 @@ struct LaunchConfig {
     std::string host_name = "Windows";
     std::string route_label = "直连";
     bool capture_system_keys = true;
+    std::string accent = "pink";
+    bool dark = true;
+    bool start_fullscreen = false;
+    bool show_stats_hud = false;
+    std::string scale_mode = "fit";
 };
 
 std::mutex g_stdout_mutex;
@@ -183,14 +192,21 @@ struct PlayerApp {
     HANDLE close_event = nullptr;
     D3D11VideoRenderer video;
     WasapiAudioRenderer audio;
+    PlayerOverlay overlay;
     std::atomic<bool> streaming{false};
     std::atomic<bool> closing{false};
+    std::shared_ptr<std::atomic<bool>> alive = std::make_shared<std::atomic<bool>>(true);
     bool fullscreen = false;
     std::set<short> pressed_keys;
     std::set<short> hooked_keys;
     std::set<int> pressed_buttons;
     bool relative_mouse = false;
     bool capture_system_keys = true;
+    bool show_stats_hud = false;
+    bool tracking_mouse_leave = false;
+    std::mutex pending_theme_mutex;
+    std::string pending_accent = "pink";
+    bool pending_dark = true;
     WINDOWPLACEMENT saved_placement{sizeof(WINDOWPLACEMENT)};
     std::vector<uint8_t> decode_buf;
 };
@@ -335,18 +351,100 @@ char async_modifiers(DWORD vk, bool down, bool alt_down) {
     return m;
 }
 
+float window_dpi_scale(HWND hwnd) {
+    if (!hwnd) return 1.0f;
+    const UINT dpi = GetDpiForWindow(hwnd);
+    return dpi > 0 ? static_cast<float>(dpi) / 96.0f : 1.0f;
+}
+
+ScaleMode parse_scale_mode(const std::string& value) {
+    if (value == "fill") return ScaleMode::Fill;
+    if (value == "original") return ScaleMode::Original;
+    return ScaleMode::Fit;
+}
+
+void sync_overlay_state(PlayerApp* app) {
+    if (!app) return;
+    OverlayStateSnapshot snap{};
+    snap.host_name = app->cfg.host_name;
+    snap.route_label = app->cfg.route_label;
+    snap.fullscreen = app->fullscreen;
+    snap.relative_mouse = app->relative_mouse;
+    snap.capture_system_keys = app->capture_system_keys;
+    snap.scale_mode = app->video.scale_mode();
+    snap.audio_muted = app->audio.muted();
+    snap.audio_volume = app->audio.volume();
+    snap.show_stats_hud = app->show_stats_hud;
+
+    uint32_t rtt = 0;
+    uint32_t rtt_var = 0;
+    if (app->streaming.load(std::memory_order_acquire) && LiGetEstimatedRttInfo(&rtt, &rtt_var)) {
+        snap.rtt_ms = static_cast<int>(rtt);
+    } else {
+        snap.rtt_ms = -1;
+    }
+
+    const VideoStats vs = app->video.stats();
+    snap.rendered_fps = vs.rendered_fps;
+    snap.bitrate_kbps = vs.bitrate_kbps;
+    snap.stream_width = vs.stream_width;
+    snap.stream_height = vs.stream_height;
+    snap.hw_decoder = vs.hw_decoder;
+    snap.codec_name = vs.codec_name;
+    app->overlay.update_state(snap);
+}
+
 void update_window_title(PlayerApp* app) {
     if (!app || !app->hwnd) return;
     std::string title = "FlashLink · " + app->cfg.host_name + "（" + app->cfg.route_label + "）";
     if (app->relative_mouse) {
-        title += " · 游戏相对鼠标 [Ctrl+Alt+Shift+M 切换 / Z 释放]";
-    } else {
-        title += " · Alt+Enter 全屏 · Ctrl+Alt+Shift+M 相对鼠标";
-    }
-    if (!app->capture_system_keys) {
-        title += " · 系统键未透传 [Ctrl+Alt+Shift+K 开启]";
+        title += " · 游戏相对鼠标 [Ctrl+Alt+Shift+Z 释放]";
     }
     SetWindowTextW(app->hwnd, utf8_to_wide(title).c_str());
+}
+
+void send_shortcut_combo(PlayerApp* app, ShortcutCombo combo) {
+    if (!app || !app->streaming.load(std::memory_order_acquire)) return;
+    auto tap = [](short vk, char mod) {
+        LiSendKeyboardEvent2(vk, KEY_ACTION_DOWN, mod, 0);
+        LiSendKeyboardEvent2(vk, KEY_ACTION_UP, 0, 0);
+    };
+    auto chord = [&](const std::vector<short>& vks, char mod, const char* label) {
+        for (short vk : vks) {
+            LiSendKeyboardEvent2(vk, KEY_ACTION_DOWN, mod, 0);
+        }
+        for (auto it = vks.rbegin(); it != vks.rend(); ++it) {
+            LiSendKeyboardEvent2(*it, KEY_ACTION_UP, 0, 0);
+        }
+        app->overlay.show_toast(std::string("已发送 ") + label);
+        app->video.redraw_overlay();
+    };
+    const auto vk_code = [](int vk) -> short { return static_cast<short>(0x8000 | (vk & 0xFF)); };
+    switch (combo) {
+        case ShortcutCombo::CtrlAltDel:
+            chord({vk_code(VK_LCONTROL), vk_code(VK_LMENU), vk_code(VK_DELETE)},
+                  MODIFIER_CTRL | MODIFIER_ALT, "Ctrl+Alt+Del");
+            break;
+        case ShortcutCombo::TaskManager:
+            chord({vk_code(VK_LCONTROL), vk_code(VK_LSHIFT), vk_code(VK_ESCAPE)},
+                  MODIFIER_CTRL | MODIFIER_SHIFT, "Ctrl+Shift+Esc（任务管理器）");
+            break;
+        case ShortcutCombo::LockScreen:
+            chord({vk_code(VK_LWIN), vk_code('L')}, MODIFIER_META, "Win+L（锁定电脑）");
+            break;
+        case ShortcutCombo::ShowDesktop:
+            chord({vk_code(VK_LWIN), vk_code('D')}, MODIFIER_META, "Win+D（显示桌面）");
+            break;
+        case ShortcutCombo::AltTab:
+            tap(vk_code(VK_TAB), MODIFIER_ALT);
+            app->overlay.show_toast("已发送 Alt+Tab");
+            app->video.redraw_overlay();
+            break;
+        case ShortcutCombo::Screenshot:
+            chord({vk_code(VK_LWIN), vk_code(VK_LSHIFT), vk_code('S')},
+                  MODIFIER_META | MODIFIER_SHIFT, "Win+Shift+S（远程截图）");
+            break;
+    }
 }
 
 void set_relative_mouse(PlayerApp* app, bool enable) {
@@ -358,11 +456,15 @@ void set_relative_mouse(PlayerApp* app, bool enable) {
         MapWindowPoints(app->hwnd, nullptr, reinterpret_cast<POINT*>(&rc), 2);
         ClipCursor(&rc);
         while (ShowCursor(FALSE) >= 0) {}
+        app->overlay.show_toast("已切换至游戏相对鼠标 · 按 Ctrl+Alt+Shift+Z 释放", 2600);
     } else {
         ClipCursor(nullptr);
         while (ShowCursor(TRUE) < 0) {}
+        app->overlay.show_toast("已恢复办公绝对鼠标", 1800);
     }
     update_window_title(app);
+    sync_overlay_state(app);
+    app->video.redraw_overlay();
 }
 
 void toggle_fullscreen(PlayerApp* app) {
@@ -379,6 +481,7 @@ void toggle_fullscreen(PlayerApp* app) {
                          mi.rcMonitor.bottom - mi.rcMonitor.top,
                          SWP_NOOWNERZORDER | SWP_FRAMECHANGED);
             app->fullscreen = true;
+            app->overlay.show_toast("已进入无边框全屏 · 移至顶部边缘展开控制栏", 2400);
         }
     } else {
         SetWindowLongPtrW(app->hwnd, GWL_STYLE, style | WS_OVERLAPPEDWINDOW);
@@ -386,6 +489,7 @@ void toggle_fullscreen(PlayerApp* app) {
         SetWindowPos(app->hwnd, nullptr, 0, 0, 0, 0,
                      SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOOWNERZORDER | SWP_FRAMECHANGED);
         app->fullscreen = false;
+        app->overlay.show_toast("已退出全屏", 1500);
     }
     if (app->relative_mouse) {
         RECT rc{};
@@ -393,6 +497,8 @@ void toggle_fullscreen(PlayerApp* app) {
         MapWindowPoints(app->hwnd, nullptr, reinterpret_cast<POINT*>(&rc), 2);
         ClipCursor(&rc);
     }
+    sync_overlay_state(app);
+    app->video.redraw_overlay();
 }
 
 short map_win32_vk(WPARAM vk, LPARAM lparam) {
@@ -497,6 +603,51 @@ LRESULT CALLBACK window_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) 
                     MapWindowPoints(hwnd, nullptr, reinterpret_cast<POINT*>(&rc), 2);
                     ClipCursor(&rc);
                 }
+                sync_overlay_state(app);
+                app->video.redraw_overlay();
+            }
+            return 0;
+        case WM_TIMER:
+            if (app && wparam == TIMER_OVERLAY_TICK && !app->closing.load(std::memory_order_acquire)) {
+                sync_overlay_state(app);
+                if (app->overlay.tick()) {
+                    app->video.redraw_overlay();
+                }
+            }
+            return 0;
+        case WM_APP_FIRST_FRAME:
+            if (app) {
+                if (app->cfg.start_fullscreen && !app->fullscreen) {
+                    toggle_fullscreen(app);
+                } else {
+                    app->overlay.show_toast("移至窗口顶部边缘可展开悬浮控制栏", 2400);
+                    sync_overlay_state(app);
+                    app->video.redraw_overlay();
+                }
+            }
+            return 0;
+        case WM_APP_FOCUS_WINDOW:
+            if (app && !app->closing.load(std::memory_order_acquire)) {
+                if (IsIconic(hwnd)) {
+                    ShowWindow(hwnd, SW_RESTORE);
+                } else {
+                    ShowWindow(hwnd, SW_SHOW);
+                }
+                SetForegroundWindow(hwnd);
+                BringWindowToTop(hwnd);
+            }
+            return 0;
+        case WM_APP_APPLY_THEME:
+            if (app) {
+                std::string accent;
+                bool dark = true;
+                {
+                    std::lock_guard<std::mutex> lock(app->pending_theme_mutex);
+                    accent = app->pending_accent;
+                    dark = app->pending_dark;
+                }
+                app->overlay.set_theme(accent, dark);
+                app->video.redraw_overlay();
             }
             return 0;
         case WM_CAPTURECHANGED:
@@ -529,7 +680,12 @@ LRESULT CALLBACK window_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) 
             }
             if (ctrl && alt && shift && wparam == 'K') {
                 app->capture_system_keys = !app->capture_system_keys;
+                app->overlay.show_toast(app->capture_system_keys
+                    ? "已开启系统快捷键透传"
+                    : "已关闭系统快捷键透传");
                 update_window_title(app);
+                sync_overlay_state(app);
+                app->video.redraw_overlay();
                 return 0;
             }
             if (ctrl && alt && shift && wparam == 'Q') {
@@ -554,16 +710,46 @@ LRESULT CALLBACK window_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) 
             }
             return 0;
         case WM_MOUSEMOVE:
-            if (app && app->streaming.load(std::memory_order_acquire) && !app->relative_mouse) {
+            if (app && !app->relative_mouse) {
+                if (!app->tracking_mouse_leave) {
+                    TRACKMOUSEEVENT tme{sizeof(tme), TME_LEAVE, hwnd, 0};
+                    if (TrackMouseEvent(&tme)) {
+                        app->tracking_mouse_leave = true;
+                    }
+                }
                 const int mx = GET_X_LPARAM(lparam);
                 const int my = GET_Y_LPARAM(lparam);
-                const VideoRect vr = app->video.current_video_rect();
-                int rx = mx - vr.left;
-                int ry = my - vr.top;
-                rx = std::max(0, std::min(vr.width, rx));
-                ry = std::max(0, std::min(vr.height, ry));
-                LiSendMousePositionEvent(static_cast<short>(rx), static_cast<short>(ry),
-                                         static_cast<short>(vr.width), static_cast<short>(vr.height));
+                RECT rc{};
+                GetClientRect(hwnd, &rc);
+                bool needs_redraw = false;
+                const bool consumed = app->overlay.on_mouse_move(
+                    mx, my, rc.right - rc.left, rc.bottom - rc.top,
+                    window_dpi_scale(hwnd), needs_redraw);
+                if (needs_redraw) {
+                    app->video.redraw_overlay();
+                }
+                if (consumed) {
+                    return 0;
+                }
+                if (app->streaming.load(std::memory_order_acquire)) {
+                    const VideoRect vr = app->video.current_video_rect();
+                    int rx = mx - vr.left;
+                    int ry = my - vr.top;
+                    rx = std::max(0, std::min(vr.width, rx));
+                    ry = std::max(0, std::min(vr.height, ry));
+                    LiSendMousePositionEvent(static_cast<short>(rx), static_cast<short>(ry),
+                                             static_cast<short>(vr.width), static_cast<short>(vr.height));
+                }
+            }
+            return 0;
+        case WM_MOUSELEAVE:
+            if (app) {
+                app->tracking_mouse_leave = false;
+                bool needs_redraw = false;
+                app->overlay.on_mouse_leave(needs_redraw);
+                if (needs_redraw) {
+                    app->video.redraw_overlay();
+                }
             }
             return 0;
         case WM_INPUT:
@@ -592,7 +778,26 @@ LRESULT CALLBACK window_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) 
         case WM_RBUTTONDOWN: case WM_RBUTTONUP:
         case WM_MBUTTONDOWN: case WM_MBUTTONUP:
         case WM_XBUTTONDOWN: case WM_XBUTTONUP: {
-            if (!app || !app->streaming.load(std::memory_order_acquire)) break;
+            if (!app) break;
+            if ((msg == WM_LBUTTONDOWN || msg == WM_LBUTTONUP) && !app->relative_mouse) {
+                RECT rc{};
+                GetClientRect(hwnd, &rc);
+                bool needs_redraw = false;
+                const int mx = GET_X_LPARAM(lparam);
+                const int my = GET_Y_LPARAM(lparam);
+                const bool consumed = (msg == WM_LBUTTONDOWN)
+                    ? app->overlay.on_mouse_down(mx, my, rc.right - rc.left, rc.bottom - rc.top,
+                                                 window_dpi_scale(hwnd), needs_redraw)
+                    : app->overlay.on_mouse_up(mx, my, rc.right - rc.left, rc.bottom - rc.top,
+                                               window_dpi_scale(hwnd), needs_redraw);
+                if (needs_redraw) {
+                    app->video.redraw_overlay();
+                }
+                if (consumed) {
+                    return 0;
+                }
+            }
+            if (!app->streaming.load(std::memory_order_acquire)) break;
             int button;
             switch (msg) {
                 case WM_LBUTTONDOWN: case WM_LBUTTONUP: button = BUTTON_LEFT; break;
@@ -625,6 +830,8 @@ LRESULT CALLBACK window_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) 
         case WM_CLOSE:
         case WM_APP_STREAM_ENDED:
             if (app && !app->closing.exchange(true)) {
+                app->alive->store(false, std::memory_order_release);
+                KillTimer(hwnd, TIMER_OVERLAY_TICK);
                 if (msg == WM_CLOSE) emit_event("user_closed");
                 release_input(app);
                 set_relative_mouse(app, false);
@@ -637,8 +844,10 @@ LRESULT CALLBACK window_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) 
             DestroyWindow(hwnd);
             return 0;
         case WM_DESTROY:
-            if (app) release_input(app);
+            KillTimer(hwnd, TIMER_OVERLAY_TICK);
             if (app) {
+                app->alive->store(false, std::memory_order_release);
+                release_input(app);
                 set_relative_mouse(app, false);
                 app->closing.store(true, std::memory_order_release);
                 SetEvent(app->close_event);
@@ -710,7 +919,15 @@ int WINAPI wWinMain(HINSTANCE hinstance, HINSTANCE, PWSTR, int) {
     if (extract_json_i64(line, "aes_iv_u32", tmp))
         app->cfg.aes_iv_u32 = static_cast<uint32_t>(tmp);
     extract_json_bool(line, "capture_system_keys", app->cfg.capture_system_keys);
+    extract_json_string(line, "accent", app->cfg.accent);
+    extract_json_bool(line, "dark", app->cfg.dark);
+    extract_json_bool(line, "start_fullscreen", app->cfg.start_fullscreen);
+    extract_json_bool(line, "show_stats_hud", app->cfg.show_stats_hud);
+    extract_json_string(line, "scale_mode", app->cfg.scale_mode);
     app->capture_system_keys = app->cfg.capture_system_keys;
+    app->show_stats_hud = app->cfg.show_stats_hud;
+    app->video.set_scale_mode(parse_scale_mode(app->cfg.scale_mode));
+    app->overlay.set_theme(app->cfg.accent, app->cfg.dark);
 
     if (app->cfg.address.empty() || app->cfg.aes_key_hex.size() != 32) {
         emit_event("error", "播放器启动配置不完整。");
@@ -743,6 +960,91 @@ int WINAPI wWinMain(HINSTANCE hinstance, HINSTANCE, PWSTR, int) {
         return 1;
     }
     update_window_title(app.get());
+    sync_overlay_state(app.get());
+
+    OverlayActions overlay_actions{};
+    overlay_actions.toggle_fullscreen = [raw = app.get()] { toggle_fullscreen(raw); };
+    overlay_actions.minimize_window = [raw = app.get()] {
+        if (raw && raw->hwnd) ShowWindow(raw->hwnd, SW_MINIMIZE);
+    };
+    overlay_actions.disconnect = [raw = app.get()] {
+        if (raw && raw->hwnd) SendMessageW(raw->hwnd, WM_CLOSE, 0, 0);
+    };
+    overlay_actions.set_relative_mouse = [raw = app.get()](bool enable) {
+        set_relative_mouse(raw, enable);
+    };
+    overlay_actions.set_capture_system_keys = [raw = app.get()](bool enable) {
+        if (!raw) return;
+        raw->capture_system_keys = enable;
+        raw->overlay.show_toast(enable ? "已开启系统快捷键透传" : "已关闭系统快捷键透传");
+        update_window_title(raw);
+        sync_overlay_state(raw);
+        raw->video.redraw_overlay();
+    };
+    overlay_actions.set_scale_mode = [raw = app.get()](ScaleMode mode) {
+        if (!raw) return;
+        raw->video.set_scale_mode(mode);
+        const char* label = (mode == ScaleMode::Fill) ? "铺满窗口"
+                          : (mode == ScaleMode::Original) ? "1:1 原尺寸"
+                                                          : "等比自适应";
+        raw->overlay.show_toast(std::string("画面适配：") + label);
+        sync_overlay_state(raw);
+        raw->video.redraw_overlay();
+    };
+    overlay_actions.set_audio_muted = [raw = app.get()](bool muted) {
+        if (!raw) return;
+        raw->audio.set_muted(muted);
+        raw->overlay.show_toast(muted ? "本机已静音" : "已恢复本机声音");
+        sync_overlay_state(raw);
+        raw->video.redraw_overlay();
+    };
+    overlay_actions.set_audio_volume = [raw = app.get()](float vol) {
+        if (!raw) return;
+        raw->audio.set_volume(vol);
+        sync_overlay_state(raw);
+    };
+    overlay_actions.set_show_stats_hud = [raw = app.get()](bool show) {
+        if (!raw) return;
+        raw->show_stats_hud = show;
+        sync_overlay_state(raw);
+        raw->video.redraw_overlay();
+    };
+    overlay_actions.send_shortcut = [raw = app.get()](ShortcutCombo combo) {
+        send_shortcut_combo(raw, combo);
+    };
+    app->overlay.set_actions(std::move(overlay_actions));
+    app->video.set_overlay_callback(
+        [raw = app.get()](ID2D1DeviceContext* dc, IDWriteFactory* dwrite,
+                          int width, int height, float dpi_scale) {
+            if (raw) raw->overlay.render(dc, dwrite, width, height, dpi_scale);
+        });
+    SetTimer(app->hwnd, TIMER_OVERLAY_TICK, 100, nullptr);
+
+    // Background stdin command reader for live commands from the Rust host backend.
+    std::thread([raw = app.get(), alive = app->alive, hwnd = app->hwnd] {
+        std::string cmd_line;
+        while (alive->load(std::memory_order_acquire) && std::getline(std::cin, cmd_line)) {
+            if (!alive->load(std::memory_order_acquire)) break;
+            std::string cmd;
+            if (!extract_json_string(cmd_line, "cmd", cmd)) continue;
+            if (cmd == "focus_window") {
+                PostMessageW(hwnd, WM_APP_FOCUS_WINDOW, 0, 0);
+            } else if (cmd == "set_theme") {
+                std::string accent = "pink";
+                bool dark = true;
+                extract_json_string(cmd_line, "accent", accent);
+                extract_json_bool(cmd_line, "dark", dark);
+                {
+                    std::lock_guard<std::mutex> lock(raw->pending_theme_mutex);
+                    raw->pending_accent = accent;
+                    raw->pending_dark = dark;
+                }
+                PostMessageW(hwnd, WM_APP_APPLY_THEME, 0, 0);
+            } else if (cmd == "disconnect") {
+                PostMessageW(hwnd, WM_CLOSE, 0, 0);
+            }
+        }
+    }).detach();
 
     RAWINPUTDEVICE rid{};
     rid.usUsagePage = 0x01;
