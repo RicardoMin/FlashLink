@@ -1184,10 +1184,10 @@ index 42bc0c7..4f92170 100644
      public void keyboardEvent(boolean buttonDown, short keyCode) {
          short keyMap = keyboardTranslator.translate(keyCode, -1);
 diff --git a/app/src/main/java/com/limelight/binding/input/ControllerHandler.java b/app/src/main/java/com/limelight/binding/input/ControllerHandler.java
-index afe989f..f9c1704 100644
+index afe989f..385c298 100644
 --- a/app/src/main/java/com/limelight/binding/input/ControllerHandler.java
 +++ b/app/src/main/java/com/limelight/binding/input/ControllerHandler.java
-@@ -108,6 +108,12 @@ public class ControllerHandler implements InputManager.InputDeviceListener, UsbD
+@@ -108,6 +108,22 @@ public class ControllerHandler implements InputManager.InputDeviceListener, UsbD
  
      private final SparseArray<InputDeviceContext> inputDeviceContexts = new SparseArray<>();
      private final SparseArray<UsbDeviceContext> usbDeviceContexts = new SparseArray<>();
@@ -1197,10 +1197,20 @@ index afe989f..f9c1704 100644
 +    // send its old state after the pause and the neutral packet went out.
 +    private final Object usbGamepadLock = new Object();
 +    private boolean usbGamepadForwarding = true;
++    private boolean oscActive;
++    private boolean oscArrivalSent;
++    private static final int OSC_SUPPORTED_BUTTONS =
++            ControllerPacket.A_FLAG | ControllerPacket.B_FLAG |
++            ControllerPacket.X_FLAG | ControllerPacket.Y_FLAG |
++            ControllerPacket.UP_FLAG | ControllerPacket.DOWN_FLAG |
++            ControllerPacket.LEFT_FLAG | ControllerPacket.RIGHT_FLAG |
++            ControllerPacket.LB_FLAG | ControllerPacket.RB_FLAG |
++            ControllerPacket.PLAY_FLAG | ControllerPacket.BACK_FLAG |
++            ControllerPacket.LS_CLK_FLAG | ControllerPacket.RS_CLK_FLAG;
  
      private final NvConnection conn;
      private final Activity activityContext;
-@@ -265,27 +271,29 @@ public class ControllerHandler implements InputManager.InputDeviceListener, UsbD
+@@ -265,27 +281,31 @@ public class ControllerHandler implements InputManager.InputDeviceListener, UsbD
      }
  
      public void stop() {
@@ -1216,6 +1226,8 @@ index afe989f..f9c1704 100644
 -        stopped = true;
 +            // Stop new device contexts from being created or used
 +            stopped = true;
++            oscActive = false;
++            oscArrivalSent = false;
  
 -        // Unregister our input device callbacks
 -        inputManager.unregisterInputDeviceListener(this);
@@ -1246,7 +1258,7 @@ index afe989f..f9c1704 100644
      }
  
      public void destroy() {
-@@ -325,9 +333,25 @@ public class ControllerHandler implements InputManager.InputDeviceListener, UsbD
+@@ -325,9 +345,25 @@ public class ControllerHandler implements InputManager.InputDeviceListener, UsbD
          return (device.getSources() & InputDevice.SOURCE_GAMEPAD) == InputDevice.SOURCE_GAMEPAD;
      }
  
@@ -1273,7 +1285,7 @@ index afe989f..f9c1704 100644
          }
  
          if (hasJoystickAxes(device) || hasGamepadButtons(device)) {
-@@ -357,8 +381,13 @@ public class ControllerHandler implements InputManager.InputDeviceListener, UsbD
+@@ -357,8 +393,13 @@ public class ControllerHandler implements InputManager.InputDeviceListener, UsbD
              }
          }
  
@@ -1289,7 +1301,7 @@ index afe989f..f9c1704 100644
      }
  
      public static short getAttachedControllerMask(Context context) {
-@@ -423,6 +452,107 @@ public class ControllerHandler implements InputManager.InputDeviceListener, UsbD
+@@ -423,6 +464,106 @@ public class ControllerHandler implements InputManager.InputDeviceListener, UsbD
          }
      }
  
@@ -1358,7 +1370,6 @@ index afe989f..f9c1704 100644
 +            if (stopped) {
 +                return;
 +            }
-+
 +            int releasedNumbers = 0;
 +            for (int i = 0; i < inputDeviceContexts.size(); i++) {
 +                InputDeviceContext context = inputDeviceContexts.valueAt(i);
@@ -1397,7 +1408,25 @@ index afe989f..f9c1704 100644
      private boolean isAssociatedJoystick(InputDevice originalDevice, InputDevice possibleAssociatedJoystick) {
          if (possibleAssociatedJoystick == null) {
              return false;
-@@ -2816,18 +2946,24 @@ public class ControllerHandler implements InputManager.InputDeviceListener, UsbD
+@@ -1088,7 +1229,7 @@ public class ControllerHandler implements InputManager.InputDeviceListener, UsbD
+ 
+     private short getActiveControllerMask() {
+         if (prefConfig.multiController) {
+-            return (short)(currentControllers | initialControllers | (prefConfig.onscreenController ? 1 : 0));
++            return (short)(currentControllers | initialControllers | ((prefConfig.onscreenController || oscActive) ? 1 : 0));
+         }
+         else {
+             // Only Player 1 is active with multi-controller disabled
+@@ -2115,7 +2256,7 @@ public class ControllerHandler implements InputManager.InputDeviceListener, UsbD
+             // If we didn't find a matching device, it must be the on-screen
+             // controls that triggered the rumble. Vibrate the device if
+             // the user has requested that behavior.
+-            if (!foundMatchingDevice && prefConfig.onscreenController && !prefConfig.onlyL3R3 && prefConfig.vibrateOsc) {
++            if (!foundMatchingDevice && (prefConfig.onscreenController || oscActive) && !prefConfig.onlyL3R3 && prefConfig.vibrateOsc) {
+                 rumbleSingleVibrator(deviceVibrator, lowFreqMotor, highFreqMotor);
+             }
+             else if (foundMatchingDevice && !vibrated && prefConfig.vibrateFallbackToDevice) {
+@@ -2816,18 +2957,40 @@ public class ControllerHandler implements InputManager.InputDeviceListener, UsbD
                                 short leftStickX, short leftStickY,
                                 short rightStickX, short rightStickY,
                                 byte leftTrigger, byte rightTrigger) {
@@ -1406,6 +1435,22 @@ index afe989f..f9c1704 100644
 +        synchronized (usbGamepadLock) {
 +            if (stopped) {
 +                return;
++            }
++
++            // Ensure Player 1 is present in activeGamepadMask even when Moonlight's built-in
++            // onscreenController pref is disabled (FlashLink drives virtual gamepad via its own overlay).
++            oscActive = true;
++            if (!oscArrivalSent) {
++                oscArrivalSent = true;
++                short capabilities = MoonBridge.LI_CCAP_ANALOG_TRIGGERS;
++                if (deviceVibrator != null && deviceVibrator.hasVibrator()) {
++                    capabilities |= MoonBridge.LI_CCAP_RUMBLE;
++                }
++                conn.sendControllerArrivalEvent((byte) defaultContext.controllerNumber,
++                        getActiveControllerMask(),
++                        MoonBridge.LI_CTYPE_XBOX,
++                        OSC_SUPPORTED_BUTTONS,
++                        capabilities);
 +            }
 +
 +            defaultContext.leftStickX = leftStickX;
@@ -1430,7 +1475,7 @@ index afe989f..f9c1704 100644
      }
  
      @Override
-@@ -2835,59 +2971,65 @@ public class ControllerHandler implements InputManager.InputDeviceListener, UsbD
+@@ -2835,59 +2998,64 @@ public class ControllerHandler implements InputManager.InputDeviceListener, UsbD
                                        float leftStickX, float leftStickY,
                                        float rightStickX, float rightStickY,
                                        float leftTrigger, float rightTrigger) {
@@ -1515,17 +1560,16 @@ index afe989f..f9c1704 100644
      public void deviceAdded(AbstractController controller) {
 -        if (stopped) {
 -            return;
--        }
 +        synchronized (usbGamepadLock) {
 +            if (stopped) {
 +                return;
 +            }
- 
--        UsbDeviceContext context = createUsbDeviceContextForDevice(controller);
--        usbDeviceContexts.put(controller.getControllerId(), context);
 +            UsbDeviceContext context = createUsbDeviceContextForDevice(controller);
 +            usbDeviceContexts.put(controller.getControllerId(), context);
-+        }
+         }
+-
+-        UsbDeviceContext context = createUsbDeviceContextForDevice(controller);
+-        usbDeviceContexts.put(controller.getControllerId(), context);
      }
  
      class GenericControllerContext {

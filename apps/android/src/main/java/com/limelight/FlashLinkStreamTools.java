@@ -87,8 +87,14 @@ final class FlashLinkStreamTools {
     }
 
     void attachOverlays() {
-        // Virtual gamepad and pinned keys stay underneath the floating keyboard and control dock.
-        game.addContentView(gamepadOverlay, new FrameLayout.LayoutParams(MATCH, MATCH));
+        // Mount each gamepad control directly into the touch-splitting FrameLayout alongside
+        // backgroundTouchView so holding a wheel/button never blocks another finger from rotating
+        // the camera or dragging the stream view.
+        View bg = game.findViewById(R.id.backgroundTouchView);
+        FrameLayout host = bg != null && bg.getParent() instanceof FrameLayout
+                ? (FrameLayout) bg.getParent()
+                : game.findViewById(android.R.id.content);
+        gamepadOverlay.attachTo(host);
         game.addContentView(customOverlay, new FrameLayout.LayoutParams(MATCH, MATCH));
     }
 
@@ -549,7 +555,7 @@ final class FlashLinkStreamTools {
         FlashLinkGamepadStatus.Reply reply = game.gamepadStatus();
         if (reply == null || reply.state == FlashLinkGamepadStatus.State.UNKNOWN
                 || reply.state == FlashLinkGamepadStatus.State.LEGACY) {
-            gamepadStatusBanner.setText("当前使用手柄映射，需电脑端已启用虚拟手柄驱动（ViGEmBus）。");
+            gamepadStatusBanner.setText("当前使用手柄映射，需电脑端安装并启用 ViGEmBus 虚拟手柄驱动（可在 Windows 主机「设置 → 常规设置」安装）。");
             gamepadStatusBanner.setTextColor(palette.muted);
             gamepadStatusBanner.setVisibility(View.VISIBLE);
         } else if (reply.state == FlashLinkGamepadStatus.State.READY) {

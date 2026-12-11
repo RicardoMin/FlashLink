@@ -5,8 +5,8 @@ import java.util.EnumMap;
 import java.util.Map;
 
 /**
- * Pure configuration, preset visibility, normalized safe-area layout, and persistence codec
- * for FlashLink's virtual wheel and virtual gamepad overlay.
+ * Pure configuration, preset visibility, normalized safe-area layout, responsive sizing,
+ * and persistence codec for FlashLink's virtual wheel and virtual gamepad overlay.
  */
 final class FlashLinkGamepadLayout {
     static final float MIN_OPACITY = 0.20f;
@@ -21,7 +21,11 @@ final class FlashLinkGamepadLayout {
     static final float MAX_ELEMENT_SCALE = 1.60f;
     static final float DEFAULT_ELEMENT_SCALE = 1.00f;
 
-    private static final String FORMAT_VERSION = "v1";
+    static final float MIN_RESPONSIVE_SCALE = 0.78f;
+    static final float MAX_RESPONSIVE_SCALE = 1.30f;
+
+    private static final String FORMAT_VERSION = "v2";
+    private static final String LEGACY_FORMAT_VERSION = "v1";
 
     enum Preset {
         OFF("关闭"),
@@ -39,6 +43,10 @@ final class FlashLinkGamepadLayout {
             return this != OFF;
         }
 
+        boolean isGamepadPreset() {
+            return this == COMPACT || this == FULL;
+        }
+
         static Preset parse(String name, Preset fallback) {
             if (name == null) return fallback;
             for (Preset preset : values()) {
@@ -48,28 +56,38 @@ final class FlashLinkGamepadLayout {
         }
     }
 
+    /**
+     * Ergonomic Xbox / handheld-style default positions and base sizes (at 360dp reference height).
+     *
+     * Verified non-overlapping across 16:9 phones (640x360dp), 20:9 phones (800x360dp), and
+     * tablets while keeping the center viewport wide open for gameplay and camera touch-dragging.
+     */
     enum ElementId {
-        WHEEL("虚拟轮盘", 0.06f, 0.80f),
-        DPAD("十字方向键", 0.25f, 0.86f),
-        RIGHT_STICK("右摇杆", 0.74f, 0.86f),
-        FACE_BUTTONS("ABXY 按键", 0.94f, 0.78f),
-        LT("LT 扳机", 0.04f, 0.16f),
-        LB("LB 肩键", 0.04f, 0.34f),
-        RT("RT 扳机", 0.96f, 0.16f),
-        RB("RB 肩键", 0.96f, 0.34f),
-        BACK("Back", 0.41f, 0.08f),
-        START("Start", 0.59f, 0.08f),
-        L3("L3", 0.24f, 0.58f),
-        R3("R3", 0.76f, 0.58f);
+        WHEEL("虚拟轮盘", 0.04f, 0.72f, 132, 132),
+        DPAD("十字方向键", 0.31f, 0.90f, 104, 104),
+        RIGHT_STICK("右摇杆", 0.69f, 0.90f, 112, 112),
+        FACE_BUTTONS("ABXY 按键", 0.96f, 0.68f, 132, 132),
+        LT("LT 扳机", 0.03f, 0.05f, 64, 38),
+        LB("LB 肩键", 0.17f, 0.05f, 64, 36),
+        RT("RT 扳机", 0.97f, 0.05f, 64, 38),
+        RB("RB 肩键", 0.83f, 0.05f, 64, 36),
+        BACK("Back", 0.44f, 0.05f, 54, 28),
+        START("Start", 0.56f, 0.05f, 54, 28),
+        L3("L3", 0.03f, 0.27f, 46, 30),
+        R3("R3", 0.97f, 0.27f, 46, 30);
 
         final String label;
         final float defaultX;
         final float defaultY;
+        final int baseWidthDp;
+        final int baseHeightDp;
 
-        ElementId(String label, float defaultX, float defaultY) {
+        ElementId(String label, float defaultX, float defaultY, int baseWidthDp, int baseHeightDp) {
             this.label = label;
             this.defaultX = defaultX;
             this.defaultY = defaultY;
+            this.baseWidthDp = baseWidthDp;
+            this.baseHeightDp = baseHeightDp;
         }
 
         boolean defaultVisibleFor(Preset preset) {
@@ -134,12 +152,28 @@ final class FlashLinkGamepadLayout {
             return config;
         }
 
-        /** Switches preset while keeping custom positions and scales, updating visibility to the preset defaults. */
+        /**
+         * Switches preset while preserving custom positions and scales.
+         *
+         * Entering a gamepad preset (COMPACT / FULL) automatically aligns the directional wheel
+         * to LEFT_STICK so all on-screen controls speak unified Xbox gamepad input out of the box;
+         * switching back from a gamepad preset to WHEEL_ONLY restores WASD for KBM play.
+         */
         void applyPreset(Preset next) {
             if (next == null) return;
+            Preset previous = this.preset;
             preset = next;
+            if (next.isGamepadPreset() && !previous.isGamepadPreset()) {
+                wheelMode = FlashLinkVirtualWheelLogic.MappingMode.LEFT_STICK;
+            } else if (next == Preset.WHEEL_ONLY && previous.isGamepadPreset()) {
+                wheelMode = FlashLinkVirtualWheelLogic.MappingMode.WASD;
+            }
+            applyPresetVisibility(next);
+        }
+
+        private void applyPresetVisibility(Preset target) {
             for (ElementId id : ElementId.values()) {
-                element(id).visible = id.defaultVisibleFor(next);
+                element(id).visible = id.defaultVisibleFor(target);
             }
         }
 
@@ -195,6 +229,20 @@ final class FlashLinkGamepadLayout {
 
     private FlashLinkGamepadLayout() {}
 
+    /**
+     * Scales base dp sizes proportionally to the available safe area (referenced against a 640x360dp
+     * landscape phone) so controls stay non-overlapping on compact phones and comfortable on tablets.
+     */
+    static float responsiveScale(float safeWidthDp, float safeHeightDp) {
+        if (!Float.isFinite(safeWidthDp) || !Float.isFinite(safeHeightDp)
+                || safeWidthDp <= 0f || safeHeightDp <= 0f) {
+            return 1.0f;
+        }
+        float byHeight = safeHeightDp / 360f;
+        float byWidth = safeWidthDp / 640f;
+        return clamp(Math.min(byHeight, byWidth), MIN_RESPONSIVE_SCALE, MAX_RESPONSIVE_SCALE);
+    }
+
     static float clampOpacity(float value) {
         if (!Float.isFinite(value)) return DEFAULT_OPACITY;
         return clamp(value, MIN_OPACITY, MAX_OPACITY);
@@ -241,7 +289,10 @@ final class FlashLinkGamepadLayout {
         Profile profile = new Profile();
         if (encoded == null || encoded.isEmpty()) return profile;
         String[] parts = encoded.split("\\|", -1);
-        if (parts.length < 6 || !FORMAT_VERSION.equals(parts[0].trim())) {
+        if (parts.length < 6) return profile;
+        String version = parts[0].trim();
+        boolean isLegacyV1 = LEGACY_FORMAT_VERSION.equals(version);
+        if (!FORMAT_VERSION.equals(version) && !isLegacyV1) {
             return profile;
         }
         profile.preset = Preset.parse(parts[1], Preset.OFF);
@@ -252,8 +303,9 @@ final class FlashLinkGamepadLayout {
         profile.hapticEnabled = !"0".equals(parts[5].trim());
 
         // Initialize element defaults for the decoded preset before applying saved overrides.
-        profile.applyPreset(profile.preset);
-        if (parts.length >= 7 && !parts[6].isEmpty()) {
+        // Legacy v1 layouts upgrade element coordinates to the non-overlapping v2 defaults.
+        profile.applyPresetVisibility(profile.preset);
+        if (!isLegacyV1 && parts.length >= 7 && !parts[6].isEmpty()) {
             for (String record : parts[6].split(";")) {
                 String[] fields = record.split(",");
                 if (fields.length != 5) continue;

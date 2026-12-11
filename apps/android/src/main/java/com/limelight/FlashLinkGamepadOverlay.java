@@ -4,13 +4,13 @@ package com.limelight;
 import android.content.Context;
 import android.content.res.ColorStateList;
 import android.graphics.Rect;
-import android.graphics.Region;
 import android.os.Build;
 import android.view.DisplayCutout;
 import android.view.Gravity;
 import android.view.MotionEvent;
 import android.view.View;
 import android.view.ViewConfiguration;
+import android.view.ViewGroup;
 import android.view.WindowInsets;
 import android.widget.FrameLayout;
 import android.widget.LinearLayout;
@@ -21,25 +21,15 @@ import java.util.EnumMap;
 import java.util.Map;
 
 /**
- * Translucent on-screen virtual wheel and virtual gamepad overlay pinned over the stream.
+ * Translucent on-screen virtual wheel and virtual gamepad controller pinned over the stream.
  *
- * Only active control views consume touches; the container itself is non-clickable with motion
- * event splitting enabled so simultaneous wheel, shortcut, and stream-touch gestures never clash.
+ * Each control view is mounted directly as a sibling of {@code backgroundTouchView} inside the
+ * activity's touch-splitting {@link FrameLayout} rather than wrapped in a full-screen container.
+ * That matches Moonlight's native {@code VirtualController} hierarchy and avoids Android's
+ * {@code ViewGroup} split-touch pitfall where a full-screen wrapper with an active touch target
+ * would capture subsequent pointers meant for trackpad/camera movement underneath.
  */
-final class FlashLinkGamepadOverlay extends FrameLayout {
-    private static final int WHEEL_BASE_DP = 148;
-    private static final int RIGHT_STICK_BASE_DP = 136;
-    private static final int FACE_CLUSTER_BASE_DP = 154;
-    private static final int DPAD_BASE_DP = 136;
-    private static final int TRIGGER_W_DP = 72;
-    private static final int TRIGGER_H_DP = 44;
-    private static final int BUMPER_W_DP = 72;
-    private static final int BUMPER_H_DP = 38;
-    private static final int MENU_W_DP = 58;
-    private static final int MENU_H_DP = 32;
-    private static final int STICK_CLICK_W_DP = 48;
-    private static final int STICK_CLICK_H_DP = 38;
-
+final class FlashLinkGamepadOverlay {
     private static final int SRC_DPAD = 1;
     private static final int SRC_FACE = 2;
     private static final int SRC_LB = 3;
@@ -60,19 +50,15 @@ final class FlashLinkGamepadOverlay extends FrameLayout {
     private static final class Slot {
         final FlashLinkGamepadLayout.ElementId id;
         final View view;
-        final int baseWidthDp;
-        final int baseHeightDp;
         final Runnable cancelTouch;
         final EditVisualUpdater editVisual;
         final AppearanceUpdater appearance;
         boolean dragging;
 
-        Slot(FlashLinkGamepadLayout.ElementId id, View view, int baseWidthDp, int baseHeightDp,
+        Slot(FlashLinkGamepadLayout.ElementId id, View view,
              Runnable cancelTouch, EditVisualUpdater editVisual, AppearanceUpdater appearance) {
             this.id = id;
             this.view = view;
-            this.baseWidthDp = baseWidthDp;
-            this.baseHeightDp = baseHeightDp;
             this.cancelTouch = cancelTouch;
             this.editVisual = editVisual;
             this.appearance = appearance;
@@ -87,6 +73,7 @@ final class FlashLinkGamepadOverlay extends FrameLayout {
         void update(float opacity, boolean haptic);
     }
 
+    private final Context context;
     private final FlashLinkDesign.Palette palette;
     private final FlashLinkGamepadStore store;
     private final FlashLinkGamepadState gamepadState;
@@ -99,12 +86,28 @@ final class FlashLinkGamepadOverlay extends FrameLayout {
     private final EnumMap<FlashLinkGamepadLayout.ElementId, Slot> slots =
             new EnumMap<>(FlashLinkGamepadLayout.ElementId.class);
 
+    // Zero-size, non-touchable view kept in the host solely to observe window insets & detachment
+    // without clobbering the host's own OnApplyWindowInsetsListener or stealing touches.
+    private final View anchor;
     private final LinearLayout editBar;
     private final TextView editTitle;
     private final SeekBar elementScaleBar;
     private final TextView elementScaleValue;
     private final TextView hideElementBtn;
     private final TextView restoreHiddenBtn;
+
+    private FrameLayout host;
+    private boolean relayoutScheduled;
+    private final Runnable relayoutTask = () -> {
+        relayoutScheduled = false;
+        layoutSlots();
+    };
+    private final View.OnLayoutChangeListener hostLayoutListener =
+            (v, l, t, r, b, oldL, oldT, oldR, oldB) -> {
+                if (l != oldL || t != oldT || r != oldR || b != oldB) {
+                    scheduleLayoutSlots();
+                }
+            };
 
     private boolean layerVisible = true;
     private boolean editing;
@@ -113,18 +116,31 @@ final class FlashLinkGamepadOverlay extends FrameLayout {
     private Slot dragSlot;
     private float dragGrabX, dragGrabY;
     private int dragInitialLeft, dragInitialTop;
+    private int dragLastLeft, dragLastTop;
     private boolean dragMoved;
 
     FlashLinkGamepadOverlay(Context context, FlashLinkGamepadStore store, HostSink sink) {
-        super(context);
+        this.context = context;
         this.store = store;
         this.palette = FlashLinkDesign.overVideo(context);
         this.slop = ViewConfiguration.get(context).getScaledTouchSlop();
 
-        setClickable(false);
-        setFocusable(false);
-        setFocusableInTouchMode(false);
-        setMotionEventSplittingEnabled(true);
+        anchor = new View(context) {
+            @Override public WindowInsets onApplyWindowInsets(WindowInsets insets) {
+                scheduleLayoutSlots();
+                return super.onApplyWindowInsets(insets);
+            }
+
+            @Override protected void onDetachedFromWindow() {
+                detachFromHost();
+                super.onDetachedFromWindow();
+            }
+        };
+        anchor.setWillNotDraw(true);
+        anchor.setClickable(false);
+        anchor.setFocusable(false);
+        anchor.setFocusableInTouchMode(false);
+        anchor.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
 
         gamepadState = new FlashLinkGamepadState(sink::sendGamepadState);
         wheelLogic = new FlashLinkVirtualWheelLogic(
@@ -142,7 +158,6 @@ final class FlashLinkGamepadOverlay extends FrameLayout {
                 (v, event) -> handleEditTouch(FlashLinkGamepadLayout.ElementId.WHEEL, event));
         registerSlot(new Slot(
                 FlashLinkGamepadLayout.ElementId.WHEEL, wheelView,
-                WHEEL_BASE_DP, WHEEL_BASE_DP,
                 wheelView::cancelTouch,
                 wheelView::setEditState,
                 (opacity, haptic) -> {
@@ -156,7 +171,6 @@ final class FlashLinkGamepadOverlay extends FrameLayout {
                 (v, event) -> handleEditTouch(FlashLinkGamepadLayout.ElementId.RIGHT_STICK, event));
         registerSlot(new Slot(
                 FlashLinkGamepadLayout.ElementId.RIGHT_STICK, rightStickView,
-                RIGHT_STICK_BASE_DP, RIGHT_STICK_BASE_DP,
                 rightStickView::cancelTouch,
                 rightStickView::setEditState,
                 (opacity, haptic) -> {
@@ -171,7 +185,6 @@ final class FlashLinkGamepadOverlay extends FrameLayout {
                 (v, event) -> handleEditTouch(FlashLinkGamepadLayout.ElementId.DPAD, event));
         registerSlot(new Slot(
                 FlashLinkGamepadLayout.ElementId.DPAD, dpadView,
-                DPAD_BASE_DP, DPAD_BASE_DP,
                 dpadView::cancelTouch,
                 dpadView::setEditState,
                 dpadView::setAppearance));
@@ -183,37 +196,36 @@ final class FlashLinkGamepadOverlay extends FrameLayout {
                 (v, event) -> handleEditTouch(FlashLinkGamepadLayout.ElementId.FACE_BUTTONS, event));
         registerSlot(new Slot(
                 FlashLinkGamepadLayout.ElementId.FACE_BUTTONS, faceButtonsView,
-                FACE_CLUSTER_BASE_DP, FACE_CLUSTER_BASE_DP,
                 faceButtonsView::cancelTouch,
                 faceButtonsView::setEditState,
                 faceButtonsView::setAppearance));
 
         // Triggers & bumpers.
         registerButton(context, FlashLinkGamepadLayout.ElementId.LT, "LT",
-                FlashLinkGamepadButtonView.Variant.TRIGGER, TRIGGER_W_DP, TRIGGER_H_DP,
+                FlashLinkGamepadButtonView.Variant.TRIGGER,
                 gamepadState::setLeftTrigger);
         registerButton(context, FlashLinkGamepadLayout.ElementId.RT, "RT",
-                FlashLinkGamepadButtonView.Variant.TRIGGER, TRIGGER_W_DP, TRIGGER_H_DP,
+                FlashLinkGamepadButtonView.Variant.TRIGGER,
                 gamepadState::setRightTrigger);
         registerButton(context, FlashLinkGamepadLayout.ElementId.LB, "LB",
-                FlashLinkGamepadButtonView.Variant.BUMPER, BUMPER_W_DP, BUMPER_H_DP,
+                FlashLinkGamepadButtonView.Variant.BUMPER,
                 pressed -> gamepadState.setSourceButtons(SRC_LB, pressed ? FlashLinkGamepadState.LB_FLAG : 0));
         registerButton(context, FlashLinkGamepadLayout.ElementId.RB, "RB",
-                FlashLinkGamepadButtonView.Variant.BUMPER, BUMPER_W_DP, BUMPER_H_DP,
+                FlashLinkGamepadButtonView.Variant.BUMPER,
                 pressed -> gamepadState.setSourceButtons(SRC_RB, pressed ? FlashLinkGamepadState.RB_FLAG : 0));
 
         // System & stick-click pills.
         registerButton(context, FlashLinkGamepadLayout.ElementId.BACK, "Back",
-                FlashLinkGamepadButtonView.Variant.COMPACT, MENU_W_DP, MENU_H_DP,
+                FlashLinkGamepadButtonView.Variant.COMPACT,
                 pressed -> gamepadState.setSourceButtons(SRC_BACK, pressed ? FlashLinkGamepadState.BACK_FLAG : 0));
         registerButton(context, FlashLinkGamepadLayout.ElementId.START, "Start",
-                FlashLinkGamepadButtonView.Variant.COMPACT, MENU_W_DP, MENU_H_DP,
+                FlashLinkGamepadButtonView.Variant.COMPACT,
                 pressed -> gamepadState.setSourceButtons(SRC_START, pressed ? FlashLinkGamepadState.PLAY_FLAG : 0));
         registerButton(context, FlashLinkGamepadLayout.ElementId.L3, "L3",
-                FlashLinkGamepadButtonView.Variant.COMPACT, STICK_CLICK_W_DP, STICK_CLICK_H_DP,
+                FlashLinkGamepadButtonView.Variant.COMPACT,
                 pressed -> gamepadState.setSourceButtons(SRC_L3, pressed ? FlashLinkGamepadState.LS_CLK_FLAG : 0));
         registerButton(context, FlashLinkGamepadLayout.ElementId.R3, "R3",
-                FlashLinkGamepadButtonView.Variant.COMPACT, STICK_CLICK_W_DP, STICK_CLICK_H_DP,
+                FlashLinkGamepadButtonView.Variant.COMPACT,
                 pressed -> gamepadState.setSourceButtons(SRC_R3, pressed ? FlashLinkGamepadState.RS_CLK_FLAG : 0));
 
         // Floating top edit toolbar (shown only during layout editing).
@@ -226,7 +238,7 @@ final class FlashLinkGamepadOverlay extends FrameLayout {
         editBar.setElevation(dp(8));
         editBar.setClickable(true);
         editBar.setFocusable(false);
-        editBar.setVisibility(GONE);
+        editBar.setVisibility(View.GONE);
 
         LinearLayout headerRow = new LinearLayout(context);
         headerRow.setOrientation(LinearLayout.HORIZONTAL);
@@ -236,10 +248,12 @@ final class FlashLinkGamepadOverlay extends FrameLayout {
         editTitle.setTextSize(13);
         editTitle.setTextColor(palette.ink);
         editTitle.setSingleLine(true);
-        headerRow.addView(editTitle, new LinearLayout.LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f));
+        headerRow.addView(editTitle, new LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
 
         hideElementBtn = editPill("隐藏", palette.muted, this::hideSelectedElement);
-        LinearLayout.LayoutParams pillParams = new LinearLayout.LayoutParams(LayoutParams.WRAP_CONTENT, dp(30));
+        LinearLayout.LayoutParams pillParams = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, dp(30));
         pillParams.setMarginEnd(dp(6));
         headerRow.addView(hideElementBtn, pillParams);
 
@@ -247,7 +261,8 @@ final class FlashLinkGamepadOverlay extends FrameLayout {
             store.showAllForCurrentPreset();
             syncFromStore();
         });
-        LinearLayout.LayoutParams restoreParams = new LinearLayout.LayoutParams(LayoutParams.WRAP_CONTENT, dp(30));
+        LinearLayout.LayoutParams restoreParams = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, dp(30));
         restoreParams.setMarginEnd(dp(6));
         headerRow.addView(restoreHiddenBtn, restoreParams);
 
@@ -255,7 +270,8 @@ final class FlashLinkGamepadOverlay extends FrameLayout {
             store.resetLayout();
             syncFromStore();
         });
-        LinearLayout.LayoutParams resetParams = new LinearLayout.LayoutParams(LayoutParams.WRAP_CONTENT, dp(30));
+        LinearLayout.LayoutParams resetParams = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, dp(30));
         resetParams.setMarginEnd(dp(6));
         headerRow.addView(resetBtn, resetParams);
 
@@ -263,9 +279,11 @@ final class FlashLinkGamepadOverlay extends FrameLayout {
         doneBtn.setBackground(FlashLinkDesign.pressable(
                 FlashLinkDesign.alpha(palette.accent, 0.22f), palette.accent,
                 FlashLinkDesign.RADIUS_SM, FlashLinkDesign.alpha(palette.accent, 0.36f), context));
-        headerRow.addView(doneBtn, new LinearLayout.LayoutParams(LayoutParams.WRAP_CONTENT, dp(30)));
+        headerRow.addView(doneBtn, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, dp(30)));
 
-        editBar.addView(headerRow, new LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT));
+        editBar.addView(headerRow, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
 
         LinearLayout sliderRow = new LinearLayout(context);
         sliderRow.setOrientation(LinearLayout.HORIZONTAL);
@@ -276,7 +294,8 @@ final class FlashLinkGamepadOverlay extends FrameLayout {
         scaleLabel.setText("尺寸");
         scaleLabel.setTextSize(12);
         scaleLabel.setTextColor(palette.muted);
-        sliderRow.addView(scaleLabel, new LinearLayout.LayoutParams(dp(34), LayoutParams.WRAP_CONTENT));
+        sliderRow.addView(scaleLabel, new LinearLayout.LayoutParams(
+                dp(34), ViewGroup.LayoutParams.WRAP_CONTENT));
 
         elementScaleBar = new SeekBar(context);
         elementScaleBar.setMax(Math.round((FlashLinkGamepadLayout.MAX_ELEMENT_SCALE
@@ -301,30 +320,60 @@ final class FlashLinkGamepadOverlay extends FrameLayout {
         elementScaleValue.setTextSize(12);
         elementScaleValue.setTextColor(palette.ink);
         elementScaleValue.setGravity(Gravity.END | Gravity.CENTER_VERTICAL);
-        sliderRow.addView(elementScaleValue, new LinearLayout.LayoutParams(dp(42), LayoutParams.WRAP_CONTENT));
+        sliderRow.addView(elementScaleValue, new LinearLayout.LayoutParams(
+                dp(42), ViewGroup.LayoutParams.WRAP_CONTENT));
 
-        editBar.addView(sliderRow, new LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT));
-        addView(editBar, new LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT,
-                Gravity.TOP | Gravity.CENTER_HORIZONTAL));
+        editBar.addView(sliderRow, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
 
         store.addListener(this::syncFromStore);
         syncFromStore();
     }
 
+    /**
+     * Mounts all control views directly into {@code parent} (sibling of {@code backgroundTouchView})
+     * so Android's native motion-event splitting isolates each control's touches from stream touches.
+     */
+    void attachTo(FrameLayout parent) {
+        if (parent == null || host == parent) return;
+        if (host != null) detachFromHost();
+        host = parent;
+        host.setMotionEventSplittingEnabled(true);
+        host.addView(anchor, new FrameLayout.LayoutParams(0, 0, Gravity.TOP | Gravity.LEFT));
+        for (Slot slot : slots.values()) {
+            host.addView(slot.view, new FrameLayout.LayoutParams(
+                    dp(slot.id.baseWidthDp), dp(slot.id.baseHeightDp), Gravity.TOP | Gravity.LEFT));
+        }
+        host.addView(editBar, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT,
+                Gravity.TOP | Gravity.LEFT));
+        host.addOnLayoutChangeListener(hostLayoutListener);
+        applyVisualState();
+    }
+
+    private void detachFromHost() {
+        releaseAll();
+        cancelDrag();
+        if (host != null) {
+            host.removeCallbacks(relayoutTask);
+            host.removeOnLayoutChangeListener(hostLayoutListener);
+            host = null;
+        }
+        relayoutScheduled = false;
+    }
+
     private void registerButton(Context context, FlashLinkGamepadLayout.ElementId id, String label,
-                                FlashLinkGamepadButtonView.Variant variant, int widthDp, int heightDp,
+                                FlashLinkGamepadButtonView.Variant variant,
                                 FlashLinkGamepadButtonView.PressListener listener) {
         FlashLinkGamepadButtonView view = new FlashLinkGamepadButtonView(
                 context, palette, label, variant, listener,
                 (v, event) -> handleEditTouch(id, event));
-        registerSlot(new Slot(id, view, widthDp, heightDp,
+        registerSlot(new Slot(id, view,
                 view::cancelTouch, view::setEditState, view::setAppearance));
     }
 
     private void registerSlot(Slot slot) {
         slots.put(slot.id, slot);
-        addView(slot.view, new LayoutParams(dp(slot.baseWidthDp), dp(slot.baseHeightDp),
-                Gravity.TOP | Gravity.LEFT));
     }
 
     FlashLinkGamepadStore store() {
@@ -427,17 +476,16 @@ final class FlashLinkGamepadOverlay extends FrameLayout {
             Slot slot = entry.getValue();
             boolean show = layerVisible && isSlotShown(id);
             if (show) anyVisible = true;
-            slot.view.setVisibility(show ? VISIBLE : GONE);
+            slot.view.setVisibility(show ? View.VISIBLE : View.GONE);
             slot.appearance.update(opacity, haptic);
             slot.editVisual.update(editing, editing && id == selectedId);
         }
         boolean overlayVisible = layerVisible && store.overlayActive() && anyVisible;
-        setVisibility(overlayVisible ? VISIBLE : GONE);
-        editBar.setVisibility(overlayVisible && editing ? VISIBLE : GONE);
+        editBar.setVisibility(overlayVisible && editing ? View.VISIBLE : View.GONE);
         if (overlayVisible && editing) {
             updateEditBar();
         }
-        requestLayout();
+        scheduleLayoutSlots();
     }
 
     private void updateEditBar() {
@@ -458,9 +506,9 @@ final class FlashLinkGamepadOverlay extends FrameLayout {
             if (isSlotShown(id)) visibleCount++;
         }
         boolean canHide = selectedId != null && visibleCount > 1;
-        hideElementBtn.setVisibility(canHide ? VISIBLE : GONE);
+        hideElementBtn.setVisibility(canHide ? View.VISIBLE : View.GONE);
         boolean hasHidden = store.profile().hiddenCountForCurrentPreset() > 0;
-        restoreHiddenBtn.setVisibility(hasHidden ? VISIBLE : GONE);
+        restoreHiddenBtn.setVisibility(hasHidden ? View.VISIBLE : View.GONE);
     }
 
     private boolean handleEditTouch(FlashLinkGamepadLayout.ElementId id, MotionEvent event) {
@@ -475,6 +523,8 @@ final class FlashLinkGamepadOverlay extends FrameLayout {
                 dragGrabY = event.getY();
                 dragInitialLeft = slot.view.getLeft();
                 dragInitialTop = slot.view.getTop();
+                dragLastLeft = dragInitialLeft;
+                dragLastTop = dragInitialTop;
                 dragMoved = false;
                 applyVisualState();
                 return true;
@@ -493,9 +543,9 @@ final class FlashLinkGamepadOverlay extends FrameLayout {
                 if (slot.dragging) {
                     FlashLinkGamepadLayout.ElementConfig cfg = store.profile().element(id);
                     float fx = FlashLinkVirtualKeyboardGeometry.fraction(
-                            slot.view.getLeft(), safe.left, safe.width(), slot.view.getWidth(), cfg.x);
+                            dragLastLeft, safe.left, safe.width(), slot.view.getWidth(), cfg.x);
                     float fy = FlashLinkVirtualKeyboardGeometry.fraction(
-                            slot.view.getTop(), safe.top, safe.height(), slot.view.getHeight(), cfg.y);
+                            dragLastTop, safe.top, safe.height(), slot.view.getHeight(), cfg.y);
                     store.setElementPosition(id, fx, fy, false);
                 }
                 cancelDrag();
@@ -510,21 +560,32 @@ final class FlashLinkGamepadOverlay extends FrameLayout {
     }
 
     private void updateDrag(Slot slot, float x, float y) {
+        if (host != null && safe.isEmpty() && host.getWidth() > 0 && host.getHeight() > 0) {
+            updateSafeArea(host.getWidth(), host.getHeight());
+        }
         float left = slot.view.getLeft() + x - dragGrabX;
         float top = slot.view.getTop() + y - dragGrabY;
         if (!dragMoved && Math.hypot(left - dragInitialLeft, top - dragInitialTop) > slop) {
             dragMoved = true;
         }
         if (dragMoved) {
-            if (!slot.dragging) {
-                slot.dragging = true;
-                requestLayout();
-            }
+            slot.dragging = true;
             int w = slot.view.getWidth();
             int h = slot.view.getHeight();
             int l = FlashLinkVirtualKeyboardGeometry.clampPosition(Math.round(left), safe.left, safe.right, w);
             int t = FlashLinkVirtualKeyboardGeometry.clampPosition(Math.round(top), safe.top, safe.bottom, h);
-            slot.view.layout(l, t, l + w, t + h);
+            dragLastLeft = l;
+            dragLastTop = t;
+            ViewGroup.LayoutParams raw = slot.view.getLayoutParams();
+            if (raw instanceof FrameLayout.LayoutParams) {
+                FrameLayout.LayoutParams lp = (FrameLayout.LayoutParams) raw;
+                if (lp.leftMargin != l || lp.topMargin != t || lp.gravity != (Gravity.TOP | Gravity.LEFT)) {
+                    lp.gravity = Gravity.TOP | Gravity.LEFT;
+                    lp.leftMargin = l;
+                    lp.topMargin = t;
+                    slot.view.setLayoutParams(lp);
+                }
+            }
         }
     }
 
@@ -535,29 +596,25 @@ final class FlashLinkGamepadOverlay extends FrameLayout {
             boolean wasDragging = dragSlot.dragging;
             dragSlot.dragging = false;
             dragSlot = null;
-            if (wasDragging) requestLayout();
+            if (wasDragging) scheduleLayoutSlots();
         }
     }
 
-    @Override public WindowInsets onApplyWindowInsets(WindowInsets insets) {
-        requestLayout();
-        return super.onApplyWindowInsets(insets);
-    }
-
-    @Override public boolean gatherTransparentRegion(Region region) {
-        boolean opaque = super.gatherTransparentRegion(region);
-        if (editing && region != null && dragSlot != null && dragSlot.dragging) {
-            // Keep the dragged control's travel area visible over SurfaceView between layout passes.
-            getLocationInWindow(location);
-            region.op(location[0] + safe.left, location[1] + safe.top,
-                    location[0] + safe.right, location[1] + safe.bottom, Region.Op.DIFFERENCE);
+    private void scheduleLayoutSlots() {
+        if (host == null) return;
+        if (host.isInLayout()) {
+            if (!relayoutScheduled) {
+                relayoutScheduled = true;
+                host.post(relayoutTask);
+            }
+        } else {
+            layoutSlots();
         }
-        return opaque;
     }
 
     private void updateSafeArea(int width, int height) {
         safe.set(0, 0, width, height);
-        WindowInsets insets = getRootWindowInsets();
+        WindowInsets insets = host != null ? host.getRootWindowInsets() : null;
         if (insets != null) {
             int l = insets.getSystemWindowInsetLeft();
             int r = insets.getSystemWindowInsetRight();
@@ -572,9 +629,9 @@ final class FlashLinkGamepadOverlay extends FrameLayout {
                     b = Math.max(b, cutout.getSafeInsetBottom());
                 }
             }
-            View root = getRootView();
+            View root = host.getRootView();
             root.getLocationInWindow(rootLocation);
-            getLocationInWindow(location);
+            host.getLocationInWindow(location);
             int x = location[0] - rootLocation[0];
             int y = location[1] - rootLocation[1];
             if (root.getWidth() > 0 && root.getHeight() > 0) {
@@ -584,66 +641,72 @@ final class FlashLinkGamepadOverlay extends FrameLayout {
         if (safe.width() > dp(60) && safe.height() > dp(60)) safe.inset(dp(6), dp(6));
     }
 
-    @Override protected void onMeasure(int widthSpec, int heightSpec) {
-        int width = MeasureSpec.getSize(widthSpec);
-        int height = MeasureSpec.getSize(heightSpec);
-        setMeasuredDimension(width, height);
+    private void layoutSlots() {
+        if (host == null) return;
+        int width = host.getWidth();
+        int height = host.getHeight();
+        if (width <= 0 || height <= 0) return;
+
         updateSafeArea(width, height);
+        float density = context.getResources().getDisplayMetrics().density;
+        float responsive = FlashLinkGamepadLayout.responsiveScale(
+                safe.width() / Math.max(0.5f, density),
+                safe.height() / Math.max(0.5f, density));
         float globalScale = store.globalScale();
-        int maxW = Math.max(1, Math.round(safe.width() * 0.48f));
-        int maxH = Math.max(1, Math.round(safe.height() * 0.62f));
+        int maxW = Math.max(1, Math.round(safe.width() * 0.44f));
+        int maxH = Math.max(1, Math.round(safe.height() * 0.56f));
 
         for (Slot slot : slots.values()) {
-            if (slot.view.getVisibility() != VISIBLE) continue;
+            if (slot.view.getVisibility() != View.VISIBLE) continue;
             FlashLinkGamepadLayout.ElementConfig cfg = store.profile().element(slot.id);
-            float combined = globalScale * cfg.scale;
-            int w = Math.max(dp(36), Math.min(maxW, Math.round(dp(slot.baseWidthDp) * combined)));
-            int h = Math.max(dp(32), Math.min(maxH, Math.round(dp(slot.baseHeightDp) * combined)));
-            slot.view.measure(
-                    MeasureSpec.makeMeasureSpec(w, MeasureSpec.EXACTLY),
-                    MeasureSpec.makeMeasureSpec(h, MeasureSpec.EXACTLY));
-        }
-
-        if (editBar.getVisibility() == VISIBLE) {
-            int barWidth = Math.min(Math.max(1, safe.width() - dp(16)), dp(360));
-            editBar.measure(
-                    MeasureSpec.makeMeasureSpec(barWidth, MeasureSpec.EXACTLY),
-                    MeasureSpec.makeMeasureSpec(Math.max(1, safe.height() / 2), MeasureSpec.AT_MOST));
-        }
-    }
-
-    @Override protected void onLayout(boolean changed, int l, int t, int r, int b) {
-        updateSafeArea(r - l, b - t);
-        for (Slot slot : slots.values()) {
-            if (slot.view.getVisibility() != VISIBLE) continue;
-            FlashLinkGamepadLayout.ElementConfig cfg = store.profile().element(slot.id);
-            int w = slot.view.getMeasuredWidth();
-            int h = slot.view.getMeasuredHeight();
+            float combined = responsive * globalScale * cfg.scale;
+            int w = Math.max(dp(34), Math.min(maxW, Math.round(dp(slot.id.baseWidthDp) * combined)));
+            int h = Math.max(dp(26), Math.min(maxH, Math.round(dp(slot.id.baseHeightDp) * combined)));
             int x = slot.dragging
-                    ? FlashLinkVirtualKeyboardGeometry.clampPosition(slot.view.getLeft(), safe.left, safe.right, w)
+                    ? FlashLinkVirtualKeyboardGeometry.clampPosition(dragLastLeft, safe.left, safe.right, w)
                     : FlashLinkVirtualKeyboardGeometry.coordinate(safe.left, safe.width(), w, cfg.x);
             int y = slot.dragging
-                    ? FlashLinkVirtualKeyboardGeometry.clampPosition(slot.view.getTop(), safe.top, safe.bottom, h)
+                    ? FlashLinkVirtualKeyboardGeometry.clampPosition(dragLastTop, safe.top, safe.bottom, h)
                     : FlashLinkVirtualKeyboardGeometry.coordinate(safe.top, safe.height(), h, cfg.y);
-            slot.view.layout(x, y, x + w, y + h);
+            ViewGroup.LayoutParams raw = slot.view.getLayoutParams();
+            if (raw instanceof FrameLayout.LayoutParams) {
+                FrameLayout.LayoutParams lp = (FrameLayout.LayoutParams) raw;
+                if (lp.width != w || lp.height != h
+                        || lp.leftMargin != x || lp.topMargin != y
+                        || lp.gravity != (Gravity.TOP | Gravity.LEFT)) {
+                    lp.width = w;
+                    lp.height = h;
+                    lp.gravity = Gravity.TOP | Gravity.LEFT;
+                    lp.leftMargin = x;
+                    lp.topMargin = y;
+                    slot.view.setLayoutParams(lp);
+                }
+            }
         }
-        if (editBar.getVisibility() == VISIBLE) {
-            int bw = editBar.getMeasuredWidth();
-            int bh = editBar.getMeasuredHeight();
-            int bx = safe.left + Math.max(0, (safe.width() - bw) / 2);
-            int by = safe.top + dp(6);
-            editBar.layout(bx, by, bx + bw, by + bh);
-        }
-    }
 
-    @Override protected void onDetachedFromWindow() {
-        releaseAll();
-        cancelDrag();
-        super.onDetachedFromWindow();
+        if (editBar.getVisibility() == View.VISIBLE) {
+            int barWidth = Math.min(Math.max(1, safe.width() - dp(16)), dp(360));
+            int bx = safe.left + Math.max(0, (safe.width() - barWidth) / 2);
+            int by = safe.top + dp(6);
+            ViewGroup.LayoutParams raw = editBar.getLayoutParams();
+            if (raw instanceof FrameLayout.LayoutParams) {
+                FrameLayout.LayoutParams lp = (FrameLayout.LayoutParams) raw;
+                if (lp.width != barWidth || lp.height != ViewGroup.LayoutParams.WRAP_CONTENT
+                        || lp.leftMargin != bx || lp.topMargin != by
+                        || lp.gravity != (Gravity.TOP | Gravity.LEFT)) {
+                    lp.width = barWidth;
+                    lp.height = ViewGroup.LayoutParams.WRAP_CONTENT;
+                    lp.gravity = Gravity.TOP | Gravity.LEFT;
+                    lp.leftMargin = bx;
+                    lp.topMargin = by;
+                    editBar.setLayoutParams(lp);
+                }
+            }
+        }
     }
 
     private TextView editPill(String text, int color, Runnable action) {
-        TextView view = new TextView(getContext());
+        TextView view = new TextView(context);
         view.setText(text);
         view.setTextSize(12);
         view.setTextColor(color);
@@ -653,12 +716,12 @@ final class FlashLinkGamepadOverlay extends FrameLayout {
         view.setFocusable(false);
         view.setBackground(FlashLinkDesign.pressable(
                 FlashLinkDesign.alpha(palette.paper, 0.72f), palette.outline,
-                FlashLinkDesign.RADIUS_SM, FlashLinkDesign.alpha(palette.accent, 0.24f), getContext()));
+                FlashLinkDesign.RADIUS_SM, FlashLinkDesign.alpha(palette.accent, 0.24f), context));
         view.setOnClickListener(v -> action.run());
         return view;
     }
 
     private int dp(int value) {
-        return Math.round(getResources().getDisplayMetrics().density * value);
+        return Math.round(context.getResources().getDisplayMetrics().density * value);
     }
 }

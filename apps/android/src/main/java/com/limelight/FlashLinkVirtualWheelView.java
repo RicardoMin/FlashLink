@@ -137,7 +137,8 @@ final class FlashLinkVirtualWheelView extends View {
         float cx = getWidth() * 0.5f;
         float cy = getHeight() * 0.5f;
         float r = outerRadius();
-        return Math.hypot(x - cx, y - cy) <= r * 1.06f;
+        // Slight generous touch halo prevents thumb misses along the wheel rim.
+        return Math.hypot(x - cx, y - cy) <= r * 1.18f;
     }
 
     private void updateFromPoint(float x, float y) {
