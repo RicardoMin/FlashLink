@@ -1,6 +1,11 @@
 // SPDX-License-Identifier: GPL-3.0-only
 package com.limelight;
 
+import java.io.EOFException;
+import java.io.IOException;
+import java.io.InputStream;
+import java.nio.charset.StandardCharsets;
+
 /**
  * Parses the host's virtual gamepad driver readiness reply over the paired TLS control channel.
  *
@@ -24,7 +29,21 @@ final class FlashLinkGamepadStatus {
 
     private FlashLinkGamepadStatus() {}
 
-    static Reply readReply(String line) {
+    static Reply readReply(InputStream input) throws IOException {
+        byte[] data = new byte[512];
+        for (int length = 0; length < data.length; length++) {
+            int b = input.read();
+            if (b == -1) throw new EOFException("Incomplete gamepad reply");
+            if (b != '\n') {
+                data[length] = (byte) b;
+                continue;
+            }
+            return parseLine(new String(data, 0, length, StandardCharsets.UTF_8));
+        }
+        throw new IOException("Oversized gamepad reply");
+    }
+
+    static Reply parseLine(String line) {
         if (line == null) return new Reply(State.UNKNOWN, "");
         String trimmed = line.trim();
         if ("NO".equals(trimmed)) {
