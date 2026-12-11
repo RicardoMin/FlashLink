@@ -28,6 +28,26 @@ import java.util.Map;
  */
 final class FlashLinkGamepadOverlay extends FrameLayout {
     private static final int WHEEL_BASE_DP = 148;
+    private static final int RIGHT_STICK_BASE_DP = 136;
+    private static final int FACE_CLUSTER_BASE_DP = 154;
+    private static final int DPAD_BASE_DP = 136;
+    private static final int TRIGGER_W_DP = 72;
+    private static final int TRIGGER_H_DP = 44;
+    private static final int BUMPER_W_DP = 72;
+    private static final int BUMPER_H_DP = 38;
+    private static final int MENU_W_DP = 58;
+    private static final int MENU_H_DP = 32;
+    private static final int STICK_CLICK_W_DP = 48;
+    private static final int STICK_CLICK_H_DP = 38;
+
+    private static final int SRC_DPAD = 1;
+    private static final int SRC_FACE = 2;
+    private static final int SRC_LB = 3;
+    private static final int SRC_RB = 4;
+    private static final int SRC_BACK = 5;
+    private static final int SRC_START = 6;
+    private static final int SRC_L3 = 7;
+    private static final int SRC_R3 = 8;
 
     interface HostSink {
         void sendVirtualKey(int vk, boolean down);
@@ -71,6 +91,7 @@ final class FlashLinkGamepadOverlay extends FrameLayout {
     private final FlashLinkGamepadStore store;
     private final FlashLinkGamepadState gamepadState;
     private final FlashLinkVirtualWheelLogic wheelLogic;
+    private final FlashLinkVirtualWheelLogic rightStickLogic;
     private final Rect safe = new Rect();
     private final int[] location = new int[2];
     private final int[] rootLocation = new int[2];
@@ -110,6 +131,10 @@ final class FlashLinkGamepadOverlay extends FrameLayout {
                 sink::sendVirtualKey,
                 gamepadState::setLeftStick);
         wheelLogic.setMode(store.wheelMode());
+        rightStickLogic = new FlashLinkVirtualWheelLogic(
+                null,
+                gamepadState::setRightStick);
+        rightStickLogic.setMode(FlashLinkVirtualWheelLogic.MappingMode.LEFT_STICK);
 
         // Primary directional wheel (WASD / Arrows / Left Analog Stick).
         FlashLinkVirtualWheelView wheelView = new FlashLinkVirtualWheelView(
@@ -124,6 +149,72 @@ final class FlashLinkGamepadOverlay extends FrameLayout {
                     wheelView.setOverlayOpacity(opacity);
                     wheelView.setHapticEnabled(haptic);
                 }));
+
+        // Right analog stick (always analog).
+        FlashLinkVirtualWheelView rightStickView = new FlashLinkVirtualWheelView(
+                context, palette, rightStickLogic, true,
+                (v, event) -> handleEditTouch(FlashLinkGamepadLayout.ElementId.RIGHT_STICK, event));
+        registerSlot(new Slot(
+                FlashLinkGamepadLayout.ElementId.RIGHT_STICK, rightStickView,
+                RIGHT_STICK_BASE_DP, RIGHT_STICK_BASE_DP,
+                rightStickView::cancelTouch,
+                rightStickView::setEditState,
+                (opacity, haptic) -> {
+                    rightStickView.setOverlayOpacity(opacity);
+                    rightStickView.setHapticEnabled(haptic);
+                }));
+
+        // 8-way D-Pad.
+        FlashLinkDpadView dpadView = new FlashLinkDpadView(
+                context, palette,
+                flags -> gamepadState.setSourceButtons(SRC_DPAD, flags),
+                (v, event) -> handleEditTouch(FlashLinkGamepadLayout.ElementId.DPAD, event));
+        registerSlot(new Slot(
+                FlashLinkGamepadLayout.ElementId.DPAD, dpadView,
+                DPAD_BASE_DP, DPAD_BASE_DP,
+                dpadView::cancelTouch,
+                dpadView::setEditState,
+                dpadView::setAppearance));
+
+        // ABXY diamond face button cluster.
+        FlashLinkFaceButtonsView faceButtonsView = new FlashLinkFaceButtonsView(
+                context, palette,
+                flags -> gamepadState.setSourceButtons(SRC_FACE, flags),
+                (v, event) -> handleEditTouch(FlashLinkGamepadLayout.ElementId.FACE_BUTTONS, event));
+        registerSlot(new Slot(
+                FlashLinkGamepadLayout.ElementId.FACE_BUTTONS, faceButtonsView,
+                FACE_CLUSTER_BASE_DP, FACE_CLUSTER_BASE_DP,
+                faceButtonsView::cancelTouch,
+                faceButtonsView::setEditState,
+                faceButtonsView::setAppearance));
+
+        // Triggers & bumpers.
+        registerButton(context, FlashLinkGamepadLayout.ElementId.LT, "LT",
+                FlashLinkGamepadButtonView.Variant.TRIGGER, TRIGGER_W_DP, TRIGGER_H_DP,
+                gamepadState::setLeftTrigger);
+        registerButton(context, FlashLinkGamepadLayout.ElementId.RT, "RT",
+                FlashLinkGamepadButtonView.Variant.TRIGGER, TRIGGER_W_DP, TRIGGER_H_DP,
+                gamepadState::setRightTrigger);
+        registerButton(context, FlashLinkGamepadLayout.ElementId.LB, "LB",
+                FlashLinkGamepadButtonView.Variant.BUMPER, BUMPER_W_DP, BUMPER_H_DP,
+                pressed -> gamepadState.setSourceButtons(SRC_LB, pressed ? FlashLinkGamepadState.LB_FLAG : 0));
+        registerButton(context, FlashLinkGamepadLayout.ElementId.RB, "RB",
+                FlashLinkGamepadButtonView.Variant.BUMPER, BUMPER_W_DP, BUMPER_H_DP,
+                pressed -> gamepadState.setSourceButtons(SRC_RB, pressed ? FlashLinkGamepadState.RB_FLAG : 0));
+
+        // System & stick-click pills.
+        registerButton(context, FlashLinkGamepadLayout.ElementId.BACK, "Back",
+                FlashLinkGamepadButtonView.Variant.COMPACT, MENU_W_DP, MENU_H_DP,
+                pressed -> gamepadState.setSourceButtons(SRC_BACK, pressed ? FlashLinkGamepadState.BACK_FLAG : 0));
+        registerButton(context, FlashLinkGamepadLayout.ElementId.START, "Start",
+                FlashLinkGamepadButtonView.Variant.COMPACT, MENU_W_DP, MENU_H_DP,
+                pressed -> gamepadState.setSourceButtons(SRC_START, pressed ? FlashLinkGamepadState.PLAY_FLAG : 0));
+        registerButton(context, FlashLinkGamepadLayout.ElementId.L3, "L3",
+                FlashLinkGamepadButtonView.Variant.COMPACT, STICK_CLICK_W_DP, STICK_CLICK_H_DP,
+                pressed -> gamepadState.setSourceButtons(SRC_L3, pressed ? FlashLinkGamepadState.LS_CLK_FLAG : 0));
+        registerButton(context, FlashLinkGamepadLayout.ElementId.R3, "R3",
+                FlashLinkGamepadButtonView.Variant.COMPACT, STICK_CLICK_W_DP, STICK_CLICK_H_DP,
+                pressed -> gamepadState.setSourceButtons(SRC_R3, pressed ? FlashLinkGamepadState.RS_CLK_FLAG : 0));
 
         // Floating top edit toolbar (shown only during layout editing).
         editBar = new LinearLayout(context);
@@ -220,6 +311,16 @@ final class FlashLinkGamepadOverlay extends FrameLayout {
         syncFromStore();
     }
 
+    private void registerButton(Context context, FlashLinkGamepadLayout.ElementId id, String label,
+                                FlashLinkGamepadButtonView.Variant variant, int widthDp, int heightDp,
+                                FlashLinkGamepadButtonView.PressListener listener) {
+        FlashLinkGamepadButtonView view = new FlashLinkGamepadButtonView(
+                context, palette, label, variant, listener,
+                (v, event) -> handleEditTouch(id, event));
+        registerSlot(new Slot(id, view, widthDp, heightDp,
+                view::cancelTouch, view::setEditState, view::setAppearance));
+    }
+
     private void registerSlot(Slot slot) {
         slots.put(slot.id, slot);
         addView(slot.view, new LayoutParams(dp(slot.baseWidthDp), dp(slot.baseHeightDp),
@@ -270,6 +371,7 @@ final class FlashLinkGamepadOverlay extends FrameLayout {
             slot.cancelTouch.run();
         }
         wheelLogic.release();
+        rightStickLogic.release();
         gamepadState.releaseAll();
     }
 
