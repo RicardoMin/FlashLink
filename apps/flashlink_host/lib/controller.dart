@@ -205,10 +205,65 @@ class HostUiController extends ChangeNotifier {
 
   Future<void> stopEngine() => send(HostCommand.stopEngine);
 
+  Future<void> setHostEnabled(bool enabled) =>
+      send(HostCommand.setHostEnabled(enabled));
+
+  Future<void> generateWanPairCode() => send(HostCommand.generateWanPairCode);
+
+  Future<void> cancelWanPairCode() => send(HostCommand.cancelWanPairCode);
+
+  Future<void> clientScanLan() => send(HostCommand.clientScanLan);
+
+  Future<void> clientConnectLan(DiscoveredHostInfo host) =>
+      send(HostCommand.clientConnectLan(
+        id: host.id,
+        name: host.name,
+        address: host.address,
+        port: host.port,
+      ));
+
+  Future<void> clientConnectManual(String address, {int? port}) =>
+      send(HostCommand.clientConnectManual(address, port));
+
+  Future<void> clientConnectPaired(String id) =>
+      send(HostCommand.clientConnectPaired(id));
+
+  Future<void> clientPairWanCode(String code) =>
+      send(HostCommand.clientPairWanCode(code));
+
+  Future<void> clientRetrySession() => send(HostCommand.clientRetrySession);
+
+  Future<void> clientCancelSession() => send(HostCommand.clientCancelSession);
+
+  Future<void> clientRemovePaired(String id) =>
+      send(HostCommand.clientRemovePaired(id));
+
+  Future<void> clientSavePersonalTurn({
+    required String address,
+    required String username,
+    String? password,
+    required bool enabled,
+    required bool relayOnly,
+  }) =>
+      send(HostCommand.clientSavePersonalTurn(
+        address: address,
+        username: username,
+        password: password,
+        enabled: enabled,
+        relayOnly: relayOnly,
+      ));
+
+  Future<void> clientClearPersonalTurn() =>
+      send(HostCommand.clientClearPersonalTurn);
+
+  Future<void> clientSaveStreamSettings(ClientStreamSettings settings) =>
+      send(HostCommand.clientSaveStreamSettings(settings));
+
   Future<void> quitHost() => send(HostCommand.quitHost);
 
   void selectPage(HostPage page) {
     if (page == HostPage.devices && canListDevices) unawaited(listDevices());
+    if (page == HostPage.connect) unawaited(clientScanLan());
     if (_page == page) return;
     _page = page;
     _notify();

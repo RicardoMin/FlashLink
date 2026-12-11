@@ -4,6 +4,8 @@ mod audio;
 #[cfg(windows)]
 mod bundle;
 #[cfg(windows)]
+mod client;
+#[cfg(windows)]
 mod desktop_icons;
 #[cfg(windows)]
 mod gamepad;

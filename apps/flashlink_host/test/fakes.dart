@@ -95,6 +95,9 @@ Snapshot sampleSnapshot({
   bool firewallAvailable = true,
   bool firewallBusy = false,
   bool reportBusy = false,
+  bool hostEnabled = true,
+  WanPairInfo? wanPair,
+  ClientSnapshot? client,
 }) =>
     Snapshot(
       hostName: hostName,
@@ -107,6 +110,9 @@ Snapshot sampleSnapshot({
       privacy: privacy,
       update: update,
       gamepad: gamepad,
+      hostEnabled: hostEnabled,
+      wanPair: wanPair,
+      client: client,
       address: address,
       port: port,
       consent: consent,

@@ -5,6 +5,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
 import 'controller.dart';
+import 'pages/connect_page.dart';
 import 'pages/console_page.dart';
 import 'pages/devices_page.dart';
 import 'pages/settings_page.dart';
@@ -62,9 +63,10 @@ class _FlashLinkHostAppState extends State<FlashLinkHostApp> {
 }
 
 /// Visual top-level destinations shown in the left rail.
-enum _HostSection { console, devices, settings }
+enum _HostSection { connect, console, devices, settings }
 
 _HostSection _sectionOf(HostPage page) => switch (page) {
+      HostPage.connect => _HostSection.connect,
       HostPage.console => _HostSection.console,
       HostPage.devices => _HostSection.devices,
       HostPage.update || HostPage.logs => _HostSection.settings,
@@ -89,11 +91,18 @@ class _RailItem {
 
 const List<_RailItem> _railItems = [
   _RailItem(
+    _HostSection.connect,
+    HostPage.connect,
+    Icons.cast_connected_outlined,
+    Icons.cast_connected_rounded,
+    '连接其他电脑',
+  ),
+  _RailItem(
     _HostSection.console,
     HostPage.console,
     Icons.dashboard_outlined,
     Icons.dashboard_rounded,
-    '主控台',
+    '本机被控',
   ),
   _RailItem(
     _HostSection.devices,
@@ -200,6 +209,8 @@ class _HostHomeState extends State<HostHome> {
   void _selectSection(_HostSection section) {
     final controller = widget.controller;
     switch (section) {
+      case _HostSection.connect:
+        controller.selectPage(HostPage.connect);
       case _HostSection.console:
         controller.selectPage(HostPage.console);
       case _HostSection.devices:
@@ -220,6 +231,8 @@ class _HostHomeState extends State<HostHome> {
       child: KeyedSubtree(
         key: ValueKey<_HostSection>(section),
         child: switch (section) {
+          _HostSection.connect =>
+            ConnectPage(controller: controller, layout: layout),
           _HostSection.console =>
             ConsolePage(controller: controller, layout: layout),
           _HostSection.devices =>
@@ -321,6 +334,17 @@ class _HostHeaderBar extends StatelessWidget {
     final List<Widget> trailing;
 
     switch (section) {
+      case _HostSection.connect:
+        final pairedCount = snapshot?.client?.paired.length ?? 0;
+        title = '连接其他电脑';
+        trailing = [
+          FlChip(
+            label: '$pairedCount 台已配对',
+            icon: Icons.computer_rounded,
+          ),
+          const SizedBox(width: 8),
+          HostLinkChip(state: controller.link),
+        ];
       case _HostSection.console:
         title = '主机控制台';
         trailing = [

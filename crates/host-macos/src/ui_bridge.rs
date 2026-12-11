@@ -151,6 +151,9 @@ impl HostState {
         Snapshot {
             signaling: self.signaling.clone(),
             wan: self.wan,
+            wan_pair: None,
+            host_enabled: true,
+            client: None,
             host_name: self.host_name.clone(),
             host_version: format!("macOS {}", flashlink_update::WINDOWS_VERSION),
             engine: self.engine.clone(),
@@ -557,6 +560,20 @@ pub fn run(options: Options, experimental_wan: bool) -> Result<(), String> {
                 | ClientMsg::CheckUpdate
                 | ClientMsg::RespondUpdate { .. }
                 | ClientMsg::WindowVisibility { .. }
+                | ClientMsg::SetHostEnabled { .. }
+                | ClientMsg::GenerateWanPairCode
+                | ClientMsg::CancelWanPairCode
+                | ClientMsg::ClientScanLan
+                | ClientMsg::ClientConnectLan { .. }
+                | ClientMsg::ClientConnectManual { .. }
+                | ClientMsg::ClientConnectPaired { .. }
+                | ClientMsg::ClientPairWanCode { .. }
+                | ClientMsg::ClientRetrySession
+                | ClientMsg::ClientCancelSession
+                | ClientMsg::ClientRemovePaired { .. }
+                | ClientMsg::ClientSavePersonalTurn { .. }
+                | ClientMsg::ClientClearPersonalTurn
+                | ClientMsg::ClientSaveStreamSettings { .. }
                 | ClientMsg::Hello { .. } => {}
             },
             Ok(Err(_)) | Err(mpsc::RecvTimeoutError::Disconnected) => running = false,

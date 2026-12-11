@@ -387,4 +387,84 @@ void main() {
 
     await tester.pumpWidget(const SizedBox());
   });
+
+  testWidgets('connect page supports WAN pairing code, paired list, and host toggle',
+      (tester) async {
+    final (_, bridge) = await _pumpConnected(
+      tester,
+      sampleSnapshot(
+        hostEnabled: true,
+        wanPair: const WanPairInfo(
+          code: 'AB34-CD56',
+          expiresInSecs: 110,
+          status: '等待控制端输入配对码…',
+        ),
+        client: const ClientSnapshot(
+          deviceName: 'FlashLink Windows LAPTOP',
+          scanning: false,
+          discovered: <DiscoveredHostInfo>[
+            DiscoveredHostInfo(
+              id: 'host-lan-1',
+              name: 'Home-Desktop',
+              address: '192.168.1.50',
+              port: 47989,
+              paired: false,
+            ),
+          ],
+          paired: <PairedHostInfo>[
+            PairedHostInfo(
+              id: 'host-paired-1',
+              name: 'Studio-PC',
+              address: '192.168.1.60',
+              port: 47989,
+              lastRoute: '跨网 P2P 直连',
+              onlineLan: false,
+            ),
+          ],
+          session: ClientSessionInfo(
+            phase: ClientSessionPhase.failed,
+            hostId: 'host-paired-1',
+            hostName: 'Studio-PC',
+            route: '跨网 P2P 直连',
+            stage: '连接未完成',
+            failureCategory: FailureCategory.directConnectFailed,
+            errorMessage: '当前网络环境无法建立点对点直连。',
+            diagnostic: 'stun_mapping_changed',
+            canRetry: true,
+          ),
+        ),
+      ),
+    );
+
+    // Console shows host toggle & active WAN pairing code.
+    expect(find.text('允许其他设备连接本机'), findsOneWidget);
+    expect(find.text('AB34-CD56'), findsOneWidget);
+
+    // Navigate to "连接其他电脑".
+    await tester.tap(find.byKey(const ValueKey<String>('nav-connect')));
+    await tester.pumpAndSettle();
+
+    expect(find.text('跨网络首次配对'), findsOneWidget);
+    expect(find.text('Studio-PC'), findsOneWidget);
+    expect(find.text('Home-Desktop'), findsOneWidget);
+    expect(find.text('无法建立点对点直连'), findsOneWidget);
+    expect(find.text('重试连接'), findsOneWidget);
+    await tester.tap(find.text('重试连接'));
+    await tester.pump();
+    expect(
+      bridge.commands.last.toJson(),
+      HostCommand.clientRetrySession.toJson(),
+    );
+
+    // Submitting WAN pairing code sends client_pair_wan_code.
+    await tester.enterText(find.byType(TextField), 'XY78-ZW99');
+    await tester.tap(find.text('跨网配对并连接'));
+    await tester.pump();
+    expect(
+      bridge.commands.last.toJson(),
+      HostCommand.clientPairWanCode('XY78-ZW99').toJson(),
+    );
+
+    await tester.pumpWidget(const SizedBox());
+  });
 }

@@ -288,6 +288,28 @@ impl Coordinator {
     }
 
     pub fn exchange(&self, request: &Envelope) -> io::Result<Option<OfferResponse>> {
+        match self.exchange_bytes(request)? {
+            None => Ok(None),
+            Some(bytes) => Ok(Some(serde_json::from_slice(&bytes)?)),
+        }
+    }
+
+    pub fn exchange_json(&self, request: &Envelope) -> io::Result<Option<serde_json::Value>> {
+        match self.exchange_bytes(request)? {
+            None => Ok(None),
+            Some(bytes) => Ok(Some(serde_json::from_slice(&bytes)?)),
+        }
+    }
+
+    pub fn authority(&self) -> String {
+        if self.host.contains(':') {
+            format!("[{}]:{}", self.host, self.port)
+        } else {
+            format!("{}:{}", self.host, self.port)
+        }
+    }
+
+    fn exchange_bytes(&self, request: &Envelope) -> io::Result<Option<Vec<u8>>> {
         let time = Duration::from_secs(5);
         let address = (self.host.as_str(), self.port).to_socket_addrs()?;
         let socket = address
@@ -321,11 +343,11 @@ impl Coordinator {
         write!(conn, "POST /v2/exchange HTTP/1.1\r\nHost: {host}:{}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", self.port, body.len())?;
         conn.write_all(&body)?;
         conn.flush()?;
-        read_response(conn)
+        read_response_bytes(conn)
     }
 }
 
-fn read_response(stream: impl Read) -> io::Result<Option<OfferResponse>> {
+fn read_response_bytes(stream: impl Read) -> io::Result<Option<Vec<u8>>> {
     // The coordinator returns a fixed-length JSON envelope or an empty 204.
     use std::io::{BufRead, BufReader};
     let mut reader = BufReader::new(stream);
@@ -361,7 +383,7 @@ fn read_response(stream: impl Read) -> io::Result<Option<OfferResponse>> {
                 .ok_or_else(|| io::Error::other("invalid signaling response size"))?;
             let mut data = vec![0; size];
             reader.read_exact(&mut data)?;
-            Ok(Some(serde_json::from_slice(&data)?))
+            Ok(Some(data))
         }
         _ => {
             let code = status
@@ -370,6 +392,14 @@ fn read_response(stream: impl Read) -> io::Result<Option<OfferResponse>> {
                 .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "invalid HTTP status"))?;
             Err(io::Error::other(HttpStatus(code)))
         }
+    }
+}
+
+#[cfg(test)]
+fn read_response(stream: impl Read) -> io::Result<Option<OfferResponse>> {
+    match read_response_bytes(stream)? {
+        None => Ok(None),
+        Some(bytes) => Ok(Some(serde_json::from_slice(&bytes)?)),
     }
 }
 
@@ -383,6 +413,13 @@ impl fmt::Display for HttpStatus {
 }
 
 impl std::error::Error for HttpStatus {}
+
+pub fn http_status(error: &io::Error) -> Option<u16> {
+    error
+        .get_ref()
+        .and_then(|e| e.downcast_ref::<HttpStatus>())
+        .map(|s| s.0)
+}
 
 pub fn legacy_poll_required(error: &io::Error) -> bool {
     matches!(

@@ -5,6 +5,7 @@ import 'package:flutter/material.dart';
 
 import '../controller.dart';
 import '../protocol.dart';
+import '../widgets/client_turn_settings.dart';
 import '../widgets/common.dart';
 import '../widgets/signaling_settings.dart';
 
@@ -208,6 +209,18 @@ class _GeneralSettingsTab extends StatelessWidget {
           else ...[
             if (snapshot.signaling case final signaling?) ...[
               SignalingSettingsCard(info: signaling, controller: controller),
+              const SizedBox(height: FlSpace.lg),
+            ],
+            if (snapshot.client case final client?) ...[
+              ClientTurnSettingsCard(
+                info: client.turn,
+                controller: controller,
+              ),
+              const SizedBox(height: FlSpace.lg),
+              ClientStreamSettingsCard(
+                settings: client.streamSettings,
+                controller: controller,
+              ),
               const SizedBox(height: FlSpace.lg),
             ],
             if (snapshot.wan case final wan?) ...[

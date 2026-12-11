@@ -1,12 +1,13 @@
-//! Keep rendezvous off the engine thread. Only current LAN pairings can start a WAN bridge.
+//! Keep rendezvous off the engine thread. Only current LAN pairings (or an explicit temporary WAN
+//! pairing code) can start a WAN bridge.
 mod diagnostics;
 
 use crate::lan::{SessionControls, SessionListener};
 use crate::wan_http::{Coordinator, OfferResponse};
 use diagnostics::Trace;
 use flashlink_wan_signaling::{
-    fingerprint, unix_time, uses_personal_turn, valid_sdp, Envelope, Identity, CLOCK_SKEW_SECS,
-    MAX_DATA,
+    fingerprint, format_pair_code, unix_time, uses_personal_turn, valid_sdp, Envelope, Identity,
+    CLOCK_SKEW_SECS, MAX_DATA, PAIR_CODE_ALPHABET, PAIR_CODE_LEN,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeSet, HashMap};
@@ -88,8 +89,21 @@ impl Status {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WanPairInfo {
+    pub code: String,
+    pub expires_in_secs: u64,
+    pub status: String,
+}
+
+enum WanCommand {
+    OpenPairCode,
+    ClosePairCode,
+    Stop,
+}
+
 pub struct Host {
-    stop: mpsc::Sender<()>,
+    commands: mpsc::Sender<WanCommand>,
     worker: Option<thread::JoinHandle<()>>,
 }
 
@@ -106,27 +120,73 @@ impl Host {
         S: BridgeSpawner,
         F: Fn(Status) + Send + 'static,
     {
+        Self::start_with_pairing(
+            dir,
+            bridge,
+            base,
+            String::new(),
+            controls,
+            spawner,
+            on_status,
+            |_| {},
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn start_with_pairing<S, F, P>(
+        dir: &Path,
+        bridge: io::Result<PathBuf>,
+        base: u16,
+        host_name: String,
+        controls: SessionControls,
+        spawner: S,
+        on_status: F,
+        on_pair: P,
+    ) -> Option<Self>
+    where
+        S: BridgeSpawner,
+        F: Fn(Status) + Send + 'static,
+        P: Fn(Option<WanPairInfo>) + Send + 'static,
+    {
         let dir = dir.to_owned();
-        let (stop, recv) = mpsc::channel();
+        let (commands, recv) = mpsc::channel();
         let worker = thread::Builder::new()
             .name("FlashLink WAN".into())
             .spawn(move || {
-                if let Err(e) = supervise(&dir, bridge, base, controls, spawner, recv, &on_status) {
+                if let Err(e) = supervise(
+                    &dir,
+                    bridge,
+                    base,
+                    &host_name,
+                    controls,
+                    spawner,
+                    recv,
+                    &on_status,
+                    &on_pair,
+                ) {
                     note(&dir, &format!("无法开始跨网连接：{e}"));
                     on_status(Status::new(Registration::ComponentUnavailable));
                 }
             })
             .ok()?;
         Some(Self {
-            stop,
+            commands,
             worker: Some(worker),
         })
+    }
+
+    pub fn open_pair_code(&self) {
+        let _ = self.commands.send(WanCommand::OpenPairCode);
+    }
+
+    pub fn close_pair_code(&self) {
+        let _ = self.commands.send(WanCommand::ClosePairCode);
     }
 }
 
 impl Drop for Host {
     fn drop(&mut self) {
-        let _ = self.stop.send(());
+        let _ = self.commands.send(WanCommand::Stop);
         if let Some(worker) = self.worker.take() {
             let _ = worker.join();
         }
@@ -150,10 +210,34 @@ impl Drop for SignalDir {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BridgePurpose {
+    Paired,
+    Pair(u64),
+    Restore(u64),
+}
+
+impl BridgePurpose {
+    fn for_code(seq: u64, already_paired: bool) -> Self {
+        if already_paired {
+            Self::Restore(seq)
+        } else {
+            Self::Pair(seq)
+        }
+    }
+
+    fn completes_code(self, seq: u64, ready: bool) -> bool {
+        self == Self::Pair(seq) || (self == Self::Restore(seq) && ready)
+    }
+}
+
 struct Session {
     trace: Trace,
     output: Option<thread::JoinHandle<()>>,
     client: String,
+    purpose: BridgePurpose,
+    drain_until: Option<Instant>,
+    pair_grace_until: Option<Instant>,
     signal: SignalDir,
     listener: SessionListener,
     child: Child,
@@ -165,6 +249,26 @@ struct Session {
     answer: Option<String>,
 }
 
+fn keep_session(
+    purpose: BridgePurpose,
+    authorized: bool,
+    active_seq: Option<u64>,
+    drain_until: Option<Instant>,
+    pair_grace_until: Option<Instant>,
+    now: Instant,
+) -> bool {
+    match purpose {
+        BridgePurpose::Paired => authorized,
+        BridgePurpose::Restore(seq) => {
+            authorized && (active_seq == Some(seq) || pair_grace_until.is_some_and(|u| now < u))
+        }
+        BridgePurpose::Pair(seq) => match drain_until {
+            Some(until) => authorized && now < until,
+            None => active_seq == Some(seq) || pair_grace_until.is_some_and(|u| now < u),
+        },
+    }
+}
+
 impl Session {
     #[allow(clippy::too_many_arguments)]
     fn start(
@@ -174,21 +278,27 @@ impl Session {
         server: &Coordinator,
         controls: &SessionControls,
         spawner: &dyn BridgeSpawner,
-        offer: &Envelope,
+        client_id: &str,
+        remote_sdp: &str,
+        purpose: BridgePurpose,
         trace: Trace,
     ) -> io::Result<Self> {
-        let mut owner = [0; 32];
-        for (index, byte) in owner.iter_mut().enumerate() {
-            *byte = u8::from_str_radix(&offer.client[index * 2..index * 2 + 2], 16)
-                .map_err(io::Error::other)?;
-        }
-        let listener = controls.listen(owner)?;
+        let listener = if matches!(purpose, BridgePurpose::Pair(_)) {
+            controls.listen_for_pairing()?
+        } else {
+            let mut owner = [0; 32];
+            for (index, byte) in owner.iter_mut().enumerate() {
+                *byte = u8::from_str_radix(&client_id[index * 2..index * 2 + 2], 16)
+                    .map_err(io::Error::other)?;
+            }
+            controls.listen(owner)?
+        };
         let mut nonce = [0u8; 16];
         getrandom::fill(&mut nonce).map_err(|e| io::Error::other(e.to_string()))?;
         let path = dir.join(format!("wan-{:032x}", u128::from_ne_bytes(nonce)));
         fs::create_dir(&path)?;
         let signal = SignalDir(path);
-        fs::write(signal.0.join("remote.sdp"), &offer.data)?;
+        fs::write(signal.0.join("remote.sdp"), remote_sdp)?;
         let mut command = Command::new(exe);
         command
             .args([
@@ -203,6 +313,9 @@ impl Session {
                 "--signal-dir",
             ])
             .arg(&signal.0);
+        if matches!(purpose, BridgePurpose::Pair(_)) {
+            command.args(["--allow-pair", "1"]);
+        }
         if let Some(alt) = &server.stun_alternate {
             command.arg("--stun-alternate").arg(alt);
         }
@@ -221,7 +334,10 @@ impl Session {
         Ok(Self {
             trace,
             output: Some(output),
-            client: offer.client.clone(),
+            client: client_id.to_owned(),
+            purpose,
+            drain_until: None,
+            pair_grace_until: None,
             signal,
             listener,
             child,
@@ -283,22 +399,75 @@ impl Drop for Session {
 }
 
 struct Reply {
-    session: String, // Empty for presence polls.
+    op: String,
+    session: String,       // Empty for presence/pair polls.
+    pair_seq: Option<u64>, // Identifies which ActivePair instance a pair-open poll belonged to.
     result: io::Result<Option<OfferResponse>>,
+}
+
+struct ActivePair {
+    seq: u64,
+    code: String,
+    expires: Instant,
+    next_poll: Instant,
+    polling: bool,
+    claimed_client: Option<String>,
+    status: String,
+    last_reported: Option<WanPairInfo>,
+}
+
+enum PairOpenErrorOutcome {
+    Ignored,
+    ClearActive,
+    RetryWithStatus(String),
+}
+
+fn classify_pair_open_error(
+    active: Option<&ActivePair>,
+    reply_seq: Option<u64>,
+    status: Option<u16>,
+    err: &io::Error,
+) -> PairOpenErrorOutcome {
+    if active.is_none_or(|pair| Some(pair.seq) != reply_seq) {
+        return PairOpenErrorOutcome::Ignored;
+    }
+    match status {
+        Some(400 | 401) => PairOpenErrorOutcome::RetryWithStatus(
+            "当前信令服务器版本暂不支持跨网配对码，请更新信令服务端。".into(),
+        ),
+        Some(410) => PairOpenErrorOutcome::ClearActive,
+        _ => PairOpenErrorOutcome::RetryWithStatus(format!(
+            "信令服务器暂不可用，正在重试… ({err})"
+        )),
+    }
+}
+
+fn generate_pair_code() -> io::Result<String> {
+    let mut random = [0u8; PAIR_CODE_LEN];
+    getrandom::fill(&mut random).map_err(|e| io::Error::other(e.to_string()))?;
+    Ok(random
+        .iter()
+        .map(|b| PAIR_CODE_ALPHABET[(*b as usize) % PAIR_CODE_ALPHABET.len()] as char)
+        .collect())
 }
 
 fn exchange(
     server: &Arc<Coordinator>,
     output: &mpsc::Sender<Reply>,
     request: Envelope,
+    pair_seq: Option<u64>,
 ) -> io::Result<()> {
     let (server, output) = (server.clone(), output.clone());
+    let op = request.op.clone();
+    let session = request.session.clone();
     thread::Builder::new()
         .name("FlashLink rendezvous".into())
         .spawn(move || {
             let result = server.exchange(&request);
             let _ = output.send(Reply {
-                session: request.session,
+                op,
+                session,
+                pair_seq,
                 result,
             });
         })?;
@@ -306,14 +475,16 @@ fn exchange(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn supervise<S: BridgeSpawner, F: Fn(Status)>(
+fn supervise<S: BridgeSpawner, F: Fn(Status), P: Fn(Option<WanPairInfo>)>(
     dir: &Path,
     bridge: io::Result<PathBuf>,
     base: u16,
+    host_name: &str,
     controls: SessionControls,
     spawner: S,
-    stop: mpsc::Receiver<()>,
+    commands: mpsc::Receiver<WanCommand>,
     on_status: &F,
+    on_pair: &P,
 ) -> io::Result<()> {
     let bridge = bridge?;
     let server = Arc::new(Coordinator::load(dir)?);
@@ -338,6 +509,16 @@ fn supervise<S: BridgeSpawner, F: Fn(Status)>(
     let mut failed = false;
     let mut last_status = None;
     let mut roster_readable = true;
+    let mut active_pair: Option<ActivePair> = None;
+    let mut next_pair_seq: u64 = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(1, |d| u64::from(d.subsec_nanos()) + 1);
+    let clean_host_name = crate::lan::display_name(host_name);
+    let clean_host_name = if clean_host_name.is_empty() {
+        "FlashLink PC".to_owned()
+    } else {
+        clean_host_name
+    };
     loop {
         let now = Instant::now();
         let refresh_status = now >= refresh;
@@ -359,8 +540,87 @@ fn supervise<S: BridgeSpawner, F: Fn(Status)>(
             allowed = current;
             refresh = now + Duration::from_secs(1);
         }
+        // Close active pairing slot once its claimed client becomes formally paired.
+        if let Some(pair) = active_pair.as_ref() {
+            if pair
+                .claimed_client
+                .as_ref()
+                .is_some_and(|c| allowed.contains(c))
+                && sessions.values().any(|s| {
+                    s.purpose
+                        .completes_code(pair.seq, s.signal.0.join("ready").is_file())
+                })
+            {
+                if let Ok(close) = id.sign("pair-close", id.id(), "", "", &pair.code) {
+                    let _ = exchange(&server, &send, close, None);
+                }
+                // Allow the in-flight Step 4 HTTP response to reach the client before
+                // disposing of this bridge. Streaming uses a new authenticated session.
+                for session in sessions.values_mut() {
+                    match session.purpose {
+                        BridgePurpose::Pair(seq) if seq == pair.seq => {
+                            session.drain_until = Some(now + Duration::from_secs(3));
+                        }
+                        BridgePurpose::Restore(seq) if seq == pair.seq => {
+                            session.purpose = BridgePurpose::Paired;
+                        }
+                        _ => {}
+                    }
+                }
+                active_pair = None;
+                on_pair(None);
+            }
+        }
+        if let Some(pair) = active_pair.as_ref() {
+            if now >= pair.expires {
+                if let Ok(close) = id.sign("pair-close", id.id(), "", "", &pair.code) {
+                    let _ = exchange(&server, &send, close, None);
+                }
+                // Let an already-claimed pairing bridge finish its in-flight consent/pair
+                // handshake instead of abruptly killing it when the 2-minute code expires.
+                for session in sessions.values_mut() {
+                    if matches!(
+                        session.purpose,
+                        BridgePurpose::Pair(seq) | BridgePurpose::Restore(seq) if seq == pair.seq
+                    ) && session.drain_until.is_none()
+                    {
+                        session.pair_grace_until = Some(now + Duration::from_secs(90));
+                    }
+                }
+                active_pair = None;
+                on_pair(None);
+            }
+        }
+        // Also drain any grace-period pairing session as soon as Sunshine commits authorization.
+        for session in sessions.values_mut() {
+            if session.pair_grace_until.is_some()
+                && session.drain_until.is_none()
+                && allowed.contains(&session.client)
+            {
+                match session.purpose {
+                    BridgePurpose::Pair(_) => {
+                        session.drain_until = Some(now + Duration::from_secs(3));
+                    }
+                    BridgePurpose::Restore(_) if session.signal.0.join("ready").is_file() => {
+                        session.purpose = BridgePurpose::Paired;
+                        session.pair_grace_until = None;
+                    }
+                    _ => {}
+                }
+            }
+        }
         sessions.retain(|_, session| {
-            let reason = if allowed.contains(&session.client) {
+            let active_seq = active_pair.as_ref().map(|p| p.seq);
+            let authorized = allowed.contains(&session.client);
+            let keep = keep_session(
+                session.purpose,
+                authorized,
+                active_seq,
+                session.drain_until,
+                session.pair_grace_until,
+                now,
+            );
+            let reason = if keep {
                 session.end_reason()
             } else {
                 Some("pairing_revoked")
@@ -392,6 +652,97 @@ fn supervise<S: BridgeSpawner, F: Fn(Status)>(
                 }
                 continue;
             }
+            if event.op == "pair-close" {
+                continue;
+            }
+            if event.op == "pair-open" {
+                let matches_active = active_pair
+                    .as_ref()
+                    .is_some_and(|pair| Some(pair.seq) == event.pair_seq);
+                if !matches_active {
+                    continue;
+                }
+                if let Some(pair) = active_pair.as_mut() {
+                    pair.polling = false;
+                    match event.result {
+                        Ok(None) => {
+                            if pair.claimed_client.is_none() {
+                                pair.status = "等待控制端输入配对码…".into();
+                            }
+                        }
+                        Ok(Some(response)) => {
+                            let offer = response.offer();
+                            if sessions.len() < MAX_SESSIONS
+                                && seen.len() < 256
+                                && !seen.contains_key(&offer.session)
+                                && offer.op == "pair-offer"
+                                && offer.host == id.id()
+                                && offer.verify(unix_time()).is_ok()
+                            {
+                                if let Some((raw_code, sdp)) = offer.data.split_once('\n') {
+                                    if raw_code == pair.code
+                                        && valid_sdp(sdp.as_bytes(), uses_personal_turn(sdp))
+                                    {
+                                        seen.insert(
+                                            offer.session.clone(),
+                                            now + Duration::from_secs(2 * CLOCK_SKEW_SECS + 1),
+                                        );
+                                        if let Some(trace) = Trace::new(dir, &offer.session) {
+                                            trace.record("pair_offer_verified");
+                                            match Session::start(
+                                                dir,
+                                                &bridge,
+                                                base,
+                                                &server,
+                                                &controls,
+                                                &spawner,
+                                                &offer.client,
+                                                sdp,
+                                                BridgePurpose::for_code(
+                                                    pair.seq,
+                                                    allowed.contains(&offer.client),
+                                                ),
+                                                trace.clone(),
+                                            ) {
+                                                Ok(session) => {
+                                                    pair.claimed_client =
+                                                        Some(offer.client.clone());
+                                                    pair.status =
+                                                        "控制端正在建立跨网配对通道，请准备核对确认码…".into();
+                                                    sessions
+                                                        .insert(offer.session.clone(), session);
+                                                }
+                                                Err(e) => {
+                                                    trace.record("bridge_start_failed");
+                                                    note(dir, &format!("创建跨网配对会话失败：{e}"));
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        Err(e) => match classify_pair_open_error(
+                            Some(pair),
+                            event.pair_seq,
+                            crate::wan_http::http_status(&e),
+                            &e,
+                        ) {
+                            PairOpenErrorOutcome::Ignored => {}
+                            PairOpenErrorOutcome::ClearActive => {
+                                active_pair = None;
+                                on_pair(None);
+                                continue;
+                            }
+                            PairOpenErrorOutcome::RetryWithStatus(msg) => {
+                                pair.status = msg;
+                                pair.next_poll = now + Duration::from_secs(4);
+                            }
+                        },
+                    }
+                }
+                continue;
+            }
             polling = false;
             let response = match event.result {
                 Ok(value) => {
@@ -406,6 +757,12 @@ fn supervise<S: BridgeSpawner, F: Fn(Status)>(
                         // direct service online and notice a server upgrade later.
                         try_turn_after = now + Duration::from_secs(300);
                         next_poll = now;
+                        continue;
+                    }
+                    if crate::wan_http::http_status(&e) == Some(409) {
+                        // Roster changed within the same Unix second as our prior poll;
+                        // retry right after the second boundary instead of backing off 9s.
+                        next_poll = now + Duration::from_millis(1100);
                         continue;
                     }
                     if !failed {
@@ -448,7 +805,9 @@ fn supervise<S: BridgeSpawner, F: Fn(Status)>(
                 &server,
                 &controls,
                 &spawner,
-                offer,
+                &offer.client,
+                &offer.data,
+                BridgePurpose::Paired,
                 trace.clone(),
             ) {
                 Ok(session) => {
@@ -458,6 +817,27 @@ fn supervise<S: BridgeSpawner, F: Fn(Status)>(
                     trace.record("bridge_start_failed");
                     note(dir, &format!("创建跨网会话失败：{e}"));
                 }
+            }
+        }
+        if let Some(pair) = active_pair.as_mut() {
+            if !pair.polling && now >= pair.next_poll && now < pair.expires {
+                let data = format!("{base}\n{}\n{clean_host_name}\nturn\n{}", pair.code, pair.seq);
+                if let Ok(req) = id.sign("pair-open", id.id(), "", "", &data) {
+                    if exchange(&server, &send, req, Some(pair.seq)).is_ok() {
+                        pair.polling = true;
+                        pair.next_poll = now + Duration::from_secs(2);
+                    }
+                }
+            }
+            let remaining = pair.expires.saturating_duration_since(now).as_secs();
+            let info = WanPairInfo {
+                code: format_pair_code(&pair.code),
+                expires_in_secs: remaining,
+                status: pair.status.clone(),
+            };
+            if pair.last_reported.as_ref() != Some(&info) {
+                on_pair(Some(info.clone()));
+                pair.last_reported = Some(info);
             }
         }
         if !polling && now >= next_poll && (!allowed.is_empty() || advertised) {
@@ -475,13 +855,15 @@ fn supervise<S: BridgeSpawner, F: Fn(Status)>(
             let poll = id
                 .sign(op, id.id(), "", "", &data)
                 .map_err(io::Error::other)?;
-            exchange(&server, &send, poll)?;
+            exchange(&server, &send, poll, None)?;
             poll_had_clients = !allowed.is_empty();
             polling = true;
             next_poll = now + POLL;
         }
         for (token, session) in &mut sessions {
-            session.listener.accept();
+            if session.drain_until.is_none() {
+                session.listener.accept();
+            }
             if session.answered || session.posting || now < session.next_post {
                 continue;
             }
@@ -501,11 +883,16 @@ fn supervise<S: BridgeSpawner, F: Fn(Status)>(
             if let Some(sdp) = &session.answer {
                 // The room deduplicates by SDP. Re-sign retries so a lost response does
                 // not make us submit a stale timestamp for the rest of the setup budget.
+                let answer_op = if session.purpose != BridgePurpose::Paired {
+                    "pair-answer"
+                } else {
+                    "answer"
+                };
                 let answer = id
-                    .sign("answer", id.id(), &session.client, token, sdp)
+                    .sign(answer_op, id.id(), &session.client, token, sdp)
                     .map_err(io::Error::other)?;
                 session.trace.record("answer_post_started");
-                exchange(&server, &send, answer)?;
+                exchange(&server, &send, answer, None)?;
                 session.posting = true;
             }
         }
@@ -535,15 +922,58 @@ fn supervise<S: BridgeSpawner, F: Fn(Status)>(
                 last_status = Some(status);
             }
         }
-        if !matches!(
-            stop.recv_timeout(Duration::from_millis(if sessions.is_empty() {
+        match commands.recv_timeout(Duration::from_millis(
+            if sessions.is_empty() && active_pair.is_none() {
                 250
             } else {
                 50
-            })),
-            Err(mpsc::RecvTimeoutError::Timeout)
-        ) {
-            return Ok(());
+            },
+        )) {
+            Ok(WanCommand::OpenPairCode) => {
+                if let Some(old) = active_pair.take() {
+                    if let Ok(close) = id.sign("pair-close", id.id(), "", "", &old.code) {
+                        let _ = exchange(&server, &send, close, None);
+                    }
+                }
+                if let Ok(code) = generate_pair_code() {
+                    let seq = next_pair_seq;
+                    next_pair_seq = next_pair_seq.wrapping_add(1).max(1);
+                    let info = WanPairInfo {
+                        code: format_pair_code(&code),
+                        expires_in_secs: 120,
+                        status: "正在向信令服务器注册临时配对码…".into(),
+                    };
+                    on_pair(Some(info.clone()));
+                    active_pair = Some(ActivePair {
+                        seq,
+                        code,
+                        expires: Instant::now() + Duration::from_secs(120),
+                        next_poll: Instant::now(),
+                        polling: false,
+                        claimed_client: None,
+                        status: info.status.clone(),
+                        last_reported: Some(info),
+                    });
+                }
+            }
+            Ok(WanCommand::ClosePairCode) => {
+                if let Some(old) = active_pair.take() {
+                    if let Ok(close) = id.sign("pair-close", id.id(), "", "", &old.code) {
+                        let _ = exchange(&server, &send, close, None);
+                    }
+                }
+                on_pair(None);
+            }
+            Ok(WanCommand::Stop) | Err(mpsc::RecvTimeoutError::Disconnected) => {
+                if let Some(old) = active_pair.take() {
+                    if let Ok(close) = id.sign("pair-close", id.id(), "", "", &old.code) {
+                        let _ = exchange(&server, &send, close, None);
+                    }
+                }
+                on_pair(None);
+                return Ok(());
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
         }
     }
 }
@@ -551,6 +981,15 @@ fn supervise<S: BridgeSpawner, F: Fn(Status)>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn previously_authorized_client_keeps_its_code_until_the_bridge_is_ready() {
+        let restore = BridgePurpose::for_code(7, true);
+        assert!(!restore.completes_code(7, false));
+        assert!(!restore.completes_code(8, true));
+        assert!(restore.completes_code(7, true));
+        assert!(BridgePurpose::for_code(7, false).completes_code(7, false));
+    }
 
     #[test]
     fn mapping_and_session_readiness_are_independent() {
@@ -567,5 +1006,77 @@ mod tests {
         assert_eq!(status.relayed, 1);
         assert_eq!(status.mapping, Mapping::Mapped);
         assert_eq!(status.registration, Registration::CoordinatorUnavailable);
+    }
+
+    #[test]
+    fn stale_pair_open_410_does_not_clear_newer_active_pair() {
+        let now = Instant::now();
+        let active_b = ActivePair {
+            seq: 2,
+            code: "BBBB6789".into(),
+            expires: now + Duration::from_secs(120),
+            next_poll: now,
+            polling: true,
+            claimed_client: None,
+            status: "等待控制端输入配对码…".into(),
+            last_reported: None,
+        };
+        let gone = io::Error::other("HTTP 410 Gone");
+
+        assert!(matches!(
+            classify_pair_open_error(Some(&active_b), Some(1), Some(410), &gone),
+            PairOpenErrorOutcome::Ignored
+        ));
+        assert!(matches!(
+            classify_pair_open_error(Some(&active_b), Some(2), Some(410), &gone),
+            PairOpenErrorOutcome::ClearActive
+        ));
+    }
+
+    #[test]
+    fn claimed_pairing_session_survives_code_expiry_during_grace_window() {
+        let now = Instant::now();
+        let grace = Some(now + Duration::from_secs(90));
+        assert!(keep_session(
+            BridgePurpose::Pair(3),
+            false,
+            None,
+            None,
+            grace,
+            now
+        ));
+        assert!(!keep_session(
+            BridgePurpose::Pair(3),
+            false,
+            None,
+            None,
+            None,
+            now
+        ));
+        assert!(!keep_session(
+            BridgePurpose::Pair(3),
+            false,
+            None,
+            None,
+            grace,
+            now + Duration::from_secs(91)
+        ));
+        let drain = Some(now + Duration::from_secs(3));
+        assert!(keep_session(
+            BridgePurpose::Pair(3),
+            true,
+            None,
+            drain,
+            grace,
+            now
+        ));
+        assert!(!keep_session(
+            BridgePurpose::Pair(3),
+            true,
+            None,
+            drain,
+            grace,
+            now + Duration::from_secs(4)
+        ));
     }
 }

@@ -29,6 +29,7 @@ use std::{
 
 pub enum Event {
     Wan(crate::wan::Status),
+    WanPair(Option<crate::wan::WanPairInfo>),
     UpdateIdle(bool),
     StoppedForUpdate,
     Paused(Desktop),
@@ -52,6 +53,8 @@ pub enum Event {
 }
 pub enum Action {
     ReloadSignaling,
+    GenerateWanPairCode,
+    CancelWanPairCode,
     CheckUpdateIdle,
     StopForUpdate,
     SetPrivacy(bool),
@@ -640,8 +643,16 @@ fn run_engine(
         exe: engine_path,
         address: lan_address().unwrap_or_else(|| "等待局域网连接".into()),
     });
-    let start_wan =
-        || super::wan::Host::start(dir, &engine.path, base, nearby.session_controls.clone(), ui);
+    let start_wan = || {
+        super::wan::Host::start(
+            dir,
+            &engine.path,
+            base,
+            name.clone(),
+            nearby.session_controls.clone(),
+            ui,
+        )
+    };
     let mut wan = start_wan();
     setup.show(ui);
     let mut active: Option<(String, super::lan::Approval, Instant)> = None;
@@ -776,6 +787,19 @@ fn run_engine(
             Ok(Action::ReloadSignaling) => {
                 drop(wan.take());
                 wan = start_wan();
+            }
+            Ok(Action::GenerateWanPairCode) => {
+                if let Some(w) = &wan {
+                    w.open_pair_code();
+                } else {
+                    let _ = ui.send(Event::Status("跨网服务尚未就绪，请稍后再试。".into()));
+                }
+            }
+            Ok(Action::CancelWanPairCode) => {
+                if let Some(w) = &wan {
+                    w.close_pair_code();
+                }
+                let _ = ui.send(Event::WanPair(None));
             }
             Ok(Action::SetPrivacy(enable)) => privacy.local(enable, setup, active.is_some()),
             Ok(Action::InstallGamepad) => {

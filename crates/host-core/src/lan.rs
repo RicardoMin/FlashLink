@@ -397,6 +397,8 @@ pub struct SessionControls {
     wallpapers: Arc<dyn WallpaperProvider>,
     desktop_restricted: DesktopRestrictedCheck,
     audio_control: bool,
+    inbox: Arc<Mutex<Inbox>>,
+    host_code: String,
 }
 
 fn control_tls(
@@ -417,13 +419,15 @@ fn control_tls(
     Ok(Arc::new(config))
 }
 
-/// Each WAN bridge can reach only its own control listener. Unlike the LAN listener it
-/// requires the offering device's current paired certificate and has no pairing inbox.
+/// Each WAN bridge can reach only its own control listener. Paired listeners require the
+/// offering device's current paired certificate; temporary WAN pairing listeners accept one
+/// pairing consent request on loopback and feed it into the host's confirmation inbox.
 pub struct SessionListener {
     listener: TcpListener,
     tls: Arc<ServerConfig>,
     controls: SessionControls,
     active: Arc<AtomicUsize>,
+    allow_pairing: bool,
 }
 
 impl SessionControls {
@@ -439,6 +443,19 @@ impl SessionControls {
             tls: control_tls(&self.cert, &self.key, ClientAuth::Session(owner))?,
             controls: self.clone(),
             active: Arc::new(AtomicUsize::new(0)),
+            allow_pairing: false,
+        })
+    }
+
+    pub fn listen_for_pairing(&self) -> io::Result<SessionListener> {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
+        listener.set_nonblocking(true)?;
+        Ok(SessionListener {
+            listener,
+            tls: control_tls(&self.cert, &self.key, ClientAuth::LocalPairing)?,
+            controls: self.clone(),
+            active: Arc::new(AtomicUsize::new(0)),
+            allow_pairing: true,
         })
     }
 }
@@ -454,11 +471,18 @@ impl SessionListener {
                 break;
             };
             self.active.fetch_add(1, Ordering::AcqRel);
-            let (tls, data, count) = (self.tls.clone(), self.controls.clone(), self.active.clone());
+            let (tls, data, count, allow_pairing) = (
+                self.tls.clone(),
+                self.controls.clone(),
+                self.active.clone(),
+                self.allow_pairing,
+            );
             if thread::Builder::new()
                 .name("FlashLink WAN control".into())
                 .spawn(move || {
-                    let _ = receive(stream, tls, None, &data);
+                    let pairing = allow_pairing
+                        .then_some((data.inbox.as_ref(), data.host_code.as_str()));
+                    let _ = receive(stream, tls, pairing, &data);
                     count.fetch_sub(1, Ordering::AcqRel);
                 })
                 .is_err()
@@ -630,6 +654,8 @@ impl Nearby {
             wallpapers,
             desktop_restricted,
             audio_control,
+            inbox: inbox.clone(),
+            host_code: host_code.clone(),
         };
         let lan_controls = session_controls.clone();
         let worker = thread::Builder::new()
