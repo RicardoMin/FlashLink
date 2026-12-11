@@ -812,6 +812,7 @@ class _SessionStatusCard extends StatelessWidget {
         FailureCategory.hostOffline => '主机离线或不可达',
         FailureCategory.authRevoked => '设备授权已失效',
         FailureCategory.directConnectFailed => '无法建立点对点直连',
+        FailureCategory.streamConnectionFailed => '串流连接失败',
         FailureCategory.signalingUnavailable => '信令服务不可用',
         FailureCategory.pairingFailed => '配对未完成',
         FailureCategory.playerFailed => '播放器启动失败',

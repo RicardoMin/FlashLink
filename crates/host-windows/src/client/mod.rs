@@ -904,7 +904,7 @@ impl SessionContext {
             } else if prefer_wan_only {
                 "正在建立已认证的跨网串流通道…".into()
             } else {
-                "局域网未达，正在通过信令服务协商跨网连接…".into()
+                "正在通过信令服务协商跨网连接…".into()
             };
         });
         let bridge = match wan_client::open_paired_session(
@@ -974,7 +974,7 @@ impl SessionContext {
                     self.fail(
                         Some(host_id.into()),
                         Some(host_name),
-                        FailureCategory::DirectConnectFailed,
+                        FailureCategory::StreamConnectionFailed,
                         reason,
                         Some(bridge.diagnostic_summary()),
                     );
@@ -993,7 +993,7 @@ impl SessionContext {
                 self.fail(
                     Some(host_id.into()),
                     Some(host_name),
-                    FailureCategory::DirectConnectFailed,
+                    FailureCategory::StreamConnectionFailed,
                     format!("跨网通道已建立，但主机状态验证失败：{e}"),
                     Some(bridge.diagnostic_summary()),
                 );
@@ -1675,7 +1675,7 @@ fn player_outcome(
     }
     match network_error {
         Some(err) if !saw_frame => Err(err),
-        Some(err) => Ok(Some((FailureCategory::DirectConnectFailed, err))),
+        Some(err) => Ok(Some((FailureCategory::StreamConnectionFailed, err))),
         None => Ok(None),
     }
 }
@@ -1774,7 +1774,7 @@ mod routing_tests {
         assert!(player_outcome(false, false, None, network()).is_err());
         assert!(matches!(
             player_outcome(true, false, None, network()),
-            Ok(Some((FailureCategory::DirectConnectFailed, _)))
+            Ok(Some((FailureCategory::StreamConnectionFailed, _)))
         ));
         assert!(matches!(
             player_outcome(false, false, Some("decoder".into()), network()),

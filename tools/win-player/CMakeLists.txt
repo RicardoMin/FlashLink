@@ -58,6 +58,16 @@ if(NOT moonlight_limelight_h MATCHES "LiSetPortOffset")
         message(FATAL_ERROR "moonlight-common-c-port-offset.patch did not apply cleanly")
     endif()
 endif()
+# An existing build tree may already contain the port-offset patch.
+set(rtsp_patch "${CMAKE_CURRENT_SOURCE_DIR}/moonlight-common-c-rtsp-length.patch")
+execute_process(COMMAND "${GIT_EXECUTABLE}" apply --reverse --check --ignore-space-change "${rtsp_patch}"
+                WORKING_DIRECTORY "${moonlight_common_c_SOURCE_DIR}"
+                RESULT_VARIABLE rtsp_patch_missing ERROR_QUIET)
+if(rtsp_patch_missing)
+    execute_process(COMMAND "${GIT_EXECUTABLE}" apply --ignore-space-change "${rtsp_patch}"
+                    WORKING_DIRECTORY "${moonlight_common_c_SOURCE_DIR}"
+                    COMMAND_ERROR_IS_FATAL ANY)
+endif()
 if(MSVC)
     target_compile_options(moonlight-common-c PRIVATE /wd4267)
 endif()
@@ -126,3 +136,4 @@ if(EXISTS "${mbedtls_SOURCE_DIR}/LICENSE")
     configure_file("${mbedtls_SOURCE_DIR}/LICENSE" "${notices}/mbedtls.txt" COPYONLY)
 endif()
 configure_file("${MOONLIGHT_PORT_OFFSET_PATCH}" "${notices}/moonlight-common-c-port-offset.patch" COPYONLY)
+configure_file("${rtsp_patch}" "${notices}/moonlight-common-c-rtsp-length.patch" COPYONLY)

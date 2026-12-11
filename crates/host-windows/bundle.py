@@ -127,7 +127,8 @@ def build_win_player(build_dir):
         raise ValueError(f"CMake did not produce the Windows x64 player in {build_dir}")
     licenses = [build_dir / "player-licenses" / f"{name}.txt" for name in
                 ("moonlight-common-c", "opus", "mbedtls")]
-    licenses.append(source / "moonlight-common-c-port-offset.patch")
+    licenses.extend(source / name for name in ("moonlight-common-c-port-offset.patch",
+                                               "moonlight-common-c-rtsp-length.patch"))
     for notice in licenses:
         if not notice.is_file() or not notice.stat().st_size:
             raise ValueError(f"Windows player dependency license missing: {notice.name}")

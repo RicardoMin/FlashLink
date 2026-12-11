@@ -421,6 +421,7 @@ enum FailureCategory {
   hostOffline,
   authRevoked,
   directConnectFailed,
+  streamConnectionFailed,
   signalingUnavailable,
   pairingFailed,
   playerFailed;
@@ -429,6 +430,7 @@ enum FailureCategory {
         'host_offline' => hostOffline,
         'auth_revoked' => authRevoked,
         'direct_connect_failed' => directConnectFailed,
+        'stream_connection_failed' => streamConnectionFailed,
         'signaling_unavailable' => signalingUnavailable,
         'pairing_failed' => pairingFailed,
         'player_failed' => playerFailed,
