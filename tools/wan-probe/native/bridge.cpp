@@ -359,13 +359,17 @@ void run(const Settings &s) {
     config.disableAutoNegotiation = true;
     config.mtu = 1200;
     config.maxMessageSize = max_datagram + 1;
-    if (!s.stun.empty()) config.iceServers.emplace_back(s.stun);
-    if (!s.alternate_stun.empty() && s.alternate_stun != s.stun) {
-        const rtc::IceServer observer(s.alternate_stun);
-        const auto ip = resolve_observer_ipv4(observer.hostname);
-        if (!ip.empty()) config.iceServers.emplace_back(ip, observer.port);
+    const auto mode = configure_turn(s.directory, config);
+    // A relay-only retry must not wait for unrelated STUN servers or gateway mappings.
+    const bool use_stun = mode != IceMode::RelayRequired && !s.stun.empty();
+    if (use_stun) {
+        config.iceServers.emplace_back(s.stun);
+        if (!s.alternate_stun.empty() && s.alternate_stun != s.stun) {
+            const rtc::IceServer observer(s.alternate_stun);
+            const auto ip = resolve_observer_ipv4(observer.hostname);
+            if (!ip.empty()) config.iceServers.emplace_back(ip, observer.port);
+        }
     }
-    auto mode = configure_turn(s.directory, config);
     rtc::InitLogger(rtc::LogLevel::Verbose, observe_ice_checks);
     auto incoming = std::make_shared<Incoming>();
     rtc::PeerConnection peer(config);
@@ -373,8 +377,12 @@ void run(const Settings &s) {
     std::function<void(rtc::Description &)> prepare_local;
 #ifdef FLASHLINK_HAS_ROUTER_MAPPING
     RouterMapping router(s.directory);
-    if (!s.stun.empty() && mode != IceMode::RelayRequired) {
-        prepare_local = [&router](rtc::Description &desc) { router.add_candidate(desc); };
+    if (use_stun) {
+        // Local STUN fixtures must not create mappings on a physical gateway.
+        const auto host = rtc::IceServer(s.stun).hostname;
+        if (host != "127.0.0.1" && host != "::1" && host != "localhost") {
+            prepare_local = [&router](rtc::Description &desc) { router.add_candidate(desc); };
+        }
     }
 #endif
     negotiate(peer, s.client, s.directory, channels, prefix,

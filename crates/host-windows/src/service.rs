@@ -808,10 +808,12 @@ fn run_engine(
                 wan = start_wan();
             }
             Ok(Action::GenerateWanPairCode) => {
-                if let Some(w) = &wan {
-                    w.open_pair_code();
-                } else {
-                    let _ = ui.send(Event::Status("跨网服务尚未就绪，请稍后再试。".into()));
+                if !wan.as_ref().is_some_and(|w| w.open_pair_code()) {
+                    let _ = ui.send(Event::WanPair(Some(crate::wan::WanPairInfo {
+                        code: String::new(),
+                        expires_in_secs: 0,
+                        status: "跨网服务未能启动。请检查信令设置，重新开启本机被控后再试。".into(),
+                    })));
                 }
             }
             Ok(Action::CancelWanPairCode) => {

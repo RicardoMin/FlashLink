@@ -1,3 +1,34 @@
+--- a/src/server.c
++++ b/src/server.c
+@@ -64,13 +64,18 @@
+ 	unsigned long key = addr_record_hash(record, true) % size;
+ 	unsigned long pos = key;
+-	while (!(allocs[pos].state == SERVER_TURN_ALLOC_EMPTY ||
+-	         (allow_deleted && allocs[pos].state == SERVER_TURN_ALLOC_DELETED) ||
+-	         addr_record_is_equal(&allocs[pos].record, record, true))) {
+-		pos = (pos + 1) % size;
+-		if (pos == key) {
+-			JLOG_VERBOSE("TURN allocation map is full");
+-			return NULL;
+-		}
+-	}
+-	return allocs + pos;
++	// Allocate and Refresh share this lookup. A deleted slot may precede
++	// the live allocation whose refresh (including lifetime zero) we need.
++	server_turn_alloc_t *deleted = NULL;
++	do {
++		server_turn_alloc_t *slot = allocs + pos;
++		if (slot->state == SERVER_TURN_ALLOC_EMPTY)
++			return deleted ? deleted : slot;
++		if (slot->state == SERVER_TURN_ALLOC_FULL &&
++		    addr_record_is_equal(&slot->record, record, true))
++			return slot;
++		if (allow_deleted && !deleted && slot->state == SERVER_TURN_ALLOC_DELETED)
++			deleted = slot;
++		pos = (pos + 1) % size;
++	} while (pos != key);
++	return deleted;
+ }
 --- a/include/juice/juice.h
 +++ b/include/juice/juice.h
 @@ -115,6 +115,11 @@

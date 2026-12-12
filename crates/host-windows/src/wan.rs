@@ -59,8 +59,8 @@ impl Host {
         host.map(Self)
     }
 
-    pub fn open_pair_code(&self) {
-        self.0.open_pair_code();
+    pub fn open_pair_code(&self) -> bool {
+        self.0.open_pair_code()
     }
 
     pub fn close_pair_code(&self) {

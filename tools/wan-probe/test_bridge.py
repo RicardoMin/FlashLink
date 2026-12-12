@@ -7,10 +7,12 @@ import contextlib
 import json
 import os
 from pathlib import Path
+import select
 import socket
 import socketserver
 import struct
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -123,6 +125,8 @@ def video_check(port, seconds):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("bridge", type=Path)
+    parser.add_argument("--player", type=Path,
+                        help="exercise encrypted RTSP through the bridge with a built Windows player (requires cryptography)")
     parser.add_argument("--client-base", type=int, default=41300)
     parser.add_argument("--host-base", type=int, default=41400)
     parser.add_argument("--windows-pairing", action="store_true",
@@ -141,6 +145,9 @@ def main():
     parser.add_argument("--reconnects", type=int, default=0, help="open, send UDP and gracefully close before reopening")
     parser.add_argument("--hold-seconds", type=int, default=0, help="keep transferring beyond the initial allocation lifetime")
     args = parser.parse_args()
+    if args.player:
+        sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "win-player"))
+        from test_encrypted_rtsp import check_handshake
     local_client_turn = args.turn_fixture and args.turn_on == "client" and (args.windows_pairing or args.expect_fallback)
     restricted = local_client_turn and not args.expect_direct
     if args.expect_fallback and not local_client_turn:
@@ -176,6 +183,8 @@ def main():
         if args.windows_pairing:
             serve(socketserver.ThreadingTCPServer, StreamFixture, args.host_base, b"http")
         for offset, tag in [(-5, b"https"), (21, b"rtsp")]:
+            if args.player and offset == 21:
+                continue
             serve(socketserver.ThreadingTCPServer, StreamFixture, args.host_base + offset, tag)
         for offset in (9, 10, 11):
             serve(socketserver.UDPServer, DatagramFixture, args.host_base + offset, bytes([offset]))
@@ -186,6 +195,10 @@ def main():
             client, host = work / f"client-{client_base}-{attempt}", work / f"host-{client_base}-{attempt}"
             processes = []
             lifetime = stack.enter_context(contextlib.ExitStack())
+            stun_probe = None
+            if restricted and not args.expect_fallback:
+                stun_probe = lifetime.enter_context(socket.socket(socket.AF_INET, socket.SOCK_DGRAM))
+                stun_probe.bind(("127.0.0.1", 0))
             if restricted:
                 relay_path = lifetime.enter_context(socketserver.UDPServer(("127.0.0.1", 0), RelayPath))
                 relay_path.host = relay_path.relay = None
@@ -208,7 +221,9 @@ def main():
                     relay_only = not (args.expect_direct or args.expect_fallback)
                     (path / "turn.json").write_text(json.dumps({**credentials, "relayOnly": relay_only}),
                                                     encoding="utf-8")
-                if credentials and not local_client_turn:
+                if stun_probe is not None and role == "client":
+                    extra += ["--stun", f"stun:127.0.0.1:{stun_probe.getsockname()[1]}"]
+                elif credentials and not local_client_turn:
                     # Binding on the same endpoint exposes a usable address to
                     # the peer even with a loopback-only test relay.
                     stun_host = credentials["host"]
@@ -245,6 +260,8 @@ def main():
                 time.sleep(0.01)
 
             assert (client / "ready").read_text() == f"127.0.0.1:{client_base}"
+            if stun_probe is not None:
+                assert not select.select([stun_probe], [], [], 0)[0], "relay-only contacted the STUN server"
             if restricted:
                 assert relay_path.direct_blocked.is_set() == args.expect_fallback, "unexpected direct check policy"
             for peer in (host, client):
@@ -295,12 +312,15 @@ def main():
         with concurrent.futures.ThreadPoolExecutor() as pool:
             tasks = [pool.submit(tcp_check, base + off, tag, n) for base in clients
                      for off, tag, n in [(-8, b"session", 1500), (-5, b"https", 8192),
-                                         (-5, b"https", 512000), (21, b"rtsp", 90)]]
+                                         (-5, b"https", 512000), (21, b"rtsp", 90)] if off != 21 or not args.player]
             tasks += [pool.submit(udp_check, base + off, bytes([off])) for base in clients for off in (9, 10, 11)]
             for task in tasks:
                 task.result()
         if args.video_seconds:
             video_check(args.client_base + 9, args.video_seconds)
+        if args.player:
+            check_handshake(args.player.resolve(), host_port=args.host_base + 21, client_port=args.client_base + 21)
+            print("Windows player accepted encrypted RTSP through PLAY over the bridge.", flush=True)
         deadline = time.monotonic() + args.hold_seconds
         while time.monotonic() < deadline:
             time.sleep(min(5, deadline - time.monotonic()))

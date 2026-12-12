@@ -24,6 +24,8 @@ const POLL: Duration = Duration::from_secs(9);
 // The bridge has a 120s ICE/secure-channel budget once it applies the remote description.
 // Keep a separate guard for a child that never responds.
 const SETUP_TIMEOUT: Duration = Duration::from_secs(135);
+// Matches the coordinator's grace for answering an already delivered offer.
+const PAIR_FINISH_GRACE: Duration = Duration::from_secs(90);
 
 /// Platform hook for spawning `wan_bridge` with OS-specific process lifecycle supervision
 /// (e.g., Windows Job Object with CREATE_NO_WINDOW, or POSIX process-group cleanup).
@@ -180,8 +182,8 @@ impl Host {
         })
     }
 
-    pub fn open_pair_code(&self) {
-        let _ = self.commands.send(WanCommand::OpenPairCode);
+    pub fn open_pair_code(&self) -> bool {
+        self.commands.send(WanCommand::OpenPairCode).is_ok()
     }
 
     pub fn close_pair_code(&self) {
@@ -242,7 +244,6 @@ struct Session {
     client: String,
     purpose: BridgePurpose,
     drain_until: Option<Instant>,
-    pair_grace_until: Option<Instant>,
     signal: SignalDir,
     listener: SessionListener,
     child: Child,
@@ -259,17 +260,14 @@ fn keep_session(
     authorized: bool,
     active_seq: Option<u64>,
     drain_until: Option<Instant>,
-    pair_grace_until: Option<Instant>,
     now: Instant,
 ) -> bool {
     match purpose {
         BridgePurpose::Paired => authorized,
-        BridgePurpose::Restore(seq) => {
-            authorized && (active_seq == Some(seq) || pair_grace_until.is_some_and(|u| now < u))
-        }
+        BridgePurpose::Restore(seq) => authorized && active_seq == Some(seq),
         BridgePurpose::Pair(seq) => match drain_until {
             Some(until) => authorized && now < until,
-            None => active_seq == Some(seq) || pair_grace_until.is_some_and(|u| now < u),
+            None => active_seq == Some(seq),
         },
     }
 }
@@ -342,7 +340,6 @@ impl Session {
             client: client_id.to_owned(),
             purpose,
             drain_until: None,
-            pair_grace_until: None,
             signal,
             listener,
             child,
@@ -446,6 +443,13 @@ impl ActivePair {
             && now >= self.next_poll
             && now < self.expires
             && !matches!(self.state, PairState::Claimed { .. } | PairState::Failed(_))
+    }
+
+    fn claim(&mut self, client: String) {
+        // The verified offer has consumed this code. Stop polling and hide it,
+        // but retain the cancellable slot until the original handshake finishes.
+        self.state = PairState::Claimed { client };
+        self.expires += PAIR_FINISH_GRACE;
     }
 
     fn info(&self, now: Instant) -> WanPairInfo {
@@ -622,37 +626,8 @@ fn supervise<S: BridgeSpawner, F: Fn(Status), P: Fn(Option<WanPairInfo>)>(
                 if let Ok(close) = id.sign("pair-close", id.id(), "", "", &pair.code) {
                     let _ = exchange(&server, &send, close, None);
                 }
-                // Let an already-claimed pairing bridge finish its in-flight consent/pair
-                // handshake instead of abruptly killing it when the 2-minute code expires.
-                for session in sessions.values_mut() {
-                    if matches!(
-                        session.purpose,
-                        BridgePurpose::Pair(seq) | BridgePurpose::Restore(seq) if seq == pair.seq
-                    ) && session.drain_until.is_none()
-                    {
-                        session.pair_grace_until = Some(now + Duration::from_secs(90));
-                    }
-                }
                 active_pair = None;
                 on_pair(None);
-            }
-        }
-        // Also drain any grace-period pairing session as soon as Sunshine commits authorization.
-        for session in sessions.values_mut() {
-            if session.pair_grace_until.is_some()
-                && session.drain_until.is_none()
-                && allowed.contains(&session.client)
-            {
-                match session.purpose {
-                    BridgePurpose::Pair(_) => {
-                        session.drain_until = Some(now + Duration::from_secs(3));
-                    }
-                    BridgePurpose::Restore(_) if session.signal.0.join("ready").is_file() => {
-                        session.purpose = BridgePurpose::Paired;
-                        session.pair_grace_until = None;
-                    }
-                    _ => {}
-                }
             }
         }
         sessions.retain(|_, session| {
@@ -663,7 +638,6 @@ fn supervise<S: BridgeSpawner, F: Fn(Status), P: Fn(Option<WanPairInfo>)>(
                 authorized,
                 active_seq,
                 session.drain_until,
-                session.pair_grace_until,
                 now,
             );
             let reason = if keep {
@@ -768,9 +742,7 @@ fn supervise<S: BridgeSpawner, F: Fn(Status), P: Fn(Option<WanPairInfo>)>(
                                                 trace.clone(),
                                             ) {
                                                 Ok(session) => {
-                                                    pair.state = PairState::Claimed {
-                                                        client: offer.client.clone(),
-                                                    };
+                                                    pair.claim(offer.client.clone());
                                                     sessions.insert(offer.session.clone(), session);
                                                 }
                                                 Err(e) => {
@@ -1038,6 +1010,16 @@ mod tests {
     use super::*;
 
     #[test]
+    fn pairing_reports_if_the_signaling_worker_has_stopped() {
+        let (commands, receiver) = mpsc::channel();
+        let host = Host { commands, worker: None };
+        assert!(host.open_pair_code());
+        assert!(matches!(receiver.try_recv(), Ok(WanCommand::OpenPairCode)));
+        drop(receiver);
+        assert!(!host.open_pair_code());
+    }
+
+    #[test]
     fn previously_authorized_client_keeps_its_code_until_the_bridge_is_ready() {
         let restore = BridgePurpose::for_code(7, true);
         assert!(!restore.completes_code(7, false));
@@ -1091,9 +1073,7 @@ mod tests {
         assert_hidden(pair.info(later));
         assert!(pair.should_poll(later));
 
-        pair.state = PairState::Claimed {
-            client: "c".repeat(64),
-        };
+        pair.claim("c".repeat(64));
         assert_hidden(pair.info(later));
         assert!(!pair.should_poll(later));
         pair.state = PairState::Failed("配对通道已关闭".into());
@@ -1116,48 +1096,28 @@ mod tests {
     }
 
     #[test]
-    fn claimed_pairing_session_survives_code_expiry_during_grace_window() {
+    fn claimed_session_gets_bounded_grace_but_cancel_still_closes_it() {
         let now = Instant::now();
-        let grace = Some(now + Duration::from_secs(90));
-        assert!(keep_session(
-            BridgePurpose::Pair(3),
-            false,
-            None,
-            None,
-            grace,
-            now
-        ));
-        assert!(!keep_session(
-            BridgePurpose::Pair(3),
-            false,
-            None,
-            None,
-            None,
-            now
-        ));
-        assert!(!keep_session(
-            BridgePurpose::Pair(3),
-            false,
-            None,
-            None,
-            grace,
-            now + Duration::from_secs(91)
-        ));
+        let mut pair = ActivePair::new(3, "ABCD2345".into(), now);
+        let code_deadline = now + Duration::from_secs(120);
+        assert_eq!(pair.expires, code_deadline);
+        pair.claim("b".repeat(64));
+        assert_eq!(pair.expires, code_deadline + Duration::from_secs(90));
+        for when in [now, code_deadline, pair.expires] {
+            assert!(pair.info(when).code.is_empty());
+            assert!(!pair.should_poll(when));
+        }
+        let purpose = BridgePurpose::Pair(pair.seq);
+        assert!(keep_session(purpose, false, Some(pair.seq), None, code_deadline));
+        assert!(!keep_session(purpose, false, None, None, code_deadline));
+        assert!(!keep_session(purpose, false, Some(4), None, code_deadline));
         let drain = Some(now + Duration::from_secs(3));
-        assert!(keep_session(
-            BridgePurpose::Pair(3),
-            true,
-            None,
-            drain,
-            grace,
-            now
-        ));
+        assert!(keep_session(purpose, true, None, drain, now));
         assert!(!keep_session(
-            BridgePurpose::Pair(3),
+            purpose,
             true,
             None,
             drain,
-            grace,
             now + Duration::from_secs(4)
         ));
     }

@@ -75,6 +75,10 @@ impl WanBridgeSession {
         i32::from(self.local_base) - i32::from(self.remote_base)
     }
 
+    pub fn has_unused_relay(&self) -> bool {
+        self.relay == RelayState::Offered && !self.is_relay
+    }
+
     pub fn diagnostic_summary(&self) -> String {
         self.trace
             .lock()
@@ -176,6 +180,26 @@ fn exchange<T>(cancel: &AtomicBool, mut send: impl FnMut() -> io::Result<T>) -> 
     }
 }
 
+// A new authorization may miss an in-flight host poll and its first retry.
+// Leave room for two 9 s poll intervals and a slow response. Space out lookups
+// because the coordinator charges a higher rate-limit cost for each locate.
+fn registration_retry_delay(
+    just_paired: bool,
+    status: Option<u16>,
+    elapsed: Duration,
+) -> Option<Duration> {
+    let remaining = Duration::from_secs(30).checked_sub(elapsed)?;
+    if !just_paired || status != Some(404) || remaining.is_zero() {
+        return None;
+    }
+    let delay = if elapsed < Duration::from_secs(2) {
+        Duration::from_millis(400)
+    } else {
+        Duration::from_millis(1500)
+    };
+    Some(delay.min(remaining))
+}
+
 /// Open a paired WAN bridge session via the configured signaling coordinator.
 #[allow(clippy::too_many_arguments)]
 pub fn open_paired_session(
@@ -216,19 +240,24 @@ pub fn open_paired_session(
     let locate_env = wan_id
         .sign("locate", host_id, wan_id.id(), &session_id, "")
         .map_err(signing_failure)?;
-    let deadline = Instant::now() + Duration::from_secs(12);
+    let started = Instant::now();
     let locate_body = loop {
         match exchange(cancel, || coordinator.exchange_json(&locate_env)) {
             Ok(Some(body)) => break body,
-            Err(e)
-                if wait_for_registration
-                    && wan_http::http_status(&e) == Some(404)
-                    && Instant::now() < deadline
-                    && !cancel.load(Ordering::Acquire) =>
-            {
-                thread::sleep(Duration::from_millis(350));
+            Err(e) => {
+                let Some(delay) = registration_retry_delay(
+                    wait_for_registration,
+                    wan_http::http_status(&e),
+                    started.elapsed(),
+                ) else {
+                    return Err(classify_signaling_error(&e, false));
+                };
+                if cancel.load(Ordering::Acquire) {
+                    return Err(classify_signaling_error(&e, false));
+                }
+                progress("配对已完成，正在等待被控电脑更新授权信息…");
+                thread::sleep(delay);
             }
-            Err(e) => return Err(classify_signaling_error(&e, false)),
             Ok(None) => {
                 return Err(WanError::new(
                     WanErrorKind::HostOffline,
@@ -951,6 +980,18 @@ fn classify_signaling_error(err: &io::Error, is_pair: bool) -> WanError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_new_pairings_wait_for_delayed_registration() {
+        let delay = |secs| registration_retry_delay(true, Some(404), Duration::from_secs(secs));
+        assert!(delay(0).unwrap() < delay(18).unwrap());
+        assert_eq!(delay(29), Some(Duration::from_secs(1)));
+        assert_eq!(delay(30), None);
+        assert_eq!(registration_retry_delay(false, Some(404), Duration::ZERO), None);
+        for status in [None, Some(401), Some(429), Some(500)] {
+            assert_eq!(registration_retry_delay(true, status, Duration::ZERO), None);
+        }
+    }
 
     #[test]
     fn retry_transient_transport_loss_once_but_not_bad_responses_or_cancellation() {

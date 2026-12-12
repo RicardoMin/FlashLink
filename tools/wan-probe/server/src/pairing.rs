@@ -10,8 +10,11 @@ use crate::rooms::valid_sdp;
 use flashlink_wan_signaling::{Envelope, Operation};
 use hyper::StatusCode;
 use std::collections::{BTreeMap, HashMap};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
+// Only the original session can finish after its code expires. Keep this
+// aligned with host-core's claimed pairing lifetime, inside the replay history.
+const PAIR_FINISH_GRACE: Duration = Duration::from_secs(90);
 const MAX_METADATA_FIELDS: usize = 8;
 const MAX_METADATA_KEY_LEN: usize = 24;
 const MAX_METADATA_VALUE_LEN: usize = 64;
@@ -31,6 +34,18 @@ struct PairingSlot {
     last_delivery: Option<Instant>,
     answer_served: bool,
     closed: bool,
+}
+
+impl PairingSlot {
+    fn accepts_reply(&self, message: &Envelope, now: Instant) -> bool {
+        !self.closed
+            && self.host == message.host
+            && self.offer.as_ref().is_some_and(|offer| {
+                offer.client == message.client && offer.session == message.session
+            })
+            && (now < self.expires
+                || (self.last_delivery.is_some() && now < self.expires + PAIR_FINISH_GRACE))
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -318,7 +333,7 @@ impl PairingDirectory {
             .filter(|s| !s.closed && now < s.expires)
             .ok_or(StatusCode::NOT_FOUND)?;
         if let Some(existing) = &slot.offer {
-            if existing.client != message.client {
+            if existing.client != message.client || existing.session != message.session {
                 return Err(StatusCode::NOT_FOUND);
             }
         }
@@ -378,14 +393,7 @@ impl PairingDirectory {
         let slot = self
             .slots
             .values_mut()
-            .find(|s| {
-                !s.closed
-                    && now < s.expires
-                    && s.host == message.host
-                    && s.offer.as_ref().is_some_and(|o| {
-                        o.client == message.client && o.session == message.session
-                    })
-            })
+            .find(|s| s.accepts_reply(&message, now))
             .ok_or(StatusCode::NOT_FOUND)?;
         if let Some(answer) = &slot.answer {
             if answer.data != message.data {
@@ -402,14 +410,7 @@ impl PairingDirectory {
         let slot = self
             .slots
             .values_mut()
-            .find(|s| {
-                !s.closed
-                    && now < s.expires
-                    && s.host == message.host
-                    && s.offer.as_ref().is_some_and(|o| {
-                        o.client == message.client && o.session == message.session
-                    })
-            })
+            .find(|s| s.accepts_reply(&message, now))
             .ok_or(StatusCode::NOT_FOUND)?;
         match &slot.answer {
             Some(answer) => {
@@ -468,7 +469,7 @@ mod tests {
         let mut locate = msg("pair-locate", unix, code);
         locate.host = flashlink_wan_signaling::UNPAIRED_HOST_SENTINEL.into();
         let located: serde_json::Value =
-            serde_json::from_slice(&d.exchange(locate, now, unix).unwrap().unwrap()).unwrap();
+            serde_json::from_slice(&d.exchange(locate.clone(), now, unix).unwrap().unwrap()).unwrap();
         assert_eq!(located["host"], "a".repeat(64));
         assert_eq!(located["cert"], "HOSTCERTB64");
         assert_eq!(located["name"], "Gaming PC");
@@ -478,6 +479,12 @@ mod tests {
 
         let offer = msg("pair-offer", unix, &format!("{code}\n{SDP}"));
         assert_eq!(d.exchange(offer.clone(), now, unix), Ok(None));
+
+        // Retransmitting the original lookup is harmless. A fresh connection
+        // must fail before spending time on ICE, even from the same device.
+        assert!(d.exchange(locate.clone(), now, unix).unwrap().is_some());
+        locate.session = "2".repeat(32);
+        assert_eq!(d.exchange(locate, now, unix), Err(StatusCode::NOT_FOUND));
 
         // A second client cannot claim the same one-time code.
         let mut intruder = offer.clone();
@@ -512,6 +519,64 @@ mod tests {
         assert!(!d.knows_active_pairing(&open.host, &open.data, now));
         assert_eq!(
             d.exchange(msg("pair-read", unix + 5, ""), now, unix + 5),
+            Err(StatusCode::NOT_FOUND)
+        );
+    }
+
+    #[test]
+    fn only_a_delivered_offer_can_finish_after_code_expiry() {
+        let start = Instant::now();
+        let code = "ABCD2345";
+        let offer = msg("pair-offer", 219, &format!("{code}\n{SDP}"));
+        let at = |time: u64| start + Duration::from_secs(time - 100);
+        let missing = Err(StatusCode::NOT_FOUND);
+        for delivered in [false, true] {
+            let mut d = Directory::default();
+            let mut open = msg("pair-open", 100, "47989\nABCD2345\nPC\nturn");
+            d.exchange(open.clone(), start, 100).unwrap();
+            d.exchange(offer.clone(), at(219), 219).unwrap();
+            if delivered {
+                open.time = 219;
+                assert!(d.exchange(open.clone(), at(219), 219).unwrap().is_some());
+            }
+            assert!(!d.knows_active_pairing(&open.host, &open.data, at(220)));
+            let mut locate = msg("pair-locate", 220, code);
+            locate.host = flashlink_wan_signaling::UNPAIRED_HOST_SENTINEL.into();
+            assert_eq!(d.exchange(locate, at(220), 220), missing);
+            assert_eq!(d.exchange(offer.clone(), at(220), 220), missing);
+            let answer = msg("pair-answer", 221, SDP);
+            if !delivered {
+                assert_eq!(d.exchange(answer, at(221), 221), missing);
+                continue;
+            }
+            let mut other = answer.clone();
+            other.session = "2".repeat(32);
+            assert_eq!(d.exchange(other, at(221), 221), missing);
+            assert_eq!(d.exchange(answer, at(221), 221), Ok(None));
+            let read = msg("pair-read", 222, "");
+            assert!(d.exchange(read.clone(), at(222), 222).unwrap().is_some());
+            assert_eq!(d.exchange(read, at(310), 310), missing);
+        }
+    }
+
+    #[test]
+    fn explicit_cancel_ends_a_claimed_session_during_grace() {
+        let mut d = Directory::default();
+        let now = Instant::now();
+        let mut open = msg("pair-open", 100, "47989\nABCD2345\nPC\nturn");
+        d.exchange(open.clone(), now, 100).unwrap();
+        let late = now + Duration::from_secs(119);
+        let offer = msg("pair-offer", 219, &format!("ABCD2345\n{SDP}"));
+        d.exchange(offer, late, 219).unwrap();
+        open.time = 219;
+        assert!(d.exchange(open, late, 219).unwrap().is_some());
+        let expired = now + Duration::from_secs(121);
+        let read = msg("pair-read", 221, "");
+        assert_eq!(d.exchange(read.clone(), expired, 221), Ok(None));
+        d.exchange(msg("pair-close", 221, "ABCD2345"), expired, 221).unwrap();
+        assert_eq!(d.exchange(read, expired, 221), Err(StatusCode::NOT_FOUND));
+        assert_eq!(
+            d.exchange(msg("pair-answer", 221, SDP), expired, 221),
             Err(StatusCode::NOT_FOUND)
         );
     }

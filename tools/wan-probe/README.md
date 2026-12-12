@@ -13,6 +13,10 @@ Rust 协调服务交换 offer 和 answer。阶段一探针使用带令牌的实�
 3. 若提示直连失败，先检查两端网络。需要中继时，在控制端打开「远程桌面 → 个人中继」，填写自己的 TURN/UDP 地址、用户名和密码。只需在控制端配置一次，对本机连接的所有电脑生效。没有服务器时，可参考下文的[自建个人中继](#自建个人中继)。
 4. 勾选「启用个人中继」并保存，FlashLink 会优先直连，直连不可用时自动尝试中继。如需仅通过中继连接，可同时开启「始终使用此中继」。此时跨网配对和已配对设备的连接都依赖中继，即使中继不可用也不会改用直连。
 
+首次配对后，控制端会等待被控端登记新授权，最多重试约 30 秒。已配对电脑通过跨网直连建立通道后，如果在首帧前出现网络故障，且已取得可用的个人中继地址，控制端会用已保存的授权再尝试一次中继连接。这个过程不会重复使用配对码或更改中继偏好。取消连接、授权失败、本机解码失败及播放开始后的中断都不会触发这次切换。
+
+部署信令服务时，请同步更新 `tools/wan-probe/server`。配对码有效期仍为 2 分钟。已交付被控端的请求可在过期后继续完成原会话的应答和读取，最长 90 秒。过期后无法用该码发起新请求，取消或重新生成配对码会终止旧配对。
+
 一次性配对码已使用但配对尚未完成时，请在被控端重新生成。若仍失败，展开「连接诊断」并复制信息。已进入 ICE 协商时，可按 `id` 对照被控端的 `%LOCALAPPDATA%\FlashLink\DemoHost\wan-diagnostics.log`。主机没有应答时，先检查被控端是否在线及信令配置是否一致。中继未分配地址时，核对凭据和 UDP 监听端口。已分配地址仍连不上时，检查两端到服务器的 UDP 可达性和中继端口段。
 
 ## 自建信令服务器
@@ -120,7 +124,7 @@ Windows 和 Android 打包脚本都接受 `--wan-config FILE`。如需验证双 
 
 每端使用本次 ICE 会话的 UDP 套接字获取映射。两个观察结果不同，双方就能通过原有签名协商交换额外的实测候选；只有一个服务应答时，仍保留这条观察。手机可在失败页复制诊断，按会话编号与 Windows 的 `wan-diagnostics.log` 对照。两个 STUN 看到相同映射也无法证明对端可达，实际路径以 ICE 选中的候选对和首帧为准。
 
-下列回归只使用本机回环地址，覆盖两个映射相同、映射不同以及任一服务无响应，并验证只有第二个映射可达时的双向数据传输。
+下列回归只使用本机回环地址，覆盖两个映射相同、映射不同以及任一服务无响应，并验证只有第二个映射可达时的双向数据传输。单 STUN 场景模拟一端向不同目的地址发包时使用不同的外部端口，检查对端能否从 ICE 检查中学习实际端口并双向通信。
 
 ```sh
 python tools/wan-probe/test_stun_candidates.py build/wan/wan_bridge.exe
@@ -141,6 +145,8 @@ python tools/wan-probe/test_bridge.py "$bin/wan_bridge.exe" --windows-pairing --
 python tools/wan-probe/test_bridge.py "$bin/wan_bridge.exe" --windows-pairing --turn-fixture "$bin/test_turn_server.exe" --turn-on client
 python tools/wan-probe/test_bridge.py "$bin/wan_bridge.exe" --windows-pairing --turn-fixture "$bin/test_turn_server.exe" --turn-on client --expect-fallback --reconnects 10 --video-seconds 2
 ```
+
+已构建 Windows 播放器且 Python 环境有 `cryptography` 时，可在直连或中继测试命令后追加 `--player target/win-player-build/Release/flashlink-player.exe`。测试会启动播放器，通过桥接后的端口与模拟被控端完成加密 RTSP 握手，检查播放器是否接受 `PLAY` 响应。模拟视频包单独统计，不用于验证解码或桌面显示。
 
 在本机运行强制中转回归可验证两端实际选中的候选对及双向媒体、控制数据。验收自建中继时可通过 `--turn-config FILE` 提供权限受限的个人凭据 JSON，字段为 `host`、`port`、`username`、`password`。
 

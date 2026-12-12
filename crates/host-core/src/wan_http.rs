@@ -352,7 +352,10 @@ fn read_response_bytes(stream: impl Read) -> io::Result<Option<Vec<u8>>> {
             .take((8192 - old) as u64)
             .read_until(b'\n', &mut head)?;
         if added == 0 {
-            return Err(io::Error::other("incomplete signaling response"));
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "incomplete signaling response",
+            ));
         }
         if &head[old..] == b"\r\n" {
             break;
@@ -473,6 +476,23 @@ pub fn redact_builtin_endpoints(mut text: String) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn interrupted_signaling_replies_are_transport_losses_not_bad_responses() {
+        for reply in [
+            "",
+            "HTTP/1.1 20",
+            "HTTP/1.1 204 No Content\r\n",
+            "HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\n{}",
+        ] {
+            let error = read_response_bytes(reply.as_bytes()).unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::UnexpectedEof);
+            assert_eq!(failure_category(&error), "connection_lost");
+        }
+        let rejected = read_response_bytes(b"HTTP/1.1 401 Unauthorized\r\n\r\n".as_slice())
+            .unwrap_err();
+        assert_eq!(http_status(&rejected), Some(401));
+    }
 
     #[test]
     fn built_in_endpoints_stay_out_of_ui_state_logs_and_diagnostics() {

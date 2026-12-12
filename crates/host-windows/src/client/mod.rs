@@ -909,102 +909,125 @@ impl SessionContext {
             return;
         }
 
-        // 2. Fallback to WAN signaling + ICE/DTLS bridge (with optional personal TURN relay).
-        self.update_session(|s| {
-            // ICE has not selected a route yet.
-            s.route = None;
-            s.stage = if force_relay {
-                "正在查找被控电脑，准备通过个人中继连接…".into()
-            } else if prefer_wan_only {
-                "正在准备跨网串流…".into()
-            } else {
-                "正在通过信令服务器查找被控电脑…".into()
-            };
-        });
-        let bridge = match wan_client::open_paired_session(
-            &self.client_dir,
-            &self.host_dir,
-            &bridge_exe,
-            &identity,
-            host_id,
-            &cert_der,
-            turn_cfg.as_ref(),
-            wait_for_registration,
-            &self.cancel,
-            &|stage| self.update_session(|s| s.stage = stage.into()),
-        ) {
-            Ok(session) => session,
-            Err(err) => {
-                let category = err.kind.into();
-                let diagnostic = match direct_error {
-                    Some(reason) => format!("直连串流失败：{reason}\n跨网连接：{}", err.detail),
-                    None => err.detail,
-                };
-                self.fail(
-                    Some(host_id.into()),
-                    Some(host_name),
-                    category,
-                    err.message,
-                    Some(diagnostic),
-                );
+        // ICE may find a direct path that cannot carry the HTTPS or media traffic.
+        // A retry is a fresh authenticated session, never a replay of a pairing code.
+        let mut relay_retry = None;
+        loop {
+            if self.cancelled() {
                 return;
             }
-        };
-
-        if self.cancelled() {
-            return;
-        }
-        let route_label = bridge.route_label.clone();
-        let local_base = bridge.local_base;
-        let port_offset = bridge.port_offset();
-        self.update_session(|s| {
-            s.route = Some(route_label.clone());
-            s.stage = format!("已建立{route_label}，正在验证主机身份…");
-        });
-
-        let gs = GameStreamClient::new(&identity, "127.0.0.1", local_base, Some(cert_der));
-        match gs.server_info_https(Duration::from_secs(8)) {
-            Ok(info) if info.paired => {
-                if self.cancelled() {
-                    return;
-                }
-                if let Err(reason) = self.launch_and_stream(
-                    &gs,
-                    &info,
-                    &player_exe,
-                    &saved,
-                    "127.0.0.1",
-                    port_offset,
-                    &route_label,
-                    bridge.is_relay,
-                ) {
+            let turn = relay_retry.as_ref().or(turn_cfg.as_ref());
+            self.update_session(|s| {
+                s.route = None;
+                s.stage = if relay_retry.is_some() {
+                    "直连未能开始串流，正在改用个人中继…".into()
+                } else if force_relay {
+                    "正在查找被控电脑，准备通过个人中继连接…".into()
+                } else if prefer_wan_only {
+                    "正在准备跨网串流…".into()
+                } else {
+                    "正在通过信令服务器查找被控电脑…".into()
+                };
+            });
+            let bridge = match wan_client::open_paired_session(
+                &self.client_dir,
+                &self.host_dir,
+                &bridge_exe,
+                &identity,
+                host_id,
+                &cert_der,
+                turn,
+                wait_for_registration && relay_retry.is_none(),
+                &self.cancel,
+                &|stage| self.update_session(|s| s.stage = stage.into()),
+            ) {
+                Ok(session) => session,
+                Err(err) => {
+                    let diagnostic = match direct_error {
+                        Some(reason) => format!("直连串流失败：{reason}\n跨网连接：{}", err.detail),
+                        None => err.detail,
+                    };
                     self.fail(
                         Some(host_id.into()),
                         Some(host_name),
-                        FailureCategory::StreamConnectionFailed,
-                        reason,
+                        err.kind.into(),
+                        err.message,
+                        Some(diagnostic),
+                    );
+                    return;
+                }
+            };
+
+            if self.cancelled() {
+                return;
+            }
+            self.update_session(|s| {
+                s.route = Some(bridge.route_label.clone());
+                s.stage = format!("已建立{}，正在验证主机身份…", bridge.route_label);
+            });
+            let gs = GameStreamClient::new(
+                &identity,
+                "127.0.0.1",
+                bridge.local_base,
+                Some(cert_der.clone()),
+            );
+            let (error, message) = match gs.server_info_https(Duration::from_secs(8)) {
+                Ok(info) if info.paired => {
+                    // launch_and_stream returns Err only on transport loss before
+                    // the first frame. It handles player failures and exits itself.
+                    match self.launch_and_stream(
+                        &gs,
+                        &info,
+                        &player_exe,
+                        &saved,
+                        "127.0.0.1",
+                        bridge.port_offset(),
+                        &bridge.route_label,
+                        bridge.is_relay,
+                    ) {
+                        Ok(()) => return,
+                        Err(reason) => (GameStreamError::Unreachable(reason.clone()), reason),
+                    }
+                }
+                Ok(_) | Err(GameStreamError::AuthRejected(_, _)) => {
+                    self.fail(
+                        Some(host_id.into()),
+                        Some(host_name),
+                        FailureCategory::AuthRevoked,
+                        "被控电脑未确认本机的授权。请检查对方的「已授权设备」，必要时重新配对。",
                         Some(bridge.diagnostic_summary()),
                     );
+                    return;
                 }
+                Err(e) => (
+                    e,
+                    "已建立跨网连接，但无法获取被控电脑的状态。请检查对方的串流服务后重试。".into(),
+                ),
+            };
+            if self.cancelled() {
+                return;
             }
-            Ok(_) | Err(GameStreamError::AuthRejected(_, _)) => {
-                self.fail(
-                    Some(host_id.into()),
-                    Some(host_name),
-                    FailureCategory::AuthRevoked,
-                    "被控电脑未确认本机的授权。请检查对方的「已授权设备」，必要时重新配对。",
-                    Some(bridge.diagnostic_summary()),
-                );
+            let diagnostic = format!("{}\n{error}", bridge.diagnostic_summary());
+            if let Some(retry) = relay_after_transport_failure(turn, bridge.has_unused_relay(), &error) {
+                // Close the original bridge (including its TURN allocation)
+                // before binding a new block of ports and gathering again.
+                drop(bridge);
+                direct_error = Some(diagnostic);
+                relay_retry = Some(retry);
+                continue;
             }
-            Err(e) => {
-                self.fail(
-                    Some(host_id.into()),
-                    Some(host_name),
-                    FailureCategory::StreamConnectionFailed,
-                    "已建立跨网连接，但无法获取被控电脑的状态。请检查对方的串流服务后重试。",
-                    Some(format!("{}\n{e}", bridge.diagnostic_summary())),
-                );
-            }
+            let diagnostic = match direct_error {
+                Some(reason) => format!("直连串流失败：{reason}\n跨网连接：{diagnostic}"),
+                None => diagnostic,
+            };
+            self.fail(
+                Some(host_id.into()),
+                Some(host_name),
+                FailureCategory::StreamConnectionFailed,
+                message,
+                Some(diagnostic),
+            );
+            return;
         }
     }
 
@@ -1062,7 +1085,7 @@ impl SessionContext {
             local_base,
             Some(located.host_cert_der.clone()),
         );
-        if let Ok(info) = pinned.server_info_https(Duration::from_secs(4)) {
+        if let Ok(info) = probe_pair_status(&self.cancel, |timeout| pinned.server_info_https(timeout)) {
             if info.paired {
                 if self.cancelled() {
                     return;
@@ -1662,6 +1685,35 @@ impl SessionContext {
     }
 }
 
+// A restore bridge does not expose the new-pairing HTTP endpoint. Give a
+// transiently lost mTLS response one more chance before starting fresh pairing.
+fn probe_pair_status<T>(
+    cancel: &AtomicBool,
+    mut probe: impl FnMut(Duration) -> Result<T, GameStreamError>,
+) -> Result<T, GameStreamError> {
+    match probe(Duration::from_secs(4)) {
+        Err(GameStreamError::Unreachable(_)) if !cancel.load(Ordering::Acquire) => {
+            probe(Duration::from_secs(8))
+        }
+        result => result,
+    }
+}
+
+fn relay_after_transport_failure(
+    turn: Option<&PersonalTurnConfig>,
+    unused_relay: bool,
+    error: &GameStreamError,
+) -> Option<PersonalTurnConfig> {
+    if !unused_relay || !matches!(error, GameStreamError::Unreachable(_)) {
+        return None;
+    }
+    let cfg = turn.filter(|t| t.enabled && !t.relay_only)?;
+    Some(PersonalTurnConfig {
+        relay_only: true,
+        ..cfg.clone()
+    })
+}
+
 // Only a transport failure before playback started may advance to another route.
 fn player_outcome(
     saw_frame: bool,
@@ -1787,6 +1839,66 @@ mod routing_tests {
         assert!(retry_action(&ClientAction::PairWanCode { code: "ABCD2345".into() }).is_none());
         let paired = ClientAction::ConnectPaired { id: "host".into() };
         assert!(matches!(retry_action(&paired), Some(ClientAction::ConnectPaired { id }) if id == "host"));
+    }
+
+    #[test]
+    fn restore_retries_a_lost_status_response_but_not_auth_or_cancellation() {
+        let cancel = AtomicBool::new(false);
+        let mut timeouts = Vec::new();
+        let recovered = probe_pair_status(&cancel, |timeout| {
+            timeouts.push(timeout);
+            if timeouts.len() == 1 {
+                Err(GameStreamError::Unreachable("timeout".into()))
+            } else {
+                Ok("paired")
+            }
+        });
+        assert_eq!(recovered.unwrap(), "paired");
+        assert_eq!(timeouts, [Duration::from_secs(4), Duration::from_secs(8)]);
+
+        let mut probes = 0;
+        let denied = probe_pair_status::<()>(&cancel, |_| {
+            probes += 1;
+            Err(GameStreamError::AuthRejected(401, "unpaired".into()))
+        });
+        assert!(matches!(denied, Err(GameStreamError::AuthRejected(..))));
+        assert_eq!(probes, 1);
+        let cancelled = probe_pair_status::<()>(&cancel, |_| {
+            probes += 1;
+            cancel.store(true, Ordering::Release);
+            Err(GameStreamError::Unreachable("reset".into()))
+        });
+        assert!(cancelled.is_err());
+        assert_eq!(probes, 2);
+    }
+
+    #[test]
+    fn automatic_relay_is_attempted_once_only_for_a_failed_direct_transport() {
+        let auto = PersonalTurnConfig {
+            host: "turn.example.org".into(),
+            port: 3478,
+            username: "u".into(),
+            password: "p".into(),
+            enabled: true,
+            relay_only: false,
+        };
+        let lost = GameStreamError::Unreachable("RTSP timeout".into());
+        let retry = relay_after_transport_failure(Some(&auto), true, &lost).unwrap();
+        assert!(retry.relay_only);
+        assert!(!auto.relay_only);
+        assert!(relay_after_transport_failure(Some(&retry), true, &lost).is_none());
+        assert!(relay_after_transport_failure(Some(&auto), false, &lost).is_none());
+        assert!(relay_after_transport_failure(None, true, &lost).is_none());
+        let disabled = PersonalTurnConfig { enabled: false, ..auto.clone() };
+        assert!(relay_after_transport_failure(Some(&disabled), true, &lost).is_none());
+        for terminal in [
+            GameStreamError::AuthRejected(401, "revoked".into()),
+            GameStreamError::CertMismatch("changed".into()),
+            GameStreamError::Protocol("invalid response".into()),
+            GameStreamError::Cancelled,
+        ] {
+            assert!(relay_after_transport_failure(Some(&auto), true, &terminal).is_none());
+        }
     }
 
     #[test]

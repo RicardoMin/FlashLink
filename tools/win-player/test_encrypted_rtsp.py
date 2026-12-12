@@ -37,18 +37,20 @@ def handle_request(connection, cipher, sequence, method):
                        + sealed[-16:] + sealed[:-16])
 
 
-def check_handshake(player_exe):
+def check_handshake(player_exe, *, host_port=0, client_port=None):
     key = AESGCM.generate_key(bit_length=128)
     cipher = AESGCM(key)
     methods = b"OPTIONS DESCRIBE SETUP SETUP SETUP ANNOUNCE PLAY".split()
     with socket.socket() as listener:
-        listener.bind(("127.0.0.1", 0))
+        listener.bind(("127.0.0.1", host_port))
         listener.listen()
         listener.settimeout(15)
         # Use different advertised and local ports just like the WAN bridge.
         port = listener.getsockname()[1]
-        config = {"address": "127.0.0.1", "rtsp_url": f"rtspenc://127.0.0.1:{port - 100}",
-                  "port_offset": 100, "aes_key_hex": key.hex()}
+        advertised = port if client_port is not None else port - 100
+        offset = client_port - port if client_port is not None else 100
+        config = {"address": "127.0.0.1", "rtsp_url": f"rtspenc://127.0.0.1:{advertised}",
+                  "port_offset": offset, "aes_key_hex": key.hex()}
         with subprocess.Popen([player_exe], stdin=subprocess.PIPE, stdout=subprocess.PIPE) as player:
             events = Queue()
 

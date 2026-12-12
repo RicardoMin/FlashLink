@@ -432,6 +432,7 @@ pub(crate) fn unpack_engine(base: &Path) -> io::Result<Option<PathBuf>> {
         && fs::read_to_string(&marker).is_ok_and(|saved| saved.trim() == ZIP_HASH)
         && verify_bundled_engine(&exe).is_ok()
         && (option_env!("FLASHLINK_WAN_EXE_SHA256").is_none() || wan_bridge(&exe).is_ok())
+        && (option_env!("FLASHLINK_PLAYER_EXE_SHA256").is_none() || win_player(&exe).is_ok())
         && installed.join("Sunshine/assets/web/index.html").is_file()
     {
         return Ok(Some(exe));
@@ -466,6 +467,9 @@ pub(crate) fn unpack_engine(base: &Path) -> io::Result<Option<PathBuf>> {
         verify_bundled_engine(&unpack.join(ENGINE_MEMBER))?;
         if option_env!("FLASHLINK_WAN_EXE_SHA256").is_some() {
             wan_bridge(&unpack.join(ENGINE_MEMBER))?;
+        }
+        if option_env!("FLASHLINK_PLAYER_EXE_SHA256").is_some() {
+            win_player(&unpack.join(ENGINE_MEMBER))?;
         }
         fs::write(unpack.join(".zip-sha256"), ZIP_HASH)?;
         if installed.try_exists()? {
