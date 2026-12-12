@@ -320,7 +320,8 @@ class WanInfo {
 class SignalSettings {
   SignalSettings.fromJson(Map<String, Object?> data)
       : source = _string(data['source']),
-        url = _string(data['url']),
+        // Older hosts also sent the built-in service URL. Discard it here.
+        url = data['source'] == 'personal' ? _string(data['url']) : '',
         profile = _string(data['profile']);
 
   final String source;
@@ -420,6 +421,7 @@ enum FailureCategory {
   none,
   hostOffline,
   authRevoked,
+  connectionSetupFailed,
   directConnectFailed,
   relayFailed,
   streamConnectionFailed,
@@ -430,6 +432,7 @@ enum FailureCategory {
   static FailureCategory parse(Object? value) => switch (value) {
         'host_offline' => hostOffline,
         'auth_revoked' => authRevoked,
+        'connection_setup_failed' => connectionSetupFailed,
         'direct_connect_failed' => directConnectFailed,
         'relay_failed' => relayFailed,
         'stream_connection_failed' => streamConnectionFailed,

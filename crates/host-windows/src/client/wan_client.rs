@@ -25,6 +25,7 @@ use std::time::{Duration, Instant};
 pub enum WanErrorKind {
     HostOffline,
     AuthRevoked,
+    ConnectionSetupFailed,
     DirectConnectFailed,
     RelayFailed,
     SignalingUnavailable,
@@ -192,21 +193,21 @@ pub fn open_paired_session(
     let coordinator = Coordinator::load(signal_config_dir).map_err(|e| {
         WanError::new(
             WanErrorKind::SignalingUnavailable,
-            "信令配置无效，请在设置中检查或恢复官方信令。",
-            e.to_string(),
+            "无法读取信令配置。请在设置中检查信令服务器或恢复官方信令。",
+            wan_http::failure_category(&e),
         )
     })?;
     let wan_id = identity.wan_identity().map_err(|e| {
         WanError::new(
-            WanErrorKind::SignalingUnavailable,
-            "无法加载客户端跨网签名身份。",
+            WanErrorKind::ConnectionSetupFailed,
+            "无法读取本机身份信息，请重启 FlashLink 后重试。",
             e.to_string(),
         )
     })?;
     let session_id = super::gamestream::random_hex(16).map_err(|e| {
         WanError::new(
-            WanErrorKind::SignalingUnavailable,
-            "生成跨网会话编号失败。",
+            WanErrorKind::ConnectionSetupFailed,
+            "无法创建连接请求，请重试。",
             e.to_string(),
         )
     })?;
@@ -214,7 +215,7 @@ pub fn open_paired_session(
     // Step 1: Locate paired host on coordinator.
     let locate_env = wan_id
         .sign("locate", host_id, wan_id.id(), &session_id, "")
-        .map_err(|e| WanError::new(WanErrorKind::SignalingUnavailable, "签名定位请求失败。", e))?;
+        .map_err(signing_failure)?;
     let deadline = Instant::now() + Duration::from_secs(12);
     let locate_body = loop {
         match exchange(cancel, || coordinator.exchange_json(&locate_env)) {
@@ -227,11 +228,11 @@ pub fn open_paired_session(
             {
                 thread::sleep(Duration::from_millis(350));
             }
-            Err(e) => return Err(classify_signaling_error(&coordinator, &e, false)),
+            Err(e) => return Err(classify_signaling_error(&e, false)),
             Ok(None) => {
                 return Err(WanError::new(
                     WanErrorKind::HostOffline,
-                    "主机当前离线或未在当前信令服务在线。",
+                    "未找到被控电脑。请确认对方已开启「允许其他设备连接本机」，并检查两端的信令服务器是否一致。",
                     "locate returned 204",
                 ))
             }
@@ -245,8 +246,8 @@ pub fn open_paired_session(
         .ok_or_else(|| {
             WanError::new(
                 WanErrorKind::SignalingUnavailable,
-                "信令服务返回了无效的主机端口。",
-                locate_body.to_string(),
+                "被控电脑的连接端口无效。请检查对方的串流服务。",
+                "locate_invalid_port",
             )
         })?;
 
@@ -290,21 +291,21 @@ pub fn open_pairing_session(
     let coordinator = Coordinator::load(signal_config_dir).map_err(|e| {
         WanError::new(
             WanErrorKind::SignalingUnavailable,
-            "信令配置无效，请在设置中检查或恢复官方信令。",
-            e.to_string(),
+            "无法读取信令配置。请在设置中检查信令服务器或恢复官方信令。",
+            wan_http::failure_category(&e),
         )
     })?;
     let wan_id = identity.wan_identity().map_err(|e| {
         WanError::new(
-            WanErrorKind::SignalingUnavailable,
-            "无法加载客户端跨网签名身份。",
+            WanErrorKind::ConnectionSetupFailed,
+            "无法读取本机身份信息，请重启 FlashLink 后重试。",
             e.to_string(),
         )
     })?;
     let session_id = super::gamestream::random_hex(16).map_err(|e| {
         WanError::new(
-            WanErrorKind::SignalingUnavailable,
-            "生成跨网配对会话编号失败。",
+            WanErrorKind::ConnectionSetupFailed,
+            "无法创建配对请求，请重试。",
             e.to_string(),
         )
     })?;
@@ -318,13 +319,13 @@ pub fn open_pairing_session(
             &session_id,
             &code,
         )
-        .map_err(|e| WanError::new(WanErrorKind::SignalingUnavailable, "签名配对查询失败。", e))?;
+        .map_err(signing_failure)?;
     let locate_body = exchange(cancel, || coordinator.exchange_json(&locate_env))
-        .map_err(|e| classify_signaling_error(&coordinator, &e, true))?
+        .map_err(|e| classify_signaling_error(&e, true))?
         .ok_or_else(|| {
             WanError::new(
                 WanErrorKind::PairCodeInvalid,
-                "配对码无效或已过期，请在被控端重新生成。",
+                "未找到对应的电脑。请核对配对码和两端的信令服务器设置。",
                 "pair-locate returned 204",
             )
         })?;
@@ -336,8 +337,8 @@ pub fn open_pairing_session(
         .ok_or_else(|| {
             WanError::new(
                 WanErrorKind::SignalingUnavailable,
-                "信令返回的主机标识无效。",
-                locate_body.to_string(),
+                "无法识别被控电脑。请重新发起配对。",
+                "pair_locate_invalid_host",
             )
         })?
         .to_owned();
@@ -347,8 +348,8 @@ pub fn open_pairing_session(
         .ok_or_else(|| {
             WanError::new(
                 WanErrorKind::SignalingUnavailable,
-                "信令返回的主机证书缺失。",
-                locate_body.to_string(),
+                "未收到被控电脑的证书。请重新发起配对。",
+                "pair_locate_missing_certificate",
             )
         })?;
     let host_cert_der = STANDARD.decode(cert_b64).map_err(|e| {
@@ -378,8 +379,8 @@ pub fn open_pairing_session(
         .ok_or_else(|| {
             WanError::new(
                 WanErrorKind::SignalingUnavailable,
-                "信令返回的主机端口无效。",
-                locate_body.to_string(),
+                "被控电脑的连接端口无效。请检查对方的串流服务。",
+                "pair_locate_invalid_port",
             )
         })?;
 
@@ -436,7 +437,7 @@ fn resolve_personal_turn<'a>(
         if turn.relay_only {
             return Err(WanError::new(
                 WanErrorKind::RelayFailed,
-                "被控端或当前信令服务端暂不支持个人中继，请更新后重试。",
+                "被控电脑或信令服务器不支持个人中继。请检查版本，或关闭「始终使用此中继」后尝试直连。",
                 "clientTurnSupported=false",
             ));
         }
@@ -486,21 +487,21 @@ fn negotiate_bridge(
     progress(match relay {
         RelayState::Required => "正在向个人中继申请转发地址…",
         RelayState::Gathering => "正在准备直连和个人中继线路…",
-        RelayState::Unsupported => "对方暂不支持个人中继，正在准备直连…",
-        _ => "正在收集两端可用的网络地址…",
+        RelayState::Unsupported => "此连接暂不支持个人中继，正在尝试直连…",
+        _ => "正在检查本机网络…",
     });
     let local_base = select_local_bridge_base(remote_base, allow_pair).map_err(|e| {
         WanError::new(
-            WanErrorKind::DirectConnectFailed,
-            "本机回环端口不可用，无法启动跨网桥接。",
+            WanErrorKind::ConnectionSetupFailed,
+            "本机没有可用的连接端口。请关闭其他串流会话后重试。",
             e.to_string(),
         )
     })?;
     let signal_dir = state_dir.join(format!("wan-client-{session_id}"));
     fs::create_dir_all(&signal_dir).map_err(|e| {
         WanError::new(
-            WanErrorKind::DirectConnectFailed,
-            "无法创建跨网会话目录。",
+            WanErrorKind::ConnectionSetupFailed,
+            "无法创建连接所需的临时目录。请检查本机的可用空间和写入权限。",
             e.to_string(),
         )
     })?;
@@ -508,16 +509,16 @@ fn negotiate_bridge(
         let turn_bytes = serde_json::to_vec(&turn_cfg.to_bridge_json()).map_err(|e| {
             let _ = fs::remove_dir_all(&signal_dir);
             WanError::new(
-                WanErrorKind::DirectConnectFailed,
-                "序列化个人 TURN 中继配置失败。",
+                WanErrorKind::ConnectionSetupFailed,
+                "无法读取个人中继配置。请重新保存中继设置。",
                 e.to_string(),
             )
         })?;
         fs::write(signal_dir.join("turn.json"), &turn_bytes).map_err(|e| {
             let _ = fs::remove_dir_all(&signal_dir);
             WanError::new(
-                WanErrorKind::DirectConnectFailed,
-                "写入个人 TURN 中继配置失败。",
+                WanErrorKind::ConnectionSetupFailed,
+                "无法写入个人中继配置。请检查本机的可用空间和写入权限。",
                 e.to_string(),
             )
         })?;
@@ -526,8 +527,8 @@ fn negotiate_bridge(
     let job = KillOnClose::new().map_err(|e| {
         let _ = fs::remove_dir_all(&signal_dir);
         WanError::new(
-            WanErrorKind::DirectConnectFailed,
-            "无法初始化跨网进程监视器。",
+            WanErrorKind::ConnectionSetupFailed,
+            "无法初始化跨网连接组件。请重启 FlashLink 后重试。",
             e.to_string(),
         )
     })?;
@@ -559,8 +560,8 @@ fn negotiate_bridge(
         .map_err(|e| {
             let _ = fs::remove_dir_all(&signal_dir);
             WanError::new(
-                WanErrorKind::DirectConnectFailed,
-                "启动跨网桥接引擎失败。",
+                WanErrorKind::ConnectionSetupFailed,
+                "无法启动跨网连接组件。请检查 FlashLink 是否安装完整。",
                 e.to_string(),
             )
         })?;
@@ -569,8 +570,8 @@ fn negotiate_bridge(
         let _ = child.wait();
         let _ = fs::remove_dir_all(&signal_dir);
         return Err(WanError::new(
-            WanErrorKind::DirectConnectFailed,
-            "挂载跨网进程监视器失败。",
+            WanErrorKind::ConnectionSetupFailed,
+            "跨网连接组件未能就绪。请重启 FlashLink 后重试。",
             e.to_string(),
         ));
     }
@@ -600,7 +601,7 @@ fn negotiate_bridge(
         local_base,
         remote_base,
         route_label: if relay_only {
-            "自建 TURN 中继".into()
+            "个人中继".into()
         } else {
             "跨网 P2P 直连".into()
         },
@@ -626,7 +627,7 @@ fn negotiate_bridge(
     if relay_only && !using_turn {
         return Err(WanError::new(
             WanErrorKind::RelayFailed,
-            "未取得个人中继地址。请检查服务器、账号和 UDP 端口。",
+            "未取得中继地址。请检查 TURN 服务器地址、用户名、密码和 UDP 端口。",
             session.diagnostic_summary(),
         ));
     }
@@ -640,8 +641,8 @@ fn negotiate_bridge(
     let offer_sdp = decorate_offer_sdp(&raw_offer_sdp, using_turn);
     if offer_sdp.len() > MAX_DATA || !valid_sdp(offer_sdp.as_bytes(), using_turn) {
         return Err(WanError::new(
-            WanErrorKind::DirectConnectFailed,
-            "本机网络候选地址无效。",
+            WanErrorKind::ConnectionSetupFailed,
+            "未找到可用的本机网络地址。请检查网络连接后重试。",
             session.diagnostic_summary(),
         ));
     }
@@ -658,38 +659,36 @@ fn negotiate_bridge(
     };
     let offer_env = wan_id
         .sign(offer_op, host_id, wan_id.id(), session_id, &offer_data)
-        .map_err(|e| WanError::new(WanErrorKind::SignalingUnavailable, "签名连接请求失败。", e))?;
+        .map_err(signing_failure)?;
     exchange(cancel, || coordinator.exchange_json(&offer_env))
-        .map_err(|e| classify_signaling_error(coordinator, &e, allow_pair))?;
+        .map_err(|e| classify_signaling_error(&e, allow_pair))?;
 
-    progress("已发送连接请求，正在等待被控电脑应答…");
+    progress("已发送连接请求，正在等待被控电脑响应…");
     // Poll for host answer.
     let answer_deadline = Instant::now() + Duration::from_secs(60);
     let answer_env: Envelope = loop {
         check_alive(&mut session, cancel, BridgeStage::Answer)?;
         let read_env = wan_id
             .sign(read_op, host_id, wan_id.id(), session_id, "")
-            .map_err(|e| {
-                WanError::new(WanErrorKind::SignalingUnavailable, "签名应答查询失败。", e)
-            })?;
+            .map_err(signing_failure)?;
         match exchange(cancel, || coordinator.exchange_json(&read_env)) {
             Ok(Some(json)) => {
-                let env: Envelope = serde_json::from_value(json).map_err(|e| {
+                let env: Envelope = serde_json::from_value(json).map_err(|_| {
                     WanError::new(
                         WanErrorKind::SignalingUnavailable,
-                        "解析主机应答失败。",
-                        e.to_string(),
+                        "无法识别被控电脑的响应。请检查两端的 FlashLink 版本。",
+                        "invalid_answer",
                     )
                 })?;
                 break env;
             }
             Ok(None) => {}
-            Err(e) => return Err(classify_signaling_error(coordinator, &e, allow_pair)),
+            Err(e) => return Err(classify_signaling_error(&e, allow_pair)),
         }
         if Instant::now() >= answer_deadline {
             return Err(WanError::new(
                 WanErrorKind::HostOffline,
-                "等待主机跨网应答超时，请确认主机仍在线且未被休眠。",
+                "等待被控电脑响应超时。请确认对方已唤醒，且 FlashLink 正在运行。",
                 session.diagnostic_summary(),
             ));
         }
@@ -707,7 +706,7 @@ fn negotiate_bridge(
     {
         return Err(WanError::new(
             WanErrorKind::AuthRevoked,
-            "主机跨网应答签名验证失败，请确认两端系统时间正确并重试。",
+            "无法验证被控电脑的响应。请检查两端的系统时间后重试。",
             "invalid host answer signature",
         ));
     }
@@ -715,14 +714,14 @@ fn negotiate_bridge(
     if answer_cert != host_cert_der {
         return Err(WanError::new(
             WanErrorKind::AuthRevoked,
-            "主机应答证书与目标主机不符。",
+            "被控电脑的证书与预期不符，已停止连接。请核实设备身份。",
             "answer cert mismatch",
         ));
     }
     if !valid_sdp(answer_env.data.as_bytes(), false) {
         return Err(WanError::new(
-            WanErrorKind::DirectConnectFailed,
-            "主机返回了无效的跨网候选地址。",
+            WanErrorKind::ConnectionSetupFailed,
+            "被控电脑未提供有效的连接地址。请检查对方的网络后重试。",
             "invalid answer sdp",
         ));
     }
@@ -733,17 +732,17 @@ fn negotiate_bridge(
         .and_then(|_| fs::rename(&tmp_remote, signal_dir.join("remote.sdp")))
         .map_err(|e| {
             WanError::new(
-                WanErrorKind::DirectConnectFailed,
-                "向跨网引擎写入应答失败。",
+                WanErrorKind::ConnectionSetupFailed,
+                "无法将响应交给本机的跨网连接组件。请重启 FlashLink 后重试。",
                 e.to_string(),
             )
         })?;
 
     progress(match session.relay {
-        RelayState::Required => "主机已应答，正在通过个人中继建立加密通道…",
-        RelayState::Offered => "主机已应答，正在尝试直连和个人中继…",
+        RelayState::Required => "被控电脑已响应，正在通过个人中继连接…",
+        RelayState::Offered => "被控电脑已响应，正在尝试直连和个人中继…",
         RelayState::Unavailable => "未取得中继地址，正在尝试直连…",
-        _ => "主机已应答，正在尝试跨网直连…",
+        _ => "被控电脑已响应，正在尝试直连…",
     });
     // Wait for ICE/DTLS channel readiness.
     let ready_timeout = if using_turn {
@@ -761,8 +760,8 @@ fn negotiate_bridge(
     )?;
     if ready_text.trim() != format!("127.0.0.1:{local_base}") {
         return Err(WanError::new(
-            WanErrorKind::DirectConnectFailed,
-            "跨网桥接端口校验失败。",
+            WanErrorKind::ConnectionSetupFailed,
+            "本机连接端口与预期不符。请重启 FlashLink 后重试。",
             ready_text,
         ));
     }
@@ -770,21 +769,21 @@ fn negotiate_bridge(
     let route_key = selected.trim();
     if route_key == "relay" && !using_turn {
         return Err(WanError::new(
-            WanErrorKind::DirectConnectFailed,
-            "未启用个人中继，已拒绝意外的中继线路。",
+            WanErrorKind::ConnectionSetupFailed,
+            "本次连接不允许使用中继，已停止连接。请检查个人中继设置。",
             route_key,
         ));
     }
     if relay_only && route_key != "relay" {
         return Err(WanError::new(
             WanErrorKind::RelayFailed,
-            "已设为始终使用自建中继，但当前通道未经过中继服务器。",
+            "已开启「始终使用此中继」，但未能通过指定的中继连接。请检查个人中继设置。",
             route_key,
         ));
     }
     session.is_relay = route_key == "relay";
     session.route_label = match route_key {
-        "relay" => "自建 TURN 中继".into(),
+        "relay" => "个人中继".into(),
         "ipv6" => "跨网 IPv6 直连".into(),
         "direct" | "ipv4" | "srflx" | "prflx" | "host" => "跨网 P2P 直连".into(),
         _ => "跨网 P2P 直连".into(),
@@ -800,43 +799,43 @@ enum BridgeStage {
 }
 
 fn bridge_failure(stage: BridgeStage, relay: RelayState, detail: String) -> WanError {
-    use WanErrorKind::{DirectConnectFailed, RelayFailed};
+    use WanErrorKind::{ConnectionSetupFailed, DirectConnectFailed, RelayFailed};
     let (kind, message) = match (stage, relay) {
         (BridgeStage::Gather, RelayState::Required) => (
             RelayFailed,
-            "未取得个人中继地址。请检查服务器、账号和 UDP 端口。",
+            "未取得中继地址。请检查 TURN 服务器地址、用户名、密码和 UDP 端口。",
         ),
         (BridgeStage::Gather, _) => (
-            DirectConnectFailed,
-            "无法收集本机网络地址，请检查网络和跨网组件。",
+            ConnectionSetupFailed,
+            "未能获取本机连接地址。请检查网络连接后重试。",
         ),
         (BridgeStage::Answer, _) => (
-            DirectConnectFailed,
-            "等待主机应答时，本机跨网组件已退出。请重新连接。",
+            ConnectionSetupFailed,
+            "等待被控电脑响应时，本机的跨网连接组件已退出。请重新连接。",
         ),
         (_, RelayState::Unsupported) => (
             RelayFailed,
-            "直连失败。被控端或信令服务不支持个人中继，请更新后重试。",
+            "未能直连，且被控电脑或信令服务器不支持个人中继。请检查两端的版本和信令设置。",
         ),
         (_, RelayState::Unavailable) => (
             RelayFailed,
-            "直连失败，个人中继也未分配地址。请检查 TURN 地址、账号和 UDP 端口。",
+            "未能直连，个人中继也未分配地址。请检查 TURN 服务器地址、用户名、密码和 UDP 端口。",
         ),
         (_, RelayState::Required) => (
             RelayFailed,
-            "个人中继连接失败。请检查两端能否访问服务器的 UDP 监听端口和中继端口段。",
+            "已开启「始终使用此中继」。请检查两端能否通过 UDP 访问中继服务器，或关闭该选项后重试。",
         ),
         (_, RelayState::Offered) => (
             RelayFailed,
-            "已取得中继地址，但直连和中继均未接通。请检查两端网络和服务器的 UDP 中继端口段。",
+            "已取得中继地址，但直连和中继均未成功。请检查两端网络和服务器的 UDP 中继端口范围。",
         ),
         (_, _) if detail.contains("stun_mapping_changed") => (
             DirectConnectFailed,
-            "检测到公网端口映射变化，直连未成功。可切换网络或配置个人中继。",
+            "检测到公网端口映射变化。请重试，或使用个人中继连接。",
         ),
         _ => (
             DirectConnectFailed,
-            "主机已应答，但两端未能直连。使用不同手机热点时，可切换网络或配置个人中继。",
+            "被控电脑已响应，但未能建立直连。请检查两端网络是否允许 UDP 通信，或配置个人中继后重试。",
         ),
     };
     WanError::new(kind, message, detail)
@@ -849,7 +848,7 @@ fn check_alive(
 ) -> Result<(), WanError> {
     if cancel.load(Ordering::Acquire) {
         return Err(WanError::new(
-            WanErrorKind::DirectConnectFailed,
+            WanErrorKind::ConnectionSetupFailed,
             "已取消连接。",
             "cancelled",
         ));
@@ -885,42 +884,50 @@ fn wait_file(
     }
     let bytes = fs::read(&path).map_err(|e| {
         WanError::new(
-            WanErrorKind::DirectConnectFailed,
-            format!("读取跨网状态文件 {name} 失败。"),
-            e.to_string(),
+            WanErrorKind::ConnectionSetupFailed,
+            "无法读取本机连接状态。请重试。",
+            format!("{name}: {e}"),
         )
     })?;
     if bytes.len() > limit {
         return Err(WanError::new(
-            WanErrorKind::DirectConnectFailed,
-            "跨网协商数据超出限制。",
+            WanErrorKind::ConnectionSetupFailed,
+            "连接数据过大，无法继续。请检查两端的 FlashLink 版本。",
             format!("{} bytes", bytes.len()),
         ));
     }
     String::from_utf8(bytes).map_err(|e| {
         WanError::new(
-            WanErrorKind::DirectConnectFailed,
-            "跨网协商数据编码无效。",
+            WanErrorKind::ConnectionSetupFailed,
+            "无法识别连接数据。请检查两端的 FlashLink 版本。",
             e.to_string(),
         )
     })
 }
 
-fn classify_signaling_error(coordinator: &Coordinator, err: &io::Error, is_pair: bool) -> WanError {
+fn signing_failure(detail: String) -> WanError {
+    WanError::new(
+        WanErrorKind::ConnectionSetupFailed,
+        "无法为本次请求签名，请重启 FlashLink 后重试。",
+        detail,
+    )
+}
+
+fn classify_signaling_error(err: &io::Error, is_pair: bool) -> WanError {
     match wan_http::http_status(err) {
         Some(404) if is_pair => WanError::new(
             WanErrorKind::PairCodeInvalid,
-            "配对码无效、已使用或已过期，请在被控端重新生成。",
+            "无法使用此配对码。请核对输入的内容，并确认两端使用同一台信令服务器。",
             "HTTP 404",
         ),
         Some(404) => WanError::new(
             WanErrorKind::HostOffline,
-            "主机当前离线，或本机授权已在主机端被撤销。请确认主机在线、两端使用相同信令服务；若授权已失效请重新配对。",
+            "请确认被控电脑在线、两端使用同一台信令服务器，并检查本机是否仍在对方的「已授权设备」中。",
             "HTTP 404",
         ),
         Some(401) => WanError::new(
             WanErrorKind::AuthRevoked,
-            "跨网身份校验失败。请检查两端系统时间是否准确，并确认设备配对仍有效。",
+            "信令服务器无法验证本次请求。请检查两端的系统时间和信令设置。",
             "HTTP 401",
         ),
         Some(429) => WanError::new(
@@ -930,13 +937,13 @@ fn classify_signaling_error(coordinator: &Coordinator, err: &io::Error, is_pair:
         ),
         Some(code) => WanError::new(
             WanErrorKind::SignalingUnavailable,
-            format!("信令服务返回异常状态（HTTP {code}），请确认信令服务端已更新。"),
+            format!("信令服务器未能处理请求（HTTP {code}）。请稍后重试，如仍失败请检查信令设置。"),
             format!("HTTP {code}"),
         ),
         None => WanError::new(
             WanErrorKind::SignalingUnavailable,
-            format!("无法连接信令服务器 {}，请检查网络连接。", coordinator.authority()),
-            err.to_string(),
+            "无法连接信令服务器。请检查网络连接和信令设置后重试。",
+            wan_http::failure_category(err),
         ),
     }
 }
@@ -983,6 +990,35 @@ mod tests {
         assert!(error(RelayState::Unsupported).message.contains("不支持"));
         assert!(error(RelayState::Unavailable).message.contains("未分配"));
         assert!(error(RelayState::Offered).message.contains("已取得"));
+    }
+
+    #[test]
+    fn signaling_errors_do_not_echo_endpoints_in_copyable_diagnostics() {
+        let error = io::Error::new(io::ErrorKind::TimedOut, "TLS to 192.0.2.42:8443");
+        for pairing in [true, false] {
+            let failure = classify_signaling_error(&error, pairing);
+            assert_eq!(failure.detail, "timeout");
+            assert!(!failure.message.contains("192.0.2.42"));
+            assert!(!failure.message.contains("8443"));
+        }
+    }
+
+    #[test]
+    fn connection_setup_errors_do_not_blame_the_network_path() {
+        for stage in [BridgeStage::Gather, BridgeStage::Answer] {
+            for relay in [RelayState::Disabled, RelayState::Gathering] {
+                let failure = bridge_failure(stage, relay, "exit".into());
+                assert_eq!(failure.kind, WanErrorKind::ConnectionSetupFailed);
+            }
+        }
+        let error = bridge_failure(
+            BridgeStage::Connect,
+            RelayState::Disabled,
+            "ice_failed".into(),
+        );
+        assert!(error.message.contains("已响应"));
+        assert!(error.message.contains("个人中继"));
+        assert_eq!(error.detail, "ice_failed");
     }
 
     #[test]

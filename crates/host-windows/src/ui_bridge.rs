@@ -245,7 +245,7 @@ impl State {
                     ),
                     Desktop::Locked => (
                         "等待本机解锁",
-                        "Windows 已锁定。请在电脑上解锁，手机和平板随后即可重新发现并直连。",
+                        "Windows 已锁定。请在这台电脑上解锁后再连接。",
                         "请在本机解锁 Windows 后使用防窥模式。",
                     ),
                     Desktop::Unknown => (
@@ -302,8 +302,8 @@ impl State {
             Event::Online { base, exe, address } => {
                 self.engine = engine_info(
                     EngineState::Online,
-                    "已就绪，等待手机或平板连接",
-                    "在手机或平板的“我的设备”中选择这台电脑。首次连接时，两端会显示同一个确认码。",
+                    "已就绪，等待设备连接",
+                    "首次连接时，请核对两端的确认码，确认一致后再允许连接。",
                 );
                 self.address = Some(address.clone());
                 self.port = Some(*base);
@@ -638,7 +638,10 @@ fn read_head(path: &Path, max: u64) -> Option<String> {
 
 pub fn logs_message(profile_dir: &Path) -> ServerMsg {
     match read_tail(&profile_dir.join(LOG_NAME), LOG_TAIL) {
-        Ok((text, truncated)) => ServerMsg::Logs { text, truncated },
+        Ok((text, truncated)) => ServerMsg::Logs {
+            text: crate::wan_http::redact_builtin_endpoints(text),
+            truncated,
+        },
         Err(_) => ServerMsg::Logs {
             text: NO_LOG.into(),
             truncated: false,

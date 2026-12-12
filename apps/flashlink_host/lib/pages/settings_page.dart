@@ -277,7 +277,7 @@ class _RemoteSettingsTab extends StatelessWidget {
         child: FlEmptyState(
           icon: Icons.desktop_windows_rounded,
           title: '正在准备远控配置',
-          message: '连接主机后端后，可在此配置 Windows 控制端的默认画面清晰度、操控偏好与自建中继。',
+          message: '本机服务就绪后，可在此设置画质、操控方式和个人中继。',
         ),
       );
     }
@@ -395,10 +395,10 @@ class _WanSettingsCard extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final registration = switch (info.registration) {
-      'needs_pairing' => '先在同一 Wi-Fi 下配对手机或平板。',
-      'registering' => '正在向协调服务登记…',
-      'registered' => '已登记。在外网也可以点已配对的电脑尝试连接。',
-      'coordinator_unavailable' => '暂时无法联系协调服务。局域网仍可连接，主机会自动重试。',
+      'needs_pairing' => '尚未配对设备。可在「本机被控」生成跨网配对码，也可在局域网内配对。',
+      'registering' => '正在向信令服务器登记…',
+      'registered' => '已登记。已配对的设备可以尝试跨网连接本机。',
+      'coordinator_unavailable' => '暂时无法联系信令服务器，正在重试。仍可尝试局域网连接。',
       'pairing_data_unavailable' => '暂时无法读取授权设备，正在重试。',
       'component_unavailable' => '无法启动跨网组件。请检查运行日志，或重新安装完整的 Windows 版本。',
       _ => '正在获取登记状态…',
@@ -407,7 +407,7 @@ class _WanSettingsCard extends StatelessWidget {
     final summary = info.connected > 0
         ? [
             if (direct > 0) '直连 $direct 个会话',
-            if (info.relayed > 0) '自建中继 ${info.relayed} 个会话',
+            if (info.relayed > 0) '个人中继 ${info.relayed} 个会话',
           ].join(' · ')
         : info.connecting > 0 ? '正在建立跨网连接…' : registration;
     final mapping = switch (info.mapping) {
@@ -728,7 +728,7 @@ class _MaintenanceCard extends StatelessWidget {
                     width: width,
                     child: HostToolTile(
                       icon: Icons.description_outlined,
-                      title: '导出测试报告',
+                      title: '导出诊断报告',
                       subtitle:
                           snapshot.reportBusy ? '正在收集信息' : '收集日志与系统信息',
                       busy: snapshot.reportBusy,

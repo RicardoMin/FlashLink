@@ -127,9 +127,9 @@ class _ConnectionCard extends StatelessWidget {
         controller.canConnect;
     return FlEmptyState(
       icon: connecting ? Icons.radar_rounded : Icons.link_off_rounded,
-      title: connecting ? '正在连接主机' : '未连接到主机',
+      title: connecting ? '正在连接本机服务' : '未连接到本机服务',
       message: controller.linkError ??
-          '界面正在通过本地回环端口与主机建立安全连接，请稍候。',
+          (connecting ? '正在获取本机状态，请稍候。' : '请重新连接。如仍无法连接，请重启 FlashLink。'),
       busy: connecting,
       action: canRetry
           ? FilledButton.icon(
@@ -379,7 +379,7 @@ class _AddressCard extends StatelessWidget {
           Padding(
             padding: const EdgeInsets.only(top: 14),
             child: Text(
-              '让手机、平板或其他 Windows 电脑连接同一网络后，在设备列表中选择这台电脑。',
+              '在同一局域网内，可在控制端选择这台电脑或输入上方地址。',
               style: TextStyle(
                 fontSize: 12.5,
                 color: palette.muted,
@@ -535,12 +535,12 @@ class _WanPairCard extends StatelessWidget {
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
                     Text(
-                      '跨网首次配对码',
+                      '跨网配对码',
                       style: Theme.of(context).textTheme.titleMedium,
                     ),
                     const SizedBox(height: 3),
                     Text(
-                      '在另一台电脑的「远程桌面」输入此码，随后在本机核对并允许连接。配对码仅可使用一次，2 分钟有效。',
+                      '在另一台 Windows 电脑的「远程桌面」输入配对码，再核对两端的确认码。配对码仅可使用一次，2 分钟有效。',
                       style: TextStyle(fontSize: 12.5, color: palette.muted),
                     ),
                   ],

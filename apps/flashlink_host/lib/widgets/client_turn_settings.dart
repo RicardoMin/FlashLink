@@ -79,8 +79,8 @@ class _PersonalTurnDialogState extends State<_PersonalTurnDialog> {
     final palette = FlPalette.of(context);
     return FlModalDialog(
       icon: Icons.swap_horiz_rounded,
-      title: '自建 TURN 中继',
-      subtitle: '只需在控制端配置，适用于本机连接的所有电脑',
+      title: '个人中继',
+      subtitle: '在本机配置一次，适用于本机连接的所有电脑',
       maxWidth: 460,
       actions: [
         OutlinedButton(
@@ -98,7 +98,7 @@ class _PersonalTurnDialogState extends State<_PersonalTurnDialog> {
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
           Text(
-            '两台电脑分别连手机热点时，运营商可能限制直连。请填写自己的 TURN/UDP 服务器信息。官方信令不转发串流。',
+            '无法直连时，可通过自己的 TURN 服务器转发串流。官方信令服务不转发串流数据。',
             style: TextStyle(
               fontSize: 13,
               color: palette.muted,
@@ -137,7 +137,7 @@ class _PersonalTurnDialogState extends State<_PersonalTurnDialog> {
             enableSuggestions: false,
             decoration: flInputDecoration(
               context,
-              labelText: widget.info.configured ? '密码（留空沿用已保存密码）' : '密码',
+              labelText: widget.info.configured ? '密码（地址和用户名不变时可留空）' : '密码',
               prefixIcon: const Icon(Icons.lock_outline_rounded, size: 18),
             ),
           ),
@@ -156,7 +156,7 @@ class _PersonalTurnDialogState extends State<_PersonalTurnDialog> {
                     style: TextStyle(fontSize: 14, fontWeight: FontWeight.w600),
                   ),
                   subtitle: Text(
-                    '优先直连，无法直连时自动尝试个人中继',
+                    _relayOnly ? '已设置为仅使用个人中继' : '优先直连，无法直连时自动尝试个人中继',
                     style: TextStyle(fontSize: 12, color: palette.muted),
                   ),
                   value: _enabled,
@@ -172,7 +172,7 @@ class _PersonalTurnDialogState extends State<_PersonalTurnDialog> {
                     style: TextStyle(fontSize: 14, fontWeight: FontWeight.w600),
                   ),
                   subtitle: Text(
-                    '已配对电脑和跨网配对只走中继，适合测试双热点连接',
+                    '使用跨网配对码或连接已配对的电脑时，仅通过中继连接。',
                     style: TextStyle(fontSize: 12, color: palette.muted),
                   ),
                   value: _relayOnly,
@@ -218,10 +218,10 @@ class ClientTurnSettingsCard extends StatelessWidget {
         : !info.enabled
             ? '已停用'
             : info.relayOnly
-                ? '始终中继'
-                : '兜底中继已开启';
+                ? '始终使用中继'
+                : '自动中继已开启';
     final subtitle = !info.configured
-        ? '当前仅使用局域网与跨网 P2P 直连。对称 NAT 环境下可配置自己的 TURN 服务器。'
+        ? '默认尝试直连。无法直连时，可通过自己的 TURN 服务器连接。'
         : '${info.address} · 账号 ${info.username}';
 
     return FlCard(
@@ -242,7 +242,7 @@ class ClientTurnSettingsCard extends StatelessWidget {
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
                     Text(
-                      '控制端自建 TURN 中继',
+                      '个人中继',
                       style: Theme.of(context).textTheme.titleMedium,
                     ),
                     const SizedBox(height: 3),
@@ -279,7 +279,7 @@ class ClientTurnSettingsCard extends StatelessWidget {
                   info.configured ? Icons.tune_rounded : Icons.add_rounded,
                   size: 18,
                 ),
-                label: Text(info.configured ? '编辑中继配置' : '配置自建 TURN'),
+                label: Text(info.configured ? '编辑中继配置' : '配置个人中继'),
               ),
               if (info.configured)
                 OutlinedButton.icon(

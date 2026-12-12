@@ -44,19 +44,28 @@ void main() {
         sampleSnapshot(signaling: SignalSettings.fromJson({
           'source': source, 'url': url, 'profile': saved,
         }));
-    final (_, bridge) = await _pumpConnected(tester, withSignal('default', 'https://official.example'));
+    // A legacy host may still include the built-in IP and port.
+    const legacy = 'https://192.0.2.42:8443';
+    final snapshot = withSignal('default', legacy);
+    expect(snapshot.signaling!.url, isEmpty);
+    final (_, bridge) = await _pumpConnected(tester, snapshot);
     await tester.tap(find.byKey(const ValueKey<String>('nav-settings')));
     await tester.pumpAndSettle();
     await tester.tap(find.text('信令服务器'));
     await tester.pumpAndSettle();
+    expect(find.text('官方信令'), findsOneWidget);
+    expect(find.textContaining('192.0.2.42'), findsNothing);
+    expect(find.textContaining('8443'), findsNothing);
+    expect(find.byTooltip('复制信令配置'), findsNothing);
     await tester.tap(find.text('导入自建配置'));
     await tester.pumpAndSettle();
     await tester.enterText(find.byType(TextField), profile);
     await tester.tap(find.text('仅保存'));
     await tester.pumpAndSettle();
     expect(bridge.commands.last.toJson(), HostCommand.importSignaling(profile, activate: false).toJson());
-    bridge.emit(SnapshotMessage(snapshot: withSignal('default', 'https://official.example', profile)));
+    bridge.emit(SnapshotMessage(snapshot: withSignal('default', legacy, profile)));
     await tester.pumpAndSettle();
+    expect(find.byTooltip('复制信令配置'), findsNothing);
     await tester.tap(find.text('使用已保存的自建配置'));
     await tester.pumpAndSettle();
     await tester.tap(find.text('切换'));
@@ -71,6 +80,11 @@ void main() {
     await tester.tap(find.text('切换'));
     await tester.pumpAndSettle();
     expect(bridge.commands.last.type, 'restore_signaling');
+    bridge.emit(SnapshotMessage(snapshot: withSignal('default', '', profile)));
+    await tester.pumpAndSettle();
+    expect(find.text('官方信令'), findsOneWidget);
+    expect(find.textContaining('配置无法读取'), findsNothing);
+    expect(find.byTooltip('复制信令配置'), findsNothing);
     await tester.pumpWidget(const SizedBox());
   });
 
@@ -96,7 +110,7 @@ void main() {
       hasLength(1),
     );
     expect(find.text('防火墙规则'), findsOneWidget);
-    expect(find.text('导出测试报告'), findsOneWidget);
+    expect(find.text('导出诊断报告'), findsOneWidget);
 
     await tester.pumpWidget(const SizedBox());
   });
@@ -118,6 +132,7 @@ void main() {
     expect(find.text('首次连接请求'), findsOneWidget);
     expect(find.text('Pixel 9'), findsWidgets);
     expect(find.text('192.168.1.9'), findsOneWidget);
+    expect(find.text('确认码'), findsOneWidget);
     expect(find.text('482913'), findsOneWidget);
     expect(find.text('允许连接'), findsOneWidget);
 
@@ -381,7 +396,7 @@ void main() {
     await tester.pumpWidget(FlashLinkHostApp(controller: controller));
     await tester.pumpAndSettle();
 
-    expect(find.text('未连接到主机'), findsOneWidget);
+    expect(find.text('未连接到本机服务'), findsOneWidget);
     expect(find.text('未检测到主机桥接环境变量。'), findsOneWidget);
     expect(find.text('重新连接'), findsNothing);
 
@@ -428,7 +443,7 @@ void main() {
             route: '跨网 P2P 直连',
             stage: '连接未完成',
             failureCategory: FailureCategory.directConnectFailed,
-            errorMessage: '当前网络环境无法建立点对点直连。',
+            errorMessage: '当前网络环境无法建立直连。',
             diagnostic: 'stun_mapping_changed',
             canRetry: true,
           ),
@@ -447,7 +462,7 @@ void main() {
     expect(find.text('Studio-PC'), findsOneWidget);
     expect(find.text('Home-Desktop'), findsOneWidget);
     expect(find.text('进入桌面'), findsOneWidget);
-    expect(find.text('无法建立点对点直连'), findsOneWidget);
+    expect(find.text('无法建立直连'), findsOneWidget);
     expect(find.text('重试连接'), findsOneWidget);
     await tester.tap(find.text('重试连接'));
     await tester.pump();
@@ -545,14 +560,53 @@ void main() {
     expect(bridge.commands.where((c) => c.type == 'client_pair_wan_code'), isEmpty);
     await tester.enterText(code, 'k7fm-2x9p');
     await tester.pumpAndSettle();
-    await tester.tap(find.text('分别连接手机热点时，直连受限可配置中继'));
+    expect(find.textContaining('无需连接同一网络'), findsOneWidget);
+    await tester.tap(find.byKey(const ValueKey<String>('pair-relay-settings')));
     await tester.pumpAndSettle();
-    expect(find.text('自建 TURN 中继'), findsOneWidget);
+    expect(find.text('启用个人中继'), findsOneWidget);
+    expect(find.textContaining('无法直连时自动尝试个人中继'), findsOneWidget);
+    await tester.tap(find.text('始终使用此中继'));
+    await tester.pumpAndSettle();
+    expect(find.text('已设置为仅使用个人中继'), findsOneWidget);
     await tester.tap(find.text('取消').last);
     await tester.pumpAndSettle();
     await tester.tap(submit);
     await tester.pumpAndSettle();
     expect(bridge.commands.last.toJson(), HostCommand.clientPairWanCode('K7FM-2X9P').toJson());
+    await tester.pumpWidget(const SizedBox());
+  });
+
+  testWidgets('only connection path failures suggest relay settings',
+      (tester) async {
+    ClientSnapshot failed(String category) => ClientSnapshot.fromJson({
+          'session': {
+            'phase': 'failed',
+            'failure_category': category,
+            'can_retry': true,
+          },
+        });
+    final (_, bridge) = await _pumpConnected(
+      tester,
+      sampleSnapshot(client: failed('direct_connect_failed')),
+    );
+    await tester.tap(find.byKey(const ValueKey<String>('nav-connect')));
+    await tester.pumpAndSettle();
+    expect(find.text('无法建立直连'), findsOneWidget);
+    expect(find.text('配置个人中继'), findsOneWidget);
+
+    for (final (category, title) in [
+      ('connection_setup_failed', '连接准备失败'),
+      ('auth_revoked', '设备身份验证失败'),
+      ('signaling_unavailable', '信令请求失败'),
+      ('host_offline', '无法联系被控电脑'),
+      ('stream_connection_failed', '串流连接失败'),
+    ]) {
+      bridge.emit(SnapshotMessage(snapshot: sampleSnapshot(client: failed(category))));
+      await tester.pumpAndSettle();
+      expect(find.text(title), findsOneWidget);
+      expect(find.text('配置个人中继'), findsNothing);
+      expect(find.text('重试连接'), findsOneWidget);
+    }
     await tester.pumpWidget(const SizedBox());
   });
 
@@ -610,7 +664,7 @@ void main() {
     await tester.pumpAndSettle();
 
     expect(find.text('画面清晰度与串流参数'), findsOneWidget);
-    expect(find.text('控制端自建 TURN 中继'), findsOneWidget);
+    expect(find.text('个人中继'), findsOneWidget);
 
     await tester.tap(find.text('超清'));
     await tester.pump();

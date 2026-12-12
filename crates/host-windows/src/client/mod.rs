@@ -31,6 +31,20 @@ pub use flashlink_host_core::ui_protocol::{
     PairedHostInfo,
 };
 
+impl From<WanErrorKind> for FailureCategory {
+    fn from(kind: WanErrorKind) -> Self {
+        match kind {
+            WanErrorKind::HostOffline => Self::HostOffline,
+            WanErrorKind::AuthRevoked => Self::AuthRevoked,
+            WanErrorKind::ConnectionSetupFailed => Self::ConnectionSetupFailed,
+            WanErrorKind::DirectConnectFailed => Self::DirectConnectFailed,
+            WanErrorKind::RelayFailed => Self::RelayFailed,
+            WanErrorKind::SignalingUnavailable => Self::SignalingUnavailable,
+            WanErrorKind::PairCodeInvalid => Self::PairingFailed,
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub enum ClientAction {
     ScanLan,
@@ -172,7 +186,7 @@ impl ClientManager {
 
     pub fn clear_personal_turn(&self) -> Result<(), String> {
         let store = ClientConfigStore::new(&self.client_dir);
-        store.clear_turn().map_err(|e| format!("移除自建 TURN 中继配置失败：{e}"))?;
+        store.clear_turn().map_err(|e| format!("移除个人中继配置失败：{e}"))?;
         {
             let mut guard = self.state.lock().unwrap();
             guard.turn = None;
@@ -274,7 +288,7 @@ impl ClientManager {
                                 guard.retry = None;
                                 guard.session = ClientSessionInfo {
                                     phase: ClientSessionPhase::Failed,
-                                    failure_category: FailureCategory::PlayerFailed,
+                                    failure_category: FailureCategory::None,
                                     error_message: Some(format!("删除已配对设备失败：{e}")),
                                     stage: "操作未完成".into(),
                                     ..ClientSessionInfo::default()
@@ -552,7 +566,7 @@ impl SessionContext {
             self.fail(
                 None,
                 None,
-                FailureCategory::HostOffline,
+                FailureCategory::ConnectionSetupFailed,
                 "基准端口须在 1032 至 65514 之间。",
                 None,
             );
@@ -562,7 +576,7 @@ impl SessionContext {
             self.fail(
                 None,
                 None,
-                FailureCategory::HostOffline,
+                FailureCategory::ConnectionSetupFailed,
                 "请输入有效的 IPv4 地址（例如 192.168.1.100）。",
                 None,
             );
@@ -589,7 +603,7 @@ impl SessionContext {
                     None,
                     Some(ip.to_string()),
                     FailureCategory::HostOffline,
-                    format!("在 {ip} 未找到运行中的 FlashLink 主机，请确认主机已开启「允许其他设备连接本机」且防火墙已放行。"),
+                    format!("在 {ip} 未找到设备。请核对地址，并确认对方已开启「允许其他设备连接本机」。跨网络连接可使用配对码。"),
                     None,
                 );
             }
@@ -598,8 +612,8 @@ impl SessionContext {
                     None,
                     Some(ip.to_string()),
                     FailureCategory::HostOffline,
-                    format!("无法探测 {ip}：{e}"),
-                    None,
+                    format!("无法访问 {ip}。请检查地址和局域网连接后重试。"),
+                    Some(e.to_string()),
                 );
             }
         }
@@ -618,7 +632,7 @@ impl SessionContext {
                 self.fail(
                     Some(host_id.into()),
                     Some(host_name.into()),
-                    FailureCategory::PlayerFailed,
+                    FailureCategory::ConnectionSetupFailed,
                     e,
                     None,
                 );
@@ -631,7 +645,7 @@ impl SessionContext {
                 self.fail(
                     Some(host_id.into()),
                     Some(host_name.into()),
-                    FailureCategory::PlayerFailed,
+                    FailureCategory::ConnectionSetupFailed,
                     e,
                     None,
                 );
@@ -739,7 +753,7 @@ impl SessionContext {
                 Some(host_id.into()),
                 None,
                 FailureCategory::AuthRevoked,
-                "找不到该已配对设备记录。",
+                "本机没有这台电脑的配对记录。请重新配对。",
                 None,
             );
             return;
@@ -757,7 +771,7 @@ impl SessionContext {
                 self.fail(
                     Some(host_id.into()),
                     Some(host_name),
-                    FailureCategory::PlayerFailed,
+                    FailureCategory::ConnectionSetupFailed,
                     e,
                     None,
                 );
@@ -771,8 +785,8 @@ impl SessionContext {
                     Some(host_id.into()),
                     Some(host_name),
                     FailureCategory::AuthRevoked,
-                    format!("已保存的主机证书损坏：{e}"),
-                    None,
+                    "无法读取已保存的设备证书。请核实被控电脑的身份后重新配对。",
+                    Some(e.to_string()),
                 );
                 return;
             }
@@ -783,7 +797,7 @@ impl SessionContext {
                 self.fail(
                     Some(host_id.into()),
                     Some(host_name),
-                    FailureCategory::PlayerFailed,
+                    FailureCategory::ConnectionSetupFailed,
                     e,
                     None,
                 );
@@ -814,12 +828,12 @@ impl SessionContext {
                     .parse::<Ipv4Addr>()
                     .ok()
                     .filter(|ip| discovery::is_on_local_link(*ip))
-                    .map_or("公网地址直连", |_| "局域网直连");
+                    .map_or("IP 直连", |_| "局域网直连");
                 candidates.push((saved.address.clone(), saved.port, label));
             }
             if let Some(remote) = &saved.remote_address {
                 if !remote.is_empty() && !candidates.iter().any(|(a, _, _)| a == remote) {
-                    candidates.push((remote.clone(), saved.port, "公网地址直连"));
+                    candidates.push((remote.clone(), saved.port, "IP 直连"));
                 }
             }
         }
@@ -867,7 +881,7 @@ impl SessionContext {
                         Some(host_id.into()),
                         Some(host_name),
                         FailureCategory::AuthRevoked,
-                        "设备授权已失效或已在被控端撤销，请重新配对。",
+                        "被控电脑未确认本机的配对记录，请重新配对。",
                         Some(format!("direct {addr}:{port} PairStatus=0")),
                     );
                     return;
@@ -877,7 +891,7 @@ impl SessionContext {
                         Some(host_id.into()),
                         Some(host_name),
                         FailureCategory::AuthRevoked,
-                        "设备授权已失效或被主机拒绝，请重新配对。",
+                        "被控电脑未接受本机的授权凭据，请检查设备授权或重新配对。",
                         Some(format!("direct {addr}:{port} HTTP {code}: {msg}")),
                     );
                     return;
@@ -900,11 +914,11 @@ impl SessionContext {
             // ICE has not selected a route yet.
             s.route = None;
             s.stage = if force_relay {
-                "正在通过信令服务与自建 TURN 中继连接主机…".into()
+                "正在查找被控电脑，准备通过个人中继连接…".into()
             } else if prefer_wan_only {
-                "正在建立已认证的跨网串流通道…".into()
+                "正在准备跨网串流…".into()
             } else {
-                "正在通过信令服务协商跨网连接…".into()
+                "正在通过信令服务器查找被控电脑…".into()
             };
         });
         let bridge = match wan_client::open_paired_session(
@@ -921,26 +935,17 @@ impl SessionContext {
         ) {
             Ok(session) => session,
             Err(err) => {
-                let category = match err.kind {
-                    WanErrorKind::HostOffline => FailureCategory::HostOffline,
-                    WanErrorKind::AuthRevoked => FailureCategory::AuthRevoked,
-                    WanErrorKind::DirectConnectFailed => FailureCategory::DirectConnectFailed,
-                    WanErrorKind::RelayFailed => FailureCategory::RelayFailed,
-                    WanErrorKind::SignalingUnavailable => FailureCategory::SignalingUnavailable,
-                    WanErrorKind::PairCodeInvalid => FailureCategory::PairingFailed,
-                };
-                let message = match direct_error {
-                    Some(reason) => {
-                        format!("直连串流失败：{reason}。跨网连接也未成功：{}", err.message)
-                    }
-                    None => err.message,
+                let category = err.kind.into();
+                let diagnostic = match direct_error {
+                    Some(reason) => format!("直连串流失败：{reason}\n跨网连接：{}", err.detail),
+                    None => err.detail,
                 };
                 self.fail(
                     Some(host_id.into()),
                     Some(host_name),
                     category,
-                    message,
-                    Some(err.detail),
+                    err.message,
+                    Some(diagnostic),
                 );
                 return;
             }
@@ -987,7 +992,7 @@ impl SessionContext {
                     Some(host_id.into()),
                     Some(host_name),
                     FailureCategory::AuthRevoked,
-                    "设备授权已在被控端撤销，请使用配对码重新配对。",
+                    "被控电脑未确认本机的授权。请检查对方的「已授权设备」，必要时重新配对。",
                     Some(bridge.diagnostic_summary()),
                 );
             }
@@ -996,8 +1001,8 @@ impl SessionContext {
                     Some(host_id.into()),
                     Some(host_name),
                     FailureCategory::StreamConnectionFailed,
-                    format!("跨网通道已建立，但主机状态验证失败：{e}"),
-                    Some(bridge.diagnostic_summary()),
+                    "已建立跨网连接，但无法获取被控电脑的状态。请检查对方的串流服务后重试。",
+                    Some(format!("{}\n{e}", bridge.diagnostic_summary())),
                 );
             }
         }
@@ -1007,19 +1012,19 @@ impl SessionContext {
         self.update_session(|s| {
             s.needs_pair_code = true;
             s.route = None;
-            s.stage = "正在通过信令服务查找配对主机…".into();
+            s.stage = "正在使用配对码查找被控电脑…".into();
         });
         let identity = match self.load_identity() {
             Ok(id) => id,
             Err(e) => {
-                self.fail(None, None, FailureCategory::PlayerFailed, e, None);
+                self.fail(None, None, FailureCategory::ConnectionSetupFailed, e, None);
                 return;
             }
         };
         let (bridge_exe, player_exe) = match self.resolve_tools() {
             Ok(pair) => pair,
             Err(e) => {
-                self.fail(None, None, FailureCategory::PlayerFailed, e, None);
+                self.fail(None, None, FailureCategory::ConnectionSetupFailed, e, None);
                 return;
             }
         };
@@ -1037,14 +1042,7 @@ impl SessionContext {
         ) {
             Ok(pair) => pair,
             Err(err) => {
-                let category = match err.kind {
-                    WanErrorKind::PairCodeInvalid => FailureCategory::PairingFailed,
-                    WanErrorKind::HostOffline => FailureCategory::HostOffline,
-                    WanErrorKind::AuthRevoked => FailureCategory::AuthRevoked,
-                    WanErrorKind::DirectConnectFailed => FailureCategory::DirectConnectFailed,
-                    WanErrorKind::RelayFailed => FailureCategory::RelayFailed,
-                    WanErrorKind::SignalingUnavailable => FailureCategory::SignalingUnavailable,
-                };
+                let category = err.kind.into();
                 self.fail(None, None, category, err.message, Some(err.detail));
                 return;
             }
@@ -1189,7 +1187,7 @@ impl SessionContext {
         self.update_session(|s| {
             s.phase = ClientSessionPhase::Pairing;
             s.pairing_code = Some(code_display.clone());
-            s.stage = format!("请在被控电脑核对确认码并点击允许 · 本机名称：{device_name}");
+            s.stage = format!("本机名称为「{device_name}」。确认两端的确认码一致后，在被控电脑上选择「允许连接」。");
         });
 
         let mut gs = GameStreamClient::new(identity, connect_host, connect_port, None);
@@ -1260,7 +1258,7 @@ impl SessionContext {
         self.update_session(|s| {
             s.phase = ClientSessionPhase::Connecting;
             s.pairing_code = None;
-            s.stage = "配对成功，正在校验串流桌面…".into();
+            s.stage = "配对成功，正在准备远程桌面…".into();
         });
 
         if bridge.is_some() || self.turn_config().is_some_and(|t| t.enabled && t.relay_only) {
@@ -1342,7 +1340,7 @@ impl SessionContext {
             return Ok(());
         }
         self.update_session(|s| {
-            s.stage = "正在读取桌面应用列表…".into();
+            s.stage = "正在获取可用的桌面…".into();
         });
         let apps = match gs.app_list() {
             Ok(list) => list,
@@ -1351,7 +1349,7 @@ impl SessionContext {
                 self.fail(
                     Some(host_id.into()),
                     Some(host_name.into()),
-                    FailureCategory::PlayerFailed,
+                    FailureCategory::StreamConnectionFailed,
                     format!("读取主机桌面列表失败：{e}"),
                     None,
                 );
@@ -1368,8 +1366,8 @@ impl SessionContext {
             self.fail(
                 Some(host_id.into()),
                 Some(host_name.into()),
-                FailureCategory::PlayerFailed,
-                "主机未发布 Desktop 桌面入口。",
+                FailureCategory::StreamConnectionFailed,
+                "被控电脑未提供可用的桌面。请检查被控端的串流服务。",
                 None,
             );
             return Ok(());
@@ -1379,7 +1377,7 @@ impl SessionContext {
             self.fail(
                 Some(host_id.into()),
                 Some(host_name.into()),
-                FailureCategory::PlayerFailed,
+                FailureCategory::StreamConnectionFailed,
                 "被控电脑正在串流其他应用，请先结束当前串流。",
                 None,
             );
@@ -1394,7 +1392,7 @@ impl SessionContext {
             self.fail(
                 Some(host_id.into()),
                 Some(host_name.into()),
-                FailureCategory::PlayerFailed,
+                FailureCategory::StreamConnectionFailed,
                 format!("无法生成串流密钥：{e}"),
                 None,
             );
@@ -1429,7 +1427,7 @@ impl SessionContext {
                 self.fail(
                     Some(host_id.into()),
                     Some(host_name.into()),
-                    FailureCategory::PlayerFailed,
+                    FailureCategory::StreamConnectionFailed,
                     format!("启动远程桌面失败：{e}"),
                     None,
                 );
@@ -1570,7 +1568,7 @@ impl SessionContext {
         let mut user_closed = false;
         let mut handle_event = |ev: PlayerEvent| match ev.event.as_str() {
             "connected" if !saw_stream => {
-                self.update_session(|s| s.stage = "连接已建立，正在等待首帧…".into())
+                self.update_session(|s| s.stage = "已连接，正在等待桌面画面…".into())
             }
             "network_error" => network_error = Some(ev.message),
             "user_closed" => user_closed = true,
@@ -1627,7 +1625,7 @@ impl SessionContext {
             handle_event(ev);
         }
         if network_timeout {
-            network_error.get_or_insert_with(|| "串流网络握手超时。".into());
+            network_error.get_or_insert_with(|| "等待串流响应超时。请检查两端的网络连接后重试。".into());
         } else if last_error.is_none() {
             last_error = match exit_status {
                 Ok(status) if !status.success() => Some(format!("播放器异常退出（{status}）")),

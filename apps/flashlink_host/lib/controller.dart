@@ -315,7 +315,7 @@ class HostUiController extends ChangeNotifier {
         _notify();
       case final ReportResultMessage report:
         _announce(
-          report.ok ? '测试报告已导出：${report.message}' : '导出测试报告失败：${report.message}',
+          report.ok ? '诊断报告已导出：${report.message}' : '导出诊断报告失败：${report.message}',
           isError: !report.ok,
         );
       case final FirewallResultMessage firewall:

@@ -70,7 +70,7 @@ class _ConnectPageState extends State<ConnectPage> {
         icon: Icon(Icons.delete_outline_rounded, color: palette.danger),
         title: const Text('移除已配对电脑？'),
         content: Text(
-          '移除「${host.name}」后，本机将不再保留它的快捷连接记录；下次连接需要重新配对。',
+          '移除「${host.name}」后，下次连接时需要重新配对。',
         ),
         actions: [
           TextButton(
@@ -107,8 +107,8 @@ class _ConnectPageState extends State<ConnectPage> {
           child: client == null
               ? const FlEmptyState(
                   icon: Icons.desktop_windows_rounded,
-                  title: '正在准备 Windows 控制端',
-                  message: '正在加载已配对电脑与本机控制端身份，请稍候。',
+                  title: '正在准备远程桌面',
+                  message: '正在读取本机信息和已配对的电脑。',
                   busy: true,
                 )
               : _buildBody(context, client),
@@ -255,7 +255,7 @@ class _FirstConnection extends StatelessWidget {
                     Text('连接第一台电脑',
                         style: Theme.of(context).textTheme.titleLarge),
                     const SizedBox(height: 8),
-                    Text('在另一台电脑的「本机被控」生成配对码。\n同一网络下，也可以从下方列表配对。',
+                    Text('使用配对码即可跨网络连接另一台 Windows 电脑。\n在同一局域网内，也可以从下方列表选择电脑。',
                         style: TextStyle(color: palette.muted, height: 1.6)),
                     const SizedBox(height: 20),
                     Wrap(spacing: 10, runSpacing: 8, children: [
@@ -380,7 +380,7 @@ class _PairedHostsSection extends StatelessWidget {
     if (hosts.isEmpty && filter == _HostFilter.onlineLan) {
       return FlEmptyState(
         icon: Icons.lan_outlined,
-        title: '当前没有局域网在线的电脑',
+        title: '局域网内未发现已配对的电脑',
         message: '切换到「全部电脑」即可尝试跨网连接。',
         action: Padding(
           padding: const EdgeInsets.only(top: 8),
@@ -459,7 +459,7 @@ class _PairedHostCard extends StatelessWidget {
         : host.onlineLan && host.address.isNotEmpty
             ? '${host.address}:${host.port}'
             : host.lastRoute == null
-                ? '连接时自动选择线路'
+                ? '尚无连接记录'
                 : '上次连接 · ${host.lastRoute}';
 
     return FlPressable(
@@ -745,7 +745,7 @@ class _NearbyLanSection extends StatelessWidget {
             Text(
               scanning
                   ? '正在扫描局域网…'
-                  : '没有发现新电脑。请确认对方已开启「允许其他设备连接本机」，或手动输入局域网 IP。',
+                  : '未发现新电脑。请确认对方已开启「允许其他设备连接本机」，也可以使用跨网配对码。',
               style: TextStyle(fontSize: 13, color: palette.muted, height: 1.5),
             )
           else
@@ -816,14 +816,15 @@ class _SessionStatusCard extends StatelessWidget {
   final ClientSessionInfo session;
 
   String _failureBadge(FailureCategory category) => switch (category) {
-        FailureCategory.hostOffline => '主机离线或不可达',
-        FailureCategory.authRevoked => '设备授权已失效',
-        FailureCategory.directConnectFailed => '无法建立点对点直连',
+        FailureCategory.hostOffline => '无法联系被控电脑',
+        FailureCategory.authRevoked => '设备身份验证失败',
+        FailureCategory.connectionSetupFailed => '连接准备失败',
+        FailureCategory.directConnectFailed => '无法建立直连',
         FailureCategory.relayFailed => '个人中继连接失败',
         FailureCategory.streamConnectionFailed => '串流连接失败',
-        FailureCategory.signalingUnavailable => '信令服务不可用',
+        FailureCategory.signalingUnavailable => '信令请求失败',
         FailureCategory.pairingFailed => '配对未完成',
-        FailureCategory.playerFailed => '播放器启动失败',
+        FailureCategory.playerFailed => '播放器异常',
         FailureCategory.none => '连接异常',
       };
 
@@ -914,11 +915,8 @@ class _SessionStatusCard extends StatelessWidget {
                           : session.stage,
                       style: TextStyle(color: palette.muted, height: 1.5),
                     ),
-                    if (isError &&
-                        session.needsPairCode &&
-                        session.failureCategory !=
-                            FailureCategory.pairingFailed)
-                      Text('如原配对码已被使用，请在被控电脑重新生成。',
+                    if (isError && session.needsPairCode)
+                      Text('配对码只能使用一次。如已使用或过期，请在被控电脑上重新生成。',
                           style: TextStyle(color: palette.muted, height: 1.5)),
                   ],
                 ),
@@ -942,7 +940,7 @@ class _SessionStatusCard extends StatelessWidget {
                       crossAxisAlignment: CrossAxisAlignment.start,
                       children: [
                         Text(
-                          '两端完整确认码',
+                          '本次连接的确认码',
                           style: TextStyle(fontSize: 12, color: palette.muted),
                         ),
                         const SizedBox(height: 6),
@@ -1108,7 +1106,7 @@ class _ConnectNewDialogState extends State<_ConnectNewDialog> {
     return FlModalDialog(
       icon: Icons.add_to_queue_rounded,
       title: '连接新电脑',
-      subtitle: '选择配对方式，首次连接需要对方确认',
+      subtitle: '首次连接需要在被控电脑上确认',
       maxWidth: 460,
       actions: [
         OutlinedButton(
@@ -1125,7 +1123,7 @@ class _ConnectNewDialogState extends State<_ConnectNewDialog> {
             size: 18,
           ),
           label: Text(
-            _method == _ConnectMethod.wanCode ? '跨网配对并连接' : '连接局域网电脑',
+            _method == _ConnectMethod.wanCode ? '配对并连接' : '连接局域网电脑',
           ),
         ),
       ],
@@ -1144,7 +1142,7 @@ class _ConnectNewDialogState extends State<_ConnectNewDialog> {
               ButtonSegment<_ConnectMethod>(
                 value: _ConnectMethod.manualIp,
                 icon: Icon(Icons.lan_rounded, size: 17),
-                label: Text('局域网手动 IP'),
+                label: Text('局域网 IP'),
               ),
             ],
             selected: <_ConnectMethod>{_method},
@@ -1156,7 +1154,7 @@ class _ConnectNewDialogState extends State<_ConnectNewDialog> {
           const SizedBox(height: 16),
           if (_method == _ConnectMethod.wanCode) ...[
             Text(
-              '在对方的「本机被控」生成一次性配对码，2 分钟内有效。',
+              '两台电脑无需连接同一网络。在被控电脑的「本机被控」生成配对码，2 分钟内有效。',
               style: TextStyle(
                 fontSize: 13,
                 color: palette.muted,
@@ -1188,7 +1186,7 @@ class _ConnectNewDialogState extends State<_ConnectNewDialog> {
               onSubmitted: (_) => _submit(),
               decoration: flInputDecoration(
                 context,
-                labelText: '被控电脑 8 位配对码',
+                labelText: '8 位配对码',
                 hintText: 'AB34-CD56',
               ),
             ),
@@ -1205,15 +1203,18 @@ class _ConnectNewDialogState extends State<_ConnectNewDialog> {
                     side: BorderSide(color: palette.outline),
                   ),
                   child: ListTile(
+                    key: const ValueKey<String>('pair-relay-settings'),
                     dense: true,
                     leading:
                         Icon(Icons.swap_horiz_rounded, color: palette.pink),
                     title: Text(_relayLabel(turn)),
                     subtitle: Text(!turn.enabled
-                        ? '分别连接手机热点时，直连受限可配置中继'
+                        ? turn.configured
+                            ? '已停用，本次仅尝试直连'
+                            : '默认尝试直连。无法直连时，可配置个人中继'
                         : turn.relayOnly
-                            ? '本次配对和串流只走个人中继'
-                            : '优先直连，失败时自动尝试个人中继'),
+                            ? '配对和串流仅使用个人中继'
+                            : '优先直连，无法直连时自动尝试个人中继'),
                     trailing: const Icon(Icons.chevron_right_rounded),
                     onTap: () => unawaited(showPersonalTurnDialog(
                         context, widget.controller, turn)),
@@ -1223,7 +1224,7 @@ class _ConnectNewDialogState extends State<_ConnectNewDialog> {
             ),
           ] else ...[
             Text(
-              '当自动扫描未发现同局域网电脑时，可直接输入其局域网 IPv4 地址建立直连：',
+              '在同一局域网内，可输入被控电脑的 IPv4 地址查找设备。跨网络连接请选择「跨网配对码」。',
               style: TextStyle(
                 fontSize: 13,
                 color: palette.muted,

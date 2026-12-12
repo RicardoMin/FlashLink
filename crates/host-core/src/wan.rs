@@ -169,7 +169,7 @@ impl Host {
                 if let Err(e) = supervise(
                     &dir, bridge, base, &host_name, controls, spawner, recv, &on_status, &on_pair,
                 ) {
-                    note(&dir, &format!("无法开始跨网连接：{e}"));
+                    note(&dir, &format!("无法开始跨网连接 ({})", crate::wan_http::failure_category(&e)));
                     on_status(Status::new(Registration::ComponentUnavailable));
                 }
             })
@@ -450,7 +450,7 @@ impl ActivePair {
 
     fn info(&self, now: Instant) -> WanPairInfo {
         match &self.state {
-            PairState::Registering => WanPairInfo::status_only("正在向信令服务器注册临时配对码…"),
+            PairState::Registering => WanPairInfo::status_only("正在生成跨网配对码…"),
             PairState::Available if now < self.expires => WanPairInfo {
                 code: format_pair_code(&self.code),
                 expires_in_secs: self.expires.duration_since(now).as_secs().max(1),
@@ -458,7 +458,7 @@ impl ActivePair {
             },
             PairState::Available => WanPairInfo::status_only("配对码已过期。"),
             PairState::Claimed { .. } => {
-                WanPairInfo::status_only("控制端正在建立跨网配对通道，请准备核对确认码…")
+                WanPairInfo::status_only("正在建立连接，请准备核对两端的确认码…")
             }
             PairState::Retry(message) | PairState::Failed(message) => {
                 WanPairInfo::status_only(message)
@@ -477,7 +477,6 @@ fn classify_pair_open_error(
     active: Option<&ActivePair>,
     reply_seq: Option<u64>,
     status: Option<u16>,
-    err: &io::Error,
 ) -> PairOpenErrorOutcome {
     if active.is_none_or(|pair| Some(pair.seq) != reply_seq) {
         return PairOpenErrorOutcome::Ignored;
@@ -488,9 +487,7 @@ fn classify_pair_open_error(
         ),
         Some(429) => PairOpenErrorOutcome::RetryWithStatus("信令请求过于频繁，正在重试…".into()),
         Some(410) => PairOpenErrorOutcome::ClearActive,
-        _ => {
-            PairOpenErrorOutcome::RetryWithStatus(format!("信令服务器暂不可用，正在重试… ({err})"))
-        }
+        _ => PairOpenErrorOutcome::RetryWithStatus("暂时无法联系信令服务器，正在重试…".into()),
     }
 }
 
@@ -688,7 +685,7 @@ fn supervise<S: BridgeSpawner, F: Fn(Status), P: Fn(Option<WanPairInfo>)>(
                         pair.expires = now;
                     } else {
                         pair.state = PairState::Failed(
-                            "未能建立跨网配对通道，此码已使用。请取消并重新生成配对码。".into(),
+                            "本次配对未完成，配对码已使用。请取消后重新生成。".into(),
                         );
                     }
                 }
@@ -793,7 +790,6 @@ fn supervise<S: BridgeSpawner, F: Fn(Status), P: Fn(Option<WanPairInfo>)>(
                             Some(pair),
                             event.pair_seq,
                             crate::wan_http::http_status(&e),
-                            &e,
                         ) {
                             PairOpenErrorOutcome::Ignored => {}
                             PairOpenErrorOutcome::ClearActive => {
@@ -833,7 +829,7 @@ fn supervise<S: BridgeSpawner, F: Fn(Status), P: Fn(Option<WanPairInfo>)>(
                         continue;
                     }
                     if !failed {
-                        note(dir, &format!("协调服务暂时不可用：{e}"));
+                        note(dir, &format!("信令服务暂不可用 ({})", crate::wan_http::failure_category(&e)));
                     }
                     failed = true;
                     next_poll = now + retry_delay;
@@ -1086,9 +1082,8 @@ mod tests {
         assert_hidden(pair.info(pair.expires));
         assert!(!pair.should_poll(pair.expires));
 
-        let rejected = io::Error::other("HTTP 401");
         let PairOpenErrorOutcome::RetryWithStatus(message) =
-            classify_pair_open_error(Some(&pair), Some(1), Some(401), &rejected)
+            classify_pair_open_error(Some(&pair), Some(1), Some(401))
         else {
             panic!("registration rejection must be visible");
         };
@@ -1109,14 +1104,13 @@ mod tests {
     #[test]
     fn stale_pair_open_410_does_not_clear_newer_active_pair() {
         let active_b = ActivePair::new(2, "BBBB6789".into(), Instant::now());
-        let gone = io::Error::other("HTTP 410 Gone");
 
         assert!(matches!(
-            classify_pair_open_error(Some(&active_b), Some(1), Some(410), &gone),
+            classify_pair_open_error(Some(&active_b), Some(1), Some(410)),
             PairOpenErrorOutcome::Ignored
         ));
         assert!(matches!(
-            classify_pair_open_error(Some(&active_b), Some(2), Some(410), &gone),
+            classify_pair_open_error(Some(&active_b), Some(2), Some(410)),
             PairOpenErrorOutcome::ClearActive
         ));
     }

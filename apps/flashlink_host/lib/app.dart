@@ -953,7 +953,7 @@ class ConsentOverlay extends StatelessWidget {
                                 crossAxisAlignment: CrossAxisAlignment.stretch,
                                 children: [
                                   Text(
-                                    '$name 请求连接这台电脑。请确认两台设备上的配对码一致后再允许。',
+                                    '$name 请求连接这台电脑。请核对两台设备上的确认码，一致后再允许连接。',
                                     style: TextStyle(
                                       color: palette.ink,
                                       height: 1.55,
@@ -987,7 +987,7 @@ class ConsentOverlay extends StatelessWidget {
                                     child: Column(
                                       children: [
                                         Text(
-                                          '配对码',
+                                          '确认码',
                                           style: TextStyle(
                                             fontSize: 12,
                                             color: palette.muted,

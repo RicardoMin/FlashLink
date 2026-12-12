@@ -104,8 +104,8 @@ Snapshot sampleSnapshot({
       hostVersion: hostVersion,
       engine: EngineInfo(
         state: engine,
-        title: '已就绪，等待手机或平板连接',
-        details: '在手机或平板的“我的设备”中选择这台电脑。',
+        title: '已就绪，等待设备连接',
+        details: '首次连接时，请核对两端的确认码。',
       ),
       privacy: privacy,
       update: update,

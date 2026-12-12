@@ -63,7 +63,7 @@ use std::process::ExitCode;
 
 const HELP: &str = "FlashLink.exe [--sunshine PATH] [--state-dir DIR] [--port PORT]
 
-打开 Windows 主机窗口，允许同一局域网内的手机或平板连接这台电脑。
+打开 FlashLink 控制面板，连接远程电脑或允许其他设备连接本机。
 --sunshine PATH  手动指定兼容的串流引擎（开发调试）
 --state-dir DIR  指定 FlashLink 配对和日志目录
 --port PORT      首选串流端口（默认 47989）";

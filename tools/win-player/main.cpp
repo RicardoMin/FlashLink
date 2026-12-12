@@ -311,9 +311,9 @@ void cl_connection_terminated(int error_code) {
     if (error_code == ML_ERROR_GRACEFUL_TERMINATION) {
         emit_event("closed");
     } else if (error_code == ML_ERROR_NO_VIDEO_TRAFFIC) {
-        emit_event("network_error", "未收到主机视频流（UDP 媒体端口可能被防火墙拦截或直连中断）。");
+        emit_event("network_error", "未收到被控电脑的视频。请检查两端网络和被控电脑的串流服务。");
     } else if (error_code == ML_ERROR_NO_VIDEO_FRAME) {
-        emit_event("network_error", "视频帧接收不完整，当前网络丢包较高。");
+        emit_event("network_error", "未收到完整的视频画面。请检查网络稳定性，或降低串流码率后重试。");
     } else {
         emit_event("error", "远程桌面连接已中断（错误码 " + std::to_string(error_code) + "）。");
     }

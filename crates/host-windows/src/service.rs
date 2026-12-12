@@ -841,7 +841,7 @@ fn run_engine(
                 let status = match result {
                     Ok(true) if allow && valid => "设备已配对，可以开始串流。".into(),
                     Ok(_) if !allow || !valid => "连接请求已拒绝或过期。".into(),
-                    Ok(false) => "配对未完成，请在手机或平板上重新连接。".into(),
+                    Ok(false) => "配对未完成，请在控制端重新发起连接。".into(),
                     Err(e) => format!("本机配对接口失败：{e}"),
                     _ => unreachable!(),
                 };
@@ -949,7 +949,7 @@ fn run_engine(
                 }
                 active = None;
                 let _ = ui.send(Event::Dismiss);
-                let _ = ui.send(Event::Status("请求已结束，等待手机或平板连接。".into()));
+                let _ = ui.send(Event::Status("请求已结束，等待设备连接。".into()));
             }
         }
         if active.is_none() {

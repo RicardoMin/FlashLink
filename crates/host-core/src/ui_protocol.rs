@@ -272,6 +272,7 @@ pub enum FailureCategory {
     None,
     HostOffline,
     AuthRevoked,
+    ConnectionSetupFailed,
     DirectConnectFailed,
     RelayFailed,
     StreamConnectionFailed,

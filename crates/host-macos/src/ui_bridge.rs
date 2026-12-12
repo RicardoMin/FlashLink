@@ -287,7 +287,8 @@ fn read_logs(dir: &std::path::Path) -> (String, bool) {
     }
     let mut buf = Vec::new();
     let _ = file.take(LOG_TAIL).read_to_end(&mut buf);
-    (String::from_utf8_lossy(&buf).into_owned(), truncated)
+    let text = String::from_utf8_lossy(&buf).into_owned();
+    (wan_http::redact_builtin_endpoints(text), truncated)
 }
 
 #[cfg(target_os = "macos")]
