@@ -109,6 +109,14 @@ jobs:
           sparse-checkout: |
             crates
             release
+            tools/win-player
+      - name: Test Windows remote keyboard and text input
+        run: |
+          cmake -S tools/win-player -B target/keyboard -DFLASHLINK_KEYBOARD_TESTS_ONLY=ON
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          cmake --build target/keyboard --config Release --target test_keyboard
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          ./target/keyboard/Release/test_keyboard.exe
       - name: Test the Rust workspace on Windows
         run: cargo test --locked --workspace
       - name: Test Windows bundle layout

@@ -14,7 +14,7 @@
 #include <vector>
 
 enum class ShortcutCombo {
-    CtrlAltDel,
+    Run,
     TaskManager,
     LockScreen,
     ShowDesktop,
@@ -28,6 +28,7 @@ struct OverlayStateSnapshot {
     bool fullscreen = false;
     bool relative_mouse = false;
     bool capture_system_keys = true;
+    bool local_ime = false;
     ScaleMode scale_mode = ScaleMode::Fit;
     bool audio_muted = false;
     float audio_volume = 1.0f;
@@ -47,6 +48,7 @@ struct OverlayActions {
     std::function<void()> disconnect;
     std::function<void(bool)> set_relative_mouse;
     std::function<void(bool)> set_capture_system_keys;
+    std::function<void(bool)> set_local_ime;
     std::function<void(ScaleMode)> set_scale_mode;
     std::function<void(bool)> set_audio_muted;
     std::function<void(float)> set_audio_volume;

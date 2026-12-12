@@ -1604,7 +1604,7 @@ impl SessionContext {
                 self.update_session(|s| {
                     s.phase = ClientSessionPhase::Streaming;
                     s.route = Some(route_label.to_owned());
-                    s.stage = "将鼠标移到串流窗口顶部展开控制栏，按 Alt + Enter 切换全屏。".into();
+                    s.stage = "点击串流画面使用键盘，移到顶部「操控」切换输入法。按 Alt + Enter 切换全屏。".into();
                 });
             }
             "stage" | "network_stage" => {
