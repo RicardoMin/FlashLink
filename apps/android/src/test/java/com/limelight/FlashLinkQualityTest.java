@@ -29,6 +29,22 @@ public final class FlashLinkQualityTest {
         assert frameRate.nextChange(target) == FlashLinkLiveSetting.Kind.RESOLUTION;
         assert new FlashLinkQuality(1920, 1080, 30, 12500).nextChange(target) == FlashLinkLiveSetting.Kind.BITRATE;
         assert target.nextChange(target) == null;
+        FlashLinkQuality live = new FlashLinkQuality(1920, 1080, 60, 20000);
+        FlashLinkQuality.Deferred pending = new FlashLinkQuality.Deferred();
+        assert pending.editor(live).equals(live);
+        pending.width = 3840;
+        pending.height = 2160;
+        pending.fps = 30;
+        pending.bitrateKbps = 10000;
+        FlashLinkQuality queued = pending.editor(live);
+        assert queued.equals(new FlashLinkQuality(3840, 2160, 30, 10000));
+        assert pending.liveTarget(live, queued, false).equals(live);
+        assert pending.liveTarget(live, queued, true).width == 3840;
+        FlashLinkQuality bitrateOnly = new FlashLinkQuality(3840, 2160, 30, 40000);
+        assert pending.liveTarget(live, bitrateOnly, false).equals(new FlashLinkQuality(1920, 1080, 60, 40000));
+        assert !queued.equals(live) && pending.liveTarget(live, live, false).equals(live);
+        pending.fps = pending.bitrateKbps = 0;
+        assert pending.editor(live).equals(new FlashLinkQuality(3840, 2160, 60, 20000));
         assert target.nextChange(previous) == FlashLinkLiveSetting.Kind.RESOLUTION;
         // Matching the stream requires a virtual display reply with both exact dimensions.
         FlashLinkVideoMode.Desktop virtual = FlashLinkVideoMode.Desktop.parse("DESKTOP/1 OK 1920 1080 VIRTUAL");

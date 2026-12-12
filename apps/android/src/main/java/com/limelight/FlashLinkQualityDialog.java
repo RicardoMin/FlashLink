@@ -74,7 +74,7 @@ final class FlashLinkQualityDialog {
         palette = FlashLinkDesign.of(builder.getContext());
         form = new LinearLayout(builder.getContext());
         form.setOrientation(LinearLayout.VERTICAL);
-        form.setPadding(dp(24), dp(12), dp(24), 0);
+        form.setPadding(dp(24), dp(6), dp(24), 0);
     }
 
     static float maxRefreshRate(Display display) {
@@ -107,12 +107,7 @@ final class FlashLinkQualityDialog {
         resolution.setTextSize(14);
         resolution.setTextColor(palette.accentText);
         resolution.setGravity(Gravity.START | Gravity.CENTER_VERTICAL);
-        row("串流分辨率", resolution);
-        TextView screens = new TextView(builder.getContext());
-        screens.setTextColor(palette.muted);
-        screens.setTextSize(13);
-        screens.setPadding(0, 0, 0, dp(6));
-        form.addView(screens);
+        row("分辨率", resolution);
 
         List<Integer> rates = active.frameRates(activity.getResources().getStringArray(R.array.fps_values),
                 maxRefreshRate(activity.getWindowManager().getDefaultDisplay()),
@@ -120,11 +115,6 @@ final class FlashLinkQualityDialog {
         List<String> labels = new ArrayList<>();
         for (int rate : rates) labels.add(rate + " 帧/秒");
         Spinner fps = selector("帧率", labels, rates.indexOf(active.fps));
-
-        TextView reason = new TextView(builder.getContext());
-        reason.setTextColor(palette.muted);
-        reason.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE);
-        form.addView(reason);
 
         ScrollView scroll = new ScrollView(builder.getContext());
         scroll.addView(form);
@@ -155,19 +145,16 @@ final class FlashLinkQualityDialog {
             return new FlashLinkQuality(selected.size.width, selected.size.height,
                     rates.get(fps.getSelectedItemPosition()), kbps);
         };
-        Predicate<FlashLinkVideoMode> supported = game == null ? FlashLinkDisplaySettings.supported(activity)
-                : mode -> game.liveQualityRestriction(new FlashLinkQuality(mode.width, mode.height,
-                        rates.get(fps.getSelectedItemPosition()), active.bitrateKbps)) == null;
+        Predicate<FlashLinkVideoMode> decodable = FlashLinkDisplaySettings.supported(activity);
+        Predicate<FlashLinkVideoMode> supported = game == null ? decodable
+                : mode -> game.supportsResolutionChoice(mode.width, mode.height, rates.get(fps.getSelectedItemPosition()));
+        Button apply = dialog.getButton(AlertDialog.BUTTON_POSITIVE);
         Runnable updateAction = () -> {
-            resolution.setText(openPickerWhenReady ? "正在读取被控端…" : selected.label() + "  ›");
-            screens.setText(screenHint(panel));
+            resolution.setText(openPickerWhenReady ? "正在读取…" : selected.pickerLabel() + "  ›");
             FlashLinkQuality target = selection.get();
-            String message = target == null ? "请输入 0.5–150 Mbps，最多三位小数"
-                    : game == null ? null : game.liveQualityRestriction(target);
-            reason.setText(message);
-            reason.setVisibility(message == null ? View.GONE : View.VISIBLE);
-            dialog.getButton(AlertDialog.BUTTON_POSITIVE).setEnabled(message == null &&
-                    (selected.matchVirtual || selected.tier != saved || !active.equals(target)));
+            boolean nextSession = game != null && target != null && game.liveQualityRestriction(liveTarget(target, saved)) != null;
+            apply.setText(nextSession ? "下次连接生效" : "应用");
+            apply.setEnabled(selected.matchVirtual || selected.tier != saved || !active.equals(target));
         };
         Runnable openPicker = () -> {
             List<FlashLinkVideoMode.Choice> choices = panel.choices(desktop, supported);
@@ -229,15 +216,26 @@ final class FlashLinkQualityDialog {
                 ready.run();
             });
         }
-        dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(v -> {
+        apply.setOnClickListener(v -> {
             FlashLinkQuality target = selection.get();
             if (target == null) {
                 custom.setError("请输入 0.5–150 Mbps，最多三位小数");
                 return;
             }
+            FlashLinkQuality live = game == null ? null : liveTarget(target, saved);
+            boolean nextSession = game != null && game.liveQualityRestriction(live) != null;
+            if ((nextSession || game == null) && selected.tier != null && selected.tier.fixed != null
+                    && (target.width != active.width || target.height != active.height)
+                    && !decodable.test(selected.size)) {
+                Toast.makeText(activity, "当前解码器不支持此分辨率", Toast.LENGTH_SHORT).show();
+                return;
+            }
             dialog.dismiss();
-            if (game != null) game.applyQuality(target, selected);
-            else {
+            if (game != null) {
+                saveDeferredEdits(target, saved, nextSession);
+                if (nextSession) Toast.makeText(activity, "已保存，下次连接生效", Toast.LENGTH_SHORT).show();
+                else game.applyQuality(live, selected);
+            } else {
                 save.accept(target);
                 if (selected.tier != null) FlashLinkDisplaySettings.remember(activity, selected.tier);
             }
@@ -245,32 +243,42 @@ final class FlashLinkQualityDialog {
         return dialog;
     }
 
-    private String screenHint(FlashLinkVideoMode panel) {
-        String local = "本机  " + panel.pixels();
-        if (game == null) return local + (selected.tier == null ? "\n保留之前的分辨率。选择自动可适配电脑桌面。"
-                : "\n连接后根据电脑桌面自动适配画面。");
-        if (desktop == null) return local + (queryingDesktop ? "\n正在读取电脑桌面…" : "\n未获取电脑桌面尺寸，按本机屏幕适配。");
-        String source = desktop.virtual ? "防窥虚拟屏" : "电脑桌面";
-        String screens = local + "\n" + source + "  " + desktop.mode.pixels();
-        if (selected.matchVirtual) return screens + "\n应用后，本次防窥虚拟屏将调整为 " + selected.size.pixels() + "。";
-        return screens + "\n仅调整串流画面，保留" + source + "分辨率。";
+    private FlashLinkQuality liveTarget(FlashLinkQuality target, FlashLinkVideoMode.Tier saved) {
+        return game.deferredQuality.liveTarget(game.currentQuality(), target, selected.matchVirtual || selected.tier != saved);
+    }
+
+    // A change back to the current live value cancels a deferred edit without
+    // sending a request. Other live edits are persisted only on confirmation.
+    private void saveDeferredEdits(FlashLinkQuality target, FlashLinkVideoMode.Tier saved, boolean nextSession) {
+        FlashLinkQuality live = game.currentQuality();
+        FlashLinkQuality.Deferred pending = game.deferredQuality;
+        boolean sameSize = target.width == live.width && target.height == live.height;
+        if ((nextSession || sameSize) &&
+                (target.width != active.width || target.height != active.height || selected.tier != saved)) {
+            PreferenceConfiguration.saveStreamSize(activity, target.width, target.height);
+            if (selected.tier != null) FlashLinkDisplaySettings.remember(activity, selected.tier);
+            pending.width = sameSize ? 0 : target.width;
+            pending.height = sameSize ? 0 : target.height;
+        }
+        if (target.fps != active.fps && (nextSession || target.fps == live.fps)) {
+            PreferenceConfiguration.saveStreamFrameRate(activity, target.fps);
+            pending.fps = target.fps == live.fps ? 0 : target.fps;
+        }
+        if (target.bitrateKbps != active.bitrateKbps && (nextSession || target.bitrateKbps == live.bitrateKbps)) {
+            PreferenceConfiguration.saveStreamBitrate(activity, target.bitrateKbps);
+            pending.bitrateKbps = target.bitrateKbps == live.bitrateKbps ? 0 : target.bitrateKbps;
+        }
     }
 
     private RadioGroup qualityOptions() {
         Context context = builder.getContext();
-        TextView title = new TextView(context);
-        title.setText("画质");
-        title.setTextColor(palette.accentText);
-        title.setTextSize(14);
-        title.setTypeface(android.graphics.Typeface.DEFAULT_BOLD);
-        form.addView(title);
         RadioGroup choices = new RadioGroup(context);
         choices.setId(View.generateViewId());
-        title.setLabelFor(choices.getId());
+        choices.setContentDescription("画质");
         choices.setOrientation(LinearLayout.HORIZONTAL);
         choices.setBaselineAligned(false);
         LinearLayout.LayoutParams size = new LinearLayout.LayoutParams(-1, -2);
-        size.setMargins(0, dp(6), 0, dp(6));
+        size.setMargins(0, 0, 0, dp(6));
         form.addView(choices, size);
         for (FlashLinkQuality.Preset preset : FlashLinkQuality.Preset.values()) {
             RadioButton chip = new RadioButton(context);

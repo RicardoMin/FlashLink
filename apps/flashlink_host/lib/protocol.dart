@@ -545,13 +545,14 @@ class ClientStreamSettings {
         rawScale == 'fill' || rawScale == 'original' ? rawScale : 'fit';
     final width = _intOrNull(map['width']) ?? 1920;
     final height = _intOrNull(map['height']) ?? 1080;
+    final mode = map['resolution_mode'];
+    final oldDefault =
+        (mode == null || mode == 'legacy') && (width, height) == (1920, 1080);
     return ClientStreamSettings(
-      resolutionMode: StreamResolutionMode.values.firstWhere(
-        (mode) => mode.name == map['resolution_mode'],
-        orElse: () => (width, height) == (1920, 1080)
-            ? StreamResolutionMode.auto
-            : StreamResolutionMode.legacy,
-      ),
+      // Older non-default choices keep their exact saved dimensions.
+      resolutionMode: mode == 'auto' || oldDefault
+          ? StreamResolutionMode.auto
+          : StreamResolutionMode.fixed,
       width: width,
       height: height,
       fps: _intOrNull(map['fps']) ?? 60,

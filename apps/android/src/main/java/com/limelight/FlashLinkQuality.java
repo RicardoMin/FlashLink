@@ -43,6 +43,25 @@ final class FlashLinkQuality {
 
     int[] toArray() { return new int[] {width, height, fps, bitrateKbps}; }
 
+    // Keep next-connection edits separate from the stream's negotiated values.
+    // Reopening the editor must allow cancelling an edit, and an unchanged
+    // pending 4K request must not block a live bitrate change.
+    static final class Deferred {
+        int width, height, fps, bitrateKbps;
+
+        FlashLinkQuality editor(FlashLinkQuality live) {
+            return new FlashLinkQuality(width == 0 ? live.width : width, height == 0 ? live.height : height,
+                    fps == 0 ? live.fps : fps, bitrateKbps == 0 ? live.bitrateKbps : bitrateKbps);
+        }
+
+        FlashLinkQuality liveTarget(FlashLinkQuality live, FlashLinkQuality edit, boolean explicitSize) {
+            boolean pendingSize = !explicitSize && edit.width == width && edit.height == height;
+            return new FlashLinkQuality(pendingSize ? live.width : edit.width, pendingSize ? live.height : edit.height,
+                    edit.fps == fps ? live.fps : edit.fps,
+                    edit.bitrateKbps == bitrateKbps ? live.bitrateKbps : edit.bitrateKbps);
+        }
+    }
+
     // Lower the rate before enlarging the picture. Raise it only after the new size is on screen.
     FlashLinkLiveSetting.Kind nextChange(FlashLinkQuality target) {
         if (target.fps < fps) return FlashLinkLiveSetting.Kind.FRAME_RATE;

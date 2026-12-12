@@ -70,10 +70,20 @@ public final class FlashLinkVideoMode {
     }
 
     enum Tier {
-        AUTO(2160), P1440(1440), P1080(1080), P720(720);
+        // Enum names are persisted. Keep existing keys when changing the display order.
+        AUTO("自动", null),
+        P720("720p", new FlashLinkVideoMode(1280, 720)),
+        P1080("1080p", new FlashLinkVideoMode(1920, 1080)),
+        P1440("2K", new FlashLinkVideoMode(2560, 1440)),
+        P2160("4K", new FlashLinkVideoMode(3840, 2160));
 
-        final int shortEdge;
-        Tier(int shortEdge) { this.shortEdge = shortEdge; }
+        final String label;
+        final FlashLinkVideoMode fixed;
+
+        Tier(String label, FlashLinkVideoMode fixed) {
+            this.label = label;
+            this.fixed = fixed;
+        }
 
         static Tier saved(String key) {
             for (Tier tier : values()) if (tier.name().equals(key)) return tier;
@@ -92,7 +102,16 @@ public final class FlashLinkVideoMode {
             this.matchVirtual = matchVirtual;
         }
 
-        String label() { return (tier == Tier.AUTO ? "自动 · " : "") + size.pixels(); }
+        String label() {
+            // The live stream may still use a different size when a setting is saved for later.
+            if (tier == null || (tier.fixed != null && !size.sameSize(tier.fixed))) return size.pixels();
+            return tier.label + " · " + size.pixels();
+        }
+
+        boolean selectedBy(Choice current) {
+            if (current.tier == null) return tier != Tier.AUTO && size.sameSize(current.size);
+            return tier == current.tier && matchVirtual == current.matchVirtual;
+        }
 
         String pickerLabel() { return label() + (matchVirtual ? "（同步虚拟屏）" : ""); }
     }
@@ -100,6 +119,10 @@ public final class FlashLinkVideoMode {
     String value() { return width + "x" + height; }
 
     String pixels() { return width + " × " + height; }
+
+    private boolean sameSize(FlashLinkVideoMode other) {
+        return width == other.width && height == other.height;
+    }
 
     boolean liveSize() {
         return width > 0 && height > 0 && width <= 4096 && height <= 4096
@@ -126,13 +149,14 @@ public final class FlashLinkVideoMode {
     private static final int[][] LIMITS = {{3840, 2160}, {3200, 1800}, {2560, 1600}, {2560, 1440},
             {1920, 1080}, {1600, 900}, {1280, 720}, {854, 480}, {640, 360}};
 
-    // The same tier follows the active display on the next connection. Try common decoder
-    // ceilings as well as the panel's native dimensions before falling back to a smaller tier.
+    // Only Auto follows the display and the current decoder. A fixed tier is a request
+    // for the same pixel dimensions on every display, including after reconnecting.
     FlashLinkVideoMode resolve(Tier tier, Desktop desktop, Predicate<FlashLinkVideoMode> supported) {
+        if (tier != Tier.AUTO) return tier.fixed;
         FlashLinkVideoMode source = desktop == null ? this : desktop.mode;
         int last = 0;
         for (int[] limit : LIMITS) {
-            FlashLinkVideoMode size = source.fit(this, Math.min(tier.shortEdge, limit[1]), limit[0]);
+            FlashLinkVideoMode size = source.fit(this, limit[1], limit[0]);
             int packed = FlashLinkResolution.pack(size.width, size.height);
             if (packed == last) continue;
             last = packed;
@@ -141,27 +165,33 @@ public final class FlashLinkVideoMode {
         return null;
     }
 
+    // When no ranges are advertised, keep Auto selectable at Moonlight's baseline.
+    // A background live fit calls resolve() directly and skips any unsupported request.
+    private FlashLinkVideoMode requestedSize(Tier tier, Desktop desktop, Predicate<FlashLinkVideoMode> supported) {
+        FlashLinkVideoMode target = resolve(tier, desktop, supported);
+        return target == null ? Tier.P720.fixed : target;
+    }
+
     List<Choice> choices(Desktop desktop, Predicate<FlashLinkVideoMode> supported) {
         List<Choice> choices = new ArrayList<>();
         FlashLinkVideoMode match = desktop == null ? null : desktop.virtualMatch(this, supported);
         for (Tier tier : Tier.values()) {
-            // Only explicitly selecting Auto can request a virtual desktop change. Ordinary
-            // quality tiers scale the stream from the current source without touching Windows.
+            // The picker explicitly marks a virtual sync. Background resolution and fixed
+            // choices never request a desktop change. Equal pixel values are distinct policies.
             boolean sync = tier == Tier.AUTO && match != null;
-            FlashLinkVideoMode size = sync ? match : resolve(tier, desktop, supported);
-            if (size == null) continue;
-            // Keep Auto when sizes coincide. Otherwise save the lowest equivalent cap
-            // so choosing 1080 lines on a small screen cannot become 1440 after unfolding.
-            if (!choices.isEmpty()) {
-                Choice previous = choices.get(choices.size() - 1);
-                if (previous.size.width == size.width && previous.size.height == size.height) {
-                    if (previous.tier != Tier.AUTO) choices.set(choices.size() - 1, new Choice(tier, size, sync));
-                    continue;
-                }
-            }
-            choices.add(new Choice(tier, size, sync));
+            choices.add(new Choice(tier, sync ? match : requestedSize(tier, desktop, supported), sync));
         }
         return choices;
+    }
+
+    Choice startup(String tierKey, String saved, Predicate<FlashLinkVideoMode> supported) {
+        Tier tier = Tier.saved(tierKey);
+        if (tier == null) {
+            FlashLinkVideoMode legacy = legacySize(saved, supported);
+            if (legacy != null && (tierKey != null || !wasDefault(legacy))) return new Choice(null, legacy, false);
+            tier = Tier.AUTO;
+        }
+        return new Choice(tier, requestedSize(tier, null, supported), false);
     }
 
     // Before tiers existed the saved size could be a deliberate custom setting. Preserve

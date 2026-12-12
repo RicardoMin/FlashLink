@@ -7,13 +7,21 @@ extension StreamDimensions on StreamSize {
   String get pixels => '${this.$1}×${this.$2}';
 }
 
-/// Legacy sizes are read-only; choosing any new option exits this mode.
-enum StreamResolutionMode { auto, smooth, hd, ultra, legacy }
+enum StreamResolutionMode { auto, fixed }
 
-/// One set of video targets for the controller's current physical display.
-/// Window size and desktop scaling must not change the requested resolution.
+/// Only Auto uses the controller's physical display. A fixed video size is
+/// independent of window size, local DPI, monitor changes and desktop mode.
 class StreamResolutions {
-  StreamResolutions._(this._sizes);
+  StreamResolutions._(this.automatic);
+
+  static const presets = <String, StreamSize>{
+    '720p': (1280, 720),
+    '1080p': (1920, 1080),
+    '2K': (2560, 1440),
+    '4K': (3840, 2160),
+  };
+
+  final StreamSize automatic;
 
   factory StreamResolutions.forView(FlutterView view) {
     final available = view.platformDispatcher.displays;
@@ -47,51 +55,15 @@ class StreamResolutions {
     if (minScale > maxScale) {
       return StreamResolutions.forDisplay(1920, 1080);
     }
-    StreamSize fit(int shortEdge) {
-      final scale =
-          (shortEdge / math.min(width, height)).clamp(minScale, maxScale);
-      int even(int side) =>
-          math.min((side * scale / 2).round() * 2, side ~/ 2 * 2);
-      return (even(width), even(height));
-    }
-
-    return StreamResolutions._({
-      StreamResolutionMode.auto: fit(2160),
-      StreamResolutionMode.smooth: fit(720),
-      StreamResolutionMode.hd: fit(1080),
-      StreamResolutionMode.ultra: fit(1440),
-    });
+    int even(int side) =>
+        math.min((side * maxScale / 2).round() * 2, side ~/ 2 * 2);
+    return StreamResolutions._((even(width), even(height)));
   }
-
-  final Map<StreamResolutionMode, StreamSize> _sizes;
 
   StreamSize resolve(StreamResolutionMode mode, StreamSize saved) =>
-      _sizes[mode] ?? saved;
-
-  /// Hide capped duplicates. Keep the active tier visible after moving to a
-  /// smaller display, so the user can still explicitly switch back to Auto.
-  Map<StreamResolutionMode, StreamSize> choices(
-    StreamResolutionMode mode,
-    StreamSize saved,
-  ) {
-    final native = _sizes[StreamResolutionMode.auto]!;
-    final selected = resolve(mode, saved);
-    final result = {StreamResolutionMode.auto: native};
-    for (final entry in _sizes.entries.skip(1)) {
-      if (entry.key == mode ||
-          (entry.value != selected && !result.containsValue(entry.value))) {
-        result[entry.key] = entry.value;
-      }
-    }
-    if (mode == StreamResolutionMode.legacy) {
-      if (result.length == 4) result.remove(result.keys.last);
-      result[mode] = saved;
-    }
-    return result;
-  }
+      mode == StreamResolutionMode.auto ? automatic : saved;
 
   Map<String, List<int>> toJson() => {
-        for (final entry in _sizes.entries)
-          entry.key.name: [entry.value.$1, entry.value.$2],
+        'auto': [automatic.$1, automatic.$2],
       };
 }

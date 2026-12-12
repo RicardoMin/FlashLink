@@ -710,7 +710,7 @@ void main() {
     await tester.pumpWidget(const SizedBox());
   });
 
-  testWidgets('uses physical display pixels and updates after a monitor change',
+  testWidgets('only Auto follows the display and all fixed sizes remain visible',
       (tester) async {
     final (_, bridge) = await _pumpConnected(
       tester,
@@ -725,20 +725,31 @@ void main() {
     await tester.tap(find.text('远控设置'));
     await tester.pumpAndSettle();
 
-    expect(find.text('自动 · 2560×1600'), findsOneWidget);
-    expect(find.text('1152×720'), findsOneWidget);
-    expect(find.text('1728×1080'), findsOneWidget);
-    expect(find.text('2304×1440'), findsOneWidget);
+    expect(find.textContaining('2560×1600 · 60 FPS'), findsOneWidget);
+    final row = tester.getCenter(find.text('自动')).dy;
+    for (final (label, width, height) in [
+      ('720p', 1280, 720),
+      ('2K', 2560, 1440),
+      ('4K', 3840, 2160),
+      ('1080p', 1920, 1080),
+    ]) {
+      final option = find.text(label);
+      expect(option, findsOneWidget);
+      expect(tester.getCenter(option).dy, closeTo(row, 1));
+      await tester.tap(option);
+      await tester.pumpAndSettle();
+      final saved = bridge.commands.last;
+      expect(saved.type, 'client_save_stream_settings');
+      expect(saved.args['resolution_mode'], 'fixed');
+      expect(saved.args['width'], width);
+      expect(saved.args['height'], height);
+    }
+    expect(find.textContaining('分辨率调整在下次连接时生效'), findsNothing);
+    expect(find.text('目标帧率'), findsOneWidget);
     expect(find.text('其他分辨率'), findsNothing);
     expect(find.text('自定义分辨率'), findsNothing);
     expect(find.text('16:10'), findsNothing);
-    await tester.tap(find.text('1728×1080'));
-    await tester.pumpAndSettle();
     final saved = bridge.commands.last;
-    expect(saved.type, 'client_save_stream_settings');
-    expect(saved.args['resolution_mode'], 'hd');
-    expect(saved.args['width'], 1728);
-    expect(saved.args['height'], 1080);
     bridge.emit(SnapshotMessage(
       snapshot: sampleSnapshot(
         client: ClientSnapshot(
@@ -751,17 +762,18 @@ void main() {
     final beforeMove = bridge.commands.length;
     tester.view.display.size = const Size(3840, 2160);
     await tester.pumpAndSettle();
-    expect(find.text('自动 · 3840×2160'), findsOneWidget);
+    expect(find.text('4K'), findsOneWidget);
+    expect(find.text('自动'), findsOneWidget);
     expect(find.textContaining('1920×1080 · 60 FPS'), findsOneWidget);
     expect(bridge.commands, hasLength(beforeMove));
     await tester.tap(find.text('超清'));
     await tester.pumpAndSettle();
-    expect(bridge.commands.last.args['resolution_mode'], 'hd');
+    expect(bridge.commands.last.args['resolution_mode'], 'fixed');
     expect(bridge.commands.last.args['width'], 1920);
     expect(bridge.commands.last.args['height'], 1080);
     expect(bridge.commands.last.args['fps'], 120);
 
-    await tester.tap(find.text('自动 · 3840×2160'));
+    await tester.tap(find.text('自动'));
     await tester.pumpAndSettle();
     expect(bridge.commands.last.args['resolution_mode'], 'auto');
     expect(bridge.commands.last.args['width'], 3840);
@@ -788,15 +800,15 @@ void main() {
     await tester.tap(find.text('远控设置'));
     await tester.pumpAndSettle();
 
-    expect(find.text('已保存 · 2240×1400'), findsOneWidget);
-    expect(find.text('自动 · 1920×1080'), findsOneWidget);
-    expect(find.text('1280×720'), findsOneWidget);
-    expect(find.text('1920×1080'), findsNothing);
+    expect(find.textContaining('2240×1400 · 60 FPS'), findsOneWidget);
+    for (final label in ['自动', '720p', '1080p', '2K', '4K']) {
+      expect(find.text(label), findsOneWidget);
+    }
     await tester.tap(find.text('高清'));
     await tester.pumpAndSettle();
-    expect(bridge.commands.last.args['resolution_mode'], 'legacy');
+    expect(bridge.commands.last.args['resolution_mode'], 'fixed');
     expect(bridge.commands.last.args['width'], 2240);
-    await tester.tap(find.text('自动 · 1920×1080'));
+    await tester.tap(find.text('自动'));
     await tester.pumpAndSettle();
     expect(bridge.commands.last.args['resolution_mode'], 'auto');
     expect(bridge.commands.last.args['width'], 1920);

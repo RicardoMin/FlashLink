@@ -80,7 +80,7 @@ public final class FlashLinkGame extends Game {
     private int virtualMatchToken;
     private FlashLinkPrivacyLease requestedVirtualLease;
     private FlashLinkVideoMode.Tier requestedTier;
-    private boolean adaptOnReady = true;
+    private final FlashLinkLiveSetting.PendingQuality pendingQuality = new FlashLinkLiveSetting.PendingQuality();
     private boolean adaptAfterPrivacy;
     private boolean adapting;
     private boolean qualityOpen;
@@ -96,7 +96,7 @@ public final class FlashLinkGame extends Game {
         @Override public void selected(String name) {
             if (tools != null && tools.displaysOpen()) tools.collapse();
             notifySetting("已切换到 " + name);
-            fitVideoToDesktop();
+            captureDisplayChanged();
         }
     });
     private final FlashLinkPrivacyControl privacy = new FlashLinkPrivacyControl(new FlashLinkPrivacyControl.Listener() {
@@ -108,7 +108,7 @@ public final class FlashLinkGame extends Game {
             if (adaptAfterPrivacy && (privacy().state() == FlashLinkPrivacyControl.State.ON
                     || privacy().state() == FlashLinkPrivacyControl.State.OFF)) {
                 adaptAfterPrivacy = false;
-                fitVideoToDesktop();
+                captureDisplayChanged();
             }
             if (tools != null && privacy().canPoll())
                 timer.postDelayed(privacyPoll, privacy().state() == FlashLinkPrivacyControl.State.PREPARING ? 700 : 2000);
@@ -127,6 +127,7 @@ public final class FlashLinkGame extends Game {
     private SurfaceHolder pendingSurface;
     private Runnable startMedia;
     private FlashLinkQuality activeQuality;
+    final FlashLinkQuality.Deferred deferredQuality = new FlashLinkQuality.Deferred();
     private FlashLinkQuality requestedQuality;
 
     private final ExecutorService settingSender = Executors.newSingleThreadExecutor();
@@ -163,9 +164,8 @@ public final class FlashLinkGame extends Game {
             int width = size >>> 16, height = size & 0xffff;
             if (adapting) {
                 adapting = false;
-                return;
-            }
-            if (saved) {
+            } else if (saved) {
+                deferredQuality.width = deferredQuality.height = 0;
                 PreferenceConfiguration.saveStreamSize(FlashLinkGame.this, width, height);
                 // A confirmed oversized-buffer rollback has no pending user quality request.
                 if (requestedQuality == null) FlashLinkDisplaySettings.keepRestoredSize(FlashLinkGame.this);
@@ -175,15 +175,16 @@ public final class FlashLinkGame extends Game {
             } else {
                 failQualityChange("电脑未能切换至所选分辨率。");
             }
+            runPendingQuality();
         }
 
         @Override public void unconfirmed() {
             setDecoderResizing(false);
             adapting = false;
             failQualityChange("尚未确认电脑画面尺寸。");
+            runPendingQuality();
         }
     });
-    private boolean openQualityWhenReady;
 
     private void scheduleResolutionTimeout() {
         int token = resolution.generation();
@@ -218,15 +219,7 @@ public final class FlashLinkGame extends Game {
                     if (resolution.pending() && result == FlashLinkLiveSetting.Result.APPLIED)
                         confirmNextOutputAt(value);
                 } else onSettingResult(fps, result, value);
-                if (adaptOnReady && !waitingForSetting()) {
-                    adaptOnReady = false;
-                    if (!openQualityWhenReady && liveSize.state() == FlashLinkLiveSetting.State.READY)
-                        fitVideoToDesktop();
-                }
-                if (openQualityWhenReady && !waitingForSetting()) {
-                    openQualityWhenReady = false;
-                    if (foreground && !isFinishing() && !isDestroyed()) openQualityDialog();
-                }
+                runPendingQuality();
             }
         });
     }
@@ -247,6 +240,8 @@ public final class FlashLinkGame extends Game {
         }
         switch (result) {
             case APPLIED:
+                if (fps) deferredQuality.fps = 0;
+                else deferredQuality.bitrateKbps = 0;
                 Log.i(LOG, (fps ? "FPS_APPLIED " : "BITRATE_APPLIED ") + value);
                 continueQualityChange();
                 break;
@@ -264,6 +259,31 @@ public final class FlashLinkGame extends Game {
     private boolean waitingForSetting() {
         return liveBitrate.waiting() || liveFps.waiting() || liveSize.waiting() || resolution.pending()
                 || virtualMatchTask != null;
+    }
+
+    private void probeQuality() {
+        liveBitrate.probe();
+        liveFps.probe();
+        liveSize.probe();
+    }
+
+    private void captureDisplayChanged() {
+        liveBitrate.displayChanged();
+        liveFps.displayChanged();
+        liveSize.displayChanged();
+        if (qualityOpen || requestedQuality != null || virtualMatchTask != null) return;
+        pendingQuality.fit();
+        probeQuality();
+        runPendingQuality();
+    }
+
+    private void runPendingQuality() {
+        FlashLinkLiveSetting.PendingQuality.Action action =
+                pendingQuality.take(waitingForSetting() || requestedQuality != null);
+        if (qualityOpen || !foreground || isFinishing() || isDestroyed() || switchingToIce || privacy.leaving()) return;
+        if (action == FlashLinkLiveSetting.PendingQuality.Action.OPEN) openQualityDialog();
+        else if (action == FlashLinkLiveSetting.PendingQuality.Action.FIT
+                && liveSize.state() == FlashLinkLiveSetting.State.READY) fitVideoToDesktop();
     }
 
     private void notifySetting(String message) {
@@ -284,7 +304,8 @@ public final class FlashLinkGame extends Game {
     // initial local fit once per transition. Never send a virtual/physical desktop command here.
     private void fitVideoToDesktop() {
         FlashLinkVideoMode.Tier tier = FlashLinkDisplaySettings.tier(this);
-        if (tier == null || activeQuality == null || qualityOpen || waitingForSetting() || requestedQuality != null) return;
+        if (tier != FlashLinkVideoMode.Tier.AUTO || activeQuality == null || qualityOpen
+                || waitingForSetting() || requestedQuality != null) return;
         int generation = ++fitGeneration;
         queryDesktopMode(desktop -> {
             if (desktop == null || generation != fitGeneration || !foreground || privacy.leaving()
@@ -300,27 +321,24 @@ public final class FlashLinkGame extends Game {
 
     void showQualitySettings() {
         ++fitGeneration;
-        adaptOnReady = false;
-        if (liveBitrate.state() == FlashLinkLiveSetting.State.CLOSED) return;
+        if (qualityOpen || liveBitrate.state() == FlashLinkLiveSetting.State.CLOSED) return;
         if (virtualMatchTask != null) {
             notifySetting("正在确认防窥虚拟屏分辨率…");
             return;
         }
-        if (liveBitrate.probing() || liveFps.probing() || liveSize.probing()) {
-            openQualityWhenReady = true;
-            liveBitrate.probe();
-            liveFps.probe();
-            liveSize.probe();
-        } else if (waitingForSetting()) {
+        if (requestedQuality != null) {
             notifySetting("正在确认串流设置…");
-        } else {
-            openQualityDialog();
+            return;
         }
+        pendingQuality.open();
+        probeQuality();
+        runPendingQuality();
     }
 
     private void openQualityDialog() {
         qualityOpen = true;
-        new FlashLinkQualityDialog(this, activeQuality).show().setOnDismissListener(dialog -> qualityOpen = false);
+        new FlashLinkQualityDialog(this, deferredQuality.editor(activeQuality)).show()
+                .setOnDismissListener(dialog -> qualityOpen = false);
     }
 
     void queryDesktopMode(Consumer<FlashLinkVideoMode.Desktop> onResult) {
@@ -354,7 +372,7 @@ public final class FlashLinkGame extends Game {
         privacy.close();
         privacySender.shutdownNow();
         timer.removeCallbacks(privacyPoll);
-        openQualityWhenReady = false;
+        pendingQuality.cancel();
         cursor.close();
         liveBitrate.close();
         liveFps.close();
@@ -483,9 +501,7 @@ public final class FlashLinkGame extends Game {
         tools.attachDock();
         tools.setVisible(!isInPictureInPictureMode());
         refreshCursor();
-        liveBitrate.probe();
-        liveFps.probe();
-        liveSize.probe();
+        probeQuality();
         refreshGamepadStatus();
     }
 
@@ -653,16 +669,26 @@ public final class FlashLinkGame extends Game {
         });
     }
 
+    boolean supportsResolutionChoice(int width, int height, int fps) {
+        if (width == activeQuality.width && height == activeQuality.height) return true;
+        return liveSize.state() == FlashLinkLiveSetting.State.READY
+                && FlashLinkResolution.valid(FlashLinkResolution.pack(width, height))
+                && supportsLiveSize(width, height, fps);
+    }
+
     String liveQualityRestriction(FlashLinkQuality selected) {
         boolean resize = selected.width != activeQuality.width || selected.height != activeQuality.height;
-        if ((resize && liveSize.state() != FlashLinkLiveSetting.State.READY) ||
-                (selected.fps != activeQuality.fps && liveFps.state() != FlashLinkLiveSetting.State.READY) ||
-                (selected.bitrateKbps != activeQuality.bitrateKbps && liveBitrate.state() != FlashLinkLiveSetting.State.READY)) {
-            return "当前电脑未提供所选参数的实时切换，请确认 Windows 主机已更新。";
+        if (resize && liveSize.state() != FlashLinkLiveSetting.State.READY) {
+            return "当前串流暂时无法调整分辨率。";
         }
-        if (resize && (!FlashLinkResolution.valid(FlashLinkResolution.pack(selected.width, selected.height)) ||
-                !supportsLiveSize(selected.width, selected.height, selected.fps))) {
-            return "当前解码器无法在播放中切换至所选分辨率和帧率。";
+        if (selected.fps != activeQuality.fps && liveFps.state() != FlashLinkLiveSetting.State.READY) {
+            return "当前串流暂时无法调整帧率。";
+        }
+        if (selected.bitrateKbps != activeQuality.bitrateKbps && liveBitrate.state() != FlashLinkLiveSetting.State.READY) {
+            return "当前串流暂时无法调整码率。";
+        }
+        if (!supportsResolutionChoice(selected.width, selected.height, selected.fps)) {
+            return "当前解码器不支持该分辨率和帧率组合。";
         }
         if (!FlashLinkLiveSetting.Kind.FRAME_RATE.valid(selected.fps) && selected.fps != activeQuality.fps) {
             return "当前串流支持的帧率范围为 1–240帧。";
@@ -683,7 +709,11 @@ public final class FlashLinkGame extends Game {
             return;
         }
         requestedVirtualLease = choice.matchVirtual ? privacyLease : null;
-        requestedTier = choice.tier;
+        // A deferred size may differ from the current stream. Adjusting only
+        // FPS or bandwidth must not overwrite that next-session choice.
+        requestedTier = choice.tier != FlashLinkDisplaySettings.tier(this)
+                || selected.width != activeQuality.width || selected.height != activeQuality.height
+                ? choice.tier : null;
         requestedQuality = selected;
         continueQualityChange();
     }

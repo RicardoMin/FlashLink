@@ -364,9 +364,17 @@ void main() {
     expect(withTurn.client?.turn.relayOnly, isFalse);
     expect(withTurn.client?.streamSettings.width, 2560);
     expect(withTurn.client?.streamSettings.resolutionMode,
-        StreamResolutionMode.legacy);
+        StreamResolutionMode.fixed);
     expect(ClientStreamSettings.fromJson({}).resolutionMode,
         StreamResolutionMode.auto);
+    for (final mode in ['fixed', 'smooth', 'hd', 'ultra']) {
+      final settings = ClientStreamSettings.fromJson({
+        'resolution_mode': mode,
+        'width': 1920,
+        'height': 1080,
+      });
+      expect(settings.resolutionMode, StreamResolutionMode.fixed);
+    }
     expect(withTurn.client?.streamSettings.fps, 120);
     expect(withTurn.client?.streamSettings.relayBitrateKbps, 8000);
     expect(withTurn.client?.streamSettings.captureSystemKeys, isFalse);

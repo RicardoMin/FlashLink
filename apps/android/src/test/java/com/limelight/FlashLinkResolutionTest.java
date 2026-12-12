@@ -4,7 +4,6 @@ package com.limelight;
 import java.io.ByteArrayInputStream;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
-import java.util.HashSet;
 import java.util.List;
 
 public final class FlashLinkResolutionTest {
@@ -23,14 +22,49 @@ public final class FlashLinkResolutionTest {
         @Override public void unconfirmed() { failures++; }
     }
 
+    private static void checkFixedChoices(List<FlashLinkVideoMode.Choice> choices) {
+        assert choices.size() == 5;
+        assert choices.get(0).tier == FlashLinkVideoMode.Tier.AUTO;
+        String[] keys = {"P720", "P1080", "P1440", "P2160"};
+        String[] values = {"1280x720", "1920x1080", "2560x1440", "3840x2160"};
+        String[] labels = {"720p", "1080p", "2K", "4K"};
+        for (int i = 0; i < keys.length; i++) {
+            FlashLinkVideoMode.Choice choice = choices.get(i + 1);
+            assert choice.tier == FlashLinkVideoMode.Tier.saved(keys[i]);
+            assert choice.size.value().equals(values[i]) && choice.size.liveSize();
+            assert choice.pickerLabel().equals(labels[i] + " · " + choice.size.pixels());
+            assert !choice.matchVirtual;
+            assert choice.selectedBy(choice) && !choice.selectedBy(choices.get(0));
+        }
+    }
+
     private static void checkModes() throws IOException {
         FlashLinkVideoMode phone = FlashLinkVideoMode.landscape(1080, 2400);
         List<FlashLinkVideoMode.Choice> local = phone.choices(null, mode -> true);
-        assert local.size() == 2;
+        checkFixedChoices(local);
         assert local.get(0).label().equals("自动 · 2400 × 1080");
-        assert local.get(1).size.value().equals("1600x720");
+        FlashLinkVideoMode small = new FlashLinkVideoMode(1280, 720);
+        List<FlashLinkVideoMode.Choice> limited = small.choices(null, m -> m.width <= 1280);
+        checkFixedChoices(limited);
+        assert limited.get(0).size.value().equals(limited.get(1).size.value());
+        assert !limited.get(0).selectedBy(limited.get(1));
+        assert limited.get(0).selectedBy(limited.get(0));
+        // A legacy size that matches a standard tier should check that row, never Auto.
+        FlashLinkVideoMode.Choice restored = small.startup("FIXED", "1280x720", m -> true);
+        assert restored.tier == null && limited.get(1).selectedBy(restored) && !limited.get(0).selectedBy(restored);
+        assert phone.startup(null, "1920x1080", m -> true).tier == FlashLinkVideoMode.Tier.AUTO;
+        assert phone.startup(null, "2048x1536", m -> true).tier == null;
+        assert phone.startup("AUTO", "1280x720", m -> true).size.value().equals("2400x1080");
+        // Previously persisted adaptive tiers are now standard fixed requests, including
+        // on a smaller display. A temporarily limited live decoder must not shrink them.
+        assert small.startup("P720", "1600x720", m -> false).size.value().equals("1280x720");
+        assert small.startup("P1080", "2400x1080", m -> false).size.value().equals("1920x1080");
+        assert small.startup("P1440", "3200x1440", m -> false).size.value().equals("2560x1440");
+        assert small.startup("P2160", null, m -> false).size.value().equals("3840x2160");
+        assert small.startup("AUTO", null, m -> false).size.value().equals("1280x720");
         assert phone.resolve(FlashLinkVideoMode.Tier.AUTO, null, m -> m.width <= 1920).value().equals("1920x864");
-        assert phone.choices(null, mode -> false).isEmpty();
+        checkFixedChoices(phone.choices(null, mode -> false));
+        assert phone.resolve(FlashLinkVideoMode.Tier.AUTO, null, mode -> false) == null;
         assert !FlashLinkVideoMode.codecAllowed("video/av01", "auto");
         assert FlashLinkVideoMode.codecAllowed("video/av01", "forceav1");
         assert FlashLinkVideoMode.codecAllowed("video/hevc", "auto");
@@ -63,14 +97,11 @@ public final class FlashLinkResolutionTest {
                 "7680x4320", "2400x1080", "1440x1440", "2560x1600", "1280x720"}) {
             FlashLinkVideoMode panel = FlashLinkVideoMode.parse(display);
             List<FlashLinkVideoMode.Choice> choices = panel.choices(null, mode -> true);
-            assert choices.size() >= 1 && choices.size() <= 4;
-            HashSet<String> sizes = new HashSet<>();
-            for (FlashLinkVideoMode.Choice choice : choices) {
-                assert sizes.add(choice.size.value());
-                assert !choice.matchVirtual && choice.size.liveSize() && choice.size.sameAspect(panel);
-                assert choice.size.width <= Math.min(panel.width, 3840) && choice.size.height <= Math.min(panel.height, 2160);
-                assert !choice.label().contains(":");
-            }
+            checkFixedChoices(choices);
+            FlashLinkVideoMode.Choice auto = choices.get(0);
+            assert !auto.matchVirtual && auto.size.liveSize() && auto.size.sameAspect(panel);
+            assert auto.size.width <= Math.min(panel.width, 3840) && auto.size.height <= Math.min(panel.height, 2160);
+            assert !auto.label().contains(":");
         }
 
         String reply = FlashLinkDisplayControl.readLine(new ByteArrayInputStream(
@@ -78,14 +109,13 @@ public final class FlashLinkResolutionTest {
         FlashLinkVideoMode.Desktop primary = FlashLinkVideoMode.Desktop.parse(reply);
         assert primary != null && !primary.virtual && primary.mode.value().equals("2560x1600");
         List<FlashLinkVideoMode.Choice> physical = phone.choices(primary, mode -> true);
-        assert physical.size() == 2;
-        assert physical.get(0).size.value().equals("1728x1080") && physical.get(1).size.value().equals("1152x720");
-        for (FlashLinkVideoMode.Choice choice : physical) {
-            assert !choice.matchVirtual && choice.size.sameAspect(primary.mode);
-        }
+        checkFixedChoices(physical);
+        assert physical.get(0).size.value().equals("1728x1080") && !physical.get(0).matchVirtual;
+        assert phone.resolve(FlashLinkVideoMode.Tier.P2160, primary, m -> false).value().equals("3840x2160");
         assert primary.mode.value().equals("2560x1600");
         FlashLinkVideoMode.Desktop portrait = FlashLinkVideoMode.Desktop.parse("DESKTOP/1 OK 1080 1920 PRIMARY");
         assert phone.choices(portrait, m -> true).get(0).size.value().equals("608x1080");
+        checkFixedChoices(phone.choices(portrait, m -> true));
 
         FlashLinkVideoMode.Desktop vdd = FlashLinkVideoMode.Desktop.parse(
                 "DESKTOP/1 OK 2560 1600 VIRTUAL 2400x1080 2560x1600 1600x720");
@@ -95,10 +125,12 @@ public final class FlashLinkResolutionTest {
         List<FlashLinkVideoMode.Choice> virtual = wide.choices(vdd, mode -> true);
         assert virtual.get(0).matchVirtual && virtual.get(0).size.value().equals("2400x1080");
         assert virtual.get(0).pickerLabel().equals("自动 · 2400 × 1080（同步虚拟屏）");
-        assert virtual.get(1).tier == FlashLinkVideoMode.Tier.P1080;
-        for (int i = 1; i < virtual.size(); i++) {
-            assert !virtual.get(i).matchVirtual && virtual.get(i).size.sameAspect(vdd.mode);
-        }
+        checkFixedChoices(virtual);
+        assert !virtual.get(0).selectedBy(wide.startup("AUTO", null, m -> true));
+        assert wide.resolve(FlashLinkVideoMode.Tier.P1080, vdd, m -> false).value().equals("1920x1080");
+        List<FlashLinkVideoMode.Choice> unsupported = wide.choices(vdd, mode -> false);
+        checkFixedChoices(unsupported);
+        assert !unsupported.get(0).matchVirtual;
         assert vdd.virtualMatch(wide, m -> m.width <= 1920).value().equals("1600x720");
         assert vdd.virtualMatch(wide, m -> false) == null;
         assert vdd.virtualMatch(new FlashLinkVideoMode(1920, 1200), m -> true) == null;

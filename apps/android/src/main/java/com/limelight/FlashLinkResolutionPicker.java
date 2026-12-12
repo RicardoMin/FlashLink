@@ -17,8 +17,7 @@ final class FlashLinkResolutionPicker {
         for (int i = 0; i < choices.size(); i++) {
             FlashLinkVideoMode.Choice choice = choices.get(i);
             labels[i] = choice.pickerLabel();
-            if (choice.tier == selected.tier && choice.matchVirtual == selected.matchVirtual
-                    && choice.size.value().equals(selected.size.value())) checked = i;
+            if (choice.selectedBy(selected)) checked = i;
         }
         FlashLinkDesign.dialogBuilder(context, overVideo)
                 .setTitle(R.string.fl_resolution_title)

@@ -22,12 +22,11 @@ void main() {
     for (final error in [AssertionError(), TypeError()]) {
       final view = _DetachedView(tester.view.platformDispatcher, error);
       final targets = StreamResolutions.forView(view).toJson();
-      expect(targets['auto'], [2560, 1600]);
-      expect(targets['hd'], [1728, 1080]);
+      expect(targets, {'auto': [2560, 1600]});
     }
   });
 
-  test('resolutions follow aspect, stay even, and never upscale', () {
+  test('Auto follows aspect, stays even, and never upscales', () {
     for (final (w, h, expected) in [
       (3840, 2560, (3240, 2160)),
       (5120, 1440, (3840, 1080)),
@@ -47,22 +46,20 @@ void main() {
     }
   });
 
-  test('offers only unique tiers and retains a capped selection', () {
-    final sizes = StreamResolutions.forDisplay(1920, 1080);
-    const saved = (1920, 1080);
-    expect(sizes.choices(StreamResolutionMode.auto, saved), {
-      StreamResolutionMode.auto: (1920, 1080),
-      StreamResolutionMode.smooth: (1280, 720),
+  test('fixed sizes stay available even if Auto matches or is smaller', () {
+    expect(StreamResolutions.presets, {
+      '720p': (1280, 720),
+      '1080p': (1920, 1080),
+      '2K': (2560, 1440),
+      '4K': (3840, 2160),
     });
-    expect(sizes.choices(StreamResolutionMode.ultra, saved).keys, [
-      StreamResolutionMode.auto,
-      StreamResolutionMode.smooth,
-      StreamResolutionMode.ultra,
-    ]);
-    final large = StreamResolutions.forDisplay(3840, 2160);
-    final legacy = large.choices(StreamResolutionMode.legacy, (2240, 1400));
-    expect(legacy.length, 4);
-    expect(legacy[StreamResolutionMode.legacy], (2240, 1400));
-    expect(StreamResolutions.forDisplay(0, 0).toJson()['auto'], [1920, 1080]);
+    for (final (w, h) in [(1280, 720), (2560, 1600), (3840, 2160)]) {
+      final display = StreamResolutions.forDisplay(w, h);
+      for (final size in [...StreamResolutions.presets.values, (2240, 1400)]) {
+        expect(display.resolve(StreamResolutionMode.fixed, size), size);
+        expect(display.resolve(StreamResolutionMode.auto, size), (w, h));
+      }
+    }
+    expect(StreamResolutions.forDisplay(0, 0).automatic, (1920, 1080));
   });
 }

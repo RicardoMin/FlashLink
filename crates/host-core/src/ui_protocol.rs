@@ -394,19 +394,16 @@ pub enum ClientResolutionMode {
     #[default]
     Legacy,
     Auto,
-    Smooth,
-    Hd,
-    Ultra,
+    // Preserve the actual pixels saved by the old monitor-relative presets.
+    #[serde(alias = "smooth", alias = "hd", alias = "ultra")]
+    Fixed,
 }
 
-/// All choices for the controller's current monitor, attached to the connect
-/// request so the backend can use its latest settings even before a UI refresh.
+/// Auto needs the monitor size at connection time. Fixed sizes already live
+/// in the saved settings. Extra fields from earlier clients are ignored.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ClientStreamSizes {
     pub auto: [u32; 2],
-    pub smooth: [u32; 2],
-    pub hd: [u32; 2],
-    pub ultra: [u32; 2],
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -474,14 +471,10 @@ impl Default for ClientStreamSettings {
 
 impl ClientStreamSettings {
     pub fn for_display(mut self, sizes: Option<ClientStreamSizes>) -> Self {
-        let Some(sizes) = sizes else { return self };
-        let [width, height] = match self.resolution_mode {
-            ClientResolutionMode::Legacy => return self,
-            ClientResolutionMode::Auto => sizes.auto,
-            ClientResolutionMode::Smooth => sizes.smooth,
-            ClientResolutionMode::Hd => sizes.hd,
-            ClientResolutionMode::Ultra => sizes.ultra,
+        let (ClientResolutionMode::Auto, Some(sizes)) = (self.resolution_mode, sizes) else {
+            return self;
         };
+        let [width, height] = sizes.auto;
         if (640..=3840).contains(&width)
             && (480..=2160).contains(&height)
             && width.is_multiple_of(2)
@@ -579,9 +572,7 @@ mod tests {
         let mut settings = ClientStreamSettings::default();
         for (mode, size) in [
             (ClientResolutionMode::Auto, (2560, 1600)),
-            (ClientResolutionMode::Smooth, (1152, 720)),
-            (ClientResolutionMode::Hd, (1728, 1080)),
-            (ClientResolutionMode::Ultra, (2304, 1440)),
+            (ClientResolutionMode::Fixed, (1920, 1080)),
             (ClientResolutionMode::Legacy, (1920, 1080)),
         ] {
             settings.resolution_mode = mode;
@@ -593,6 +584,28 @@ mod tests {
         bad.auto = [123, 9999];
         settings.resolution_mode = ClientResolutionMode::Auto;
         assert_eq!(settings.clone().for_display(Some(bad)), settings);
+        let ClientMsg::ClientRetrySession { stream_sizes } = serde_json::from_str(
+            r#"{"type":"client_retry_session","stream_sizes":{"auto":[1280,720]}}"#,
+        )
+        .unwrap() else {
+            panic!("expected retry");
+        };
+        for (width, height) in [
+            (1280, 720),
+            (1920, 1080),
+            (2560, 1440),
+            (3840, 2160),
+            (2240, 1400),
+        ] {
+            let fixed = ClientStreamSettings {
+                resolution_mode: ClientResolutionMode::Fixed,
+                width,
+                height,
+                ..Default::default()
+            };
+            assert!(fixed.validate().is_ok());
+            assert_eq!(fixed.clone().for_display(stream_sizes), fixed);
+        }
         assert_eq!(
             serde_json::from_str::<ClientMsg>(r#"{"type":"client_retry_session"}"#).unwrap(),
             ClientMsg::ClientRetrySession { stream_sizes: None }

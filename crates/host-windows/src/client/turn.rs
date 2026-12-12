@@ -223,10 +223,12 @@ impl ClientConfigStore {
                     .unwrap_or_default();
                 // Older releases wrote the default dimensions even when the
                 // user only changed the bitrate. Preserve other explicit sizes.
-                if settings.resolution_mode == ClientResolutionMode::Legacy
-                    && (settings.width, settings.height) == (1920, 1080)
-                {
-                    settings.resolution_mode = ClientResolutionMode::Auto;
+                if settings.resolution_mode == ClientResolutionMode::Legacy {
+                    settings.resolution_mode = if (settings.width, settings.height) == (1920, 1080) {
+                        ClientResolutionMode::Auto
+                    } else {
+                        ClientResolutionMode::Fixed
+                    };
                 }
                 settings
             }
@@ -360,7 +362,7 @@ mod tests {
         assert!(defaults.capture_system_keys);
 
         let custom = ClientStreamSettings {
-            resolution_mode: ClientResolutionMode::Ultra,
+            resolution_mode: ClientResolutionMode::Fixed,
             width: 2560,
             height: 1440,
             fps: 120,
@@ -384,8 +386,21 @@ mod tests {
         assert_eq!(migrated.fps, 90);
         fs::write(&store.stream_path, r#"{"width":2240,"height":1400}"#).unwrap();
         let legacy = store.load_stream_settings();
-        assert_eq!(legacy.resolution_mode, ClientResolutionMode::Legacy);
+        assert_eq!(legacy.resolution_mode, ClientResolutionMode::Fixed);
         assert_eq!((legacy.width, legacy.height), (2240, 1400));
+        for mode in ["smooth", "hd", "ultra"] {
+            let json = format!(r#"{{"resolution_mode":"{mode}","width":1728,"height":1080}}"#);
+            fs::write(&store.stream_path, json).unwrap();
+            let previous = store.load_stream_settings();
+            assert_eq!(previous.resolution_mode, ClientResolutionMode::Fixed);
+            assert_eq!((previous.width, previous.height), (1728, 1080));
+        }
+        let manual_1080p = ClientStreamSettings {
+            resolution_mode: ClientResolutionMode::Fixed,
+            ..Default::default()
+        };
+        store.save_stream_settings(manual_1080p.clone()).unwrap();
+        assert_eq!(store.load_stream_settings(), manual_1080p);
         let _ = fs::remove_dir_all(&dir);
     }
 }

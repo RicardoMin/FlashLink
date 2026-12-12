@@ -8,7 +8,7 @@ import android.view.Display;
 
 import java.util.function.Predicate;
 
-/** Moonlight still consumes pixels. Keep the user's adaptive choice separate from those pixels. */
+/** Moonlight consumes pixels. Store the resolution policy separately so Auto can follow the screen. */
 final class FlashLinkDisplaySettings {
     private static final String TIER = "flashlink_resolution_tier";
     private static final String SIZE = "list_resolution";
@@ -26,7 +26,10 @@ final class FlashLinkDisplaySettings {
     }
 
     static void remember(Activity activity, FlashLinkVideoMode.Tier tier) {
-        PreferenceManager.getDefaultSharedPreferences(activity).edit().putString(TIER, tier.name()).apply();
+        SharedPreferences.Editor editor = PreferenceManager.getDefaultSharedPreferences(activity).edit();
+        editor.putString(TIER, tier.name());
+        if (tier.fixed != null) editor.putString(SIZE, tier.fixed.value());
+        editor.apply();
     }
 
     // A decoder can reject a size only after frames arrive. Preserve the confirmed rollback
@@ -44,16 +47,11 @@ final class FlashLinkDisplaySettings {
     // Before Moonlight reads its preferences, including after folding or changing displays.
     static void refresh(Activity activity) {
         SharedPreferences prefs = PreferenceManager.getDefaultSharedPreferences(activity);
-        FlashLinkVideoMode panel = panel(activity);
-        Predicate<FlashLinkVideoMode> supported = supported(activity);
-        FlashLinkVideoMode.Tier tier = tier(activity);
-        if (tier == null) {
-            FlashLinkVideoMode legacy = FlashLinkVideoMode.legacySize(prefs.getString(SIZE, null), supported);
-            if (legacy != null && (prefs.contains(TIER) || !panel.wasDefault(legacy))) return;
-            tier = FlashLinkVideoMode.Tier.AUTO;
-        }
-        FlashLinkVideoMode size = panel.resolve(tier, null, supported);
-        // Some drivers expose no size ranges at all. Use Moonlight's baseline in that case.
-        prefs.edit().putString(TIER, tier.name()).putString(SIZE, size == null ? "1280x720" : size.value()).apply();
+        String saved = prefs.getString(SIZE, null);
+        String key = prefs.getString(TIER, null);
+        FlashLinkVideoMode.Choice choice = panel(activity).startup(key, saved, supported(activity));
+        if (choice.tier == null) return;
+        if (choice.tier.name().equals(key) && choice.size.value().equals(saved)) return;
+        prefs.edit().putString(TIER, choice.tier.name()).putString(SIZE, choice.size.value()).apply();
     }
 }

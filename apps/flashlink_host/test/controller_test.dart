@@ -7,7 +7,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'fakes.dart';
 
 void main() {
-  test('every connection path includes fresh targets without another save',
+  test('every connection path includes only the latest Auto size',
       () async {
     final bridge = FakeHostBridge();
     final controller = HostUiController(bridge: bridge);
@@ -37,9 +37,6 @@ void main() {
     for (final command in bridge.commands.take(4)) {
       expect(command.args['stream_sizes'], {
         'auto': [2560, 1600],
-        'smooth': [1152, 720],
-        'hd': [1728, 1080],
-        'ultra': [2304, 1440],
       });
     }
     expect(bridge.commands.last.args['stream_sizes'],

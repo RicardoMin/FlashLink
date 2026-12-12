@@ -455,25 +455,27 @@ class _ClientStreamSettingsCardState extends State<ClientStreamSettingsCard>
             spacing: 8,
             runSpacing: 8,
             children: [
-              for (final choice in sizes.choices(mode, saved).entries)
+              _PillOption(
+                label: '自动',
+                selected: mode == StreamResolutionMode.auto,
+                onTap: () => _save(settings.copyWith(
+                  resolutionMode: StreamResolutionMode.auto,
+                )),
+              ),
+              for (final choice in StreamResolutions.presets.entries)
                 _PillOption(
-                  label: switch (choice.key) {
-                    StreamResolutionMode.auto => '自动 · ${choice.value.pixels}',
-                    StreamResolutionMode.legacy => '已保存 · ${choice.value.pixels}',
-                    _ => choice.value.pixels,
-                  },
-                  selected: mode == choice.key,
-                  onTap: () =>
-                      _save(settings.copyWith(resolutionMode: choice.key)),
+                  label: choice.key,
+                  selected: mode == StreamResolutionMode.fixed &&
+                      saved == choice.value,
+                  onTap: () => _save(settings.copyWith(
+                    resolutionMode: StreamResolutionMode.fixed,
+                    width: choice.value.$1,
+                    height: choice.value.$2,
+                  )),
                 ),
             ],
           ),
-          const SizedBox(height: 7),
-          Text(
-            '自动匹配本机屏幕，分辨率调整在下次连接时生效。',
-            style: TextStyle(fontSize: 12, color: palette.muted),
-          ),
-          const SizedBox(height: 16),
+          const SizedBox(height: 18),
           _SectionLabel('目标帧率'),
           const SizedBox(height: 8),
           Wrap(
