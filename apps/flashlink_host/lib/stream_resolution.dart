@@ -14,12 +14,12 @@ enum StreamResolutionMode { auto, fixed }
 class StreamResolutions {
   StreamResolutions._(this.automatic);
 
-  static const presets = <String, StreamSize>{
-    '720p': (1280, 720),
-    '1080p': (1920, 1080),
-    '2K': (2560, 1440),
-    '4K': (3840, 2160),
-  };
+  static const presets = <StreamSize>[
+    (1280, 720),
+    (1920, 1080),
+    (2560, 1440),
+    (3840, 2160),
+  ];
 
   final StreamSize automatic;
 

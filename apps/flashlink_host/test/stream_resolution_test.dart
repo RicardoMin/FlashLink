@@ -47,15 +47,11 @@ void main() {
   });
 
   test('fixed sizes stay available even if Auto matches or is smaller', () {
-    expect(StreamResolutions.presets, {
-      '720p': (1280, 720),
-      '1080p': (1920, 1080),
-      '2K': (2560, 1440),
-      '4K': (3840, 2160),
-    });
+    expect(StreamResolutions.presets.map((size) => size.pixels),
+        ['1280×720', '1920×1080', '2560×1440', '3840×2160']);
     for (final (w, h) in [(1280, 720), (2560, 1600), (3840, 2160)]) {
       final display = StreamResolutions.forDisplay(w, h);
-      for (final size in [...StreamResolutions.presets.values, (2240, 1400)]) {
+      for (final size in [...StreamResolutions.presets, (2240, 1400)]) {
         expect(display.resolve(StreamResolutionMode.fixed, size), size);
         expect(display.resolve(StreamResolutionMode.auto, size), (w, h));
       }

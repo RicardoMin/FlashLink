@@ -6,6 +6,8 @@ import android.content.SharedPreferences;
 import android.preference.PreferenceManager;
 import android.view.Display;
 
+import com.limelight.preferences.PreferenceConfiguration;
+
 import java.util.function.Predicate;
 
 /** Moonlight consumes pixels. Store the resolution policy separately so Auto can follow the screen. */
@@ -14,6 +16,13 @@ final class FlashLinkDisplaySettings {
     private static final String SIZE = "list_resolution";
 
     private FlashLinkDisplaySettings() {}
+
+    // Both editors show the user's targets. The active encoder can report
+    // different values (for example 59 FPS for a requested 60 FPS).
+    static FlashLinkQuality quality(Activity activity) {
+        PreferenceConfiguration config = PreferenceConfiguration.readPreferences(activity);
+        return new FlashLinkQuality(config.width, config.height, config.fps, config.bitrate);
+    }
 
     static FlashLinkVideoMode panel(Activity activity) {
         Display.Mode mode = activity.getWindowManager().getDefaultDisplay().getMode();
@@ -50,8 +59,13 @@ final class FlashLinkDisplaySettings {
         String saved = prefs.getString(SIZE, null);
         String key = prefs.getString(TIER, null);
         FlashLinkVideoMode.Choice choice = panel(activity).startup(key, saved, supported(activity));
-        if (choice.tier == null) return;
-        if (choice.tier.name().equals(key) && choice.size.value().equals(saved)) return;
-        prefs.edit().putString(TIER, choice.tier.name()).putString(SIZE, choice.size.value()).apply();
+        if (choice.tier != null && (!choice.tier.name().equals(key) || !choice.size.value().equals(saved))) {
+            prefs.edit().putString(TIER, choice.tier.name()).putString(SIZE, choice.size.value()).apply();
+        }
+        // Moonlight otherwise recalculates an unset bitrate every time a size
+        // or FPS is written, even when the user only changed that one field.
+        if (!prefs.contains("seekbar_bitrate_kbps")) {
+            PreferenceConfiguration.saveStreamBitrate(activity, quality(activity).bitrateKbps);
+        }
     }
 }

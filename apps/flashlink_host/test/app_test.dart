@@ -726,14 +726,14 @@ void main() {
     await tester.pumpAndSettle();
 
     expect(find.textContaining('2560×1600 · 60 FPS'), findsOneWidget);
-    final row = tester.getCenter(find.text('自动')).dy;
-    for (final (label, width, height) in [
-      ('720p', 1280, 720),
-      ('2K', 2560, 1440),
-      ('4K', 3840, 2160),
-      ('1080p', 1920, 1080),
+    final row = tester.getCenter(find.text('自动 · 2560×1600')).dy;
+    for (final (width, height) in [
+      (1280, 720),
+      (2560, 1440),
+      (3840, 2160),
+      (1920, 1080),
     ]) {
-      final option = find.text(label);
+      final option = find.text('$width×$height');
       expect(option, findsOneWidget);
       expect(tester.getCenter(option).dy, closeTo(row, 1));
       await tester.tap(option);
@@ -762,8 +762,8 @@ void main() {
     final beforeMove = bridge.commands.length;
     tester.view.display.size = const Size(3840, 2160);
     await tester.pumpAndSettle();
-    expect(find.text('4K'), findsOneWidget);
-    expect(find.text('自动'), findsOneWidget);
+    expect(find.text('3840×2160'), findsOneWidget);
+    expect(find.text('自动 · 3840×2160'), findsOneWidget);
     expect(find.textContaining('1920×1080 · 60 FPS'), findsOneWidget);
     expect(bridge.commands, hasLength(beforeMove));
     await tester.tap(find.text('超清'));
@@ -773,7 +773,7 @@ void main() {
     expect(bridge.commands.last.args['height'], 1080);
     expect(bridge.commands.last.args['fps'], 120);
 
-    await tester.tap(find.text('自动'));
+    await tester.tap(find.text('自动 · 3840×2160'));
     await tester.pumpAndSettle();
     expect(bridge.commands.last.args['resolution_mode'], 'auto');
     expect(bridge.commands.last.args['width'], 3840);
@@ -801,14 +801,20 @@ void main() {
     await tester.pumpAndSettle();
 
     expect(find.textContaining('2240×1400 · 60 FPS'), findsOneWidget);
-    for (final label in ['自动', '720p', '1080p', '2K', '4K']) {
+    for (final label in [
+      '自动 · 1920×1080',
+      '1280×720',
+      '1920×1080',
+      '2560×1440',
+      '3840×2160',
+    ]) {
       expect(find.text(label), findsOneWidget);
     }
     await tester.tap(find.text('高清'));
     await tester.pumpAndSettle();
     expect(bridge.commands.last.args['resolution_mode'], 'fixed');
     expect(bridge.commands.last.args['width'], 2240);
-    await tester.tap(find.text('自动'));
+    await tester.tap(find.text('自动 · 1920×1080'));
     await tester.pumpAndSettle();
     expect(bridge.commands.last.args['resolution_mode'], 'auto');
     expect(bridge.commands.last.args['width'], 1920);

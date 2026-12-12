@@ -43,23 +43,14 @@ final class FlashLinkQuality {
 
     int[] toArray() { return new int[] {width, height, fps, bitrateKbps}; }
 
-    // Keep next-connection edits separate from the stream's negotiated values.
-    // Reopening the editor must allow cancelling an edit, and an unchanged
-    // pending 4K request must not block a live bitrate change.
-    static final class Deferred {
-        int width, height, fps, bitrateKbps;
-
-        FlashLinkQuality editor(FlashLinkQuality live) {
-            return new FlashLinkQuality(width == 0 ? live.width : width, height == 0 ? live.height : height,
-                    fps == 0 ? live.fps : fps, bitrateKbps == 0 ? live.bitrateKbps : bitrateKbps);
-        }
-
-        FlashLinkQuality liveTarget(FlashLinkQuality live, FlashLinkQuality edit, boolean explicitSize) {
-            boolean pendingSize = !explicitSize && edit.width == width && edit.height == height;
-            return new FlashLinkQuality(pendingSize ? live.width : edit.width, pendingSize ? live.height : edit.height,
-                    edit.fps == fps ? live.fps : edit.fps,
-                    edit.bitrateKbps == bitrateKbps ? live.bitrateKbps : edit.bitrateKbps);
-        }
+    // This is the shared preference snapshot at the time the editor opened.
+    // Send only edits to the encoder. A pending size for the next connection
+    // must not prevent an independent live bitrate or frame rate change.
+    FlashLinkQuality liveTarget(FlashLinkQuality live, FlashLinkQuality edit, boolean explicitSize) {
+        boolean resize = explicitSize || edit.width != width || edit.height != height;
+        return new FlashLinkQuality(resize ? edit.width : live.width, resize ? edit.height : live.height,
+                edit.fps == fps ? live.fps : edit.fps,
+                edit.bitrateKbps == bitrateKbps ? live.bitrateKbps : edit.bitrateKbps);
     }
 
     // Lower the rate before enlarging the picture. Raise it only after the new size is on screen.
@@ -81,7 +72,11 @@ final class FlashLinkQuality {
     String presetLabel() { return preset().label; }
 
     String playbackSummary() {
-        return presetLabel() + " · " + width + " × " + height + " · " + fps + " 帧/秒 · "
+        return playbackSummary(width + "×" + height);
+    }
+
+    String playbackSummary(String resolution) {
+        return presetLabel() + " · " + resolution + " · " + fps + " 帧/秒 · "
                 + mbps(bitrateKbps) + " Mbps";
     }
 
@@ -112,7 +107,7 @@ final class FlashLinkQuality {
     String displayText() {
         Preset preset = preset();
         String label = preset == Preset.CUSTOM ? preset.label + "（" + mbps(bitrateKbps) + " Mbps）" : preset.label;
-        return label + " · " + width + " × " + height + " · " + fps + "帧";
+        return label + " · " + width + "×" + height + " · " + fps + " 帧/秒";
     }
 
     static String mbps(int kbps) {

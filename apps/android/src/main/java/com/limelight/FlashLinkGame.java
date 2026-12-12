@@ -127,7 +127,6 @@ public final class FlashLinkGame extends Game {
     private SurfaceHolder pendingSurface;
     private Runnable startMedia;
     private FlashLinkQuality activeQuality;
-    final FlashLinkQuality.Deferred deferredQuality = new FlashLinkQuality.Deferred();
     private FlashLinkQuality requestedQuality;
 
     private final ExecutorService settingSender = Executors.newSingleThreadExecutor();
@@ -164,8 +163,10 @@ public final class FlashLinkGame extends Game {
             int width = size >>> 16, height = size & 0xffff;
             if (adapting) {
                 adapting = false;
+                if (saved && FlashLinkDisplaySettings.tier(FlashLinkGame.this) == FlashLinkVideoMode.Tier.AUTO) {
+                    PreferenceConfiguration.saveStreamSize(FlashLinkGame.this, width, height);
+                }
             } else if (saved) {
-                deferredQuality.width = deferredQuality.height = 0;
                 PreferenceConfiguration.saveStreamSize(FlashLinkGame.this, width, height);
                 // A confirmed oversized-buffer rollback has no pending user quality request.
                 if (requestedQuality == null) FlashLinkDisplaySettings.keepRestoredSize(FlashLinkGame.this);
@@ -240,8 +241,6 @@ public final class FlashLinkGame extends Game {
         }
         switch (result) {
             case APPLIED:
-                if (fps) deferredQuality.fps = 0;
-                else deferredQuality.bitrateKbps = 0;
                 Log.i(LOG, (fps ? "FPS_APPLIED " : "BITRATE_APPLIED ") + value);
                 continueQualityChange();
                 break;
@@ -337,7 +336,7 @@ public final class FlashLinkGame extends Game {
 
     private void openQualityDialog() {
         qualityOpen = true;
-        new FlashLinkQualityDialog(this, deferredQuality.editor(activeQuality)).show()
+        new FlashLinkQualityDialog(this, FlashLinkDisplaySettings.quality(this)).show()
                 .setOnDismissListener(dialog -> qualityOpen = false);
     }
 
@@ -791,7 +790,7 @@ public final class FlashLinkGame extends Game {
         if (token != virtualMatchToken || virtualMatchTask == null) return;
         cancelVirtualMatch();
         if (privacyLease != lease || !target.equals(activeQuality) || isDestroyed()) return;
-        notifySetting(confirmed ? "串流与防窥虚拟屏已匹配 " + target.width + " × " + target.height
+        notifySetting(confirmed ? "串流与防窥虚拟屏已匹配 " + target.width + "×" + target.height
                 : "串流已设置，虚拟屏未确认。可在 Windows 显示设置中手动调整。");
     }
 

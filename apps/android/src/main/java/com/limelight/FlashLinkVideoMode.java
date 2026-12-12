@@ -71,19 +71,15 @@ public final class FlashLinkVideoMode {
 
     enum Tier {
         // Enum names are persisted. Keep existing keys when changing the display order.
-        AUTO("自动", null),
-        P720("720p", new FlashLinkVideoMode(1280, 720)),
-        P1080("1080p", new FlashLinkVideoMode(1920, 1080)),
-        P1440("2K", new FlashLinkVideoMode(2560, 1440)),
-        P2160("4K", new FlashLinkVideoMode(3840, 2160));
+        AUTO(null),
+        P720(new FlashLinkVideoMode(1280, 720)),
+        P1080(new FlashLinkVideoMode(1920, 1080)),
+        P1440(new FlashLinkVideoMode(2560, 1440)),
+        P2160(new FlashLinkVideoMode(3840, 2160));
 
-        final String label;
         final FlashLinkVideoMode fixed;
 
-        Tier(String label, FlashLinkVideoMode fixed) {
-            this.label = label;
-            this.fixed = fixed;
-        }
+        Tier(FlashLinkVideoMode fixed) { this.fixed = fixed; }
 
         static Tier saved(String key) {
             for (Tier tier : values()) if (tier.name().equals(key)) return tier;
@@ -103,9 +99,7 @@ public final class FlashLinkVideoMode {
         }
 
         String label() {
-            // The live stream may still use a different size when a setting is saved for later.
-            if (tier == null || (tier.fixed != null && !size.sameSize(tier.fixed))) return size.pixels();
-            return tier.label + " · " + size.pixels();
+            return tier == Tier.AUTO ? "自动 · " + size.pixels() : size.pixels();
         }
 
         boolean selectedBy(Choice current) {
@@ -118,7 +112,7 @@ public final class FlashLinkVideoMode {
 
     String value() { return width + "x" + height; }
 
-    String pixels() { return width + " × " + height; }
+    String pixels() { return width + "×" + height; }
 
     private boolean sameSize(FlashLinkVideoMode other) {
         return width == other.width && height == other.height;
@@ -173,13 +167,19 @@ public final class FlashLinkVideoMode {
     }
 
     List<Choice> choices(Desktop desktop, Predicate<FlashLinkVideoMode> supported) {
+        return choices(desktop, supported, null);
+    }
+
+    List<Choice> choices(Desktop desktop, Predicate<FlashLinkVideoMode> supported, FlashLinkVideoMode confirmedAuto) {
         List<Choice> choices = new ArrayList<>();
         FlashLinkVideoMode match = desktop == null ? null : desktop.virtualMatch(this, supported);
         for (Tier tier : Tier.values()) {
             // The picker explicitly marks a virtual sync. Background resolution and fixed
             // choices never request a desktop change. Equal pixel values are distinct policies.
             boolean sync = tier == Tier.AUTO && match != null;
-            choices.add(new Choice(tier, sync ? match : requestedSize(tier, desktop, supported), sync));
+            FlashLinkVideoMode size = tier == Tier.AUTO && confirmedAuto != null
+                    ? confirmedAuto : requestedSize(tier, desktop, supported);
+            choices.add(new Choice(tier, sync ? match : size, sync));
         }
         return choices;
     }

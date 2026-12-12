@@ -456,21 +456,20 @@ class _ClientStreamSettingsCardState extends State<ClientStreamSettingsCard>
             runSpacing: 8,
             children: [
               _PillOption(
-                label: '自动',
+                label: '自动 · ${sizes.automatic.pixels}',
                 selected: mode == StreamResolutionMode.auto,
                 onTap: () => _save(settings.copyWith(
                   resolutionMode: StreamResolutionMode.auto,
                 )),
               ),
-              for (final choice in StreamResolutions.presets.entries)
+              for (final choice in StreamResolutions.presets)
                 _PillOption(
-                  label: choice.key,
-                  selected: mode == StreamResolutionMode.fixed &&
-                      saved == choice.value,
+                  label: choice.pixels,
+                  selected: mode == StreamResolutionMode.fixed && saved == choice,
                   onTap: () => _save(settings.copyWith(
                     resolutionMode: StreamResolutionMode.fixed,
-                    width: choice.value.$1,
-                    height: choice.value.$2,
+                    width: choice.$1,
+                    height: choice.$2,
                   )),
                 ),
             ],

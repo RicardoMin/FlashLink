@@ -49,14 +49,18 @@ public final class FlashLinkStreamSettings extends Activity {
 
     public static final class Page extends PreferenceFragment {
         private AlertDialog qualityDialog;
-        private boolean refreshPlayback;
+        private Preference picture;
 
         @Override public void onCreate(Bundle state) {
             super.onCreate(state);
             Activity activity = getActivity();
-            FlashLinkDisplaySettings.refresh(activity);
+            // Preserve the last confirmed automatic size when merely viewing settings.
+            // Game recalculates Auto for the current display before the next connection.
+            if (FlashLinkDisplaySettings.tier(activity) != FlashLinkVideoMode.Tier.AUTO) {
+                FlashLinkDisplaySettings.refresh(activity);
+            }
             // Run Moonlight's legacy value migrations before inflating any XML defaults.
-            PreferenceConfiguration config = PreferenceConfiguration.readPreferences(activity);
+            PreferenceConfiguration.readPreferences(activity);
             String page = activity.getIntent().getStringExtra(PAGE);
             if ("peripherals".equals(page)) {
                 activity.setTitle(R.string.fl_peripherals);
@@ -69,20 +73,15 @@ public final class FlashLinkStreamSettings extends Activity {
             } else {
                 activity.setTitle(R.string.fl_settings_title);
                 addPreferencesFromResource(R.xml.fl_playback);
-                configurePlayback(config);
+                configurePlayback();
             }
             styleGroup(getPreferenceScreen());
         }
 
         @Override public void onResume() {
             super.onResume();
-            if (refreshPlayback) {
-                refreshPlayback = false;
-                // Advanced settings can change which decoder is allowed for the next session.
-                FlashLinkDisplaySettings.refresh(getActivity());
-                findPreference("quality").setSummary(quality(PreferenceConfiguration.readPreferences(getActivity()))
-                        .playbackSummary());
-            }
+            // The in-stream controls can update these preferences while this page is away.
+            if (picture != null) updatePictureSummary();
         }
 
         @Override public void onViewCreated(View view, Bundle state) {
@@ -100,33 +99,39 @@ public final class FlashLinkStreamSettings extends Activity {
             super.onDestroyView();
         }
 
-        private void configurePlayback(PreferenceConfiguration config) {
-            Preference picture = findPreference("quality");
-            picture.setSummary(quality(config).playbackSummary());
+        private void updatePictureSummary() {
+            Activity activity = getActivity();
+            FlashLinkQuality current = FlashLinkDisplaySettings.quality(activity);
+            FlashLinkVideoMode.Choice choice = new FlashLinkVideoMode.Choice(FlashLinkDisplaySettings.tier(activity),
+                    new FlashLinkVideoMode(current.width, current.height), false);
+            picture.setSummary(current.playbackSummary(choice.label()));
+        }
+
+        private void configurePlayback() {
+            picture = findPreference("quality");
             picture.setOnPreferenceClickListener(pref -> {
                 Activity activity = getActivity();
-                FlashLinkQuality active = quality(PreferenceConfiguration.readPreferences(activity));
+                FlashLinkQuality active = FlashLinkDisplaySettings.quality(activity);
                 qualityDialog = new FlashLinkQualityDialog(activity, active, selected -> {
                     PreferenceConfiguration.saveStreamQuality(activity, selected.width, selected.height,
                             selected.fps, selected.bitrateKbps);
-                    pref.setSummary(selected.playbackSummary());
                 }).show();
-                qualityDialog.setOnDismissListener(dialog -> qualityDialog = null);
+                // Refresh after the dialog has persisted both the dimensions and the selected tier.
+                qualityDialog.setOnDismissListener(dialog -> {
+                    if (dialog != qualityDialog) return;
+                    qualityDialog = null;
+                    updatePictureSummary();
+                });
                 return true;
             });
             FlashLinkAudio.addPreferences((PreferenceCategory) findPreference("picture_and_sound"));
             addSensitivity((PreferenceCategory) findPreference("touch"));
             for (String key : new String[]{"peripherals", "advanced"}) {
                 findPreference(key).setOnPreferenceClickListener(pref -> {
-                    refreshPlayback = "advanced".equals(pref.getKey());
                     startActivity(new Intent(getActivity(), FlashLinkStreamSettings.class).putExtra(PAGE, pref.getKey()));
                     return true;
                 });
             }
-        }
-
-        private static FlashLinkQuality quality(PreferenceConfiguration config) {
-            return new FlashLinkQuality(config.width, config.height, config.fps, config.bitrate);
         }
 
         private void configureAdvanced() {

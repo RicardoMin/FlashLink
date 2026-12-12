@@ -27,12 +27,12 @@ public final class FlashLinkResolutionTest {
         assert choices.get(0).tier == FlashLinkVideoMode.Tier.AUTO;
         String[] keys = {"P720", "P1080", "P1440", "P2160"};
         String[] values = {"1280x720", "1920x1080", "2560x1440", "3840x2160"};
-        String[] labels = {"720p", "1080p", "2K", "4K"};
+        String[] labels = {"1280×720", "1920×1080", "2560×1440", "3840×2160"};
         for (int i = 0; i < keys.length; i++) {
             FlashLinkVideoMode.Choice choice = choices.get(i + 1);
             assert choice.tier == FlashLinkVideoMode.Tier.saved(keys[i]);
             assert choice.size.value().equals(values[i]) && choice.size.liveSize();
-            assert choice.pickerLabel().equals(labels[i] + " · " + choice.size.pixels());
+            assert choice.pickerLabel().equals(labels[i]) && choice.label().equals(labels[i]);
             assert !choice.matchVirtual;
             assert choice.selectedBy(choice) && !choice.selectedBy(choices.get(0));
         }
@@ -42,11 +42,24 @@ public final class FlashLinkResolutionTest {
         FlashLinkVideoMode phone = FlashLinkVideoMode.landscape(1080, 2400);
         List<FlashLinkVideoMode.Choice> local = phone.choices(null, mode -> true);
         checkFixedChoices(local);
-        assert local.get(0).label().equals("自动 · 2400 × 1080");
+        assert local.get(0).label().equals("自动 · 2400×1080");
+        // Once Auto has fitted a remote desktop, both entry points show the confirmed pixels.
+        FlashLinkVideoMode fitted = new FlashLinkVideoMode(1728, 1080);
+        List<FlashLinkVideoMode.Choice> settings = phone.choices(null, mode -> true, fitted);
+        List<FlashLinkVideoMode.Choice> inGame = phone.choices(
+                FlashLinkVideoMode.Desktop.parse("DESKTOP/1 OK 2560 1600 PRIMARY"), mode -> false, fitted);
+        assert settings.get(0).pickerLabel().equals("自动 · 1728×1080");
+        for (int i = 0; i < settings.size(); i++) {
+            assert settings.get(i).pickerLabel().equals(inGame.get(i).pickerLabel());
+        }
+        FlashLinkVideoMode tablet = new FlashLinkVideoMode(2560, 1600);
+        assert tablet.choices(null, mode -> true).get(0).pickerLabel().equals("自动 · 2560×1600");
         FlashLinkVideoMode small = new FlashLinkVideoMode(1280, 720);
         List<FlashLinkVideoMode.Choice> limited = small.choices(null, m -> m.width <= 1280);
         checkFixedChoices(limited);
         assert limited.get(0).size.value().equals(limited.get(1).size.value());
+        assert limited.get(0).pickerLabel().equals("自动 · 1280×720");
+        assert limited.get(1).pickerLabel().equals("1280×720");
         assert !limited.get(0).selectedBy(limited.get(1));
         assert limited.get(0).selectedBy(limited.get(0));
         // A legacy size that matches a standard tier should check that row, never Auto.
@@ -124,7 +137,7 @@ public final class FlashLinkResolutionTest {
         assert wide.resolve(FlashLinkVideoMode.Tier.AUTO, vdd, m -> true).value().equals("1728x1080");
         List<FlashLinkVideoMode.Choice> virtual = wide.choices(vdd, mode -> true);
         assert virtual.get(0).matchVirtual && virtual.get(0).size.value().equals("2400x1080");
-        assert virtual.get(0).pickerLabel().equals("自动 · 2400 × 1080（同步虚拟屏）");
+        assert virtual.get(0).pickerLabel().equals("自动 · 2400×1080（同步虚拟屏）");
         checkFixedChoices(virtual);
         assert !virtual.get(0).selectedBy(wide.startup("AUTO", null, m -> true));
         assert wide.resolve(FlashLinkVideoMode.Tier.P1080, vdd, m -> false).value().equals("1920x1080");
@@ -141,7 +154,7 @@ public final class FlashLinkResolutionTest {
         String largeReply = FlashLinkDisplayControl.readLine(new ByteArrayInputStream(
                 "DESKTOP/1 OK 16384 10240 PRIMARY\n".getBytes(StandardCharsets.US_ASCII)));
         FlashLinkVideoMode.Desktop large = FlashLinkVideoMode.Desktop.parse(largeReply);
-        assert large != null && large.mode.pixels().contains("16384 × 10240") && !large.mode.liveSize();
+        assert large != null && large.mode.pixels().contains("16384×10240") && !large.mode.liveSize();
         for (String invalid : new String[]{"NO", "DESKTOP/1 UNAVAILABLE", "DESKTOP/1 OK 0 1600 PRIMARY",
                 "DESKTOP/1 OK 67456 1080 PRIMARY", "DESKTOP/1 OK 2560 1600 SECONDARY",
                 "DESKTOP/1 OK 2560 1600 PRIMARY extra", "DESKTOP/1 OK 2560 -1 PRIMARY"}) {

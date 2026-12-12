@@ -102,7 +102,8 @@ final class FlashLinkQualityDialog {
 
         FlashLinkVideoMode panel = FlashLinkDisplaySettings.panel(activity);
         FlashLinkVideoMode.Tier saved = FlashLinkDisplaySettings.tier(activity);
-        selected = new FlashLinkVideoMode.Choice(saved, new FlashLinkVideoMode(active.width, active.height), false);
+        FlashLinkVideoMode savedSize = new FlashLinkVideoMode(active.width, active.height);
+        selected = new FlashLinkVideoMode.Choice(saved, savedSize, false);
         Button resolution = new Button(builder.getContext(), null, android.R.attr.borderlessButtonStyle);
         resolution.setTextSize(14);
         resolution.setTextColor(palette.accentText);
@@ -157,11 +158,8 @@ final class FlashLinkQualityDialog {
             apply.setEnabled(selected.matchVirtual || selected.tier != saved || !active.equals(target));
         };
         Runnable openPicker = () -> {
-            List<FlashLinkVideoMode.Choice> choices = panel.choices(desktop, supported);
-            if (choices.isEmpty()) {
-                Toast.makeText(activity, "当前设备暂不支持切换分辨率。", Toast.LENGTH_SHORT).show();
-                return;
-            }
+            List<FlashLinkVideoMode.Choice> choices = panel.choices(desktop, supported,
+                    saved == FlashLinkVideoMode.Tier.AUTO ? savedSize : null);
             FlashLinkResolutionPicker.show(activity, game != null, choices, selected, choice -> {
                 if (!dialog.isShowing()) return;
                 selected = choice;
@@ -244,29 +242,24 @@ final class FlashLinkQualityDialog {
     }
 
     private FlashLinkQuality liveTarget(FlashLinkQuality target, FlashLinkVideoMode.Tier saved) {
-        return game.deferredQuality.liveTarget(game.currentQuality(), target, selected.matchVirtual || selected.tier != saved);
+        return active.liveTarget(game.currentQuality(), target, selected.matchVirtual || selected.tier != saved);
     }
 
     // A change back to the current live value cancels a deferred edit without
     // sending a request. Other live edits are persisted only on confirmation.
     private void saveDeferredEdits(FlashLinkQuality target, FlashLinkVideoMode.Tier saved, boolean nextSession) {
         FlashLinkQuality live = game.currentQuality();
-        FlashLinkQuality.Deferred pending = game.deferredQuality;
         boolean sameSize = target.width == live.width && target.height == live.height;
         if ((nextSession || sameSize) &&
                 (target.width != active.width || target.height != active.height || selected.tier != saved)) {
             PreferenceConfiguration.saveStreamSize(activity, target.width, target.height);
             if (selected.tier != null) FlashLinkDisplaySettings.remember(activity, selected.tier);
-            pending.width = sameSize ? 0 : target.width;
-            pending.height = sameSize ? 0 : target.height;
         }
         if (target.fps != active.fps && (nextSession || target.fps == live.fps)) {
             PreferenceConfiguration.saveStreamFrameRate(activity, target.fps);
-            pending.fps = target.fps == live.fps ? 0 : target.fps;
         }
         if (target.bitrateKbps != active.bitrateKbps && (nextSession || target.bitrateKbps == live.bitrateKbps)) {
             PreferenceConfiguration.saveStreamBitrate(activity, target.bitrateKbps);
-            pending.bitrateKbps = target.bitrateKbps == live.bitrateKbps ? 0 : target.bitrateKbps;
         }
     }
 
