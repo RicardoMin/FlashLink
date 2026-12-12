@@ -4,6 +4,7 @@
 //! `wan_bridge.exe` process via a short-lived session file (`turn.json`). They are never
 //! sent to the official signaling coordinator or echoed in UI snapshots.
 use super::store::atomic_write;
+use flashlink_host_core::ui_protocol::ClientResolutionMode;
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::io;
@@ -216,10 +217,18 @@ impl ClientConfigStore {
         let _guard = CONFIG_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         match fs::read(&self.stream_path) {
             Ok(bytes) if bytes.len() <= MAX_CONFIG_BYTES => {
-                serde_json::from_slice::<ClientStreamSettings>(&bytes)
+                let mut settings = serde_json::from_slice::<ClientStreamSettings>(&bytes)
                     .ok()
                     .filter(|s| s.validate().is_ok())
-                    .unwrap_or_default()
+                    .unwrap_or_default();
+                // Older releases wrote the default dimensions even when the
+                // user only changed the bitrate. Preserve other explicit sizes.
+                if settings.resolution_mode == ClientResolutionMode::Legacy
+                    && (settings.width, settings.height) == (1920, 1080)
+                {
+                    settings.resolution_mode = ClientResolutionMode::Auto;
+                }
+                settings
             }
             _ => ClientStreamSettings::default(),
         }
@@ -345,11 +354,13 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         let store = ClientConfigStore::new(&dir);
         let defaults = store.load_stream_settings();
+        assert_eq!(defaults.resolution_mode, ClientResolutionMode::Auto);
         assert_eq!(defaults.effective_bitrate_kbps(false), 15000);
         assert_eq!(defaults.effective_bitrate_kbps(true), 6000);
         assert!(defaults.capture_system_keys);
 
         let custom = ClientStreamSettings {
+            resolution_mode: ClientResolutionMode::Ultra,
             width: 2560,
             height: 1440,
             fps: 120,
@@ -363,6 +374,18 @@ mod tests {
         store.save_stream_settings(custom.clone()).unwrap();
         assert_eq!(store.load_stream_settings(), custom);
         assert_eq!(custom.effective_bitrate_kbps(true), 8000);
+        fs::write(
+            &store.stream_path,
+            r#"{"width":1920,"height":1080,"fps":90}"#,
+        )
+        .unwrap();
+        let migrated = store.load_stream_settings();
+        assert_eq!(migrated.resolution_mode, ClientResolutionMode::Auto);
+        assert_eq!(migrated.fps, 90);
+        fs::write(&store.stream_path, r#"{"width":2240,"height":1400}"#).unwrap();
+        let legacy = store.load_stream_settings();
+        assert_eq!(legacy.resolution_mode, ClientResolutionMode::Legacy);
+        assert_eq!((legacy.width, legacy.height), (2240, 1400));
         let _ = fs::remove_dir_all(&dir);
     }
 }

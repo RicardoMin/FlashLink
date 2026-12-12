@@ -5,8 +5,8 @@ import 'package:flutter/material.dart';
 
 import '../controller.dart';
 import '../protocol.dart';
+import '../stream_resolution.dart';
 import 'common.dart';
-import 'stream_resolution.dart';
 
 Future<void> showPersonalTurnDialog(
   BuildContext context,
@@ -322,7 +322,7 @@ class ClientTurnSettingsCard extends StatelessWidget {
   }
 }
 
-class ClientStreamSettingsCard extends StatelessWidget {
+class ClientStreamSettingsCard extends StatefulWidget {
   const ClientStreamSettingsCard({
     super.key,
     required this.settings,
@@ -332,28 +332,52 @@ class ClientStreamSettingsCard extends StatelessWidget {
   final ClientStreamSettings settings;
   final HostUiController controller;
 
-  List<(String, StreamSize, int, int)> get _presets {
-    final size = (settings.width, settings.height);
-    final standard = qualityPresetSize(size, high: false);
-    return [
-      ('流畅', standard, 60, 10000),
-      ('高清', standard, 60, 20000),
-      ('超清', qualityPresetSize(size, high: true), 120, 40000),
-    ];
+  @override
+  State<ClientStreamSettingsCard> createState() =>
+      _ClientStreamSettingsCardState();
+}
+
+class _ClientStreamSettingsCardState extends State<ClientStreamSettingsCard>
+    with WidgetsBindingObserver {
+  ClientStreamSettings get settings => widget.settings;
+
+  static const _presets = [
+    ('流畅', 60, 10000),
+    ('高清', 60, 20000),
+    ('超清', 120, 40000),
+  ];
+
+  @override
+  void initState() {
+    super.initState();
+    WidgetsBinding.instance.addObserver(this);
+  }
+
+  @override
+  void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
+    super.dispose();
+  }
+
+  @override
+  void didChangeMetrics() {
+    // A monitor change need not change the window's logical dimensions.
+    setState(() {});
   }
 
   static const _fpsOptions = <int>[30, 60, 90, 120, 144];
 
   void _save(ClientStreamSettings next) {
-    unawaited(controller.clientSaveStreamSettings(next));
+    final sizes = StreamResolutions.forView(View.of(context));
+    final (w, h) = sizes.resolve(next.resolutionMode, (next.width, next.height));
+    unawaited(widget.controller.clientSaveStreamSettings(
+      next.copyWith(width: w, height: h),
+    ));
   }
 
   String _activePresetName() {
-    for (final (name, (w, h), fps, kbps) in _presets) {
-      if (settings.width == w &&
-          settings.height == h &&
-          settings.fps == fps &&
-          settings.bitrateKbps == kbps) {
+    for (final (name, fps, kbps) in _presets) {
+      if (settings.fps == fps && settings.bitrateKbps == kbps) {
         return name;
       }
     }
@@ -366,6 +390,10 @@ class ClientStreamSettingsCard extends StatelessWidget {
     final directMbps = (settings.bitrateKbps / 1000).clamp(2.0, 80.0);
     final relayMbps = (settings.relayBitrateKbps / 1000).clamp(1.0, 30.0);
     final activePreset = _activePresetName();
+    final sizes = StreamResolutions.forView(View.of(context));
+    final mode = settings.resolutionMode;
+    final saved = (settings.width, settings.height);
+    final current = sizes.resolve(mode, saved);
 
     return FlCard(
       padding: const EdgeInsets.all(22),
@@ -386,14 +414,14 @@ class ClientStreamSettingsCard extends StatelessWidget {
                     ),
                     const SizedBox(height: 3),
                     Text(
-                      '${settings.width}×${settings.height} · ${settings.fps} FPS · 直连 ${directMbps.round()} Mbps / 中继 ${relayMbps.round()} Mbps',
+                      '${current.pixels} · ${settings.fps} FPS · 直连 ${directMbps.round()} Mbps / 中继 ${relayMbps.round()} Mbps',
                       style: TextStyle(fontSize: 12.5, color: palette.muted),
                     ),
                   ],
                 ),
               ),
               FlChip(
-                label: activePreset,
+                label: mode == StreamResolutionMode.auto ? '自动匹配' : activePreset,
                 icon: Icons.auto_awesome_rounded,
                 pink: true,
               ),
@@ -406,15 +434,13 @@ class ClientStreamSettingsCard extends StatelessWidget {
             spacing: 10,
             runSpacing: 10,
             children: [
-              for (final (name, size, fps, kbps) in _presets)
+              for (final (name, fps, kbps) in _presets)
                 _PresetCard(
                   title: name,
-                  subtitle: '${size.pixels} · ${fps}fps · ${kbps ~/ 1000}M',
+                  subtitle: '$fps FPS · ${kbps ~/ 1000} Mbps',
                   selected: activePreset == name,
                   onTap: () => _save(
                     settings.copyWith(
-                      width: size.$1,
-                      height: size.$2,
                       fps: fps,
                       bitrateKbps: kbps,
                     ),
@@ -425,11 +451,27 @@ class ClientStreamSettingsCard extends StatelessWidget {
           const SizedBox(height: 18),
           _SectionLabel('目标分辨率'),
           const SizedBox(height: 8),
-          StreamResolutionPicker(
-            selected: (settings.width, settings.height),
-            onChanged: (size) => _save(
-              settings.copyWith(width: size.$1, height: size.$2),
-            ),
+          Wrap(
+            spacing: 8,
+            runSpacing: 8,
+            children: [
+              for (final choice in sizes.choices(mode, saved).entries)
+                _PillOption(
+                  label: switch (choice.key) {
+                    StreamResolutionMode.auto => '自动 · ${choice.value.pixels}',
+                    StreamResolutionMode.legacy => '已保存 · ${choice.value.pixels}',
+                    _ => choice.value.pixels,
+                  },
+                  selected: mode == choice.key,
+                  onTap: () =>
+                      _save(settings.copyWith(resolutionMode: choice.key)),
+                ),
+            ],
+          ),
+          const SizedBox(height: 7),
+          Text(
+            '自动匹配本机屏幕，分辨率调整在下次连接时生效。',
+            style: TextStyle(fontSize: 12, color: palette.muted),
           ),
           const SizedBox(height: 16),
           _SectionLabel('目标帧率'),

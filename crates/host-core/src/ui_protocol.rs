@@ -43,18 +43,24 @@ pub enum ClientMsg {
         name: String,
         address: String,
         port: u16,
+        stream_sizes: Option<ClientStreamSizes>,
     },
     ClientConnectManual {
         address: String,
         port: Option<u16>,
+        stream_sizes: Option<ClientStreamSizes>,
     },
     ClientConnectPaired {
         id: String,
+        stream_sizes: Option<ClientStreamSizes>,
     },
     ClientPairWanCode {
         code: String,
+        stream_sizes: Option<ClientStreamSizes>,
     },
-    ClientRetrySession,
+    ClientRetrySession {
+        stream_sizes: Option<ClientStreamSizes>,
+    },
     ClientCancelSession,
     ClientRemovePaired {
         id: String,
@@ -81,6 +87,8 @@ pub enum ClientMsg {
     ClientSaveStreamSettings {
         width: u32,
         height: u32,
+        #[serde(default)]
+        resolution_mode: ClientResolutionMode,
         fps: u32,
         bitrate_kbps: u32,
         relay_bitrate_kbps: u32,
@@ -379,8 +387,32 @@ pub struct PersonalTurnPublic {
     pub relay_only: bool,
 }
 
+/// Missing in pre-adaptive settings. Keep explicit sizes from these versions.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ClientResolutionMode {
+    #[default]
+    Legacy,
+    Auto,
+    Smooth,
+    Hd,
+    Ultra,
+}
+
+/// All choices for the controller's current monitor, attached to the connect
+/// request so the backend can use its latest settings even before a UI refresh.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClientStreamSizes {
+    pub auto: [u32; 2],
+    pub smooth: [u32; 2],
+    pub hd: [u32; 2],
+    pub ultra: [u32; 2],
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ClientStreamSettings {
+    #[serde(default)]
+    pub resolution_mode: ClientResolutionMode,
     #[serde(default = "default_stream_width")]
     pub width: u32,
     #[serde(default = "default_stream_height")]
@@ -426,6 +458,7 @@ fn default_scale_mode() -> String {
 impl Default for ClientStreamSettings {
     fn default() -> Self {
         Self {
+            resolution_mode: ClientResolutionMode::Auto,
             width: default_stream_width(),
             height: default_stream_height(),
             fps: default_stream_fps(),
@@ -440,6 +473,26 @@ impl Default for ClientStreamSettings {
 }
 
 impl ClientStreamSettings {
+    pub fn for_display(mut self, sizes: Option<ClientStreamSizes>) -> Self {
+        let Some(sizes) = sizes else { return self };
+        let [width, height] = match self.resolution_mode {
+            ClientResolutionMode::Legacy => return self,
+            ClientResolutionMode::Auto => sizes.auto,
+            ClientResolutionMode::Smooth => sizes.smooth,
+            ClientResolutionMode::Hd => sizes.hd,
+            ClientResolutionMode::Ultra => sizes.ultra,
+        };
+        if (640..=3840).contains(&width)
+            && (480..=2160).contains(&height)
+            && width.is_multiple_of(2)
+            && height.is_multiple_of(2)
+        {
+            self.width = width;
+            self.height = height;
+        }
+        self
+    }
+
     pub fn validate(&self) -> Result<(), String> {
         if !(640..=3840).contains(&self.width) || !(480..=2160).contains(&self.height) {
             return Err("分辨率须在 640x480 至 3840x2160 之间。".into());
@@ -506,4 +559,43 @@ pub struct Snapshot {
     pub firewall_available: bool,
     pub firewall_busy: bool,
     pub report_busy: bool,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stream_size_uses_the_saved_mode_and_this_connection_only() {
+        let msg: ClientMsg = serde_json::from_str(
+            r#"{"type":"client_connect_paired","id":"desktop","stream_sizes":{
+                "auto":[2560,1600],"smooth":[1152,720],"hd":[1728,1080],"ultra":[2304,1440]
+            }}"#,
+        )
+        .unwrap();
+        let ClientMsg::ClientConnectPaired { stream_sizes, .. } = msg else {
+            panic!("expected a paired connection");
+        };
+        let mut settings = ClientStreamSettings::default();
+        for (mode, size) in [
+            (ClientResolutionMode::Auto, (2560, 1600)),
+            (ClientResolutionMode::Smooth, (1152, 720)),
+            (ClientResolutionMode::Hd, (1728, 1080)),
+            (ClientResolutionMode::Ultra, (2304, 1440)),
+            (ClientResolutionMode::Legacy, (1920, 1080)),
+        ] {
+            settings.resolution_mode = mode;
+            let resolved = settings.clone().for_display(stream_sizes);
+            assert_eq!((resolved.width, resolved.height), size);
+            assert_eq!(settings.clone().for_display(None), settings);
+        }
+        let mut bad = stream_sizes.unwrap();
+        bad.auto = [123, 9999];
+        settings.resolution_mode = ClientResolutionMode::Auto;
+        assert_eq!(settings.clone().for_display(Some(bad)), settings);
+        assert_eq!(
+            serde_json::from_str::<ClientMsg>(r#"{"type":"client_retry_session"}"#).unwrap(),
+            ClientMsg::ClientRetrySession { stream_sizes: None }
+        );
+    }
 }

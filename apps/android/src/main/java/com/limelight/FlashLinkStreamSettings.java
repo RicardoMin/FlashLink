@@ -49,10 +49,12 @@ public final class FlashLinkStreamSettings extends Activity {
 
     public static final class Page extends PreferenceFragment {
         private AlertDialog qualityDialog;
+        private boolean refreshPlayback;
 
         @Override public void onCreate(Bundle state) {
             super.onCreate(state);
             Activity activity = getActivity();
+            FlashLinkDisplaySettings.refresh(activity);
             // Run Moonlight's legacy value migrations before inflating any XML defaults.
             PreferenceConfiguration config = PreferenceConfiguration.readPreferences(activity);
             String page = activity.getIntent().getStringExtra(PAGE);
@@ -70,6 +72,17 @@ public final class FlashLinkStreamSettings extends Activity {
                 configurePlayback(config);
             }
             styleGroup(getPreferenceScreen());
+        }
+
+        @Override public void onResume() {
+            super.onResume();
+            if (refreshPlayback) {
+                refreshPlayback = false;
+                // Advanced settings can change which decoder is allowed for the next session.
+                FlashLinkDisplaySettings.refresh(getActivity());
+                findPreference("quality").setSummary(quality(PreferenceConfiguration.readPreferences(getActivity()))
+                        .playbackSummary());
+            }
         }
 
         @Override public void onViewCreated(View view, Bundle state) {
@@ -105,6 +118,7 @@ public final class FlashLinkStreamSettings extends Activity {
             addSensitivity((PreferenceCategory) findPreference("touch"));
             for (String key : new String[]{"peripherals", "advanced"}) {
                 findPreference(key).setOnPreferenceClickListener(pref -> {
+                    refreshPlayback = "advanced".equals(pref.getKey());
                     startActivity(new Intent(getActivity(), FlashLinkStreamSettings.class).putExtra(PAGE, pref.getKey()));
                     return true;
                 });
