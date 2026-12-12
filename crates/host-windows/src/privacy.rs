@@ -1,7 +1,8 @@
 //! The guard runs outside Sunshine's kill-on-close job. Its stdin is a private, inherited pipe;
 //! closing the host drops the pipe, even when the GUI is killed before doing normal cleanup.
 use super::{
-    privacy_display::{self, Target, Topology},
+    lan::{VirtualSize, VIRTUAL_DESKTOP_TIMEOUT},
+    privacy_display::{self, DisplayCheck, Target, Topology},
     privacy_driver, privacy_shutdown,
     privacy_time::{State, Timer},
     privacy_vdd_protocol, privacy_vdd_service,
@@ -614,8 +615,46 @@ fn lock_before_restore(dir: &Path, journal: &Journal) -> bool {
     }
 }
 
+// A shared deadline also correlates replies on the private pipe. Requests are
+// serialized by the host, but a timed-out reply can arrive during a later call.
+fn unix_ms() -> u128 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis()
+}
+
+#[derive(Clone, Copy)]
+struct Resize {
+    expires: u128,
+    size: VirtualSize,
+}
+
+impl Resize {
+    fn parse(line: &str) -> Option<Self> {
+        let (expires, pixels) = line.strip_prefix("resize ")?.split_once(' ')?;
+        Some(Self {
+            expires: expires.parse().ok()?,
+            size: VirtualSize::parse(pixels)?,
+        })
+    }
+
+    fn current(&self, confirmed_at: u128, now: u128) -> bool {
+        self.expires
+            .checked_sub(VIRTUAL_DESKTOP_TIMEOUT.as_millis())
+            .is_some_and(|received| {
+                confirmed_at <= received && received <= now && now < self.expires
+            })
+    }
+
+    fn reply(&self, ok: bool) {
+        report(&format!("resized {} {ok}", self.expires));
+    }
+}
+
 enum Control {
     Beat(Instant),
+    Resize(Resize),
     End,
 }
 
@@ -630,6 +669,7 @@ fn pending_controls(rx: &mpsc::Receiver<Control>, latest: &mut Instant) -> Guard
     loop {
         match rx.try_recv() {
             Ok(Control::Beat(t)) => *latest = t,
+            Ok(Control::Resize(request)) => request.reply(false),
             Ok(Control::End) => return GuardIntent::Restore,
             Err(mpsc::TryRecvError::Empty) => return GuardIntent::Continue,
             Err(mpsc::TryRecvError::Disconnected) => return GuardIntent::Lock,
@@ -692,9 +732,8 @@ pub fn run(dir: &Path, engine: Option<u32>) -> Result<(), String> {
         return Err("请在当前已解锁的 Windows 桌面开启隐私。".into());
     }
     let original = Topology::active()?;
-    if !original.has_physical_output() {
-        return Err("当前没有可保护的物理显示器。".into());
-    }
+    // Capture the physical pixels and DPI before enabling MttVDD can change the primary.
+    let desktop = original.privacy_desktop()?;
     let mut id = [0u8; 16];
     getrandom::fill(&mut id).map_err(|e| e.to_string())?;
     let journal = Journal {
@@ -722,6 +761,13 @@ pub fn run(dir: &Path, engine: Option<u32>) -> Result<(), String> {
                     // The host saw Windows end this session. Never lock afterwards.
                     privacy_shutdown::mark_ending();
                     break;
+                }
+                Ok(s) if s.starts_with("resize ") => {
+                    if let Some(request) = Resize::parse(&s) {
+                        if tx.send(Control::Resize(request)).is_err() {
+                            break;
+                        }
+                    }
                 }
                 _ => break,
             }
@@ -841,7 +887,7 @@ pub fn run(dir: &Path, engine: Option<u32>) -> Result<(), String> {
     if intent != GuardIntent::Continue {
         return rollback(&mut vdd_lease, intent, "防窥切换已中止。".into());
     }
-    let mut plan = match Topology::virtual_only_plan(dir, &original).and_then(|mut plan| {
+    let mut plan = match Topology::virtual_only_plan(dir, desktop).and_then(|mut plan| {
         plan.activate(dir)?;
         Ok(plan)
     }) {
@@ -859,11 +905,12 @@ pub fn run(dir: &Path, engine: Option<u32>) -> Result<(), String> {
         Some(started + Duration::from_millis(2200)),
     ];
     let mut display_failed = true;
-    if plan.still_private(dir) {
+    if plan.still_private(dir, DisplayCheck::Initial) {
         let mut confirming_display = false;
         display_failed = false;
         icons.align();
         record(dir, "private");
+        let mut confirmed_at = unix_ms();
         report("PRIVATE");
         loop {
             let poll = if started.elapsed() < Duration::from_secs(35) {
@@ -888,7 +935,9 @@ pub fn run(dir: &Path, engine: Option<u32>) -> Result<(), String> {
                 record(dir, "guard_engine_exited");
                 break;
             }
-            if matches!(received, Ok(Control::End)) {
+            if matches!(received, Ok(Control::End))
+                || fs::read_to_string(dir.join(MANUAL)).is_ok_and(|id| id == journal.transaction)
+            {
                 // END is issued only by the local user or a verified running viewer.
                 // The final heartbeat can already be old when its TLS request arrives.
                 release_vdd_lease(dir, &mut vdd_lease);
@@ -905,7 +954,24 @@ pub fn run(dir: &Path, engine: Option<u32>) -> Result<(), String> {
                 now,
                 matches!(received, Ok(Control::Beat(ts)) if now.duration_since(ts) < Duration::from_secs(1)),
             );
-            if !plan.still_private(dir) {
+            // Only the guard writes CCD. A resize cannot race our hotplug repair,
+            // lease release or restoration, and is never itself a heartbeat.
+            if let Ok(Control::Resize(request)) = received {
+                let allowed = || {
+                    request.current(confirmed_at, unix_ms())
+                        && latest.elapsed() < super::privacy_time::STALE
+                        && !privacy_shutdown::ending()
+                        && locked() == Some(false)
+                        && unsafe { WaitForSingleObject(engine.as_raw_handle(), 0) }
+                            == windows_sys::Win32::Foundation::WAIT_TIMEOUT
+                };
+                let ok = state == State::Playing
+                    && !confirming_display
+                    && allowed()
+                    && plan.resize(dir, request.size, allowed);
+                request.reply(ok);
+            }
+            if !plan.still_private(dir, DisplayCheck::Monitoring) {
                 if !confirming_display {
                     report("CONFIRMING");
                     confirming_display = true;
@@ -921,7 +987,6 @@ pub fn run(dir: &Path, engine: Option<u32>) -> Result<(), String> {
                 }
                 match plan.reapply_if_known_displays(
                     dir,
-                    &original,
                     &journal.targets,
                     privacy_vdd_protocol::reapply_persistence(dynamic_vdd),
                 ) {
@@ -944,6 +1009,7 @@ pub fn run(dir: &Path, engine: Option<u32>) -> Result<(), String> {
                 ];
             } else {
                 if confirming_display {
+                    confirmed_at = unix_ms();
                     report(if state == State::Playing {
                         "PRIVATE"
                     } else {
@@ -964,6 +1030,7 @@ pub fn run(dir: &Path, engine: Option<u32>) -> Result<(), String> {
                 break;
             }
             if state != last {
+                confirmed_at = unix_ms();
                 record(
                     dir,
                     if state == State::Playing {
@@ -1002,6 +1069,7 @@ pub fn run(dir: &Path, engine: Option<u32>) -> Result<(), String> {
 pub struct Guard {
     pub last: Instant,
     pub messages: mpsc::Receiver<String>,
+    resized: mpsc::Receiver<(u128, bool)>,
     child: Child,
     reader: Option<thread::JoinHandle<()>>,
     pipe: Option<ChildStdin>,
@@ -1032,8 +1100,17 @@ impl Guard {
         }
         let out = child.stdout.take().unwrap();
         let (tx, messages) = mpsc::channel();
+        let (resize_tx, resized) = mpsc::channel();
         let reader = thread::spawn(move || {
             for s in io::BufReader::new(out).lines().map_while(Result::ok) {
+                if let Some(result) = s.strip_prefix("resized ") {
+                    if let Some((id, ok)) = result.split_once(' ') {
+                        if let Ok(id) = id.parse() {
+                            let _ = resize_tx.send((id, ok == "true"));
+                        }
+                    }
+                    continue;
+                }
                 if tx.send(s).is_err() {
                     break;
                 }
@@ -1042,6 +1119,7 @@ impl Guard {
         Ok(Self {
             last: beat,
             messages,
+            resized,
             reader: Some(reader),
             child,
             pipe: Some(pipe),
@@ -1057,6 +1135,31 @@ impl Guard {
     }
     pub fn ending(&self) -> bool {
         self.pipe.is_none()
+    }
+    pub fn resize(&mut self, size: VirtualSize, deadline: Instant) -> bool {
+        let Some(pipe) = self.pipe.as_mut() else {
+            return false;
+        };
+        let expires = unix_ms()
+            + deadline
+                .saturating_duration_since(Instant::now())
+                .as_millis();
+        let (width, height) = size.pixels();
+        if Instant::now() >= deadline
+            || privacy_shutdown::ending()
+            || writeln!(pipe, "resize {expires} {width} {height}").is_err()
+        {
+            return false;
+        }
+        while let Ok((id, ok)) = self
+            .resized
+            .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+        {
+            if id == expires {
+                return ok && Instant::now() < deadline;
+            }
+        }
+        false
     }
     pub fn finish(&mut self, dir: &Path, reason: &str) {
         if self.pipe.is_some() {
@@ -1172,9 +1275,76 @@ pub fn request_local_restore(dir: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// Setup must never stop the guard or remove its files while it is restoring.
+/// Hold the same lock until the host is gone to prevent a new private session.
+pub(crate) fn restore_for_setup(dir: &Path) -> Result<Option<File>, String> {
+    let exists = |path: &Path| path.try_exists().map_err(|e| e.to_string());
+    if !exists(dir)? {
+        return Ok(None);
+    }
+    let pending = dir.join(MARKER);
+    let deferred = dir.join(DEFERRED_MARKER);
+    let lock = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(dir.join("privacy-guard.lock"))
+        .map_err(|e| e.to_string())?;
+    let deadline = Instant::now() + Duration::from_secs(35);
+    let mut requested = false;
+    let mut child = None;
+    loop {
+        if exists(&pending)? {
+            if !requested {
+                request_local_restore(dir)?;
+                requested = true;
+            }
+            if child.is_none() {
+                child = recover_if_abandoned(dir)?;
+            }
+        } else {
+            match lock.try_lock() {
+                Ok(()) if exists(&pending)? => lock.unlock().map_err(|e| e.to_string())?,
+                Ok(()) => break,
+                Err(fs::TryLockError::WouldBlock) => {}
+                Err(fs::TryLockError::Error(e)) => return Err(e.to_string()),
+            }
+        }
+        if Instant::now() >= deadline {
+            return Err("防窥会话尚未结束。请在主机关闭防窥并确认实体屏恢复后重试。".into());
+        }
+        thread::sleep(Duration::from_millis(200));
+    }
+    let deferred_restore = exists(&deferred)?;
+    if deferred_restore {
+        reconcile_deferred_restore(dir);
+        if exists(&deferred)? {
+            return Err("原显示布局尚未恢复。请连接之前的显示器并解锁电脑后重试。".into());
+        }
+    }
+    if (requested || deferred_restore) && !Topology::active()?.has_physical_output() {
+        return Err("未检测到已恢复的实体屏，请先恢复本机显示。".into());
+    }
+    Ok(Some(lock))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn virtual_mode_requests_cannot_outlive_the_confirmed_private_desktop() {
+        let start = 5000;
+        let expires = start + VIRTUAL_DESKTOP_TIMEOUT.as_millis();
+        let request = Resize::parse(&format!("resize {expires} 2400 1080")).unwrap();
+        assert!(request.current(start, start + 20));
+        assert!(!request.current(start + 1, start + 20));
+        assert!(!request.current(start, expires));
+        assert!(!request.current(start - 1, start - 1));
+        assert!(Resize::parse("resize 123 3840 2560").is_none());
+        assert!(Resize::parse("resize 123 2400 1080 1").is_none());
+    }
 
     #[test]
     fn guard_receives_only_its_engine_process() {
