@@ -6,6 +6,7 @@ import 'package:flutter/material.dart';
 import '../controller.dart';
 import '../protocol.dart';
 import 'common.dart';
+import 'stream_resolution.dart';
 
 Future<void> showPersonalTurnDialog(
   BuildContext context,
@@ -331,19 +332,15 @@ class ClientStreamSettingsCard extends StatelessWidget {
   final ClientStreamSettings settings;
   final HostUiController controller;
 
-  static const _presets = <(String, String, int, int, int, int)>[
-    ('流畅', '1080p · 60fps · 10M', 1920, 1080, 60, 10000),
-    ('高清', '1080p · 60fps · 20M', 1920, 1080, 60, 20000),
-    ('超清', '2K · 120fps · 40M', 2560, 1440, 120, 40000),
-  ];
-
-  static const _resolutions = <(int, int, String)>[
-    (1280, 720, '720p'),
-    (1600, 900, '900p'),
-    (1920, 1080, '1080p'),
-    (2560, 1440, '2K'),
-    (3840, 2160, '4K'),
-  ];
+  List<(String, StreamSize, int, int)> get _presets {
+    final size = (settings.width, settings.height);
+    final standard = qualityPresetSize(size, high: false);
+    return [
+      ('流畅', standard, 60, 10000),
+      ('高清', standard, 60, 20000),
+      ('超清', qualityPresetSize(size, high: true), 120, 40000),
+    ];
+  }
 
   static const _fpsOptions = <int>[30, 60, 90, 120, 144];
 
@@ -352,7 +349,7 @@ class ClientStreamSettingsCard extends StatelessWidget {
   }
 
   String _activePresetName() {
-    for (final (name, _, w, h, fps, kbps) in _presets) {
+    for (final (name, (w, h), fps, kbps) in _presets) {
       if (settings.width == w &&
           settings.height == h &&
           settings.fps == fps &&
@@ -409,15 +406,15 @@ class ClientStreamSettingsCard extends StatelessWidget {
             spacing: 10,
             runSpacing: 10,
             children: [
-              for (final (name, desc, w, h, fps, kbps) in _presets)
+              for (final (name, size, fps, kbps) in _presets)
                 _PresetCard(
                   title: name,
-                  subtitle: desc,
+                  subtitle: '${size.pixels} · ${fps}fps · ${kbps ~/ 1000}M',
                   selected: activePreset == name,
                   onTap: () => _save(
                     settings.copyWith(
-                      width: w,
-                      height: h,
+                      width: size.$1,
+                      height: size.$2,
                       fps: fps,
                       bitrateKbps: kbps,
                     ),
@@ -428,17 +425,11 @@ class ClientStreamSettingsCard extends StatelessWidget {
           const SizedBox(height: 18),
           _SectionLabel('目标分辨率'),
           const SizedBox(height: 8),
-          Wrap(
-            spacing: 8,
-            runSpacing: 8,
-            children: [
-              for (final (w, h, label) in _resolutions)
-                _PillOption(
-                  label: '$label ($w×$h)',
-                  selected: settings.width == w && settings.height == h,
-                  onTap: () => _save(settings.copyWith(width: w, height: h)),
-                ),
-            ],
+          StreamResolutionPicker(
+            selected: (settings.width, settings.height),
+            onChanged: (size) => _save(
+              settings.copyWith(width: size.$1, height: size.$2),
+            ),
           ),
           const SizedBox(height: 16),
           _SectionLabel('目标帧率'),
