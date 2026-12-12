@@ -14,6 +14,8 @@ mod gui;
 #[cfg(windows)]
 mod host_update;
 #[cfg(windows)]
+mod lan_diagnostics;
+#[cfg(windows)]
 mod privacy;
 #[cfg(windows)]
 mod privacy_display;
@@ -77,6 +79,9 @@ fn main() -> ExitCode {
     {
         let mut args = env::args_os().skip(1);
         let op = args.next();
+        if op.as_deref() == Some(std::ffi::OsStr::new(lan_diagnostics::PRIVATE_ARGUMENT)) {
+            return lan_diagnostics::set_private_elevated(args);
+        }
         if let Some(result) = setup::dispatch(op.as_deref(), env::args_os().skip(2)) {
             return match result {
                 Ok(()) => ExitCode::SUCCESS,

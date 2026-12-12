@@ -123,6 +123,10 @@ ViGEmBus 是已归档的第三方项目，仓库不内置其二进制。主机�
 
 安装向导用一次 UAC 授权启动系统组件进程。该进程核对调用方与 Windows 会话，按固定组件名接收请求并逐项回报结果。失败项可单独重试。FlashLink Stream 由 MSI 部署到受保护的系统目录，VDD 服务也使用单独的受保护副本。六条入站规则只允许专用网络的本地子网访问发现、审批和串流端口，分别绑定主程序、普通引擎和系统引擎。[授权与通信](../crates/host-windows/src/setup/machine.rs) · [组件部署](../crates/host-windows/src/setup_components.rs) · [防火墙](../crates/host-windows/assets/firewall.ps1)
 
+安装完成页在后台分别检查物理 Wi-Fi、以太网连接和防火墙规则。只有安装向导接受更改网络类别的请求。用户确认后，独立的 UAC 进程会核对调用者、网卡、地址、网关和连接时间，只对仍然匹配的单个公用网络执行更改并复查。[连接识别](../crates/host-windows/assets/lan-profile.ps1) · [规则核对](../crates/host-windows/assets/check-firewall.ps1)
+
+「本机被控」开启且引擎在线时，控制面板只读检查当前网络、规则和监听端口。附近发现使用 UDP 47980，连接授权使用 TCP B−8，串流引擎检查 TCP B−5、B 和 B+21，其中 B 为实际基准端口。检查会核对监听进程，无法证明路由器允许其他设备访问。[本机检测](../crates/host-windows/src/lan_diagnostics.rs)
+
 卸载和覆盖安装先检查防窥恢复记录，等待守护进程恢复实体屏，然后持有守护锁直到主机退出。未完成的显示恢复会阻止后续操作。卸载按设备实例记录识别 FlashLink 安装的 MttVDD，只尝试移除本次新增且 INF 与内置内容一致的驱动包。Windows 仍在使用的共享包予以保留。ViGEmBus 与用户资料均需用户另行勾选才会删除。[显示恢复](../crates/host-windows/src/privacy.rs) · [虚拟屏设备归属](../crates/host-windows/src/privacy_driver_ownership.rs)
 
 ## 构建

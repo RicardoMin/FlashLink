@@ -7,6 +7,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
 import 'protocol.dart';
+import 'widgets/lan_card.dart';
 
 const _window = MethodChannel('flashlink/window');
 typedef Frame = Map<String, dynamic>;
@@ -59,7 +60,12 @@ class _SetupAppState extends State<SetupApp> {
       await _window.invokeMethod<void>('quit');
       return;
     }
-    await _window.invokeMethod<void>('setupBusy', true);
+    // Network checks are independent of the installer transaction. They
+    // receive lan_status, never the complete frame that clears setupBusy.
+    if (command['type'] != 'lan_check' &&
+        command['type'] != 'lan_make_private') {
+      await _window.invokeMethod<void>('setupBusy', true);
+    }
     _socket!.add(utf8.encode('${jsonEncode(command)}\n'));
     await _socket!.flush();
   }
@@ -106,6 +112,9 @@ class _SetupPageState extends State<SetupPage> {
   final _results = <String, Frame>{};
   Frame? _config;
   Frame? _summary;
+  LanStatus? _lan;
+  bool _skippedLan = false;
+  bool _changingLan = false;
   String? _error;
   String? _current;
   bool _started = false;
@@ -157,6 +166,11 @@ class _SetupPageState extends State<SetupPage> {
               }
               _current = null;
               _summary = event;
+            case 'lan_status':
+              if (!_remove && _summary?['installed'] == true) {
+                _lan = LanStatus.fromJson(event['status']);
+                if (!_lan!.busy) _changingLan = false;
+              }
           }
         }));
   }
@@ -185,6 +199,8 @@ class _SetupPageState extends State<SetupPage> {
     setState(() {
       _started = true;
       _summary = null;
+      _lan = null;
+      _skippedLan = false;
       _error = null;
     });
     unawaited(widget.send(retry
@@ -227,8 +243,8 @@ class _SetupPageState extends State<SetupPage> {
           ? '主机和本地数据已移除。'
           : '已保留配置、配对记录和日志，重新安装到原目录即可继续使用。';
     }
-    if (_upgrade || _reinstall) return '已保留原有配置和配对记录。打开主机后即可从原设备连接。';
-    return '打开主机后，在同一局域网的手机或平板上选择这台电脑进行配对。';
+    if (_upgrade || _reinstall) return '已保留原有配置和配对记录。打开主机后，可从原设备尝试连接。';
+    return '要让其他设备连接，请确认「本机被控」已开启。仅作控制端可跳过网络设置。';
   }
 
   @override
@@ -238,6 +254,7 @@ class _SetupPageState extends State<SetupPage> {
     }
     final p = FlPalette.of(context);
     final text = Theme.of(context).textTheme;
+    final compact = !_skippedLan && _lan?.warning != null;
     return Scaffold(
         body: Center(
             child: ConstrainedBox(
@@ -245,7 +262,7 @@ class _SetupPageState extends State<SetupPage> {
       child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
         Expanded(
             child: SingleChildScrollView(
-          padding: const EdgeInsets.fromLTRB(32, 26, 32, 18),
+          padding: EdgeInsets.fromLTRB(32, 26, 32, compact ? 6 : 18),
           child:
               Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
             Row(children: [
@@ -256,7 +273,7 @@ class _SetupPageState extends State<SetupPage> {
               Text('Windows   /   v${_config!['version']}',
                   style: text.labelMedium?.copyWith(color: p.muted)),
             ]),
-            const SizedBox(height: 22),
+            SizedBox(height: compact ? 10 : 22),
             Semantics(
                 liveRegion: true,
                 child: Text(_title,
@@ -264,7 +281,7 @@ class _SetupPageState extends State<SetupPage> {
                         ?.copyWith(fontWeight: FontWeight.w700))),
             const SizedBox(height: 6),
             Text(_intro, style: TextStyle(color: p.muted, height: 1.55)),
-            const SizedBox(height: 18),
+            SizedBox(height: compact ? 10 : 18),
             if (_error != null) _note(Icons.error_outline, _error!, p.danger),
             if (!_started)
               _form(p)
@@ -274,6 +291,20 @@ class _SetupPageState extends State<SetupPage> {
                     Icons.restart_alt_rounded, '请重启电脑，让驱动更改生效。', p.actionText),
               if (_summary?['hint'] case final String hint when hint.isNotEmpty)
                 _note(Icons.info_outline, hint, p.muted),
+              if (_lan case final status? when !_skippedLan) ...[
+                LanCard(
+                  status: status,
+                  changing: _changingLan,
+                  onCheck: () => widget.send({'type': 'lan_check'}),
+                  onMakePrivate: (token) {
+                    setState(() => _changingLan = true);
+                    return widget
+                        .send({'type': 'lan_make_private', 'token': token});
+                  },
+                  onSkip: () => setState(() => _skippedLan = true),
+                ),
+                const SizedBox(height: 12),
+              ],
               FlCard(
                   padding:
                       const EdgeInsets.symmetric(horizontal: 18, vertical: 6),
@@ -310,7 +341,7 @@ class _SetupPageState extends State<SetupPage> {
                                 : '关闭')),
                     if (_started && _failed)
                       OutlinedButton.icon(
-                          onPressed: _run,
+                          onPressed: _changingLan ? null : _run,
                           icon: const Icon(Icons.refresh_rounded),
                           label: const Text('重试失败项')),
                     if (!_started)
@@ -329,7 +360,9 @@ class _SetupPageState extends State<SetupPage> {
                                   : '开始安装')),
                     if (_summary?['installed'] == true)
                       FilledButton(
-                          onPressed: () => widget.send({'type': 'launch'}),
+                          onPressed: _changingLan
+                              ? null
+                              : () => widget.send({'type': 'launch'}),
                           child: const Text('打开 FlashLink')),
                   ]
                 ]))
@@ -442,7 +475,8 @@ class _SetupPageState extends State<SetupPage> {
                         : '未执行';
     return Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
       Padding(
-          padding: const EdgeInsets.symmetric(vertical: 13),
+          padding: EdgeInsets.symmetric(
+              vertical: _lan != null && !_skippedLan ? 6 : 13),
           child: Row(children: [
             if (active)
               const SizedBox.square(

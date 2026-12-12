@@ -271,6 +271,17 @@ class _EngineCard extends StatelessWidget {
               ],
             ),
           ),
+          if (controller.lan?.warning case final warning?
+              when snapshot.hostEnabled && state == EngineState.online) ...[
+            const SizedBox(height: 10),
+            Row(children: [
+              Icon(Icons.warning_amber_rounded, size: 20, color: palette.danger),
+              const SizedBox(width: 8),
+              Expanded(
+                child: Text(warning, style: TextStyle(color: palette.danger)),
+              ),
+            ]),
+          ],
           const SizedBox(height: 16),
           Wrap(
             spacing: 10,

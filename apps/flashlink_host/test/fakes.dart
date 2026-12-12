@@ -126,3 +126,45 @@ Snapshot sampleSnapshot({
 /// Welcome frame carrying [snapshot].
 WelcomeMessage welcome(Snapshot snapshot) =>
     WelcomeMessage(protocol: hostProtocolVersion, snapshot: snapshot);
+
+/// The first active connection is private, but the phone uses the second one.
+Map<String, dynamic> lanFrame({
+  String category = 'public',
+  String token = 'wifi-token',
+  String firewall = 'ready',
+  String? error,
+  String? message,
+  bool busy = false,
+  bool running = false,
+}) =>
+    {
+      'type': 'lan_status',
+      'status': {
+        'profiles': [
+          {
+            'token': 'ethernet-token',
+            'name': 'Office',
+            'adapter': '以太网',
+            'address': '10.0.0.2',
+            'category': 'private',
+          },
+          {
+            'token': token,
+            'name': 'Home 5G',
+            'adapter': 'WLAN',
+            'address': '192.168.2.10',
+            'category': category,
+          },
+        ],
+        'firewall': firewall,
+        'busy': busy,
+        'error': error,
+        'message': message,
+        if (running) ...{
+          'base': 49000,
+          'discovery': false,
+          'approval': true,
+          'stream': true,
+        },
+      },
+    };

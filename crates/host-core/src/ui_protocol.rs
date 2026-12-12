@@ -124,6 +124,10 @@ pub enum ServerMsg {
     FirewallResult {
         message: String,
     },
+    #[cfg(windows)]
+    LanStatus {
+        status: LanStatus,
+    },
     UpdateOffer {
         from: String,
         version: String,
@@ -142,6 +146,53 @@ pub enum ServerMsg {
     ShowWindow,
     HideWindow,
     Quit,
+}
+
+#[cfg(windows)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NetworkCategory {
+    Public,
+    Private,
+    Domain,
+    Unknown,
+}
+
+#[cfg(windows)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LanProfile {
+    pub token: String,
+    pub name: String,
+    pub adapter: String,
+    pub address: String,
+    pub category: NetworkCategory,
+}
+
+#[cfg(windows)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FirewallStatus {
+    Ready,
+    Missing,
+    Blocked,
+    #[default]
+    Unknown,
+}
+
+/// The local listener checks do not imply reachability from another device.
+/// Only a running host can supply ports and process IDs.
+#[cfg(windows)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LanStatus {
+    pub busy: bool,
+    pub profiles: Vec<LanProfile>,
+    pub error: Option<String>,
+    pub message: Option<String>,
+    pub firewall: FirewallStatus,
+    pub discovery: Option<bool>,
+    pub approval: Option<bool>,
+    pub stream: Option<bool>,
+    pub base: Option<u16>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

@@ -58,6 +58,7 @@ class HostUiController extends ChangeNotifier {
   HostLinkState _link = HostLinkState.offline;
   String? _linkError;
   Snapshot? _snapshot;
+  LanStatus? _lan;
   List<DeviceInfo> _devices = const <DeviceInfo>[];
   bool _devicesLoaded = false;
   String? _logs;
@@ -78,6 +79,8 @@ class HostUiController extends ChangeNotifier {
   String? get linkError => _linkError;
 
   Snapshot? get snapshot => _snapshot;
+
+  LanStatus? get lan => _lan;
 
   List<DeviceInfo> get devices => _devices;
 
@@ -118,6 +121,7 @@ class HostUiController extends ChangeNotifier {
     if (_started && _link == HostLinkState.online) return;
     _started = true;
     _link = HostLinkState.connecting;
+    _lan = null;
     _linkError = null;
     _notify();
 
@@ -320,6 +324,9 @@ class HostUiController extends ChangeNotifier {
         );
       case final FirewallResultMessage firewall:
         _announce(firewall.message);
+      case final LanStatus status:
+        _lan = status;
+        _notify();
       case final UpdateOfferMessage update:
         final offer = OfferInfo(
           from: update.from,
@@ -387,6 +394,7 @@ class HostUiController extends ChangeNotifier {
     }
     _started = false;
     _link = HostLinkState.offline;
+    _lan = null;
     _linkError = _messageOf(error);
     _announce(_linkError!, isError: true);
   }

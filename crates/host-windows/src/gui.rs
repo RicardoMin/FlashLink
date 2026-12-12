@@ -1065,7 +1065,9 @@ pub fn window(options: Options) -> Result<(), String> {
                         },
                     );
                 }
-                Event::Online { base, exe, address } => {
+                Event::Online {
+                    base, exe, address, ..
+                } => {
                     if testing_startup {
                         crate::host_update::acknowledge_startup();
                         testing_startup = false;
@@ -1526,8 +1528,10 @@ pub(crate) fn firewall_setup(engine: &Path, base: u16) -> Result<String, String>
     let gui = std::env::current_exe().map_err(|e| e.to_string())?;
     // Only the firewall helper elevates. The GUI and engine retain the user's token.
     let literal = |p: &Path| format!("'{}'", p.to_string_lossy().replace('\'', "''"));
-    let installed = crate::setup::installed_root()
-        .map(|root| root.join("Engines/Current").join(crate::bundle::ENGINE_MEMBER));
+    let installed = crate::setup::installed_root().map(|root| {
+        root.join("Engines/Current")
+            .join(crate::bundle::ENGINE_MEMBER)
+    });
     let script = crate::setup_components::firewall_script(
         &gui,
         installed.as_deref().unwrap_or(engine),
@@ -1539,9 +1543,10 @@ pub(crate) fn firewall_setup(engine: &Path, base: u16) -> Result<String, String>
             .flat_map(u16::to_le_bytes)
             .collect::<Vec<_>>(),
     );
-    let shell = crate::privacy_driver::known_folder(&windows_sys::Win32::UI::Shell::FOLDERID_System)
-        .map_err(|e| e.to_string())?
-        .join(r"WindowsPowerShell\v1.0\powershell.exe");
+    let shell =
+        crate::privacy_driver::known_folder(&windows_sys::Win32::UI::Shell::FOLDERID_System)
+            .map_err(|e| e.to_string())?
+            .join(r"WindowsPowerShell\v1.0\powershell.exe");
     let launch=format!("try {{ $p=Start-Process -FilePath {} -Verb RunAs -ArgumentList '-NoLogo -NoProfile -NonInteractive -WindowStyle Hidden -EncodedCommand {}' -Wait -PassThru -ErrorAction Stop; exit $p.ExitCode }} catch {{ exit 5 }}",literal(&shell),encoded);
     let result = std::process::Command::new(shell)
         .args(["-NoProfile", "-NonInteractive", "-Command", &launch])
@@ -1549,9 +1554,8 @@ pub(crate) fn firewall_setup(engine: &Path, base: u16) -> Result<String, String>
         .status()
         .map_err(|e| e.to_string())?;
     Ok(match result.code() {
-        Some(0) => "专用网络规则已就绪，请在控制端重新扫描局域网。",
-        Some(2) => {
-            "规则已保存。当前没有专用网络连接，请在可信 Wi-Fi 的 Windows 网络属性中选择“专用”。"
+        Some(0) => {
+            "规则已保存。请确认当前 Wi-Fi 或以太网是可信的专用网络，再在控制端重新扫描局域网。"
         }
         Some(5) => "未获得管理员授权。已保留原防火墙设置。",
         Some(3) => "Windows 存在显式阻止规则，请在 Windows 安全中心核对此应用的专用网络权限。",

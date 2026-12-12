@@ -279,8 +279,9 @@ fn firewall(root: Option<&Path>) -> Outcome {
     .and_then(|mut cmd| cmd.output())
     .map_err(|e| e.to_string())?;
     match output.status.code() {
+        // Current network categories are shown separately and can change
+        // while the completion page is open.
         Some(0) => Ok((false, String::new())),
-        Some(2) => Ok((false, "当前没有专用网络连接，局域网发现可能受限。".into())),
         Some(3) => Err("存在显式阻止规则，请在 Windows 安全中心检查专用网络权限。".into()),
         _ => Err(format!(
             "Windows 防火墙操作失败（{}）{}",

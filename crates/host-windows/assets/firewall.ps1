@@ -26,7 +26,6 @@ try {
     }
     $blocked = Get-NetFirewallRule | Where-Object { $_.Enabled -eq 'True' -and $_.Action -eq 'Block' -and $_.Direction -eq 'Inbound' -and $_.Profile -match 'Private|Any' } | Get-NetFirewallApplicationFilter | Where-Object { $_.Program -in @($gui,$engine,$service) }
     if ($blocked) { exit 3 }
-    if (-not (Get-NetConnectionProfile | Where-Object NetworkCategory -eq 'Private')) { exit 2 }
     exit 0
 } catch {
     [Console]::Out.WriteLine($_.Exception.Message)

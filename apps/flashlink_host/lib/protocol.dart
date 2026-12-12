@@ -789,6 +789,8 @@ sealed class ServerMessage {
         );
       case 'firewall_result':
         return FirewallResultMessage(message: _string(map['message']));
+      case 'lan_status':
+        return LanStatus.fromJson(map['status']);
       case 'update_offer':
         return UpdateOfferMessage(
           from: _string(map['from']),
@@ -859,6 +861,61 @@ final class ReportResultMessage extends ServerMessage {
 
   final bool ok;
   final String message;
+}
+
+class LanProfile {
+  LanProfile.fromJson(Map<String, Object?> json)
+      : token = _string(json['token']),
+        name = _string(json['name']),
+        adapter = _string(json['adapter']),
+        address = _string(json['address']),
+        category = _string(json['category']);
+
+  final String token, name, adapter, address, category;
+
+  bool get canMakePrivate =>
+      category == 'public' &&
+      [token, name, adapter, address].every((s) => s.trim().isNotEmpty);
+}
+
+/// The host only displays a warning. Only setup can request a profile change.
+final class LanStatus extends ServerMessage {
+  factory LanStatus.fromJson(Object? value) => LanStatus._(_map(value) ?? {});
+
+  LanStatus._(Map<String, Object?> json)
+      : busy = _bool(json['busy']),
+        profiles = [
+          if (json['profiles'] case final List items)
+            for (final item in items)
+              if (_map(item) case final profile?) LanProfile.fromJson(profile),
+        ],
+        firewall = _string(json['firewall']),
+        error = _string(json['error']),
+        message = _string(json['message']),
+        listenerFailed = json['discovery'] == false ||
+            json['approval'] == false ||
+            json['stream'] == false;
+
+  final bool busy;
+  final List<LanProfile> profiles;
+  final String firewall, error, message;
+  final bool listenerFailed;
+
+  String? get warning {
+    if (profiles.any((p) => p.category == 'public')) {
+      return '检测到公用网络，手机或其他电脑可能搜不到这台电脑。';
+    }
+    if (firewall == 'blocked') return '防火墙存在阻止规则，手机可能无法连接。';
+    if (firewall == 'missing') return '缺少 FlashLink 防火墙规则，手机可能无法连接。';
+    if (listenerFailed) return '部分端口未监听，手机发现或连接可能受影响。';
+    if (error.isNotEmpty) return '局域网检测未完成，请重试。';
+    if (busy) return null;
+    if (profiles.isEmpty) return '未检测到局域网连接，请检查 Wi-Fi 或网线。';
+    if (!profiles.any((p) => p.category == 'private')) {
+      return '未检测到专用网络，FlashLink 的专用网络规则可能不生效。';
+    }
+    return null;
+  }
 }
 
 /// `firewall_result`: outcome of configuring the firewall.

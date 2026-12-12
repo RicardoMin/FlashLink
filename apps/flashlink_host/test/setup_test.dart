@@ -5,6 +5,8 @@ import 'package:flashlink_host/setup.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 
+import 'fakes.dart';
+
 void main() {
   late StreamController<Frame> events;
   late List<Frame> sent;
@@ -38,6 +40,114 @@ void main() {
     await tester.pumpAndSettle();
   }
 
+  Future<void> finishInstall(WidgetTester tester) async {
+    await open(tester);
+    await tester.tap(find.text('开始安装'));
+    events.add({'type': 'complete', 'installed': true});
+    events.add(lanFrame());
+    await tester.pumpAndSettle();
+  }
+
+  testWidgets('public Wi-Fi can be skipped and checks never block launch',
+      (tester) async {
+    await finishInstall(tester);
+    expect(sent.single['type'], 'start');
+    expect(find.textContaining('检测到公用网络'), findsOneWidget);
+    expect(find.text('Office  ·  专用网络'), findsOneWidget);
+    expect(find.text('Home 5G  ·  公用网络'), findsOneWidget);
+    expect(find.textContaining('设备发现 UDP'), findsNothing);
+    expect(find.text('设为专用网络'), findsOneWidget);
+    await tester.tap(find.text('重新检测'));
+    expect(sent.last, {'type': 'lan_check'});
+    events.add(lanFrame(busy: true));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('设为专用网络'));
+    await tester.pumpAndSettle();
+    expect(find.text('确认更改'), findsNothing);
+    await tester.tap(find.text('暂时跳过'));
+    events.add(lanFrame());
+    await tester.pumpAndSettle();
+    expect(find.text('局域网连接检测'), findsNothing);
+    await tester.tap(find.text('打开 FlashLink'));
+    expect(sent.map((e) => e['type']), ['start', 'lan_check', 'launch']);
+  });
+
+  testWidgets('changing only the confirmed network waits for a UAC result',
+      (tester) async {
+    await finishInstall(tester);
+    await tester.tap(find.text('设为专用网络'));
+    await tester.pumpAndSettle();
+    expect(
+        find.textContaining('Home 5G\nWLAN  ·  192.168.2.10'), findsOneWidget);
+    expect(find.textContaining('其他应用'), findsOneWidget);
+    expect(find.textContaining('UAC'), findsOneWidget);
+    await tester.tap(find.text('取消'));
+    await tester.pumpAndSettle();
+    expect(sent, hasLength(1));
+    await tester.tap(find.text('设为专用网络'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('确认更改'));
+    events.add(lanFrame(busy: true));
+    await tester.pumpAndSettle();
+    expect(sent.last, {'type': 'lan_make_private', 'token': 'wifi-token'});
+    await tester.tap(find.text('打开 FlashLink'));
+    expect(sent, hasLength(2));
+    events.add(lanFrame(error: '用户取消管理员授权'));
+    await tester.pumpAndSettle();
+    expect(find.text('用户取消管理员授权'), findsOneWidget);
+    expect(find.text('安装完成'), findsOneWidget);
+    await tester.tap(find.text('打开 FlashLink'));
+    expect(sent.last, {'type': 'launch'});
+  });
+
+  testWidgets('setup refuses stale, managed and unknown network targets',
+      (tester) async {
+    await finishInstall(tester);
+    await tester.tap(find.text('设为专用网络'));
+    await tester.pumpAndSettle();
+    events.add(lanFrame(token: 'new-wifi'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('确认更改'));
+    await tester.pumpAndSettle();
+    expect(sent.single['type'], 'start');
+    for (final category in ['domain', 'unknown', 'private']) {
+      events.add(lanFrame(category: category, firewall: 'unknown'));
+      await tester.pumpAndSettle();
+      expect(find.text('设为专用网络'), findsNothing);
+      expect(find.textContaining('未能确认规则状态'), findsOneWidget);
+      expect(find.textContaining('阻止规则'), findsNothing);
+    }
+  });
+
+  testWidgets('initial check and healthy profiles preserve the compact summary',
+      (tester) async {
+    await open(tester);
+    await tester.tap(find.text('开始安装'));
+    events.add({'type': 'complete', 'installed': true});
+    events.add({
+      'type': 'lan_status',
+      'status': {'busy': true}
+    });
+    await tester.pumpAndSettle();
+    expect(find.text('正在检测局域网连接…'), findsOneWidget);
+    events.add(lanFrame());
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('设为专用网络'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('确认更改'));
+    events.add(lanFrame(category: 'private', message: '已将所选网络设为专用。'));
+    await tester.pumpAndSettle();
+    expect(find.text('已将所选网络设为专用。'), findsOneWidget);
+    expect(find.text('局域网连接检测'), findsNothing);
+    await tester.tap(find.text('查看详情'));
+    await tester.pumpAndSettle();
+    expect(find.text('Home 5G  ·  专用网络'), findsOneWidget);
+    expect(find.text('设为专用网络'), findsNothing);
+    await tester.tap(find.text('收起'));
+    await tester.pumpAndSettle();
+    expect(find.text('查看详情'), findsOneWidget);
+  });
+
   testWidgets('one path and shortcut defaults, retry only failed items',
       (tester) async {
     await open(tester);
@@ -61,7 +171,9 @@ void main() {
       });
     }
     events.add({'type': 'complete', 'reboot': true, 'installed': true});
+    events.add(lanFrame(firewall: 'missing'));
     await tester.pumpAndSettle();
+    expect(find.text('配置防火墙'), findsNothing);
     expect(find.textContaining('下载超时', findRichText: true), findsWidgets);
     expect(find.textContaining('普通键鼠串流不受影响', findRichText: true), findsWidgets);
     expect(find.textContaining('重启电脑'), findsOneWidget);
@@ -88,7 +200,9 @@ void main() {
     events.add(
         {'type': 'result', 'id': 'stop', 'ok': false, 'message': '恢复显示失败'});
     events.add({'type': 'complete', 'installed': false});
+    events.add(lanFrame());
     await tester.pumpAndSettle();
+    expect(find.text('局域网连接检测'), findsNothing);
     expect(find.text('卸载未完成'), findsOneWidget);
     expect(find.text('打开 FlashLink'), findsNothing);
     expect(find.text('重试失败项'), findsOneWidget);
