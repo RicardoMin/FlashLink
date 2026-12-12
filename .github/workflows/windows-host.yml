@@ -39,6 +39,10 @@ jobs:
         run: python -m unittest discover -s release -p test_windows_install.py
       - name: Test Windows setup integration with temporary shortcuts and a mock registry
         run: python crates/host-windows/test_setup_user.py -v
+      - name: Test Windows LAN guidance with mock network profiles
+        run: python crates/host-windows/test_lan_profile.py -v
+      - name: Test Windows LAN guidance with mock firewall rules
+        run: python crates/host-windows/test_check_firewall.py -v
       - name: Set up the Sunshine toolchain
         uses: msys2/setup-msys2@66cd2cce69caa17b53920067426061ca1de3a884 # v2.32.0
         with:

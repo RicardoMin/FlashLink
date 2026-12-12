@@ -4,6 +4,7 @@
 //! one-time token from its environment and must authenticate with `hello` before anything else.
 use crate::{
     host_update::{Client as Updater, Notice, Prompt},
+    lan_diagnostics::{Monitor, Target},
     privacy_time::Desktop,
     service::{Action, Event, GamepadControl, PrivacyControl},
     windows_job::KillOnClose,
@@ -46,7 +47,7 @@ pub struct State {
     engine: EngineInfo,
     address: Option<String>,
     port: Option<u16>,
-    exe: Option<PathBuf>,
+    engine_process: Option<EngineProcess>,
     consent: Option<ConsentRequest>,
     privacy: PrivacyInfo,
     gamepad: GamepadInfo,
@@ -55,6 +56,12 @@ pub struct State {
     firewall_busy: bool,
     report_busy: bool,
     dirty: bool,
+}
+
+struct EngineProcess {
+    exe: PathBuf,
+    pid: u32,
+    system: bool,
 }
 
 fn idle_update() -> UpdateInfo {
@@ -105,7 +112,7 @@ impl State {
             ),
             address: None,
             port: None,
-            exe: None,
+            engine_process: None,
             consent: None,
             privacy: busy_privacy("防窥模式默认关闭。开启后，桌面只在已连接的远程设备上显示。"),
             gamepad: busy_gamepad("正在检查虚拟手柄驱动…"),
@@ -134,7 +141,7 @@ impl State {
             gamepad: self.gamepad.clone(),
             devices: self.devices.clone(),
             update: self.update.clone(),
-            firewall_available: self.exe.is_some(),
+            firewall_available: self.engine_process.is_some(),
             firewall_busy: self.firewall_busy,
             report_busy: self.report_busy,
         }
@@ -161,7 +168,7 @@ impl State {
     }
 
     pub fn engine_target(&self) -> Option<(PathBuf, u16)> {
-        Some((self.exe.clone()?, self.port?))
+        Some((self.engine_process.as_ref()?.exe.clone(), self.port?))
     }
 
     pub fn set_update(&mut self, update: UpdateInfo) {
@@ -190,7 +197,7 @@ impl State {
             "正在启动串流引擎…",
             "正在检查端口与本机身份。",
         );
-        self.exe = None;
+        self.engine_process = None;
         self.port = None;
         self.consent = None;
         self.privacy = busy_privacy("正在准备内置防窥功能。");
@@ -214,7 +221,7 @@ impl State {
                 "当前仅作为控制端使用，未运行本机 Sunshine 引擎。开启「允许其他设备连接本机」后可恢复被控。",
             )
         };
-        self.exe = None;
+        self.engine_process = None;
         self.port = None;
         self.consent = None;
         self.privacy = busy_privacy("串流引擎已停止，防窥模式不可用。");
@@ -257,7 +264,7 @@ impl State {
                 };
                 self.engine = engine_info(EngineState::Paused, title, details);
                 self.wan = None;
-                self.exe = None;
+                self.engine_process = None;
                 self.consent = None;
                 self.privacy = busy_privacy(note);
             }
@@ -299,7 +306,13 @@ impl State {
                 message: error.clone(),
             }),
             Event::Status(text) => self.engine.title = text.clone(),
-            Event::Online { base, exe, address } => {
+            Event::Online {
+                base,
+                exe,
+                address,
+                engine_pid,
+                system_engine,
+            } => {
                 self.engine = engine_info(
                     EngineState::Online,
                     "已就绪，等待设备连接",
@@ -307,7 +320,11 @@ impl State {
                 );
                 self.address = Some(address.clone());
                 self.port = Some(*base);
-                self.exe = Some(exe.clone());
+                self.engine_process = Some(EngineProcess {
+                    exe: exe.clone(),
+                    pid: *engine_pid,
+                    system: *system_engine,
+                });
             }
             Event::Ask {
                 id,
@@ -327,7 +344,7 @@ impl State {
             Event::Failed(text) => {
                 self.wan = None;
                 self.engine = engine_info(EngineState::Failed, "主机未就绪", text);
-                self.exe = None;
+                self.engine_process = None;
                 self.port = None;
                 self.consent = None;
                 self.privacy = busy_privacy("主机未就绪。请先重新启动串流引擎。");
@@ -751,6 +768,10 @@ pub struct Session {
     offer: Option<OfferInfo>,
     update_idle: bool,
     next_idle_probe: Instant,
+    lan: Monitor,
+    next_lan_check: Instant,
+    next_route_check: Instant,
+    last_route: Option<String>,
     ui_visible: bool,
     testing_startup: bool,
     reservation: Option<(fs::File, std::net::UdpSocket)>,
@@ -820,6 +841,10 @@ impl Session {
             offer: None,
             update_idle: false,
             next_idle_probe: Instant::now(),
+            lan: Monitor::default(),
+            next_lan_check: Instant::now(),
+            next_route_check: Instant::now(),
+            last_route: None,
             ui_visible: !crate::setup::tray_start(),
             testing_startup: env::var_os("FLASHLINK_UPDATE_BOOT").is_some(),
             reservation: None,
@@ -854,6 +879,7 @@ impl Session {
     pub fn open_ui(&mut self, exe: &Path) -> Result<(), String> {
         if self.bridge.is_none() {
             self.ui_visible = true;
+            self.next_lan_check = Instant::now();
             let (bridge, frontend) = Bridge::start(exe, self.state.snapshot())?;
             self.bridge = Some(bridge);
             self.frontend = Some(frontend);
@@ -870,6 +896,12 @@ impl Session {
     fn drain_events(&mut self) {
         let events: Vec<Event> = self.events.try_iter().collect();
         for event in events {
+            if matches!(
+                event,
+                Event::Online { .. } | Event::Paused(_) | Event::Failed(_)
+            ) {
+                self.next_lan_check = Instant::now();
+            }
             match &event {
                 Event::UpdateIdle(idle) => self.update_idle = *idle,
                 Event::StoppedForUpdate => {
@@ -903,6 +935,7 @@ impl Session {
         let firewall: Vec<String> = self.fw_rx.try_iter().collect();
         for message in firewall {
             self.state.set_firewall_busy(false);
+            self.next_lan_check = Instant::now();
             self.send(&ServerMsg::FirewallResult { message });
         }
         let reports: Vec<Result<String, String>> = self.report_rx.try_iter().collect();
@@ -1037,7 +1070,10 @@ impl Session {
     fn handle(&mut self, msg: ClientMsg) {
         match msg {
             ClientMsg::Hello { .. } => {}
-            ClientMsg::RequestSnapshot => self.state.mark_dirty(),
+            ClientMsg::RequestSnapshot => {
+                self.state.mark_dirty();
+                self.next_lan_check = Instant::now();
+            }
             ClientMsg::ListDevices => self.list_devices(),
             ClientMsg::RevokeDevice { id } => {
                 if self.ready_for_devices() {
@@ -1198,7 +1234,12 @@ impl Session {
                     self.error("client_stream_settings", &message);
                 }
             }
-            ClientMsg::WindowVisibility { visible } => self.ui_visible = visible,
+            ClientMsg::WindowVisibility { visible } => {
+                if visible && !self.ui_visible {
+                    self.next_lan_check = Instant::now();
+                }
+                self.ui_visible = visible;
+            }
             ClientMsg::QuitHost => self.quit = true,
         }
     }
@@ -1262,6 +1303,67 @@ impl Session {
         }
     }
 
+    fn check_lan(&mut self) {
+        let target = match (&self.state.engine_process, self.state.port) {
+            (Some(process), Some(base)) => Target::Running {
+                engine: process.exe.clone(),
+                base,
+                pid: process.pid,
+                system: process.system,
+            },
+            _ => return,
+        };
+        let msg = self.lan.inspect(target);
+        self.next_lan_check = Instant::now() + Duration::from_secs(300);
+        self.send(&msg);
+    }
+
+    fn poll_lan(&mut self) {
+        // A controller-only session does not need host firewall or listener
+        // checks. Drop stale results when the host is disabled or paused.
+        if !self.state.host_enabled || !self.state.is_online() {
+            self.lan = Monitor::default();
+            return;
+        }
+        if let Some(msg) = self.lan.poll() {
+            if let ServerMsg::LanStatus { status } = &msg {
+                if status.base == self.state.port {
+                    // Prefer physical interfaces in route metric order, even if
+                    // the default route points at a VPN or a virtual switch.
+                    self.state.address = status
+                        .profiles
+                        .first()
+                        .map(|p| p.address.clone())
+                        .or_else(crate::service::lan_address);
+                    self.state.mark_dirty();
+                }
+            }
+            self.send(&msg);
+        }
+        if !self.ui_visible
+            || !self.ui_attached()
+            || self.quit
+            || self.state.firewall_busy
+            || self.lan.busy()
+        {
+            return;
+        }
+        // Check routing locally. Only run the heavier CIM queries on change,
+        // explicit refresh, or occasionally while the console stays visible.
+        let now = Instant::now();
+        if now >= self.next_route_check {
+            self.next_route_check = now + Duration::from_secs(8);
+            let route = crate::service::lan_address();
+            if self.last_route != route {
+                self.last_route = route;
+                self.next_lan_check = now;
+            }
+        }
+        if now >= self.next_lan_check {
+            self.check_lan();
+        }
+    }
+
     fn configure_firewall(&mut self) {
         let Some((engine, base)) = self.state.engine_target() else {
             return;
@@ -1311,6 +1413,7 @@ impl Session {
     fn stop_engine(&mut self) {
         self.halt_worker();
         self.state.stopped();
+        self.next_lan_check = Instant::now();
     }
 
     fn set_host_enabled(&mut self, enabled: bool) {
@@ -1334,6 +1437,9 @@ impl Session {
     pub fn tray(&mut self, action: TrayAction) {
         match action {
             TrayAction::Open => {
+                if !self.ui_visible {
+                    self.next_lan_check = Instant::now();
+                }
                 self.ui_visible = true;
                 self.send(&ServerMsg::ShowWindow);
             }
@@ -1360,6 +1466,7 @@ impl Session {
         for msg in messages {
             self.handle(msg);
         }
+        self.poll_lan();
         if let Some(snapshot) = self.state.take_snapshot() {
             self.send(&ServerMsg::Snapshot {
                 snapshot: Box::new(snapshot),
@@ -1409,6 +1516,8 @@ mod tests {
         Event::Online {
             base: 47989,
             exe: PathBuf::from("sunshine.exe"),
+            engine_pid: 42,
+            system_engine: false,
             address: "192.168.1.5".into(),
         }
     }
@@ -1621,6 +1730,11 @@ mod tests {
         assert!(state.take_snapshot().is_some());
         state.set_update(update);
         assert!(state.take_snapshot().is_none());
+    }
+
+    #[test]
+    fn changing_a_network_is_exclusive_to_setup() {
+        assert!(decode(r#"{"type":"lan_make_private","token":"untrusted"}"#).is_err());
     }
 
     #[test]

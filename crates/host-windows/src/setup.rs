@@ -3,7 +3,11 @@
 mod files;
 mod machine;
 
-use crate::{bundle, host_update, setup_components, ui_bridge};
+use crate::{
+    bundle, host_update,
+    lan_diagnostics::{Monitor, Target},
+    setup_components, ui_bridge,
+};
 use files::HOST;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -235,6 +239,8 @@ enum Action {
     Start { root: PathBuf, choices: Choices },
     Retry,
     Launch,
+    LanCheck,
+    LanMakePrivate { token: String },
 }
 
 struct Plan {
@@ -244,6 +250,34 @@ struct Plan {
     worker: Option<machine::Worker>,
     done: BTreeSet<&'static str>,
     reboot: bool,
+}
+
+// While a check runs the window must still accept Launch, retry or close.
+// Peek with a timeout only before starting a frame so a fragmented JSON
+// message can never be mistaken for a disconnect.
+fn wait_for_action(reader: &mut BufReader<TcpStream>, lan: &mut Monitor) -> io::Result<()> {
+    while lan.busy() {
+        if let Some(msg) = lan.poll() {
+            return send(reader.get_mut(), serde_json::to_value(msg)?);
+        }
+        if !reader.buffer().is_empty() {
+            break;
+        }
+        let socket = reader.get_ref();
+        socket.set_read_timeout(Some(Duration::from_millis(120)))?;
+        let result = socket.peek(&mut [0]);
+        socket.set_read_timeout(None)?;
+        match result {
+            Ok(_) => break,
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                ) => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
 }
 
 fn session(reader: &mut BufReader<TcpStream>, uninstall: bool) -> io::Result<()> {
@@ -262,8 +296,13 @@ fn session(reader: &mut BufReader<TcpStream>, uninstall: bool) -> io::Result<()>
         "retained":retained,"uninstall":uninstall,"vigem":has_vigem,"version":flashlink_update::WINDOWS_VERSION}),
     )?;
     let mut plan: Option<Plan> = None;
+    let mut lan = Monitor::default();
     let mut line = String::new();
-    while ui_bridge::next_line(reader, &mut line).is_some() {
+    loop {
+        wait_for_action(reader, &mut lan)?;
+        if ui_bridge::next_line(reader, &mut line).is_none() {
+            break;
+        }
         let socket = reader.get_mut();
         match serde_json::from_str(&line)? {
             Action::Start { root, mut choices } if plan.is_none() => {
@@ -284,7 +323,22 @@ fn session(reader: &mut BufReader<TcpStream>, uninstall: bool) -> io::Result<()>
                     reboot: false,
                 });
             }
-            Action::Retry if plan.is_some() => {}
+            Action::Retry if plan.is_some() => {
+                // Discard any in-flight read of pre-repair rules.
+                lan = Monitor::default();
+            }
+            action @ (Action::LanCheck | Action::LanMakePrivate { .. }) if !uninstall => {
+                if let Some(plan) = plan.as_ref().filter(|p| p.done.contains("app")) {
+                    let status = match action {
+                        Action::LanMakePrivate { token } => {
+                            lan.make_setup_network_private(plan.root.clone(), token)
+                        }
+                        _ => lan.inspect(Target::Setup(plan.root.clone())),
+                    };
+                    send(socket, serde_json::to_value(status)?)?;
+                }
+                continue;
+            }
             Action::Launch if !uninstall => {
                 if let Some(plan) = &plan {
                     if plan.done.contains("app") {
@@ -324,6 +378,10 @@ fn session(reader: &mut BufReader<TcpStream>, uninstall: bool) -> io::Result<()>
             json!({"type":"complete","error":error,"reboot":current.reboot,"hint":hint,
             "installed":!uninstall && current.done.contains("app")}),
         )?;
+        if !uninstall && current.done.contains("app") {
+            let status = lan.inspect(Target::Setup(current.root.clone()));
+            send(socket, serde_json::to_value(status)?)?;
+        }
     }
     Ok(())
 }
@@ -420,5 +478,45 @@ impl Plan {
             json!({"type":"result","id":id,"ok":ok,"message":message,"reboot":reboot}),
         )?;
         Ok(ok)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use flashlink_host_core::ui_protocol::LanStatus;
+    use std::{io::BufRead, sync::mpsc, thread};
+
+    #[test]
+    fn a_slow_network_check_never_holds_up_launch_or_consumes_a_partial_command() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let mut reader = BufReader::new(listener.accept().unwrap().0);
+        let (tx, rx) = mpsc::channel();
+        let mut lan = Monitor::simulated(thread::spawn(move || {
+            rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            thread::sleep(Duration::from_millis(220));
+            LanStatus::default()
+        }));
+        client.write_all(br#"{"type":"la"#).unwrap();
+        wait_for_action(&mut reader, &mut lan).unwrap();
+        assert!(lan.busy());
+        assert_eq!(reader.get_ref().read_timeout().unwrap(), None);
+        client.write_all(b"unch\"}\n").unwrap();
+        let mut line = String::new();
+        ui_bridge::next_line(&mut reader, &mut line).unwrap();
+        assert!(matches!(serde_json::from_str(&line), Ok(Action::Launch)));
+
+        tx.send(()).unwrap();
+        wait_for_action(&mut reader, &mut lan).unwrap();
+        assert!(!lan.busy());
+        line.clear();
+        client
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        BufReader::new(client).read_line(&mut line).unwrap();
+        let frame: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(frame["type"], "lan_status");
+        assert_eq!(frame["status"]["busy"], false);
     }
 }

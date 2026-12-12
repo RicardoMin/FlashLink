@@ -43,6 +43,8 @@ pub enum Event {
     Online {
         base: u16,
         exe: PathBuf,
+        engine_pid: u32,
+        system_engine: bool,
         address: String,
     },
     Ask {
@@ -531,6 +533,7 @@ fn run_engine(
     let engine_pid;
     let engine_handle;
     let capture_event;
+    let system_engine = machine.is_some();
     if let Some((lease, manager, pid, handle)) = machine {
         let runtime = runtime.as_ref().unwrap();
         machine_lease = Some(lease);
@@ -649,14 +652,14 @@ fn run_engine(
             !secure_desktop_available && crate::privacy::input_desktop_restricted()
         }),
     )
-    .map_err(|e| {
-        format!("无法开启附近发现或安全配对。请关闭另一个 FlashLink 后重试。\r\n{e}")
-    })?;
+    .map_err(|e| format!("无法开启附近发现或安全配对。请关闭另一个 FlashLink 后重试。\r\n{e}"))?;
     let mut audio =
         crate::audio::Playback::new(&nearby, &api, ui, engine_pid, base, dir, capture_event);
     let _ = ui.send(Event::Online {
         base,
         exe: engine_path,
+        engine_pid,
+        system_engine,
         address: lan_address().unwrap_or_else(|| "等待局域网连接".into()),
     });
     let start_wan = || {
@@ -994,7 +997,7 @@ fn run_engine(
     }
 }
 
-fn lan_address() -> Option<String> {
+pub(crate) fn lan_address() -> Option<String> {
     // Connecting a datagram socket selects the default route without sending a packet.
     let socket = UdpSocket::bind(("0.0.0.0", 0)).ok()?;
     socket.connect(("192.0.2.1", 9)).ok()?;

@@ -38,6 +38,54 @@ Future<(HostUiController, FakeHostBridge)> _pumpConnected(
 }
 
 void main() {
+  testWidgets('host only warns about LAN issues and uses the existing refresh',
+      (tester) async {
+    final (_, bridge) = await _pumpConnected(tester, sampleSnapshot());
+    expect(find.textContaining('检测到公用网络'), findsNothing);
+    bridge.emit(ServerMessage.fromMap(lanFrame()));
+    await tester.pumpAndSettle();
+    expect(find.textContaining('检测到公用网络'), findsOneWidget);
+    expect(find.text('查看网络检测'), findsNothing);
+    expect(find.text('设为专用网络'), findsNothing);
+    await tester.tap(find.text('刷新状态'));
+    expect(bridge.commands.last.type, 'request_snapshot');
+    bridge.emit(ServerMessage.fromMap(lanFrame(category: 'private')));
+    await tester.pumpAndSettle();
+    expect(find.textContaining('检测到公用网络'), findsNothing);
+    bridge.emit(ServerMessage.fromMap(
+        lanFrame(category: 'private', running: true)));
+    await tester.pumpAndSettle();
+    expect(find.textContaining('部分端口未监听'), findsOneWidget);
+    bridge.emit(ServerMessage.fromMap(lanFrame(firewall: 'missing')));
+    await tester.tap(find.byKey(const ValueKey<String>('nav-settings')));
+    await tester.pumpAndSettle();
+    expect(find.text('局域网连接检测'), findsNothing);
+    expect(find.text('设为专用网络'), findsNothing);
+    expect(find.text('重新检测'), findsNothing);
+    expect(find.text('防火墙规则'), findsOneWidget);
+    expect(bridge.commands.where((c) => c.type.startsWith('lan_')), isEmpty);
+    await tester.pumpWidget(const SizedBox());
+  });
+
+  testWidgets('LAN warning follows hosting and engine state', (tester) async {
+    final (_, bridge) = await _pumpConnected(tester, sampleSnapshot());
+    bridge.emit(ServerMessage.fromMap(lanFrame()));
+    await tester.pumpAndSettle();
+    expect(find.textContaining('检测到公用网络'), findsOneWidget);
+    for (final snapshot in [
+      sampleSnapshot(hostEnabled: false),
+      sampleSnapshot(engine: EngineState.paused),
+      sampleSnapshot(engine: EngineState.stopped),
+      sampleSnapshot(engine: EngineState.failed),
+    ]) {
+      bridge.emit(SnapshotMessage(snapshot: snapshot));
+      await tester.pumpAndSettle();
+      expect(find.textContaining('检测到公用网络'), findsNothing);
+      expect(find.text('允许其他设备连接本机'), findsOneWidget);
+    }
+    await tester.pumpWidget(const SizedBox());
+  });
+
   testWidgets('save a personal signaling profile and switch servers from Settings', (tester) async {
     const profile = '{"url":"https://signal.example:8443"}';
     Snapshot withSignal(String source, String url, [String? saved]) =>
