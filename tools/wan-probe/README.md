@@ -2,7 +2,18 @@
 
 阶段一用 Windows 发送端和独立的 Android 测试 App 验证 ICE 直连。探针在可靠通道双向测量控制消息 RTT，同时在无序、零重传通道发送定速的模拟媒体。两个通道都使用 DTLS 加密。Windows 和 Android 共用同一份原生程序，已有 FlashLink 发行包可以独立使用。
 
-Rust 协调服务交换 offer 和 answer。阶段一探针使用带令牌的实验邀请，并检查实际选中的直连路径。已配对客户端默认通过官方信令和 STUN 发现彼此并尝试 P2P 直连。两端导入相同的自建信令配置后，由用户的 VPS 提供这些服务。只有手机为当前电脑勾选「启用个人中继」并保存可用的 TURN/UDP 配置后，才会尝试用该服务器转发串流。
+Rust 协调服务交换 offer 和 answer。阶段一探针使用带令牌的实验邀请，并检查实际选中的直连路径。已配对客户端默认通过官方信令和 STUN 发现彼此并尝试 P2P 直连。两端导入相同的自建信令配置后，由用户的 VPS 提供这些服务。只有控制端勾选「启用个人中继」并保存可用的 TURN/UDP 配置后，才会尝试用该服务器转发串流。
+
+## 两台 Windows 电脑分别连接手机热点
+
+两端使用同一版支持跨网配对的客户端和相同的信令服务。默认先尝试直连，官方服务不转发画面、音频或操作。即使两端都能连上信令服务，热点或运营商的地址转换和防火墙仍可能阻止 UDP 直连。
+
+1. 被控端打开「本机被控」，点击「生成配对码」，等配对码显示后再分享给控制端。
+2. 控制端打开「远程桌面」，选择「输入跨网配对码」或「连接新电脑」，在 2 分钟内输入一次性配对码。被控端核对请求并允许连接。已配对的电脑可直接点击「进入桌面」。
+3. 若提示直连失败，在控制端的「个人中继」或失败卡片中填写自己的 TURN/UDP 地址、用户名和密码。只需在控制端配置一次，对本机连接的所有电脑生效。没有服务器时，可参考下文的[自建个人中继](#自建个人中继)。
+4. 勾选「启用个人中继」及「始终使用此中继」并保存，验证双热点下能否通过中继看到桌面。配对码已被使用且尚未完成配对时，请重新生成。验证成功后取消「始终使用此中继」，保留「启用个人中继」并保存，即可优先直连，直连不通时自动尝试中继。
+
+若仍失败，展开「连接诊断」并复制信息。已进入 ICE 协商时，可按 `id` 对照被控端的 `%LOCALAPPDATA%\FlashLink\DemoHost\wan-diagnostics.log`。主机没有应答时，先检查被控端是否在线及信令配置是否一致。中继未分配地址时，核对凭据和 UDP 监听端口。已分配地址仍连不上时，检查两端到服务器的 UDP 可达性和中继端口段。
 
 ## 自建信令服务器
 
@@ -117,7 +128,19 @@ python tools/wan-probe/test_stun_candidates.py build/wan/wan_bridge.exe
 
 ### 验证个人 TURN/UDP
 
-Windows 在签名的轮询中通告支持手机的个人中继。协调服务向已配对手机返回 `clientTurnSupported`。启用了个人中继的手机在 offer 中签名声明 `a=x-flashlink-client-turn:1`，并提供自己取得的中继候选。Windows 可以连接该地址，个人 TURN 的用户名和密码只需保存在手机和个人服务器上。双方仍通过 ICE 优先检查直连路径。
+Windows 主机在签名的轮询中通告支持控制端的个人中继。协调服务向已配对控制端返回 `clientTurnSupported`。Windows 控制端取得中继候选后，在 offer 中签名声明 `a=x-flashlink-client-turn:1`，并提供该候选。主机可以连接该地址，个人 TURN 的用户名和密码只需保存在控制端和个人服务器上。
+
+以下 PowerShell 命令使用已配置的 Visual Studio 构建目录，验证 Windows 的 IPv6 出口选择、首次配对及已配对连接。最后一条用本机过滤器阻断直连，只给控制端配置测试 TURN，检查是否实际选中中继并传输双向数据。真实运营商网络和播放器首帧需要另行验证。
+
+```powershell
+cmake --build target/wan-bridge --config Release --target wan_bridge test_turn_server test_windows_ipv6
+$bin = 'target/wan-bridge/Release'
+& "$bin/test_windows_ipv6.exe"
+python tools/wan-probe/test_bridge.py "$bin/wan_bridge.exe" --windows-pairing
+python tools/wan-probe/test_bridge.py "$bin/wan_bridge.exe" --windows-pairing --turn-fixture "$bin/test_turn_server.exe" --turn-on client --expect-direct
+python tools/wan-probe/test_bridge.py "$bin/wan_bridge.exe" --windows-pairing --turn-fixture "$bin/test_turn_server.exe" --turn-on client
+python tools/wan-probe/test_bridge.py "$bin/wan_bridge.exe" --windows-pairing --turn-fixture "$bin/test_turn_server.exe" --turn-on client --expect-fallback --reconnects 10 --video-seconds 2
+```
 
 在本机运行强制中转回归可验证两端实际选中的候选对及双向媒体、控制数据。验收自建中继时可通过 `--turn-config FILE` 提供权限受限的个人凭据 JSON，字段为 `host`、`port`、`username`、`password`。
 

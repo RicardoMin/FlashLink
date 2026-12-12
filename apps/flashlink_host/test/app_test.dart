@@ -509,6 +509,95 @@ void main() {
     await tester.pumpWidget(const SizedBox());
   });
 
+  testWidgets('unregistered codes cannot be copied and remain cancellable',
+      (tester) async {
+    final (_, bridge) = await _pumpConnected(tester, sampleSnapshot(
+      wanPair: const WanPairInfo(
+        code: '', expiresInSecs: 0, status: '正在注册配对码…',
+      ),
+    ));
+    expect(find.text('正在注册配对码…'), findsWidgets);
+    expect(find.byTooltip('复制跨网配对码'), findsNothing);
+    expect(find.textContaining('剩余 0 秒'), findsNothing);
+    await tester.tap(find.text('取消配对'));
+    await tester.pump();
+    expect(bridge.commands.last.toJson(), HostCommand.cancelWanPairCode.toJson());
+    await tester.pumpWidget(const SizedBox());
+  });
+
+  testWidgets('first connection validates the code and preserves it across TURN setup',
+      (tester) async {
+    final (_, bridge) = await _pumpConnected(
+      tester, sampleSnapshot(client: const ClientSnapshot()),
+    );
+    tester.view.physicalSize = const Size(960, 640);
+    await tester.tap(find.byKey(const ValueKey<String>('nav-connect')));
+    await tester.pumpAndSettle();
+    expect(find.text('扫描局域网'), findsOneWidget);
+    await tester.tap(find.text('输入跨网配对码'));
+    await tester.pumpAndSettle();
+    final code = find.byKey(const ValueKey<String>('wan-pair-code-input'));
+    final submit = find.byKey(const ValueKey<String>('connect-new-submit'));
+    await tester.enterText(code, 'IO01-2345');
+    await tester.tap(submit);
+    await tester.pumpAndSettle();
+    expect(find.textContaining('不含数字'), findsOneWidget);
+    expect(bridge.commands.where((c) => c.type == 'client_pair_wan_code'), isEmpty);
+    await tester.enterText(code, 'k7fm-2x9p');
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('分别连接手机热点时，直连受限可配置中继'));
+    await tester.pumpAndSettle();
+    expect(find.text('自建 TURN 中继'), findsOneWidget);
+    await tester.tap(find.text('取消').last);
+    await tester.pumpAndSettle();
+    await tester.tap(submit);
+    await tester.pumpAndSettle();
+    expect(bridge.commands.last.toJson(), HostCommand.clientPairWanCode('K7FM-2X9P').toJson());
+    await tester.pumpWidget(const SizedBox());
+  });
+
+  testWidgets('failed WAN pairing opens a fresh code entry and offers relay settings',
+      (tester) async {
+    final (_, bridge) = await _pumpConnected(tester, sampleSnapshot(
+      client: ClientSnapshot.fromJson({
+        'session': {
+          'phase': 'failed',
+          'failure_category': 'relay_failed',
+          'needs_pair_code': true,
+          'diagnostic': 'ice_failed',
+        },
+        'turn': {
+          'configured': true,
+          'enabled': true,
+          'address': 'relay.example.org:3478',
+          'username': 'alice',
+        },
+      }),
+    ));
+    await tester.tap(find.byKey(const ValueKey<String>('nav-connect')));
+    await tester.pumpAndSettle();
+    expect(find.text('个人中继连接失败'), findsOneWidget);
+    expect(find.text('重试连接'), findsNothing);
+    expect(find.text('ice_failed'), findsNothing);
+    await tester.tap(find.text('连接诊断'));
+    await tester.pumpAndSettle();
+    expect(find.text('ice_failed'), findsOneWidget);
+    await tester.tap(find.text('检查个人中继'));
+    await tester.pumpAndSettle();
+    await tester.enterText(find.byType(TextField).first, 'other.example.org:3478');
+    await tester.tap(find.text('保存配置'));
+    await tester.pumpAndSettle();
+    expect(find.textContaining('更换服务器'), findsOneWidget);
+    expect(bridge.commands.where((c) => c.type == 'client_save_personal_turn'), isEmpty);
+    await tester.tap(find.text('取消'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('重新输入配对码'));
+    await tester.pumpAndSettle();
+    final code = find.byKey(const ValueKey<String>('wan-pair-code-input'));
+    expect(tester.widget<TextField>(code).controller!.text, isEmpty);
+    await tester.pumpWidget(const SizedBox());
+  });
+
   testWidgets('settings remote tab renders quality presets and preferences',
       (tester) async {
     final (_, bridge) = await _pumpConnected(

@@ -273,6 +273,7 @@ pub enum FailureCategory {
     HostOffline,
     AuthRevoked,
     DirectConnectFailed,
+    RelayFailed,
     StreamConnectionFailed,
     SignalingUnavailable,
     PairingFailed,
@@ -292,6 +293,8 @@ pub struct ClientSessionInfo {
     pub diagnostic: Option<String>,
     #[serde(default)]
     pub can_retry: bool,
+    #[serde(default)]
+    pub needs_pair_code: bool,
 }
 
 impl Default for ClientSessionInfo {
@@ -307,6 +310,7 @@ impl Default for ClientSessionInfo {
             error_message: None,
             diagnostic: None,
             can_retry: false,
+            needs_pair_code: false,
         }
     }
 }

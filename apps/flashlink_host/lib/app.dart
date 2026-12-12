@@ -357,15 +357,12 @@ class _HostHeaderBar extends StatelessWidget {
 
     switch (section) {
       case _HostSection.connect:
-        final pairedCount = snapshot?.client?.paired.length ?? 0;
         title = '远程桌面';
         trailing = [
-          FlChip(
-            label: '$pairedCount 台已配对',
-            icon: Icons.computer_rounded,
-          ),
-          const SizedBox(width: 8),
-          HostLinkChip(state: controller.link),
+          if (controller.link != HostLinkState.online)
+            HostLinkChip(state: controller.link)
+          else if (snapshot?.client?.session.phase == ClientSessionPhase.streaming)
+            const FlChip(label: '串流中', icon: Icons.cast_connected_rounded, pink: true),
         ];
       case _HostSection.console:
         title = '本机被控';
@@ -730,7 +727,14 @@ class _RailStatus extends StatelessWidget {
                       ),
                     ],
                   ),
-                  if (pair != null) ...[
+                  if (pair != null && pair.code.isEmpty) ...[
+                    const SizedBox(height: 6),
+                    Text(pair.status, style: TextStyle(fontSize: 12, color: palette.muted)),
+                    TextButton(
+                      onPressed: () => unawaited(controller.cancelWanPairCode()),
+                      child: const Text('取消配对'),
+                    ),
+                  ] else if (pair != null) ...[
                     const SizedBox(height: 8),
                     InkWell(
                       borderRadius: BorderRadius.circular(8),
@@ -779,7 +783,7 @@ class _RailStatus extends StatelessWidget {
                       child: OutlinedButton.icon(
                         style: OutlinedButton.styleFrom(
                           padding: const EdgeInsets.symmetric(horizontal: 10),
-                          textStyle: const TextStyle(
+                          textStyle: Theme.of(context).textTheme.labelMedium?.copyWith(
                             fontSize: 12,
                             fontWeight: FontWeight.w600,
                           ),

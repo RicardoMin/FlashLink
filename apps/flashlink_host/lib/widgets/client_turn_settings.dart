@@ -59,8 +59,10 @@ class _PersonalTurnDialogState extends State<_PersonalTurnDialog> {
       setState(() => _error = '请填写 TURN 服务器地址与用户名。');
       return;
     }
-    if (!widget.info.configured && pass.isEmpty) {
-      setState(() => _error = '首次配置请填写 TURN 密码。');
+    if (pass.isEmpty && (!widget.info.configured ||
+        address.toLowerCase() != widget.info.address.toLowerCase() ||
+        user != widget.info.username)) {
+      setState(() => _error = '首次配置或更换服务器、用户名时，请输入 TURN 密码。');
       return;
     }
     Navigator.pop(context, (
@@ -78,7 +80,7 @@ class _PersonalTurnDialogState extends State<_PersonalTurnDialog> {
     return FlModalDialog(
       icon: Icons.swap_horiz_rounded,
       title: '自建 TURN 中继',
-      subtitle: '仅本机控制端跨网兜底使用，凭据不出本机',
+      subtitle: '只需在控制端配置，适用于本机连接的所有电脑',
       maxWidth: 460,
       actions: [
         OutlinedButton(
@@ -96,7 +98,7 @@ class _PersonalTurnDialogState extends State<_PersonalTurnDialog> {
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
           Text(
-            '官方服务仅提供信令与 STUN 协助直连，不经手任何中转流量。若跨网环境存在对称型 NAT 或严格防火墙，可填写自己的 TURN/UDP 服务器作为兜底。',
+            '两台电脑分别连手机热点时，运营商可能限制直连。请填写自己的 TURN/UDP 服务器信息。官方信令不转发串流。',
             style: TextStyle(
               fontSize: 13,
               color: palette.muted,
@@ -154,7 +156,7 @@ class _PersonalTurnDialogState extends State<_PersonalTurnDialog> {
                     style: TextStyle(fontSize: 14, fontWeight: FontWeight.w600),
                   ),
                   subtitle: Text(
-                    '直连可用时优先 P2P，失败时自动经个人中继转发',
+                    '优先直连，无法直连时自动尝试个人中继',
                     style: TextStyle(fontSize: 12, color: palette.muted),
                   ),
                   value: _enabled,
@@ -170,7 +172,7 @@ class _PersonalTurnDialogState extends State<_PersonalTurnDialog> {
                     style: TextStyle(fontSize: 14, fontWeight: FontWeight.w600),
                   ),
                   subtitle: Text(
-                    '跳过局域网与直连探测，强制全部流量走自建中继',
+                    '已配对电脑和跨网配对只走中继，适合测试双热点连接',
                     style: TextStyle(fontSize: 12, color: palette.muted),
                   ),
                   value: _relayOnly,

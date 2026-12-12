@@ -421,6 +421,7 @@ enum FailureCategory {
   hostOffline,
   authRevoked,
   directConnectFailed,
+  relayFailed,
   streamConnectionFailed,
   signalingUnavailable,
   pairingFailed,
@@ -430,6 +431,7 @@ enum FailureCategory {
         'host_offline' => hostOffline,
         'auth_revoked' => authRevoked,
         'direct_connect_failed' => directConnectFailed,
+        'relay_failed' => relayFailed,
         'stream_connection_failed' => streamConnectionFailed,
         'signaling_unavailable' => signalingUnavailable,
         'pairing_failed' => pairingFailed,
@@ -450,6 +452,7 @@ class ClientSessionInfo {
     this.errorMessage,
     this.diagnostic,
     this.canRetry = false,
+    this.needsPairCode = false,
   });
 
   factory ClientSessionInfo.fromJson(Map<String, Object?>? data) {
@@ -472,6 +475,7 @@ class ClientSessionInfo {
           ? null
           : _string(map['diagnostic']),
       canRetry: _bool(map['can_retry']),
+      needsPairCode: _bool(map['needs_pair_code']),
     );
   }
 
@@ -485,6 +489,7 @@ class ClientSessionInfo {
   final String? errorMessage;
   final String? diagnostic;
   final bool canRetry;
+  final bool needsPairCode;
 }
 
 class ClientTurnInfo {

@@ -182,8 +182,9 @@ impl ClientConfigStore {
         let resolved_password = match password {
             Some(p) if !p.is_empty() => p.to_owned(),
             _ => existing
+                .filter(|old| old.host.eq_ignore_ascii_case(&host) && old.port == port && old.username == username)
                 .map(|c| c.password)
-                .ok_or_else(|| "请输入 TURN 密码。".to_owned())?,
+                .ok_or_else(|| "首次配置或更换服务器、用户名时，请输入 TURN 密码。".to_owned())?,
         };
         let config = PersonalTurnConfig {
             host,
@@ -322,6 +323,8 @@ mod tests {
         assert_eq!(updated.password, "s3cr3t");
         assert!(updated.relay_only);
         assert_eq!(updated.to_bridge_json()["relayOnly"], true);
+        assert!(store.save_turn_input("other.example.org", "alice", None, true, false).is_err());
+        assert!(store.save_turn_input("relay.example.org", "bob", None, true, false).is_err());
 
         // Disabling clears relay_only.
         let disabled = store

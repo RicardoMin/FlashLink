@@ -540,7 +540,7 @@ class _WanPairCard extends StatelessWidget {
                     ),
                     const SizedBox(height: 3),
                     Text(
-                      '两台电脑不在同一局域网时，可生成 2 分钟有效的一次性配对码，在另一台电脑直接配对并连接。',
+                      '在另一台电脑的「远程桌面」输入此码，随后在本机核对并允许连接。配对码仅可使用一次，2 分钟有效。',
                       style: TextStyle(fontSize: 12.5, color: palette.muted),
                     ),
                   ],
@@ -562,7 +562,10 @@ class _WanPairCard extends StatelessWidget {
                 ),
             ],
           ),
-          if (pair != null) ...[
+          if (pair != null && pair.code.isEmpty) ...[
+            const SizedBox(height: 12),
+            Text(pair.status, style: TextStyle(color: palette.muted)),
+          ] else if (pair != null) ...[
             const SizedBox(height: 16),
             Container(
               padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),

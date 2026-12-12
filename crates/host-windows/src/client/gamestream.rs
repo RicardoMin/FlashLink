@@ -419,6 +419,7 @@ impl<'a> GameStreamClient<'a> {
         rikey: &[u8; 16],
         rikey_id: u32,
         play_local_audio: bool,
+        port_offset: i32,
     ) -> Result<LaunchResult, GameStreamError> {
         let verb = if resume { "/resume" } else { "/launch" };
         let query = format!(
@@ -431,9 +432,7 @@ impl<'a> GameStreamClient<'a> {
         if xml_tag(&xml, key).as_deref() == Some("0") {
             return Err(GameStreamError::Protocol("主机拒绝启动桌面串流会话。".into()));
         }
-        let rtsp_session_url = xml_tag(&xml, "sessionUrl0").unwrap_or_else(|| {
-            format!("rtsp://{}:{}", self.host, self.http_port.saturating_add(21))
-        });
+        let rtsp_session_url = rtsp_session_url(&xml, &self.host, self.http_port, port_offset)?;
         Ok(LaunchResult { rtsp_session_url })
     }
 
@@ -797,6 +796,24 @@ fn xml_unescape(s: &str) -> String {
         .replace("&apos;", "'")
 }
 
+fn rtsp_session_url(
+    xml: &str,
+    host: &str,
+    local_base: u16,
+    port_offset: i32,
+) -> Result<String, GameStreamError> {
+    if let Some(url) = xml_tag(xml, "sessionUrl0").filter(|url| !url.trim().is_empty()) {
+        return Ok(url);
+    }
+    // The player applies local_base - remote_base to the RTSP port once.
+    // Keep the fallback in the same remote port space as a host-supplied URL.
+    let port = i64::from(local_base) - i64::from(port_offset) + 21;
+    if !(1024..=65535).contains(&port) {
+        return Err(GameStreamError::Protocol("主机 RTSP 端口无效".into()));
+    }
+    Ok(format!("rtsp://{host}:{port}"))
+}
+
 fn parse_server_info(xml: &str, default_https: u16) -> Result<ServerInfo, GameStreamError> {
     let unique_id = xml_tag(xml, "uniqueid")
         .filter(|s| !s.is_empty())
@@ -855,6 +872,24 @@ pub fn parse_app_list(xml: &str) -> Vec<AppEntry> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rtsp_fallback_keeps_remote_port_until_the_player_maps_it() {
+        let host = "127.0.0.1";
+        for (local, remote) in [(47989, 47989), (51000, 47989), (51000, 56000)] {
+            let offset = i32::from(local) - remote;
+            for xml in ["<root/>", "<sessionUrl0> </sessionUrl0>"] {
+                assert_eq!(
+                    rtsp_session_url(xml, host, local, offset).unwrap(),
+                    format!("rtsp://{host}:{}", remote + 21)
+                );
+            }
+        }
+        let url = "rtspenc://192.168.1.8:48010/session";
+        let xml = format!("<sessionUrl0>{url}</sessionUrl0>");
+        assert_eq!(rtsp_session_url(&xml, host, 51000, 3011).unwrap(), url);
+        assert!(rtsp_session_url("<root/>", host, 51000, -14515).is_err());
+    }
 
     #[test]
     fn cancelling_during_consent_wait_releases_the_connection() {

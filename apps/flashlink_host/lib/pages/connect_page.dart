@@ -39,7 +39,8 @@ class _ConnectPageState extends State<ConnectPage> {
   }) async {
     final result = await showDialog<(_ConnectMethod, String, int?)>(
       context: context,
-      builder: (_) => _ConnectNewDialog(initial: initial),
+      builder: (_) =>
+          _ConnectNewDialog(initial: initial, controller: widget.controller),
     );
     if (result == null) return;
     if (result.$1 == _ConnectMethod.wanCode) {
@@ -69,7 +70,7 @@ class _ConnectPageState extends State<ConnectPage> {
         icon: Icon(Icons.delete_outline_rounded, color: palette.danger),
         title: const Text('移除已配对电脑？'),
         content: Text(
-          '移除「${host.name}」后，本机将不再保留它的快捷连接记录；下次连接需重新配对或扫码确认。',
+          '移除「${host.name}」后，本机将不再保留它的快捷连接记录；下次连接需要重新配对。',
         ),
         actions: [
           TextButton(
@@ -138,49 +139,52 @@ class _ConnectPageState extends State<ConnectPage> {
             child: _SessionStatusCard(
               controller: widget.controller,
               session: client.session,
+              turn: client.turn,
+              onNewCode: () => unawaited(_showConnectNewDialog()),
             ),
           ),
           const SizedBox(height: FlSpace.lg),
         ],
-        FlEntrance(
-          index: 1,
-          child: _ActionToolbar(
-            filter: _filter,
-            totalCount: client.paired.length,
-            onlineCount: onlineLanCount,
-            turn: client.turn,
-            scanning: client.scanning,
-            busy: busy,
-            onFilterChanged: (next) => setState(() => _filter = next),
-            onOpenTurn: () => unawaited(
-              showPersonalTurnDialog(context, widget.controller, client.turn),
+        if (client.paired.isNotEmpty) ...[
+          FlEntrance(
+            index: 1,
+            child: _ActionToolbar(
+              filter: _filter,
+              totalCount: client.paired.length,
+              onlineCount: onlineLanCount,
+              turn: client.turn,
+              busy: busy,
+              onFilterChanged: (next) => setState(() => _filter = next),
+              onOpenTurn: () => unawaited(
+                showPersonalTurnDialog(context, widget.controller, client.turn),
+              ),
+              onConnectNew: () => unawaited(_showConnectNewDialog()),
             ),
-            onScanLan: () => unawaited(widget.controller.clientScanLan()),
-            onConnectNew: () => unawaited(_showConnectNewDialog()),
           ),
-        ),
-        const SizedBox(height: FlSpace.lg),
-        FlEntrance(
-          index: 2,
-          child: _PairedHostsSection(
-            allCount: client.paired.length,
-            hosts: visiblePaired,
-            filter: _filter,
-            busy: busy,
-            activeHostId: client.session.phase == ClientSessionPhase.streaming
-                ? client.session.hostId
-                : null,
-            onConnect: (host) =>
-                unawaited(widget.controller.clientConnectPaired(host.id)),
-            onFocusActive: () =>
-                unawaited(widget.controller.clientFocusPlayer()),
-            onRename: (host) => unawaited(_showRenameDialog(host)),
-            onRemove: (host) => unawaited(_confirmRemove(host)),
-            onResetFilter: () => setState(() => _filter = _HostFilter.all),
-            onConnectNew: () => unawaited(_showConnectNewDialog()),
-            onScanLan: () => unawaited(widget.controller.clientScanLan()),
+          const SizedBox(height: FlSpace.lg),
+          FlEntrance(
+            index: 2,
+            child: _PairedHostsSection(
+              hosts: visiblePaired,
+              filter: _filter,
+              busy: busy,
+              session: client.session,
+              onConnect: (host) =>
+                  unawaited(widget.controller.clientConnectPaired(host.id)),
+              onFocusActive: () =>
+                  unawaited(widget.controller.clientFocusPlayer()),
+              onRename: (host) => unawaited(_showRenameDialog(host)),
+              onRemove: (host) => unawaited(_confirmRemove(host)),
+              onResetFilter: () => setState(() => _filter = _HostFilter.all),
+            ),
           ),
-        ),
+        ] else if (!busy && client.session.phase != ClientSessionPhase.failed)
+          _FirstConnection(
+            onConnect: () => unawaited(_showConnectNewDialog()),
+            onOpenTurn: () => unawaited(showPersonalTurnDialog(
+                context, widget.controller, client.turn)),
+            turn: client.turn,
+          ),
         const SizedBox(height: FlSpace.xl),
         FlEntrance(
           index: 3,
@@ -194,12 +198,84 @@ class _ConnectPageState extends State<ConnectPage> {
             onOpenManualIp: () => unawaited(
               _showConnectNewDialog(initial: _ConnectMethod.manualIp),
             ),
-            onOpenWanPair: () => unawaited(
-              _showConnectNewDialog(initial: _ConnectMethod.wanCode),
-            ),
           ),
         ),
       ],
+    );
+  }
+}
+
+String _relayLabel(ClientTurnInfo turn) => !turn.enabled
+    ? '个人中继'
+    : turn.relayOnly
+        ? '始终使用中继'
+        : '自动中继已开启';
+
+class _FirstConnection extends StatelessWidget {
+  const _FirstConnection(
+      {required this.onConnect, required this.onOpenTurn, required this.turn});
+
+  final VoidCallback onConnect;
+  final VoidCallback onOpenTurn;
+  final ClientTurnInfo turn;
+
+  @override
+  Widget build(BuildContext context) {
+    final palette = FlPalette.of(context);
+    return FlCard(
+      child: LayoutBuilder(builder: (context, bounds) {
+        final wide = bounds.maxWidth >= 680;
+        return Stack(children: [
+          if (wide)
+            Positioned.fill(
+              left: bounds.maxWidth * .48,
+              child: Stack(fit: StackFit.expand, children: [
+                const DeviceCover(),
+                DecoratedBox(
+                    decoration: BoxDecoration(
+                        gradient: LinearGradient(
+                  colors: [
+                    palette.surface,
+                    palette.surface.withValues(alpha: 0)
+                  ],
+                  stops: const [0, .58],
+                ))),
+              ]),
+            ),
+          Padding(
+            padding: const EdgeInsets.all(28),
+            child: ConstrainedBox(
+              constraints: BoxConstraints(
+                  maxWidth: wide ? bounds.maxWidth * .53 : double.infinity),
+              child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    const FlIconBadge(Icons.devices_rounded, pink: true),
+                    const SizedBox(height: 16),
+                    Text('连接第一台电脑',
+                        style: Theme.of(context).textTheme.titleLarge),
+                    const SizedBox(height: 8),
+                    Text('在另一台电脑的「本机被控」生成配对码。\n同一网络下，也可以从下方列表配对。',
+                        style: TextStyle(color: palette.muted, height: 1.6)),
+                    const SizedBox(height: 20),
+                    Wrap(spacing: 10, runSpacing: 8, children: [
+                      FilledButton.icon(
+                        key: const ValueKey<String>('connect-new-pc'),
+                        onPressed: onConnect,
+                        icon: const Icon(Icons.key_rounded, size: 18),
+                        label: const Text('输入跨网配对码'),
+                      ),
+                      OutlinedButton.icon(
+                        onPressed: onOpenTurn,
+                        icon: const Icon(Icons.swap_horiz_rounded, size: 18),
+                        label: Text(_relayLabel(turn)),
+                      ),
+                    ]),
+                  ]),
+            ),
+          ),
+        ]);
+      }),
     );
   }
 }
@@ -210,11 +286,9 @@ class _ActionToolbar extends StatelessWidget {
     required this.totalCount,
     required this.onlineCount,
     required this.turn,
-    required this.scanning,
     required this.busy,
     required this.onFilterChanged,
     required this.onOpenTurn,
-    required this.onScanLan,
     required this.onConnectNew,
   });
 
@@ -222,11 +296,9 @@ class _ActionToolbar extends StatelessWidget {
   final int totalCount;
   final int onlineCount;
   final ClientTurnInfo turn;
-  final bool scanning;
   final bool busy;
   final ValueChanged<_HostFilter> onFilterChanged;
   final VoidCallback onOpenTurn;
-  final VoidCallback onScanLan;
   final VoidCallback onConnectNew;
 
   @override
@@ -265,18 +337,7 @@ class _ActionToolbar extends StatelessWidget {
                 size: 18,
                 color: turn.enabled ? palette.pink : null,
               ),
-              label: Text(turn.enabled ? '个人中继已启用' : '个人中继'),
-            ),
-            FilledButton.tonalIcon(
-              onPressed: scanning ? null : onScanLan,
-              icon: scanning
-                  ? const SizedBox(
-                      width: 15,
-                      height: 15,
-                      child: CircularProgressIndicator(strokeWidth: 2),
-                    )
-                  : const Icon(Icons.radar_rounded, size: 18),
-              label: Text(scanning ? '扫描中…' : '扫描局域网'),
+              label: Text(_relayLabel(turn)),
             ),
             FilledButton.icon(
               key: const ValueKey<String>('connect-new-pc'),
@@ -293,68 +354,34 @@ class _ActionToolbar extends StatelessWidget {
 
 class _PairedHostsSection extends StatelessWidget {
   const _PairedHostsSection({
-    required this.allCount,
     required this.hosts,
     required this.filter,
     required this.busy,
-    required this.activeHostId,
+    required this.session,
     required this.onConnect,
     required this.onFocusActive,
     required this.onRename,
     required this.onRemove,
     required this.onResetFilter,
-    required this.onConnectNew,
-    required this.onScanLan,
   });
 
-  final int allCount;
   final List<PairedHostInfo> hosts;
   final _HostFilter filter;
   final bool busy;
-  final String? activeHostId;
+  final ClientSessionInfo session;
   final ValueChanged<PairedHostInfo> onConnect;
   final VoidCallback onFocusActive;
   final ValueChanged<PairedHostInfo> onRename;
   final ValueChanged<PairedHostInfo> onRemove;
   final VoidCallback onResetFilter;
-  final VoidCallback onConnectNew;
-  final VoidCallback onScanLan;
 
   @override
   Widget build(BuildContext context) {
-    if (allCount == 0) {
-      return FlEmptyState(
-        icon: Icons.desktop_windows_rounded,
-        title: '还没有已配对的远程电脑',
-        message: '在目标 Windows 电脑上打开 FlashLink，局域网内可自动发现，跨网络则可输入 8 位配对码直接连接。',
-        action: Padding(
-          padding: const EdgeInsets.only(top: 10),
-          child: Wrap(
-            spacing: 10,
-            runSpacing: 10,
-            alignment: WrapAlignment.center,
-            children: [
-              FilledButton.icon(
-                onPressed: busy ? null : onConnectNew,
-                icon: const Icon(Icons.add_rounded, size: 18),
-                label: const Text('连接新电脑'),
-              ),
-              OutlinedButton.icon(
-                onPressed: onScanLan,
-                icon: const Icon(Icons.radar_rounded, size: 18),
-                label: const Text('扫描局域网'),
-              ),
-            ],
-          ),
-        ),
-      );
-    }
-
     if (hosts.isEmpty && filter == _HostFilter.onlineLan) {
       return FlEmptyState(
         icon: Icons.lan_outlined,
         title: '当前没有局域网在线的电脑',
-        message: '已配对的电脑若在其他网络，可切换回「全部电脑」直接通过跨网点对点连接。',
+        message: '切换到「全部电脑」即可尝试跨网连接。',
         action: Padding(
           padding: const EdgeInsets.only(top: 8),
           child: TextButton(
@@ -373,7 +400,8 @@ class _PairedHostsSection extends StatelessWidget {
             : constraints.maxWidth >= 560
                 ? 2
                 : 1;
-        final cardWidth = (constraints.maxWidth - gap * (columns - 1)) / columns;
+        final cardWidth =
+            (constraints.maxWidth - gap * (columns - 1)) / columns;
         return Wrap(
           spacing: gap,
           runSpacing: gap,
@@ -384,7 +412,10 @@ class _PairedHostsSection extends StatelessWidget {
                 child: _PairedHostCard(
                   host: host,
                   busy: busy,
-                  isStreamingThis: activeHostId == host.id,
+                  isStreamingThis:
+                      session.phase == ClientSessionPhase.streaming &&
+                          session.hostId == host.id,
+                  route: session.route,
                   onConnect: () => onConnect(host),
                   onFocusActive: onFocusActive,
                   onRename: () => onRename(host),
@@ -403,6 +434,7 @@ class _PairedHostCard extends StatelessWidget {
     required this.host,
     required this.busy,
     required this.isStreamingThis,
+    required this.route,
     required this.onConnect,
     required this.onFocusActive,
     required this.onRename,
@@ -412,6 +444,7 @@ class _PairedHostCard extends StatelessWidget {
   final PairedHostInfo host;
   final bool busy;
   final bool isStreamingThis;
+  final String? route;
   final VoidCallback onConnect;
   final VoidCallback onFocusActive;
   final VoidCallback onRename;
@@ -421,10 +454,13 @@ class _PairedHostCard extends StatelessWidget {
   Widget build(BuildContext context) {
     final palette = FlPalette.of(context);
     final dark = Theme.of(context).brightness == Brightness.dark;
-    final available = host.onlineLan || host.lastRoute != null || isStreamingThis;
-    final subtitle = host.address.isEmpty
-        ? '已配对 · 支持跨网 P2P 直连'
-        : '${host.address}:${host.port}';
+    final subtitle = isStreamingThis
+        ? '当前连接 · ${route ?? "正在串流"}'
+        : host.onlineLan && host.address.isNotEmpty
+            ? '${host.address}:${host.port}'
+            : host.lastRoute == null
+                ? '连接时自动选择线路'
+                : '上次连接 · ${host.lastRoute}';
 
     return FlPressable(
       enabled: !busy || isStreamingThis,
@@ -438,7 +474,7 @@ class _PairedHostCard extends StatelessWidget {
               child: Stack(
                 fit: StackFit.expand,
                 children: [
-                  DeviceCover(available: available),
+                  const DeviceCover(),
                   Positioned.fill(
                     child: DecoratedBox(
                       decoration: BoxDecoration(
@@ -457,22 +493,26 @@ class _PairedHostCard extends StatelessWidget {
                   Positioned(
                     left: 10,
                     top: 10,
-                    child: isStreamingThis
-                        ? _CoverBadge(
-                            label: '正在控制',
-                            dotColor: palette.online,
-                          )
-                        : FlStatusPill(
-                            host.onlineLan
-                                ? FlStatus.online
-                                : FlStatus.uncertain,
-                          ),
+                    child: _CoverBadge(
+                      label: isStreamingThis
+                          ? '正在控制'
+                          : host.onlineLan
+                              ? '局域网在线'
+                              : '已配对',
+                      dotColor: isStreamingThis || host.onlineLan
+                          ? palette.online
+                          : null,
+                      icon: !isStreamingThis && !host.onlineLan
+                          ? Icons.link_rounded
+                          : null,
+                    ),
                   ),
                   Positioned(
                     right: 6,
                     top: 6,
                     child: Material(
-                      color: palette.surface.withValues(alpha: dark ? .78 : .86),
+                      color:
+                          palette.surface.withValues(alpha: dark ? .78 : .86),
                       shape: const CircleBorder(),
                       clipBehavior: Clip.antiAlias,
                       child: PopupMenuButton<String>(
@@ -524,17 +564,6 @@ class _PairedHostCard extends StatelessWidget {
                       ),
                     ),
                   ),
-                  if (host.lastRoute != null)
-                    Positioned(
-                      left: 10,
-                      bottom: 10,
-                      child: _CoverBadge(
-                        label: host.lastRoute!,
-                        icon: host.lastRoute!.contains('局域网')
-                            ? Icons.lan_rounded
-                            : Icons.public_rounded,
-                      ),
-                    ),
                 ],
               ),
             ),
@@ -572,6 +601,12 @@ class _PairedHostCard extends StatelessWidget {
                   ),
                   const SizedBox(height: 14),
                   FilledButton.icon(
+                    style: isStreamingThis
+                        ? null
+                        : FilledButton.styleFrom(
+                            backgroundColor: palette.pinkSoft,
+                            foregroundColor: palette.ink,
+                          ),
                     onPressed: isStreamingThis
                         ? onFocusActive
                         : (busy ? null : onConnect),
@@ -656,7 +691,6 @@ class _NearbyLanSection extends StatelessWidget {
     required this.onConnectLan,
     required this.onScanLan,
     required this.onOpenManualIp,
-    required this.onOpenWanPair,
   });
 
   final List<DiscoveredHostInfo> hosts;
@@ -665,7 +699,6 @@ class _NearbyLanSection extends StatelessWidget {
   final ValueChanged<DiscoveredHostInfo> onConnectLan;
   final VoidCallback onScanLan;
   final VoidCallback onOpenManualIp;
-  final VoidCallback onOpenWanPair;
 
   @override
   Widget build(BuildContext context) {
@@ -675,77 +708,45 @@ class _NearbyLanSection extends StatelessWidget {
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          Row(
-            children: [
-              const FlIconBadge(Icons.radar_rounded, size: 40),
-              const SizedBox(width: 12),
-              Expanded(
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Text(
-                      '附近可配对的局域网电脑',
-                      style: Theme.of(context).textTheme.titleMedium,
+          SizedBox(
+              width: double.infinity,
+              child: Wrap(
+                alignment: WrapAlignment.spaceBetween,
+                runSpacing: 8,
+                spacing: 12,
+                crossAxisAlignment: WrapCrossAlignment.center,
+                children: [
+                  Row(mainAxisSize: MainAxisSize.min, children: [
+                    const FlIconBadge(Icons.radar_rounded, size: 40),
+                    const SizedBox(width: 12),
+                    Text('附近的电脑',
+                        style: Theme.of(context).textTheme.titleMedium),
+                  ]),
+                  Wrap(spacing: 8, runSpacing: 8, children: [
+                    TextButton.icon(
+                      onPressed: busy ? null : onOpenManualIp,
+                      icon: const Icon(Icons.lan_outlined, size: 17),
+                      label: const Text('手动输入 IP'),
                     ),
-                    const SizedBox(height: 2),
-                    Text(
-                      '同局域网内尚未配对的 FlashLink 主机将显示在此，首次连接需在被控电脑核对确认码。',
-                      style: TextStyle(fontSize: 12.5, color: palette.muted),
+                    OutlinedButton.icon(
+                      onPressed: scanning ? null : onScanLan,
+                      icon: scanning
+                          ? const SizedBox.square(
+                              dimension: 15,
+                              child: CircularProgressIndicator(strokeWidth: 2))
+                          : const Icon(Icons.refresh_rounded, size: 18),
+                      label: Text(scanning ? '扫描中…' : '扫描局域网'),
                     ),
-                  ],
-                ),
-              ),
-              if (hosts.isNotEmpty)
-                FlChip(
-                  label: '${hosts.length} 台新主机',
-                  icon: Icons.wifi_tethering_rounded,
-                  pink: true,
-                ),
-            ],
-          ),
+                  ]),
+                ],
+              )),
           const SizedBox(height: 16),
           if (hosts.isEmpty)
-            Container(
-              padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 14),
-              decoration: BoxDecoration(
-                color: palette.paper,
-                borderRadius: BorderRadius.circular(FlRadius.sm),
-                border: Border.all(color: palette.outline),
-              ),
-              child: Wrap(
-                spacing: 12,
-                runSpacing: 10,
-                crossAxisAlignment: WrapCrossAlignment.center,
-                alignment: WrapAlignment.spaceBetween,
-                children: [
-                  Text(
-                    scanning
-                        ? '正在扫描同一局域网内的 FlashLink 主机…'
-                        : '暂未发现新的局域网主机。已配对的电脑会自动合并到上方卡片列表。',
-                    style: TextStyle(
-                      fontSize: 13,
-                      color: palette.muted,
-                      height: 1.45,
-                    ),
-                  ),
-                  Wrap(
-                    spacing: 8,
-                    runSpacing: 8,
-                    children: [
-                      TextButton.icon(
-                        onPressed: busy ? null : onOpenManualIp,
-                        icon: const Icon(Icons.lan_outlined, size: 17),
-                        label: const Text('手动输入 IP'),
-                      ),
-                      TextButton.icon(
-                        onPressed: busy ? null : onOpenWanPair,
-                        icon: const Icon(Icons.public_rounded, size: 17),
-                        label: const Text('跨网配对码'),
-                      ),
-                    ],
-                  ),
-                ],
-              ),
+            Text(
+              scanning
+                  ? '正在扫描局域网…'
+                  : '没有发现新电脑。请确认对方已开启「允许其他设备连接本机」，或手动输入局域网 IP。',
+              style: TextStyle(fontSize: 13, color: palette.muted, height: 1.5),
             )
           else
             Column(
@@ -785,7 +786,8 @@ class _NearbyLanSection extends StatelessWidget {
                       const SizedBox(width: 12),
                       FilledButton.tonalIcon(
                         onPressed: busy ? null : () => onConnectLan(hosts[i]),
-                        icon: const Icon(Icons.cast_connected_rounded, size: 18),
+                        icon:
+                            const Icon(Icons.cast_connected_rounded, size: 18),
                         label: const Text('配对并连接'),
                       ),
                     ],
@@ -803,7 +805,12 @@ class _SessionStatusCard extends StatelessWidget {
   const _SessionStatusCard({
     required this.controller,
     required this.session,
+    required this.turn,
+    required this.onNewCode,
   });
+
+  final ClientTurnInfo turn;
+  final VoidCallback onNewCode;
 
   final HostUiController controller;
   final ClientSessionInfo session;
@@ -812,6 +819,7 @@ class _SessionStatusCard extends StatelessWidget {
         FailureCategory.hostOffline => '主机离线或不可达',
         FailureCategory.authRevoked => '设备授权已失效',
         FailureCategory.directConnectFailed => '无法建立点对点直连',
+        FailureCategory.relayFailed => '个人中继连接失败',
         FailureCategory.streamConnectionFailed => '串流连接失败',
         FailureCategory.signalingUnavailable => '信令服务不可用',
         FailureCategory.pairingFailed => '配对未完成',
@@ -824,6 +832,9 @@ class _SessionStatusCard extends StatelessWidget {
     final palette = FlPalette.of(context);
     final isError = session.phase == ClientSessionPhase.failed;
     final isStreaming = session.phase == ClientSessionPhase.streaming;
+    final showRelay = isError &&
+        (session.failureCategory == FailureCategory.directConnectFailed ||
+            session.failureCategory == FailureCategory.relayFailed);
     final isPairing = session.phase == ClientSessionPhase.pairing;
     final accent = isError
         ? palette.danger
@@ -847,9 +858,11 @@ class _SessionStatusCard extends StatelessWidget {
                   border: Border.all(color: accent.withValues(alpha: .35)),
                 ),
                 child: isStreaming
-                    ? Icon(Icons.desktop_windows_rounded, color: accent, size: 22)
+                    ? Icon(Icons.desktop_windows_rounded,
+                        color: accent, size: 22)
                     : isError
-                        ? Icon(Icons.error_outline_rounded, color: accent, size: 22)
+                        ? Icon(Icons.error_outline_rounded,
+                            color: accent, size: 22)
                         : Padding(
                             padding: const EdgeInsets.all(10),
                             child: CircularProgressIndicator(
@@ -878,7 +891,13 @@ class _SessionStatusCard extends StatelessWidget {
                                       : '正在连接 ${session.hostName ?? "远程电脑"}',
                           style: Theme.of(context).textTheme.titleMedium,
                         ),
-                        if (session.route != null)
+                        if (isError && session.hostName != null)
+                          Text('目标 · ${session.hostName}',
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: TextStyle(
+                                  color: palette.muted, fontSize: 13)),
+                        if (!isError && session.route != null)
                           FlChip(
                             label: session.route!,
                             icon: session.route!.contains('局域网')
@@ -895,6 +914,12 @@ class _SessionStatusCard extends StatelessWidget {
                           : session.stage,
                       style: TextStyle(color: palette.muted, height: 1.5),
                     ),
+                    if (isError &&
+                        session.needsPairCode &&
+                        session.failureCategory !=
+                            FailureCategory.pairingFailed)
+                      Text('如原配对码已被使用，请在被控电脑重新生成。',
+                          style: TextStyle(color: palette.muted, height: 1.5)),
                   ],
                 ),
               ),
@@ -947,33 +972,31 @@ class _SessionStatusCard extends StatelessWidget {
               session.diagnostic != null &&
               session.diagnostic!.isNotEmpty) ...[
             const SizedBox(height: 12),
-            Container(
-              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
-              decoration: BoxDecoration(
-                color: palette.paper,
-                borderRadius: BorderRadius.circular(FlRadius.sm),
-                border: Border.all(color: palette.outline),
-              ),
-              child: Row(
-                children: [
+            ExpansionTile(
+              tilePadding: EdgeInsets.zero,
+              minTileHeight: 36,
+              shape: const Border(),
+              collapsedShape: const Border(),
+              title: Text('连接诊断',
+                  style: TextStyle(color: palette.muted, fontSize: 13)),
+              children: [
+                Row(children: [
                   Expanded(
-                    child: SelectableText(
-                      '诊断信息：${session.diagnostic}',
-                      style: TextStyle(
+                      child: SelectableText(
+                    session.diagnostic!,
+                    style: TextStyle(
                         fontFamily: FlTheme.monoFontFamily,
                         fontFamilyFallback: FlTheme.monoFontFamilyFallback,
                         fontSize: 12,
-                        color: palette.muted,
-                      ),
-                    ),
-                  ),
+                        color: palette.muted),
+                  )),
                   HostCopyButton(
                     text:
-                        '${_failureBadge(session.failureCategory)}\n${session.errorMessage ?? ""}\n${session.diagnostic ?? ""}',
+                        '${_failureBadge(session.failureCategory)}\n${session.errorMessage ?? ""}\n${session.diagnostic}',
                     tooltip: '复制诊断信息',
                   ),
-                ],
-              ),
+                ]),
+              ],
             ),
           ],
           const SizedBox(height: 16),
@@ -984,19 +1007,30 @@ class _SessionStatusCard extends StatelessWidget {
               if (isStreaming)
                 FilledButton.icon(
                   key: const ValueKey<String>('focus-player'),
-                  onPressed: () =>
-                      unawaited(controller.clientFocusPlayer()),
+                  onPressed: () => unawaited(controller.clientFocusPlayer()),
                   icon: const Icon(Icons.open_in_new_rounded, size: 18),
                   label: const Text('回到串流窗口'),
                 ),
-              if (isError && session.canRetry)
+              if (isError && session.needsPairCode)
                 FilledButton.icon(
-                  onPressed: () =>
-                      unawaited(controller.clientRetrySession()),
+                  onPressed: onNewCode,
+                  icon: const Icon(Icons.key_rounded, size: 18),
+                  label: const Text('重新输入配对码'),
+                )
+              else if (isError && session.canRetry)
+                FilledButton.icon(
+                  onPressed: () => unawaited(controller.clientRetrySession()),
                   icon: const Icon(Icons.refresh_rounded, size: 18),
                   label: const Text('重试连接'),
                 ),
-              OutlinedButton.icon(
+              if (showRelay)
+                OutlinedButton.icon(
+                  onPressed: () => unawaited(
+                      showPersonalTurnDialog(context, controller, turn)),
+                  icon: const Icon(Icons.swap_horiz_rounded, size: 18),
+                  label: Text(turn.configured ? '检查个人中继' : '配置个人中继'),
+                ),
+              TextButton.icon(
                 onPressed: () => unawaited(controller.clientCancelSession()),
                 icon: Icon(
                   isStreaming
@@ -1023,7 +1057,8 @@ class _SessionStatusCard extends StatelessWidget {
 }
 
 class _ConnectNewDialog extends StatefulWidget {
-  const _ConnectNewDialog({required this.initial});
+  const _ConnectNewDialog({required this.initial, required this.controller});
+  final HostUiController controller;
   final _ConnectMethod initial;
 
   @override
@@ -1048,9 +1083,10 @@ class _ConnectNewDialogState extends State<_ConnectNewDialog> {
 
   void _submit() {
     if (_method == _ConnectMethod.wanCode) {
-      final raw = _codeController.text.trim();
-      if (raw.isEmpty) {
-        setState(() => _error = '请输入被控电脑生成的 8 位临时配对码。');
+      final raw = _codeController.text.trim().toUpperCase();
+      final code = raw.replaceAll(RegExp(r'[\s-]'), '');
+      if (!RegExp(r'^[A-HJ-NP-Z2-9]{8}$').hasMatch(code)) {
+        setState(() => _error = '请输入 8 位配对码，不含数字 0、1 和字母 I、O。');
         return;
       }
       Navigator.pop(context, (_ConnectMethod.wanCode, raw, null));
@@ -1072,7 +1108,7 @@ class _ConnectNewDialogState extends State<_ConnectNewDialog> {
     return FlModalDialog(
       icon: Icons.add_to_queue_rounded,
       title: '连接新电脑',
-      subtitle: '支持跨网络配对码直连，或同局域网手动指定 IP',
+      subtitle: '选择配对方式，首次连接需要对方确认',
       maxWidth: 460,
       actions: [
         OutlinedButton(
@@ -1120,7 +1156,7 @@ class _ConnectNewDialogState extends State<_ConnectNewDialog> {
           const SizedBox(height: 16),
           if (_method == _ConnectMethod.wanCode) ...[
             Text(
-              '两台电脑不在同一局域网时，请在被控电脑「本机被控」页面生成 2 分钟有效的 8 位配对码后输入：',
+              '在对方的「本机被控」生成一次性配对码，2 分钟内有效。',
               style: TextStyle(
                 fontSize: 13,
                 color: palette.muted,
@@ -1155,6 +1191,35 @@ class _ConnectNewDialogState extends State<_ConnectNewDialog> {
                 labelText: '被控电脑 8 位配对码',
                 hintText: 'AB34-CD56',
               ),
+            ),
+            const SizedBox(height: 14),
+            ListenableBuilder(
+              listenable: widget.controller,
+              builder: (context, _) {
+                final turn = widget.controller.snapshot?.client?.turn ??
+                    const ClientTurnInfo();
+                return Material(
+                  color: palette.paper,
+                  shape: RoundedRectangleBorder(
+                    borderRadius: BorderRadius.circular(FlRadius.sm),
+                    side: BorderSide(color: palette.outline),
+                  ),
+                  child: ListTile(
+                    dense: true,
+                    leading:
+                        Icon(Icons.swap_horiz_rounded, color: palette.pink),
+                    title: Text(_relayLabel(turn)),
+                    subtitle: Text(!turn.enabled
+                        ? '分别连接手机热点时，直连受限可配置中继'
+                        : turn.relayOnly
+                            ? '本次配对和串流只走个人中继'
+                            : '优先直连，失败时自动尝试个人中继'),
+                    trailing: const Icon(Icons.chevron_right_rounded),
+                    onTap: () => unawaited(showPersonalTurnDialog(
+                        context, widget.controller, turn)),
+                  ),
+                );
+              },
             ),
           ] else ...[
             Text(

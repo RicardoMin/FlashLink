@@ -256,15 +256,7 @@ impl ClientManager {
     }
 
     pub fn dispatch(&self, action: ClientAction) {
-        if matches!(
-            &action,
-            ClientAction::ConnectLan { .. }
-                | ClientAction::ConnectManual { .. }
-                | ClientAction::ConnectPaired { .. }
-                | ClientAction::PairWanCode { .. }
-        ) {
-            self.state.lock().unwrap().retry = Some(action.clone());
-        }
+        let retry = retry_action(&action);
         match action {
             ClientAction::ScanLan => self.start_scan(),
             ClientAction::RemovePaired { id } => {
@@ -300,22 +292,22 @@ impl ClientManager {
                 address,
                 port,
             } => {
-                self.start_session(move |ctx| {
+                self.start_session(retry, move |ctx| {
                     ctx.connect_lan(&id, &name, &address, port);
                 });
             }
             ClientAction::ConnectManual { address, port } => {
-                self.start_session(move |ctx| {
+                self.start_session(retry, move |ctx| {
                     ctx.connect_manual(&address, port);
                 });
             }
             ClientAction::ConnectPaired { id } => {
-                self.start_session(move |ctx| {
+                self.start_session(retry, move |ctx| {
                     ctx.connect_paired(&id);
                 });
             }
             ClientAction::PairWanCode { code } => {
-                self.start_session(move |ctx| {
+                self.start_session(retry, move |ctx| {
                     ctx.pair_wan_code(&code);
                 });
             }
@@ -393,13 +385,18 @@ impl ClientManager {
             });
     }
 
-    fn start_session(&self, task: impl FnOnce(SessionContext) + Send + 'static) {
+    fn start_session(
+        &self,
+        retry: Option<ClientAction>,
+        task: impl FnOnce(SessionContext) + Send + 'static,
+    ) {
         let cancel = Arc::new(AtomicBool::new(false));
         {
             let mut guard = self.state.lock().unwrap();
             if let Some(old) = guard.cancel.replace(cancel.clone()) {
                 old.store(true, Ordering::Release);
             }
+            guard.retry = retry;
             guard.session = ClientSessionInfo {
                 phase: ClientSessionPhase::Connecting,
                 stage: "正在准备连接…".into(),
@@ -496,7 +493,8 @@ impl SessionContext {
 
     /// Persist a paired host even if the active connect/pair attempt was cancelled
     /// right after Sunshine already committed the authorization. Serializes disk I/O
-    /// and in-memory state updates under `self.state` and never modifies `guard.session`.
+    /// and in-memory state updates under `self.state`. A cancelled attempt must
+    /// not change the active session's retry action.
     fn persist_paired(&self, host: PairedHost) -> Result<(), String> {
         {
             let mut guard = self.state.lock().unwrap();
@@ -507,6 +505,7 @@ impl SessionContext {
                 .map_err(|e| format!("保存已配对设备记录失败：{e}"))?;
             if !self.cancelled() {
                 guard.retry = Some(ClientAction::ConnectPaired { id });
+                guard.session.needs_pair_code = false;
             }
             guard.paired = paired;
         };
@@ -643,6 +642,11 @@ impl SessionContext {
         let saved = store.find(host_id).ok().flatten();
 
         if let Some(saved_host) = saved {
+            if self.turn_config().is_some_and(|t| t.enabled && t.relay_only) {
+                // A manual IP lookup can rediscover an already paired computer.
+                self.connect_saved_host(host_id, false, true, None);
+                return;
+            }
             if let Ok(cert_der) = parse_cert_pem(saved_host.cert_pem.as_bytes()) {
                 let gs = GameStreamClient::new(&identity, address, port, Some(cert_der.clone()));
                 self.update_session(|s| s.stage = "正在校验已配对主机…".into());
@@ -744,7 +748,8 @@ impl SessionContext {
         self.update_session(|s| {
             s.host_id = Some(host_id.to_owned());
             s.host_name = Some(host_name.clone());
-            s.stage = "正在检查局域网直连…".into();
+            s.route = None;
+            s.stage = "正在读取配对记录…".into();
         });
         let identity = match self.load_identity() {
             Ok(id) => id,
@@ -793,6 +798,7 @@ impl SessionContext {
         // Skip direct LAN/public probes right after WAN pairing or when "always use relay" is on.
         let mut candidates: Vec<(String, u16, &'static str)> = Vec::new();
         if !prefer_wan_only && !force_relay {
+            self.update_session(|s| s.stage = "正在检查局域网直连…".into());
             if let Ok(nearby) = discovery::scan_lan(Duration::from_millis(900), None) {
                 if let Some(found) = nearby.into_iter().find(|h| h.id == host_id) {
                     candidates.push((found.address.to_string(), found.port, "局域网直连"));
@@ -891,14 +897,8 @@ impl SessionContext {
 
         // 2. Fallback to WAN signaling + ICE/DTLS bridge (with optional personal TURN relay).
         self.update_session(|s| {
-            s.route = Some(
-                if force_relay {
-                    "自建 TURN 中继"
-                } else {
-                    "跨网 P2P 直连"
-                }
-                .into(),
-            );
+            // ICE has not selected a route yet.
+            s.route = None;
             s.stage = if force_relay {
                 "正在通过信令服务与自建 TURN 中继连接主机…".into()
             } else if prefer_wan_only {
@@ -917,6 +917,7 @@ impl SessionContext {
             turn_cfg.as_ref(),
             wait_for_registration,
             &self.cancel,
+            &|stage| self.update_session(|s| s.stage = stage.into()),
         ) {
             Ok(session) => session,
             Err(err) => {
@@ -924,6 +925,7 @@ impl SessionContext {
                     WanErrorKind::HostOffline => FailureCategory::HostOffline,
                     WanErrorKind::AuthRevoked => FailureCategory::AuthRevoked,
                     WanErrorKind::DirectConnectFailed => FailureCategory::DirectConnectFailed,
+                    WanErrorKind::RelayFailed => FailureCategory::RelayFailed,
                     WanErrorKind::SignalingUnavailable => FailureCategory::SignalingUnavailable,
                     WanErrorKind::PairCodeInvalid => FailureCategory::PairingFailed,
                 };
@@ -1003,7 +1005,8 @@ impl SessionContext {
 
     fn pair_wan_code(&self, code: &str) {
         self.update_session(|s| {
-            s.route = Some("跨网首次配对".into());
+            s.needs_pair_code = true;
+            s.route = None;
             s.stage = "正在通过信令服务查找配对主机…".into();
         });
         let identity = match self.load_identity() {
@@ -1030,6 +1033,7 @@ impl SessionContext {
             code,
             turn_cfg.as_ref(),
             &self.cancel,
+            &|stage| self.update_session(|s| s.stage = stage.into()),
         ) {
             Ok(pair) => pair,
             Err(err) => {
@@ -1038,6 +1042,7 @@ impl SessionContext {
                     WanErrorKind::HostOffline => FailureCategory::HostOffline,
                     WanErrorKind::AuthRevoked => FailureCategory::AuthRevoked,
                     WanErrorKind::DirectConnectFailed => FailureCategory::DirectConnectFailed,
+                    WanErrorKind::RelayFailed => FailureCategory::RelayFailed,
                     WanErrorKind::SignalingUnavailable => FailureCategory::SignalingUnavailable,
                 };
                 self.fail(None, None, category, err.message, Some(err.detail));
@@ -1258,7 +1263,7 @@ impl SessionContext {
             s.stage = "配对成功，正在校验串流桌面…".into();
         });
 
-        if bridge.is_some() {
+        if bridge.is_some() || self.turn_config().is_some_and(|t| t.enabled && t.relay_only) {
             drop(bridge);
             self.connect_saved_host(host_id, true, true, None);
             return;
@@ -1416,6 +1421,7 @@ impl SessionContext {
             &rikey,
             rikey_id,
             true,
+            port_offset,
         ) {
             Ok(res) => res,
             Err(GameStreamError::Unreachable(reason)) => return Err(reason),
@@ -1577,9 +1583,7 @@ impl SessionContext {
                 self.update_session(|s| {
                     s.phase = ClientSessionPhase::Streaming;
                     s.route = Some(route_label.to_owned());
-                    s.stage = format!(
-                        "正在串流（{route_label}）· 移至窗口顶部边缘可展开悬浮控制栏"
-                    );
+                    s.stage = "将鼠标移到串流窗口顶部展开控制栏，按 Alt + Enter 切换全屏。".into();
                 });
             }
             "stage" | "network_stage" => {
@@ -1680,6 +1684,17 @@ fn player_outcome(
     }
 }
 
+// A pair-offer claims the code for this session only. Never retain or replay
+// the code. After authorization, persist_paired installs a normal paired retry.
+fn retry_action(action: &ClientAction) -> Option<ClientAction> {
+    match action {
+        ClientAction::ConnectLan { .. }
+        | ClientAction::ConnectManual { .. }
+        | ClientAction::ConnectPaired { .. } => Some(action.clone()),
+        _ => None,
+    }
+}
+
 fn build_snapshot(inner: &ClientInner) -> ClientSnapshot {
     let discovered = inner
         .discovered
@@ -1709,6 +1724,7 @@ fn build_snapshot(inner: &ClientInner) -> ClientSnapshot {
         })
         .collect();
     let mut session = inner.session.clone();
+    session.needs_pair_code &= session.phase == ClientSessionPhase::Failed;
     session.can_retry = session.phase == ClientSessionPhase::Failed && inner.retry.is_some();
     ClientSnapshot {
         device_name: inner.device_name.clone(),
@@ -1767,6 +1783,13 @@ fn now_unix() -> u64 {
 #[cfg(test)]
 mod routing_tests {
     use super::*;
+
+    #[test]
+    fn a_one_time_code_is_never_retained_for_replay() {
+        assert!(retry_action(&ClientAction::PairWanCode { code: "ABCD2345".into() }).is_none());
+        let paired = ClientAction::ConnectPaired { id: "host".into() };
+        assert!(matches!(retry_action(&paired), Some(ClientAction::ConnectPaired { id }) if id == "host"));
+    }
 
     #[test]
     fn only_first_frame_transport_failure_advances_the_route() {

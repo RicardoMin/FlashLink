@@ -517,6 +517,36 @@ mod tests {
     }
 
     #[test]
+    fn a_personal_turn_offer_is_retryable_only_with_the_same_session_and_data() {
+        let mut d = Directory::default();
+        let now = Instant::now();
+        let open = msg("pair-open", 100, "47989\nABCD2345\nGaming PC\nturn");
+        d.exchange(open.clone(), now, 100).unwrap();
+        let mut locate = msg("pair-locate", 101, "ABCD2345");
+        locate.host = flashlink_wan_signaling::UNPAIRED_HOST_SENTINEL.into();
+        let reply = d.exchange(locate, now, 101).unwrap().unwrap();
+        let located: serde_json::Value = serde_json::from_slice(&reply).unwrap();
+        assert_eq!(located["clientTurnSupported"], true);
+        let sdp = SDP.replace("typ host", "typ relay");
+        let mut offer = msg("pair-offer", 101, &format!("ABCD2345\n{sdp}"));
+        assert_eq!(d.exchange(offer.clone(), now, 101), Err(StatusCode::BAD_REQUEST));
+        offer.data.push_str("a=x-flashlink-relay:1\r\na=x-flashlink-client-turn:1\r\n");
+        for _ in 0..2 {
+            assert_eq!(d.exchange(offer.clone(), now, 101), Ok(None));
+        }
+        let mut fresh = offer.clone();
+        fresh.session = "2".repeat(32);
+        assert_eq!(d.exchange(fresh, now, 101), Err(StatusCode::NOT_FOUND));
+        let mut changed = offer.clone();
+        changed.data.push_str("a=different\r\n");
+        assert_eq!(d.exchange(changed, now, 101), Err(StatusCode::CONFLICT));
+        let delivered = d.exchange(open, now, 102).unwrap().unwrap();
+        assert_eq!(serde_json::from_slice::<Envelope>(&delivered).unwrap().data, offer.data);
+        d.exchange(msg("pair-answer", 103, SDP), now, 103).unwrap();
+        assert!(d.exchange(msg("pair-read", 104, ""), now, 104).unwrap().is_some());
+    }
+
+    #[test]
     fn stale_or_closed_pair_open_does_not_close_newer_code() {
         let mut d = Directory::default();
         let now = Instant::now();

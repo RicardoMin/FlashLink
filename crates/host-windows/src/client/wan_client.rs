@@ -26,6 +26,7 @@ pub enum WanErrorKind {
     HostOffline,
     AuthRevoked,
     DirectConnectFailed,
+    RelayFailed,
     SignalingUnavailable,
     PairCodeInvalid,
 }
@@ -65,6 +66,7 @@ pub struct WanBridgeSession {
     _job: KillOnClose,
     output: Option<thread::JoinHandle<()>>,
     trace: Arc<Mutex<Vec<String>>>,
+    relay: RelayState,
 }
 
 impl WanBridgeSession {
@@ -144,6 +146,35 @@ fn loopback_block_available(base: u16, allow_pair: bool) -> bool {
     true
 }
 
+// Keep a single signed session across transient losses, especially after
+// pair-offer has claimed a one-time code but its acknowledgement was lost.
+fn exchange<T>(cancel: &AtomicBool, mut send: impl FnMut() -> io::Result<T>) -> io::Result<T> {
+    if cancel.load(Ordering::Acquire) {
+        return Err(io::ErrorKind::Interrupted.into());
+    }
+    match send() {
+        Err(err)
+            if matches!(
+                err.kind(),
+                io::ErrorKind::ConnectionReset
+                    | io::ErrorKind::ConnectionAborted
+                    | io::ErrorKind::BrokenPipe
+                    | io::ErrorKind::UnexpectedEof
+                    | io::ErrorKind::TimedOut
+                    | io::ErrorKind::WouldBlock
+                    | io::ErrorKind::NotConnected
+            ) && !cancel.load(Ordering::Acquire) =>
+        {
+            thread::sleep(Duration::from_millis(300));
+            if cancel.load(Ordering::Acquire) {
+                return Err(io::ErrorKind::Interrupted.into());
+            }
+            send()
+        }
+        result => result,
+    }
+}
+
 /// Open a paired WAN bridge session via the configured signaling coordinator.
 #[allow(clippy::too_many_arguments)]
 pub fn open_paired_session(
@@ -156,6 +187,7 @@ pub fn open_paired_session(
     turn: Option<&PersonalTurnConfig>,
     wait_for_registration: bool,
     cancel: &AtomicBool,
+    progress: &dyn Fn(&str),
 ) -> Result<WanBridgeSession, WanError> {
     let coordinator = Coordinator::load(signal_config_dir).map_err(|e| {
         WanError::new(
@@ -185,7 +217,7 @@ pub fn open_paired_session(
         .map_err(|e| WanError::new(WanErrorKind::SignalingUnavailable, "签名定位请求失败。", e))?;
     let deadline = Instant::now() + Duration::from_secs(12);
     let locate_body = loop {
-        match coordinator.exchange_json(&locate_env) {
+        match exchange(cancel, || coordinator.exchange_json(&locate_env)) {
             Ok(Some(body)) => break body,
             Err(e)
                 if wait_for_registration
@@ -232,6 +264,7 @@ pub fn open_paired_session(
         None,
         active_turn,
         cancel,
+        progress,
     )
 }
 
@@ -245,6 +278,7 @@ pub fn open_pairing_session(
     raw_code: &str,
     turn: Option<&PersonalTurnConfig>,
     cancel: &AtomicBool,
+    progress: &dyn Fn(&str),
 ) -> Result<(WanLocatedPair, WanBridgeSession), WanError> {
     let code = normalize_pair_code(raw_code).ok_or_else(|| {
         WanError::new(
@@ -285,8 +319,7 @@ pub fn open_pairing_session(
             &code,
         )
         .map_err(|e| WanError::new(WanErrorKind::SignalingUnavailable, "签名配对查询失败。", e))?;
-    let locate_body = coordinator
-        .exchange_json(&locate_env)
+    let locate_body = exchange(cancel, || coordinator.exchange_json(&locate_env))
         .map_err(|e| classify_signaling_error(&coordinator, &e, true))?
         .ok_or_else(|| {
             WanError::new(
@@ -364,6 +397,7 @@ pub fn open_pairing_session(
         Some(&code),
         active_turn,
         cancel,
+        progress,
     )?;
 
     Ok((
@@ -377,28 +411,51 @@ pub fn open_pairing_session(
     ))
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RelayState {
+    Disabled,
+    Unsupported,
+    Gathering,
+    Unavailable,
+    Offered,
+    Required,
+}
+
 fn resolve_personal_turn<'a>(
     locate_body: &serde_json::Value,
     saved: Option<&'a PersonalTurnConfig>,
-) -> Result<Option<&'a PersonalTurnConfig>, WanError> {
+) -> Result<(RelayState, Option<&'a PersonalTurnConfig>), WanError> {
     let Some(turn) = saved.filter(|t| t.enabled) else {
-        return Ok(None);
+        return Ok((RelayState::Disabled, None));
     };
-    let supported = locate_body
+    if locate_body
         .get("clientTurnSupported")
         .and_then(|v| v.as_bool())
-        .unwrap_or(false);
-    if !supported {
+        != Some(true)
+    {
         if turn.relay_only {
             return Err(WanError::new(
-                WanErrorKind::DirectConnectFailed,
-                "被控端或当前信令服务端暂不支持自建 TURN 中继，请更新后重试。",
+                WanErrorKind::RelayFailed,
+                "被控端或当前信令服务端暂不支持个人中继，请更新后重试。",
                 "clientTurnSupported=false",
             ));
         }
-        return Ok(None);
+        return Ok((RelayState::Unsupported, None));
     }
-    Ok(Some(turn))
+    Ok((
+        if turn.relay_only {
+            RelayState::Required
+        } else {
+            RelayState::Gathering
+        },
+        Some(turn),
+    ))
+}
+
+fn has_relay_candidate(sdp: &str) -> bool {
+    sdp.lines()
+        .filter(|line| line.starts_with("a=candidate:"))
+        .any(|line| line.split_ascii_whitespace().nth(7) == Some("relay"))
 }
 
 fn decorate_offer_sdp(sdp: &str, using_personal_turn: bool) -> String {
@@ -420,12 +477,18 @@ fn negotiate_bridge(
     session_id: &str,
     remote_base: u16,
     pair_code: Option<&str>,
-    turn: Option<&PersonalTurnConfig>,
+    (relay, turn): (RelayState, Option<&PersonalTurnConfig>),
     cancel: &AtomicBool,
+    progress: &dyn Fn(&str),
 ) -> Result<WanBridgeSession, WanError> {
     let allow_pair = pair_code.is_some();
-    let using_turn = turn.is_some();
-    let relay_only = turn.is_some_and(|t| t.relay_only);
+    let relay_only = relay == RelayState::Required;
+    progress(match relay {
+        RelayState::Required => "正在向个人中继申请转发地址…",
+        RelayState::Gathering => "正在准备直连和个人中继线路…",
+        RelayState::Unsupported => "对方暂不支持个人中继，正在准备直连…",
+        _ => "正在收集两端可用的网络地址…",
+    });
     let local_base = select_local_bridge_base(remote_base, allow_pair).map_err(|e| {
         WanError::new(
             WanErrorKind::DirectConnectFailed,
@@ -512,7 +575,7 @@ fn negotiate_bridge(
         ));
     }
 
-    let trace = Arc::new(Mutex::new(Vec::<String>::new()));
+    let trace = Arc::new(Mutex::new(vec![format!("id={}", &session_id[..12])]));
     let trace_reader = trace.clone();
     let stdout = child.stdout.take().expect("piped bridge stdout");
     let output = thread::Builder::new()
@@ -520,15 +583,11 @@ fn negotiate_bridge(
         .spawn(move || {
             let reader = BufReader::new(stdout);
             for line in reader.lines().map_while(Result::ok) {
-                if let Ok(v) = serde_json::from_str::<serde_json::Value>(&line) {
-                    if let Some(stage) = v
-                        .get("stage")
-                        .or_else(|| v.get("event"))
-                        .and_then(|s| s.as_str())
-                    {
+                if line.len() <= 512 {
+                    if let Some(event) = flashlink_host_core::wan::native_event(&line) {
                         if let Ok(mut list) = trace_reader.lock() {
                             if list.len() < 64 {
-                                list.push(stage.to_owned());
+                                list.push(event);
                             }
                         }
                     }
@@ -550,7 +609,8 @@ fn negotiate_bridge(
         child,
         _job: job,
         output,
-        trace: trace.clone(),
+        trace,
+        relay,
     };
 
     // Wait for local.sdp (candidate gathering).
@@ -560,10 +620,23 @@ fn negotiate_bridge(
         Duration::from_secs(35),
         MAX_DATA,
         cancel,
-        "收集本机网络候选地址",
-        using_turn,
-        relay_only,
+        BridgeStage::Gather,
     )?;
+    let using_turn = turn.is_some() && has_relay_candidate(&raw_offer_sdp);
+    if relay_only && !using_turn {
+        return Err(WanError::new(
+            WanErrorKind::RelayFailed,
+            "未取得个人中继地址。请检查服务器、账号和 UDP 端口。",
+            session.diagnostic_summary(),
+        ));
+    }
+    if relay == RelayState::Gathering {
+        session.relay = if using_turn {
+            RelayState::Offered
+        } else {
+            RelayState::Unavailable
+        };
+    }
     let offer_sdp = decorate_offer_sdp(&raw_offer_sdp, using_turn);
     if offer_sdp.len() > MAX_DATA || !valid_sdp(offer_sdp.as_bytes(), using_turn) {
         return Err(WanError::new(
@@ -586,18 +659,20 @@ fn negotiate_bridge(
     let offer_env = wan_id
         .sign(offer_op, host_id, wan_id.id(), session_id, &offer_data)
         .map_err(|e| WanError::new(WanErrorKind::SignalingUnavailable, "签名连接请求失败。", e))?;
-    coordinator
-        .exchange_json(&offer_env)
+    exchange(cancel, || coordinator.exchange_json(&offer_env))
         .map_err(|e| classify_signaling_error(coordinator, &e, allow_pair))?;
 
+    progress("已发送连接请求，正在等待被控电脑应答…");
     // Poll for host answer.
     let answer_deadline = Instant::now() + Duration::from_secs(60);
     let answer_env: Envelope = loop {
-        check_alive(&mut session, cancel, "等待主机跨网应答", using_turn, relay_only)?;
+        check_alive(&mut session, cancel, BridgeStage::Answer)?;
         let read_env = wan_id
             .sign(read_op, host_id, wan_id.id(), session_id, "")
-            .map_err(|e| WanError::new(WanErrorKind::SignalingUnavailable, "签名应答查询失败。", e))?;
-        match coordinator.exchange_json(&read_env) {
+            .map_err(|e| {
+                WanError::new(WanErrorKind::SignalingUnavailable, "签名应答查询失败。", e)
+            })?;
+        match exchange(cancel, || coordinator.exchange_json(&read_env)) {
             Ok(Some(json)) => {
                 let env: Envelope = serde_json::from_value(json).map_err(|e| {
                     WanError::new(
@@ -664,6 +739,12 @@ fn negotiate_bridge(
             )
         })?;
 
+    progress(match session.relay {
+        RelayState::Required => "主机已应答，正在通过个人中继建立加密通道…",
+        RelayState::Offered => "主机已应答，正在尝试直连和个人中继…",
+        RelayState::Unavailable => "未取得中继地址，正在尝试直连…",
+        _ => "主机已应答，正在尝试跨网直连…",
+    });
     // Wait for ICE/DTLS channel readiness.
     let ready_timeout = if using_turn {
         Duration::from_secs(65)
@@ -676,13 +757,7 @@ fn negotiate_bridge(
         ready_timeout,
         128,
         cancel,
-        if relay_only {
-            "通过自建 TURN 中继建立加密通道"
-        } else {
-            "与主机建立加密跨网通道"
-        },
-        using_turn,
-        relay_only,
+        BridgeStage::Connect,
     )?;
     if ready_text.trim() != format!("127.0.0.1:{local_base}") {
         return Err(WanError::new(
@@ -702,7 +777,7 @@ fn negotiate_bridge(
     }
     if relay_only && route_key != "relay" {
         return Err(WanError::new(
-            WanErrorKind::DirectConnectFailed,
+            WanErrorKind::RelayFailed,
             "已设为始终使用自建中继，但当前通道未经过中继服务器。",
             route_key,
         ));
@@ -717,12 +792,60 @@ fn negotiate_bridge(
     Ok(session)
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BridgeStage {
+    Gather,
+    Answer,
+    Connect,
+}
+
+fn bridge_failure(stage: BridgeStage, relay: RelayState, detail: String) -> WanError {
+    use WanErrorKind::{DirectConnectFailed, RelayFailed};
+    let (kind, message) = match (stage, relay) {
+        (BridgeStage::Gather, RelayState::Required) => (
+            RelayFailed,
+            "未取得个人中继地址。请检查服务器、账号和 UDP 端口。",
+        ),
+        (BridgeStage::Gather, _) => (
+            DirectConnectFailed,
+            "无法收集本机网络地址，请检查网络和跨网组件。",
+        ),
+        (BridgeStage::Answer, _) => (
+            DirectConnectFailed,
+            "等待主机应答时，本机跨网组件已退出。请重新连接。",
+        ),
+        (_, RelayState::Unsupported) => (
+            RelayFailed,
+            "直连失败。被控端或信令服务不支持个人中继，请更新后重试。",
+        ),
+        (_, RelayState::Unavailable) => (
+            RelayFailed,
+            "直连失败，个人中继也未分配地址。请检查 TURN 地址、账号和 UDP 端口。",
+        ),
+        (_, RelayState::Required) => (
+            RelayFailed,
+            "个人中继连接失败。请检查两端能否访问服务器的 UDP 监听端口和中继端口段。",
+        ),
+        (_, RelayState::Offered) => (
+            RelayFailed,
+            "已取得中继地址，但直连和中继均未接通。请检查两端网络和服务器的 UDP 中继端口段。",
+        ),
+        (_, _) if detail.contains("stun_mapping_changed") => (
+            DirectConnectFailed,
+            "检测到公网端口映射变化，直连未成功。可切换网络或配置个人中继。",
+        ),
+        _ => (
+            DirectConnectFailed,
+            "主机已应答，但两端未能直连。使用不同手机热点时，可切换网络或配置个人中继。",
+        ),
+    };
+    WanError::new(kind, message, detail)
+}
+
 fn check_alive(
     session: &mut WanBridgeSession,
     cancel: &AtomicBool,
-    stage: &str,
-    using_turn: bool,
-    relay_only: bool,
+    stage: BridgeStage,
 ) -> Result<(), WanError> {
     if cancel.load(Ordering::Acquire) {
         return Err(WanError::new(
@@ -732,61 +855,31 @@ fn check_alive(
         ));
     }
     if let Ok(Some(status)) = session.child.try_wait() {
-        let diag = session.diagnostic_summary();
-        let detail = if diag.is_empty() {
-            format!("bridge exited with {status}")
-        } else {
-            format!("{diag} (exit={status})")
-        };
-        let hint = if relay_only {
-            "已设为始终使用自建 TURN 中继，但未能通过中继建立连接。请检查 TURN 地址、用户名、密码及服务器 UDP 端口放行情况。"
-        } else if using_turn {
-            "未能建立跨网通道。请检查自建 TURN 地址、凭据及服务器 UDP 监听与中继端口段是否放行。"
-        } else if diag.contains("stun_mapping_changed") {
-            "检测到当前网络为对称型 NAT，纯 P2P 打洞未能建立直连。可切换网络、开启路由器 UPnP，或在「设置 → 自建 TURN 中继」配置个人中继后重试。"
-        } else {
-            "主机在线，但当前网络环境无法建立点对点直连（受 NAT 类型或防火墙限制）。可在「设置 → 自建 TURN 中继」配置个人中继后重试。"
-        };
-        return Err(WanError::new(
-            WanErrorKind::DirectConnectFailed,
-            format!("{stage}失败：{hint}"),
-            detail,
-        ));
+        // Drain the last ICE events before taking the diagnostic snapshot.
+        if let Some(reader) = session.output.take() {
+            let _ = reader.join();
+        }
+        let detail = format!("{} (exit={status})", session.diagnostic_summary());
+        return Err(bridge_failure(stage, session.relay, detail));
     }
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
 fn wait_file(
     session: &mut WanBridgeSession,
     name: &str,
     timeout: Duration,
     limit: usize,
     cancel: &AtomicBool,
-    stage: &str,
-    using_turn: bool,
-    relay_only: bool,
+    stage: BridgeStage,
 ) -> Result<String, WanError> {
     let path = session.signal_dir.join(name);
     let deadline = Instant::now() + timeout;
     while !path.is_file() {
-        check_alive(session, cancel, stage, using_turn, relay_only)?;
+        check_alive(session, cancel, stage)?;
         if Instant::now() >= deadline {
-            let diag = session.diagnostic_summary();
-            let hint = if relay_only {
-                "已设为始终使用自建 TURN 中继，连接超时。请检查 TURN 服务器地址、凭据及 UDP 端口放行。"
-            } else if using_turn {
-                "跨网直连与自建 TURN 中继均超时，请检查 TURN 配置和服务器 UDP 防火墙。"
-            } else if diag.contains("stun_mapping_changed") {
-                "检测到对称型 NAT，纯 P2P 无法建立直连。可在「设置 → 自建 TURN 中继」配置个人中继后重试。"
-            } else {
-                "网络 NAT 打洞超时，无法建立点对点通道。可在「设置 → 自建 TURN 中继」配置个人中继后重试。"
-            };
-            return Err(WanError::new(
-                WanErrorKind::DirectConnectFailed,
-                format!("{stage}超时：{hint}"),
-                diag,
-            ));
+            let detail = format!("{} (timeout)", session.diagnostic_summary());
+            return Err(bridge_failure(stage, session.relay, detail));
         }
         thread::sleep(Duration::from_millis(80));
     }
@@ -853,6 +946,46 @@ mod tests {
     use super::*;
 
     #[test]
+    fn retry_transient_transport_loss_once_but_not_bad_responses_or_cancellation() {
+        let cancel = AtomicBool::new(false);
+        let mut attempts = 0;
+        let reply = exchange(&cancel, || {
+            attempts += 1;
+            if attempts == 1 {
+                Err(io::ErrorKind::ConnectionReset.into())
+            } else {
+                Ok("same session")
+            }
+        });
+        assert_eq!(reply.unwrap(), "same session");
+        assert_eq!(attempts, 2);
+        let _ = exchange::<()>(&cancel, || {
+            attempts += 1;
+            Err(io::ErrorKind::InvalidData.into())
+        });
+        assert_eq!(attempts, 3);
+        cancel.store(true, Ordering::Release);
+        assert!(exchange::<()>(&cancel, || panic!("cancelled")).is_err());
+    }
+
+    #[test]
+    fn distinguish_blocked_direct_from_unavailable_or_unreachable_relay() {
+        let sdp = "a=candidate:1 1 UDP 1 192.0.2.1 4455 typ relay\r\n";
+        assert!(has_relay_candidate(sdp));
+        assert!(!has_relay_candidate(&sdp.replace("typ relay", "typ srflx")));
+        assert!(!has_relay_candidate("a=x-flashlink-relay:1\r\n"));
+        let error = |relay| bridge_failure(BridgeStage::Connect, relay, "ice_failed".into());
+        assert_eq!(
+            error(RelayState::Disabled).kind,
+            WanErrorKind::DirectConnectFailed
+        );
+        assert_eq!(error(RelayState::Required).kind, WanErrorKind::RelayFailed);
+        assert!(error(RelayState::Unsupported).message.contains("不支持"));
+        assert!(error(RelayState::Unavailable).message.contains("未分配"));
+        assert!(error(RelayState::Offered).message.contains("已取得"));
+    }
+
+    #[test]
     fn decorate_offer_sdp_matches_personal_turn_contract() {
         let base = "v=0\r\nm=application 9 UDP/DTLS/SCTP webrtc-datachannel\r\na=candidate:1 1 UDP 1 192.0.2.1 12345 typ relay\r\n";
         let plain = decorate_offer_sdp(base, false);
@@ -877,14 +1010,16 @@ mod tests {
         let supported = serde_json::json!({"base": 47989, "clientTurnSupported": true});
         let legacy = serde_json::json!({"base": 47989});
 
-        assert!(resolve_personal_turn(&supported, Some(&cfg)).unwrap().is_some());
-        assert!(resolve_personal_turn(&legacy, Some(&cfg)).unwrap().is_none());
+        assert!(resolve_personal_turn(&supported, Some(&cfg)).unwrap().0 == RelayState::Gathering);
+        assert!(resolve_personal_turn(&legacy, Some(&cfg)).unwrap().0 == RelayState::Unsupported);
 
         let forced = PersonalTurnConfig {
             relay_only: true,
             ..cfg
         };
-        assert!(resolve_personal_turn(&supported, Some(&forced)).unwrap().is_some());
+        assert!(
+            resolve_personal_turn(&supported, Some(&forced)).unwrap().0 == RelayState::Required
+        );
         assert!(resolve_personal_turn(&legacy, Some(&forced)).is_err());
     }
 }

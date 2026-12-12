@@ -1,6 +1,7 @@
 //! Keep rendezvous off the engine thread. Only current LAN pairings (or an explicit temporary WAN
 //! pairing code) can start a WAN bridge.
 mod diagnostics;
+pub use diagnostics::native_event;
 
 use crate::lan::{SessionControls, SessionListener};
 use crate::wan_http::{Coordinator, OfferResponse};
@@ -91,9 +92,21 @@ impl Status {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WanPairInfo {
+    /// Empty while registering, on errors and once claimed. Only a confirmed
+    /// unused code may be displayed or copied by the UI.
     pub code: String,
     pub expires_in_secs: u64,
     pub status: String,
+}
+
+impl WanPairInfo {
+    fn status_only(status: impl Into<String>) -> Self {
+        Self {
+            code: String::new(),
+            expires_in_secs: 0,
+            status: status.into(),
+        }
+    }
 }
 
 enum WanCommand {
@@ -154,15 +167,7 @@ impl Host {
             .name("FlashLink WAN".into())
             .spawn(move || {
                 if let Err(e) = supervise(
-                    &dir,
-                    bridge,
-                    base,
-                    &host_name,
-                    controls,
-                    spawner,
-                    recv,
-                    &on_status,
-                    &on_pair,
+                    &dir, bridge, base, &host_name, controls, spawner, recv, &on_status, &on_pair,
                 ) {
                     note(&dir, &format!("无法开始跨网连接：{e}"));
                     on_status(Status::new(Registration::ComponentUnavailable));
@@ -411,9 +416,55 @@ struct ActivePair {
     expires: Instant,
     next_poll: Instant,
     polling: bool,
-    claimed_client: Option<String>,
-    status: String,
+    state: PairState,
     last_reported: Option<WanPairInfo>,
+}
+
+enum PairState {
+    Registering,
+    Available,
+    Retry(String),
+    Claimed { client: String },
+    Failed(String),
+}
+
+impl ActivePair {
+    fn new(seq: u64, code: String, now: Instant) -> Self {
+        Self {
+            seq,
+            code,
+            expires: now + Duration::from_secs(120),
+            next_poll: now,
+            polling: false,
+            state: PairState::Registering,
+            last_reported: None,
+        }
+    }
+
+    fn should_poll(&self, now: Instant) -> bool {
+        !self.polling
+            && now >= self.next_poll
+            && now < self.expires
+            && !matches!(self.state, PairState::Claimed { .. } | PairState::Failed(_))
+    }
+
+    fn info(&self, now: Instant) -> WanPairInfo {
+        match &self.state {
+            PairState::Registering => WanPairInfo::status_only("正在向信令服务器注册临时配对码…"),
+            PairState::Available if now < self.expires => WanPairInfo {
+                code: format_pair_code(&self.code),
+                expires_in_secs: self.expires.duration_since(now).as_secs().max(1),
+                status: "等待控制端输入配对码…".into(),
+            },
+            PairState::Available => WanPairInfo::status_only("配对码已过期。"),
+            PairState::Claimed { .. } => {
+                WanPairInfo::status_only("控制端正在建立跨网配对通道，请准备核对确认码…")
+            }
+            PairState::Retry(message) | PairState::Failed(message) => {
+                WanPairInfo::status_only(message)
+            }
+        }
+    }
 }
 
 enum PairOpenErrorOutcome {
@@ -433,12 +484,13 @@ fn classify_pair_open_error(
     }
     match status {
         Some(400 | 401) => PairOpenErrorOutcome::RetryWithStatus(
-            "当前信令服务器版本暂不支持跨网配对码，请更新信令服务端。".into(),
+            "配对码注册被拒绝，请检查本机时间，并确认信令服务器支持跨网配对码。".into(),
         ),
+        Some(429) => PairOpenErrorOutcome::RetryWithStatus("信令请求过于频繁，正在重试…".into()),
         Some(410) => PairOpenErrorOutcome::ClearActive,
-        _ => PairOpenErrorOutcome::RetryWithStatus(format!(
-            "信令服务器暂不可用，正在重试… ({err})"
-        )),
+        _ => {
+            PairOpenErrorOutcome::RetryWithStatus(format!("信令服务器暂不可用，正在重试… ({err})"))
+        }
     }
 }
 
@@ -542,10 +594,7 @@ fn supervise<S: BridgeSpawner, F: Fn(Status), P: Fn(Option<WanPairInfo>)>(
         }
         // Close active pairing slot once its claimed client becomes formally paired.
         if let Some(pair) = active_pair.as_ref() {
-            if pair
-                .claimed_client
-                .as_ref()
-                .is_some_and(|c| allowed.contains(c))
+            if matches!(&pair.state, PairState::Claimed { client } if allowed.contains(client))
                 && sessions.values().any(|s| {
                     s.purpose
                         .completes_code(pair.seq, s.signal.0.join("ready").is_file())
@@ -627,6 +676,22 @@ fn supervise<S: BridgeSpawner, F: Fn(Status), P: Fn(Option<WanPairInfo>)>(
             };
             if let Some(reason) = reason {
                 session.trace.record(reason);
+                if let Some(pair) = active_pair.as_mut().filter(|pair| {
+                    matches!(
+                        session.purpose,
+                        BridgePurpose::Pair(seq) | BridgePurpose::Restore(seq) if seq == pair.seq
+                    )
+                }) {
+                    if session.signal.0.join("ready").is_file() {
+                        // The client normally closes this bridge after committing
+                        // pairing, possibly before the next roster refresh.
+                        pair.expires = now;
+                    } else {
+                        pair.state = PairState::Failed(
+                            "未能建立跨网配对通道，此码已使用。请取消并重新生成配对码。".into(),
+                        );
+                    }
+                }
             }
             reason.is_none()
         });
@@ -665,12 +730,13 @@ fn supervise<S: BridgeSpawner, F: Fn(Status), P: Fn(Option<WanPairInfo>)>(
                 if let Some(pair) = active_pair.as_mut() {
                     pair.polling = false;
                     match event.result {
-                        Ok(None) => {
-                            if pair.claimed_client.is_none() {
-                                pair.status = "等待控制端输入配对码…".into();
-                            }
-                        }
+                        Ok(None) => pair.state = PairState::Available,
                         Ok(Some(response)) => {
+                            // An offer consumes this one-time code even if the
+                            // local bridge cannot start or ICE subsequently fails.
+                            pair.state = PairState::Failed(
+                                "无法处理跨网配对请求，请取消并重新生成配对码。".into(),
+                            );
                             let offer = response.offer();
                             if sessions.len() < MAX_SESSIONS
                                 && seen.len() < 256
@@ -705,16 +771,17 @@ fn supervise<S: BridgeSpawner, F: Fn(Status), P: Fn(Option<WanPairInfo>)>(
                                                 trace.clone(),
                                             ) {
                                                 Ok(session) => {
-                                                    pair.claimed_client =
-                                                        Some(offer.client.clone());
-                                                    pair.status =
-                                                        "控制端正在建立跨网配对通道，请准备核对确认码…".into();
-                                                    sessions
-                                                        .insert(offer.session.clone(), session);
+                                                    pair.state = PairState::Claimed {
+                                                        client: offer.client.clone(),
+                                                    };
+                                                    sessions.insert(offer.session.clone(), session);
                                                 }
                                                 Err(e) => {
                                                     trace.record("bridge_start_failed");
-                                                    note(dir, &format!("创建跨网配对会话失败：{e}"));
+                                                    note(
+                                                        dir,
+                                                        &format!("创建跨网配对会话失败：{e}"),
+                                                    );
                                                 }
                                             }
                                         }
@@ -735,7 +802,7 @@ fn supervise<S: BridgeSpawner, F: Fn(Status), P: Fn(Option<WanPairInfo>)>(
                                 continue;
                             }
                             PairOpenErrorOutcome::RetryWithStatus(msg) => {
-                                pair.status = msg;
+                                pair.state = PairState::Retry(msg);
                                 pair.next_poll = now + Duration::from_secs(4);
                             }
                         },
@@ -820,21 +887,24 @@ fn supervise<S: BridgeSpawner, F: Fn(Status), P: Fn(Option<WanPairInfo>)>(
             }
         }
         if let Some(pair) = active_pair.as_mut() {
-            if !pair.polling && now >= pair.next_poll && now < pair.expires {
-                let data = format!("{base}\n{}\n{clean_host_name}\nturn\n{}", pair.code, pair.seq);
-                if let Ok(req) = id.sign("pair-open", id.id(), "", "", &data) {
-                    if exchange(&server, &send, req, Some(pair.seq)).is_ok() {
-                        pair.polling = true;
-                        pair.next_poll = now + Duration::from_secs(2);
-                    }
+            if pair.should_poll(now) {
+                let data = format!(
+                    "{base}\n{}\n{clean_host_name}\nturn\n{}",
+                    pair.code, pair.seq
+                );
+                let sent = id
+                    .sign("pair-open", id.id(), "", "", &data)
+                    .map_err(io::Error::other)
+                    .and_then(|req| exchange(&server, &send, req, Some(pair.seq)));
+                if sent.is_ok() {
+                    pair.polling = true;
+                    pair.next_poll = now + Duration::from_secs(2);
+                } else {
+                    pair.state = PairState::Retry("暂时无法发送配对码注册请求，正在重试…".into());
+                    pair.next_poll = now + Duration::from_secs(4);
                 }
             }
-            let remaining = pair.expires.saturating_duration_since(now).as_secs();
-            let info = WanPairInfo {
-                code: format_pair_code(&pair.code),
-                expires_in_secs: remaining,
-                status: pair.status.clone(),
-            };
+            let info = pair.info(now);
             if pair.last_reported.as_ref() != Some(&info) {
                 on_pair(Some(info.clone()));
                 pair.last_reported = Some(info);
@@ -938,22 +1008,11 @@ fn supervise<S: BridgeSpawner, F: Fn(Status), P: Fn(Option<WanPairInfo>)>(
                 if let Ok(code) = generate_pair_code() {
                     let seq = next_pair_seq;
                     next_pair_seq = next_pair_seq.wrapping_add(1).max(1);
-                    let info = WanPairInfo {
-                        code: format_pair_code(&code),
-                        expires_in_secs: 120,
-                        status: "正在向信令服务器注册临时配对码…".into(),
-                    };
-                    on_pair(Some(info.clone()));
-                    active_pair = Some(ActivePair {
-                        seq,
-                        code,
-                        expires: Instant::now() + Duration::from_secs(120),
-                        next_poll: Instant::now(),
-                        polling: false,
-                        claimed_client: None,
-                        status: info.status.clone(),
-                        last_reported: Some(info),
-                    });
+                    active_pair = Some(ActivePair::new(seq, code, Instant::now()));
+                } else {
+                    on_pair(Some(WanPairInfo::status_only(
+                        "生成配对码失败，请取消后重试。",
+                    )));
                 }
             }
             Ok(WanCommand::ClosePairCode) => {
@@ -1009,18 +1068,47 @@ mod tests {
     }
 
     #[test]
-    fn stale_pair_open_410_does_not_clear_newer_active_pair() {
+    fn only_acknowledged_unused_codes_are_shown() {
         let now = Instant::now();
-        let active_b = ActivePair {
-            seq: 2,
-            code: "BBBB6789".into(),
-            expires: now + Duration::from_secs(120),
-            next_poll: now,
-            polling: true,
-            claimed_client: None,
-            status: "等待控制端输入配对码…".into(),
-            last_reported: None,
+        let mut pair = ActivePair::new(1, "ABCD2345".into(), now);
+        let assert_hidden = |info: WanPairInfo| {
+            assert!(info.code.is_empty());
+            assert_eq!(info.expires_in_secs, 0);
+            assert!(!info.status.is_empty());
         };
+        assert_hidden(pair.info(now));
+        assert!(pair.should_poll(now));
+        pair.state = PairState::Available;
+        let later = now + Duration::from_secs(4);
+        let info = pair.info(later);
+        assert_eq!(info.code, "ABCD-2345");
+        assert_eq!(info.expires_in_secs, 116);
+        assert_hidden(pair.info(pair.expires));
+        assert!(!pair.should_poll(pair.expires));
+
+        let rejected = io::Error::other("HTTP 401");
+        let PairOpenErrorOutcome::RetryWithStatus(message) =
+            classify_pair_open_error(Some(&pair), Some(1), Some(401), &rejected)
+        else {
+            panic!("registration rejection must be visible");
+        };
+        pair.state = PairState::Retry(message);
+        assert_hidden(pair.info(later));
+        assert!(pair.should_poll(later));
+
+        pair.state = PairState::Claimed {
+            client: "c".repeat(64),
+        };
+        assert_hidden(pair.info(later));
+        assert!(!pair.should_poll(later));
+        pair.state = PairState::Failed("配对通道已关闭".into());
+        assert_hidden(pair.info(later));
+        assert!(!pair.should_poll(later));
+    }
+
+    #[test]
+    fn stale_pair_open_410_does_not_clear_newer_active_pair() {
+        let active_b = ActivePair::new(2, "BBBB6789".into(), Instant::now());
         let gone = io::Error::other("HTTP 410 Gone");
 
         assert!(matches!(
