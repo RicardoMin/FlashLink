@@ -2,6 +2,20 @@
 cmake_minimum_required(VERSION 3.24)
 project(flashlink_win_player LANGUAGES C CXX)
 
+# Keep the foreground keyboard path testable on Windows without downloading
+# codecs, starting a stream or installing a system keyboard hook.
+option(FLASHLINK_KEYBOARD_TESTS_ONLY "Build just the Windows keyboard tests" OFF)
+add_executable(test_keyboard EXCLUDE_FROM_ALL test_keyboard.cpp)
+target_compile_features(test_keyboard PRIVATE cxx_std_17)
+target_compile_definitions(test_keyboard PRIVATE UNICODE _UNICODE NOMINMAX WIN32_LEAN_AND_MEAN)
+target_link_libraries(test_keyboard PRIVATE user32 imm32)
+if(MSVC)
+    target_compile_options(test_keyboard PRIVATE /utf-8)
+endif()
+if(FLASHLINK_KEYBOARD_TESTS_ONLY)
+    return()
+endif()
+
 find_package(Git REQUIRED)
 include(FetchContent)
 set(CMAKE_SKIP_INSTALL_RULES ON)
@@ -118,6 +132,7 @@ target_link_libraries(flashlink-player PRIVATE
     ws2_32
     winmm
     user32
+    imm32
     gdi32
     shell32
 )

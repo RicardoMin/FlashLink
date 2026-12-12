@@ -1,11 +1,13 @@
 // SPDX-License-Identifier: GPL-3.0-only
 #include "audio_wasapi.hpp"
 #include "overlay_d2d.hpp"
+#include "remote_keyboard.hpp"
 #include "video_d3d11.hpp"
 
 #include <Limelight.h>
 #include <windows.h>
 #include <windowsx.h>
+#include <imm.h>
 #include <combaseapi.h>
 
 #include <atomic>
@@ -27,6 +29,7 @@ constexpr UINT WM_APP_FIRST_FRAME = WM_APP + 2;
 constexpr UINT WM_APP_PLAYER_STOPPED = WM_APP + 3;
 constexpr UINT WM_APP_FOCUS_WINDOW = WM_APP + 4;
 constexpr UINT WM_APP_APPLY_THEME = WM_APP + 5;
+constexpr UINT WM_APP_KEYBOARD_ERROR = WM_APP + 6;
 constexpr UINT_PTR TIMER_OVERLAY_TICK = 1;
 
 struct LaunchConfig {
@@ -197,8 +200,12 @@ struct PlayerApp {
     std::atomic<bool> closing{false};
     std::shared_ptr<std::atomic<bool>> alive = std::make_shared<std::atomic<bool>>(true);
     bool fullscreen = false;
-    std::set<short> pressed_keys;
-    std::set<short> hooked_keys;
+    RemoteKeyboard keyboard{[](short code, bool down, unsigned char mods) {
+        static_assert(RemoteKeyboard::Shift == MODIFIER_SHIFT && RemoteKeyboard::Ctrl == MODIFIER_CTRL &&
+                      RemoteKeyboard::Alt == MODIFIER_ALT && RemoteKeyboard::Meta == MODIFIER_META);
+        return LiSendKeyboardEvent2(code, down ? KEY_ACTION_DOWN : KEY_ACTION_UP, mods, 0) == 0;
+    }};
+    bool local_ime = false;
     std::set<int> pressed_buttons;
     bool relative_mouse = false;
     bool capture_system_keys = true;
@@ -326,29 +333,39 @@ void cl_log_message(const char*, ...) {}
 void cl_set_hdr_mode(bool) {}
 
 // ---- Window & input helpers ----
-char current_modifiers() {
-    char m = 0;
-    if (GetKeyState(VK_SHIFT) & 0x8000) m |= MODIFIER_SHIFT;
-    if (GetKeyState(VK_CONTROL) & 0x8000) m |= MODIFIER_CTRL;
-    if (GetKeyState(VK_MENU) & 0x8000) m |= MODIFIER_ALT;
-    const bool hooked_win =
-        g_app && (g_app->hooked_keys.count(static_cast<short>(0x8000 | VK_LWIN)) > 0 ||
-                  g_app->hooked_keys.count(static_cast<short>(0x8000 | VK_RWIN)) > 0);
-    if (hooked_win || (GetKeyState(VK_LWIN) & 0x8000) || (GetKeyState(VK_RWIN) & 0x8000)) {
-        m |= MODIFIER_META;
-    }
-    return m;
+bool keyboard_focused(const PlayerApp* app) {
+    return app && !app->closing.load() && RemoteKeyboard::focused(app->hwnd);
 }
 
-char async_modifiers(DWORD vk, bool down, bool alt_down) {
-    char m = 0;
-    if (GetAsyncKeyState(VK_SHIFT) & 0x8000) m |= MODIFIER_SHIFT;
-    if (GetAsyncKeyState(VK_CONTROL) & 0x8000) m |= MODIFIER_CTRL;
-    if (alt_down || (GetAsyncKeyState(VK_MENU) & 0x8000)) m |= MODIFIER_ALT;
-    const bool lwin = (vk == VK_LWIN) ? down : ((GetAsyncKeyState(VK_LWIN) & 0x8000) != 0);
-    const bool rwin = (vk == VK_RWIN) ? down : ((GetAsyncKeyState(VK_RWIN) & 0x8000) != 0);
-    if (lwin || rwin) m |= MODIFIER_META;
-    return m;
+bool keyboard_ready(const PlayerApp* app) {
+    return keyboard_focused(app) && app->streaming.load(std::memory_order_acquire);
+}
+
+void keyboard_error(PlayerApp* app) {
+    // Keep typed characters and key codes out of diagnostics.
+    app->overlay.show_toast("键盘输入未发送，请检查连接后重试。");
+    app->video.redraw_overlay();
+}
+
+void send_text(PlayerApp* app, const std::string& text) {
+    if (!text.empty() && LiSendUtf8TextEvent(text.data(), static_cast<unsigned>(text.size())) != 0) {
+        keyboard_error(app);
+    }
+}
+
+void commit_ime_text(PlayerApp* app) {
+    HIMC context = ImmGetContext(app->hwnd);
+    if (!context) return;
+    const LONG bytes = ImmGetCompositionStringW(context, GCS_RESULTSTR, nullptr, 0);
+    std::wstring text;
+    if (bytes > 0 && bytes <= 65536 && bytes % sizeof(wchar_t) == 0) {
+        text.resize(bytes / sizeof(wchar_t));
+        if (ImmGetCompositionStringW(context, GCS_RESULTSTR, text.data(), bytes) != bytes) {
+            text.clear();
+        }
+    }
+    ImmReleaseContext(app->hwnd, context);
+    if (keyboard_ready(app)) send_text(app, RemoteKeyboard::utf8(text));
 }
 
 float window_dpi_scale(HWND hwnd) {
@@ -371,6 +388,7 @@ void sync_overlay_state(PlayerApp* app) {
     snap.fullscreen = app->fullscreen;
     snap.relative_mouse = app->relative_mouse;
     snap.capture_system_keys = app->capture_system_keys;
+    snap.local_ime = app->local_ime;
     snap.scale_mode = app->video.scale_mode();
     snap.audio_muted = app->audio.muted();
     snap.audio_volume = app->audio.volume();
@@ -403,46 +421,55 @@ void update_window_title(PlayerApp* app) {
     SetWindowTextW(app->hwnd, utf8_to_wide(title).c_str());
 }
 
+void set_system_keys(PlayerApp* app, bool enabled) {
+    app->keyboard.reset(app->streaming.load());
+    app->capture_system_keys = enabled;
+    app->overlay.show_toast(enabled ? "已开启系统快捷键透传" : "已关闭系统快捷键透传");
+    sync_overlay_state(app);
+    app->video.redraw_overlay();
+}
+
+void set_local_ime(PlayerApp* app, bool enabled) {
+    // Change only this window's association, never the user's system layout.
+    app->keyboard.reset(app->streaming.load());
+    if (ImmAssociateContextEx(app->hwnd, nullptr, enabled ? IACE_DEFAULT : 0)) {
+        app->local_ime = enabled;
+        app->overlay.show_toast(enabled ? "已启用本机输入法，选字后发送文字" : "已切换到被控电脑的输入法");
+    } else {
+        app->overlay.show_toast("无法切换输入法，请检查本机语言设置。");
+    }
+    sync_overlay_state(app);
+    app->video.redraw_overlay();
+}
+
 void send_shortcut_combo(PlayerApp* app, ShortcutCombo combo) {
-    if (!app || !app->streaming.load(std::memory_order_acquire)) return;
-    auto tap = [](short vk, char mod) {
-        LiSendKeyboardEvent2(vk, KEY_ACTION_DOWN, mod, 0);
-        LiSendKeyboardEvent2(vk, KEY_ACTION_UP, 0, 0);
-    };
-    auto chord = [&](const std::vector<short>& vks, char mod, const char* label) {
-        for (short vk : vks) {
-            LiSendKeyboardEvent2(vk, KEY_ACTION_DOWN, mod, 0);
-        }
-        for (auto it = vks.rbegin(); it != vks.rend(); ++it) {
-            LiSendKeyboardEvent2(*it, KEY_ACTION_UP, 0, 0);
+    if (!keyboard_ready(app)) return;
+    auto chord = [&](std::initializer_list<UINT> vks, const char* label) {
+        if (!app->keyboard.chord(vks)) {
+            keyboard_error(app);
+            return;
         }
         app->overlay.show_toast(std::string("已发送 ") + label);
         app->video.redraw_overlay();
     };
-    const auto vk_code = [](int vk) -> short { return static_cast<short>(0x8000 | (vk & 0xFF)); };
     switch (combo) {
-        case ShortcutCombo::CtrlAltDel:
-            chord({vk_code(VK_LCONTROL), vk_code(VK_LMENU), vk_code(VK_DELETE)},
-                  MODIFIER_CTRL | MODIFIER_ALT, "Ctrl+Alt+Del");
+        case ShortcutCombo::Run:
+            chord({VK_LWIN, 'R'}, "Win+R（运行）");
             break;
         case ShortcutCombo::TaskManager:
-            chord({vk_code(VK_LCONTROL), vk_code(VK_LSHIFT), vk_code(VK_ESCAPE)},
-                  MODIFIER_CTRL | MODIFIER_SHIFT, "Ctrl+Shift+Esc（任务管理器）");
+            chord({VK_LCONTROL, VK_LSHIFT, VK_ESCAPE}, "Ctrl+Shift+Esc（任务管理器）");
             break;
         case ShortcutCombo::LockScreen:
-            chord({vk_code(VK_LWIN), vk_code('L')}, MODIFIER_META, "Win+L（锁定电脑）");
+            chord({VK_LWIN, 'L'}, "Win+L（锁定电脑）");
             break;
         case ShortcutCombo::ShowDesktop:
-            chord({vk_code(VK_LWIN), vk_code('D')}, MODIFIER_META, "Win+D（显示桌面）");
+            chord({VK_LWIN, 'D'}, "Win+D（显示桌面）");
             break;
         case ShortcutCombo::AltTab:
-            tap(vk_code(VK_TAB), MODIFIER_ALT);
-            app->overlay.show_toast("已发送 Alt+Tab");
-            app->video.redraw_overlay();
+            chord({VK_LMENU, VK_TAB}, "Alt+Tab");
             break;
         case ShortcutCombo::Screenshot:
-            chord({vk_code(VK_LWIN), vk_code(VK_LSHIFT), vk_code('S')},
-                  MODIFIER_META | MODIFIER_SHIFT, "Win+Shift+S（远程截图）");
+            chord({VK_LWIN, VK_LSHIFT, 'S'}, "Win+Shift+S（远程截图）");
             break;
     }
 }
@@ -501,19 +528,6 @@ void toggle_fullscreen(PlayerApp* app) {
     app->video.redraw_overlay();
 }
 
-short map_win32_vk(WPARAM vk, LPARAM lparam) {
-    const UINT scancode = (static_cast<UINT>(lparam) >> 16) & 0xFF;
-    const bool extended = (lparam & (1 << 24)) != 0;
-    if (vk == VK_SHIFT) {
-        vk = MapVirtualKeyW(scancode, MAPVK_VSC_TO_VK_EX);
-    } else if (vk == VK_CONTROL) {
-        vk = extended ? VK_RCONTROL : VK_LCONTROL;
-    } else if (vk == VK_MENU) {
-        vk = extended ? VK_RMENU : VK_LMENU;
-    }
-    return static_cast<short>(0x8000 | (vk & 0xFF));
-}
-
 void release_mouse_buttons(PlayerApp* app) {
     const bool streaming = app->streaming.load(std::memory_order_acquire);
     for (int button : app->pressed_buttons) {
@@ -525,23 +539,13 @@ void release_mouse_buttons(PlayerApp* app) {
 }
 
 void release_input(PlayerApp* app) {
-    const bool streaming = app->streaming.load(std::memory_order_acquire);
-    for (short key : app->pressed_keys) {
-        if (streaming) {
-            LiSendKeyboardEvent2(key, KEY_ACTION_UP, 0, 0);
-        }
-    }
-    app->pressed_keys.clear();
-    app->hooked_keys.clear();
+    app->keyboard.reset(app->streaming.load(std::memory_order_acquire));
     release_mouse_buttons(app);
     if (GetCapture() == app->hwnd) ReleaseCapture();
 }
 
 LRESULT CALLBACK low_level_keyboard_proc(int nCode, WPARAM wParam, LPARAM lParam) {
-    if (nCode != HC_ACTION || !g_app || !g_app->hwnd || !g_app->capture_system_keys ||
-        !g_app->streaming.load(std::memory_order_acquire) ||
-        g_app->closing.load(std::memory_order_acquire) ||
-        GetForegroundWindow() != g_app->hwnd) {
+    if (nCode != HC_ACTION || !keyboard_ready(g_app) || !g_app->capture_system_keys) {
         return CallNextHookEx(nullptr, nCode, wParam, lParam);
     }
 
@@ -560,34 +564,15 @@ LRESULT CALLBACK low_level_keyboard_proc(int nCode, WPARAM wParam, LPARAM lParam
     const bool ctrl = (GetAsyncKeyState(VK_CONTROL) & 0x8000) != 0;
     const bool alt = ((kbd->flags & LLKHF_ALTDOWN) != 0) ||
                      ((GetAsyncKeyState(VK_MENU) & 0x8000) != 0);
-    const bool shift = (GetAsyncKeyState(VK_SHIFT) & 0x8000) != 0;
-
-    // Never swallow local FlashLink control hotkeys.
-    if ((alt && !ctrl && !shift && vk == VK_RETURN) ||
-        (ctrl && alt && shift &&
-         (vk == 'F' || vk == 'M' || vk == 'Z' || vk == 'Q' || vk == 'K'))) {
-        return CallNextHookEx(nullptr, nCode, wParam, lParam);
-    }
-
-    const short mapped = static_cast<short>(0x8000 | (vk & 0xFF));
-    const bool is_system_combo =
-        vk == VK_LWIN || vk == VK_RWIN || vk == VK_SNAPSHOT ||
-        (alt && (vk == VK_TAB || vk == VK_ESCAPE || vk == VK_SPACE || vk == VK_F4)) ||
-        (ctrl && vk == VK_ESCAPE);
-
-    if (down && is_system_combo) {
-        g_app->hooked_keys.insert(mapped);
-        g_app->pressed_keys.insert(mapped);
-        LiSendKeyboardEvent2(mapped, KEY_ACTION_DOWN, async_modifiers(vk, true, alt), 0);
-        return 1;
-    }
-    if (up && (g_app->hooked_keys.erase(mapped) > 0 || is_system_combo)) {
-        if (g_app->pressed_keys.erase(mapped) > 0) {
-            LiSendKeyboardEvent2(mapped, KEY_ACTION_UP, async_modifiers(vk, false, alt), 0);
+    const bool system = RemoteKeyboard::system_key(vk, ctrl, alt);
+    if ((down && system) || (up && g_app->keyboard.hooked(vk))) {
+        // The low-level callback may run before the modifier's WM_KEYDOWN.
+        const unsigned char extra = (ctrl ? MODIFIER_CTRL : 0) | (alt ? MODIFIER_ALT : 0);
+        if (!g_app->keyboard.key(vk, down, true, down ? extra : 0)) {
+            PostMessageW(g_app->hwnd, WM_APP_KEYBOARD_ERROR, 0, 0);
         }
         return 1;
     }
-
     return CallNextHookEx(nullptr, nCode, wParam, lParam);
 }
 
@@ -595,6 +580,7 @@ LRESULT CALLBACK window_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) 
     PlayerApp* app = g_app;
     switch (msg) {
         case WM_SIZE:
+            if (app && wparam == SIZE_MINIMIZED) release_input(app);
             if (app && wparam != SIZE_MINIMIZED) {
                 app->video.resize(LOWORD(lparam), HIWORD(lparam));
                 if (app->relative_mouse) {
@@ -609,6 +595,7 @@ LRESULT CALLBACK window_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) 
             return 0;
         case WM_TIMER:
             if (app && wparam == TIMER_OVERLAY_TICK && !app->closing.load(std::memory_order_acquire)) {
+                if (app->streaming.load()) app->keyboard.retry_releases();
                 sync_overlay_state(app);
                 if (app->overlay.tick()) {
                     app->video.redraw_overlay();
@@ -635,6 +622,7 @@ LRESULT CALLBACK window_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) 
                 }
                 SetForegroundWindow(hwnd);
                 BringWindowToTop(hwnd);
+                if (GetForegroundWindow() == hwnd) SetFocus(hwnd);
             }
             return 0;
         case WM_APP_APPLY_THEME:
@@ -654,61 +642,58 @@ LRESULT CALLBACK window_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) 
             if (app) release_mouse_buttons(app);
             return 0;
         case WM_KILLFOCUS:
+        case WM_CANCELMODE:
             if (app) release_input(app);
             if (app && app->relative_mouse) {
                 set_relative_mouse(app, false);
             }
             return 0;
+        case WM_APP_KEYBOARD_ERROR:
+            if (keyboard_ready(app)) keyboard_error(app);
+            return 0;
+        case WM_IME_COMPOSITION:
+            // Let Windows draw pre-edit and candidate UI. Only a committed
+            // result is transmitted. Consuming it here prevents a second WM_CHAR.
+            if (app && app->local_ime && (lparam & GCS_RESULTSTR)) {
+                if (keyboard_ready(app)) commit_ime_text(app);
+                return 0;
+            }
+            break;
+        case WM_CHAR:
+            if (keyboard_ready(app)) send_text(app, app->keyboard.character(static_cast<wchar_t>(wparam)));
+            return 0;
         case WM_KEYDOWN:
-        case WM_SYSKEYDOWN: {
-            if (!app) break;
+        case WM_SYSKEYDOWN:
+        case WM_KEYUP:
+        case WM_SYSKEYUP: {
+            if (!keyboard_focused(app)) break;
+            const bool down = msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN;
+            const UINT vk = RemoteKeyboard::virtual_key(wparam, lparam, app->local_ime);
+            if (!vk) break;
             const bool ctrl = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
             const bool alt = (GetKeyState(VK_MENU) & 0x8000) != 0;
             const bool shift = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
-            if ((alt && !ctrl && !shift && wparam == VK_RETURN) ||
-                (ctrl && alt && shift && wparam == 'F')) {
-                toggle_fullscreen(app);
-                return 0;
+            const unsigned char mods = (ctrl ? MODIFIER_CTRL : 0) | (alt ? MODIFIER_ALT : 0) |
+                                       (shift ? MODIFIER_SHIFT : 0);
+            const bool win = ((GetKeyState(VK_LWIN) | GetKeyState(VK_RWIN)) & 0x8000) != 0;
+            if (!app->capture_system_keys && app->keyboard.keep_local(vk, down, ctrl, alt, win)) {
+                break; // Windows keeps local shortcuts, including Alt+F4.
             }
-            if (ctrl && alt && shift && wparam == 'M') {
-                set_relative_mouse(app, !app->relative_mouse);
-                return 0;
-            }
-            if (ctrl && alt && shift && wparam == 'Z') {
-                set_relative_mouse(app, false);
-                return 0;
-            }
-            if (ctrl && alt && shift && wparam == 'K') {
-                app->capture_system_keys = !app->capture_system_keys;
-                app->overlay.show_toast(app->capture_system_keys
-                    ? "已开启系统快捷键透传"
-                    : "已关闭系统快捷键透传");
-                update_window_title(app);
-                sync_overlay_state(app);
-                app->video.redraw_overlay();
-                return 0;
-            }
-            if (ctrl && alt && shift && wparam == 'Q') {
-                SendMessageW(hwnd, WM_CLOSE, 0, 0);
-                return 0;
-            }
-            if (app->streaming.load(std::memory_order_acquire)) {
-                const short key = map_win32_vk(wparam, lparam);
-                app->pressed_keys.insert(key);
-                LiSendKeyboardEvent2(key, KEY_ACTION_DOWN,
-                                     current_modifiers(), 0);
-            }
-            return 0;
-        }
-        case WM_KEYUP:
-        case WM_SYSKEYUP:
-            if (app && app->streaming.load(std::memory_order_acquire)) {
-                const short key = map_win32_vk(wparam, lparam);
-                if (app->pressed_keys.erase(key)) {
-                    LiSendKeyboardEvent2(key, KEY_ACTION_UP, current_modifiers(), 0);
+            if (down) {
+                if (lparam & (1u << 30)) return 0; // Don't repeat local toggles.
+                using Action = RemoteKeyboard::Action;
+                switch (RemoteKeyboard::local_action(vk, mods)) {
+                    case Action::Fullscreen: toggle_fullscreen(app); return 0;
+                    case Action::MouseMode: set_relative_mouse(app, !app->relative_mouse); return 0;
+                    case Action::ReleaseMouse: set_relative_mouse(app, false); return 0;
+                    case Action::SystemKeys: set_system_keys(app, !app->capture_system_keys); return 0;
+                    case Action::Close: SendMessageW(hwnd, WM_CLOSE, 0, 0); return 0;
+                    case Action::None: break;
                 }
             }
+            if (app->streaming.load() && !app->keyboard.key(vk, down)) keyboard_error(app);
             return 0;
+        }
         case WM_MOUSEMOVE:
             if (app && !app->relative_mouse) {
                 if (!app->tracking_mouse_leave) {
@@ -808,6 +793,7 @@ LRESULT CALLBACK window_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) 
             const bool down = msg == WM_LBUTTONDOWN || msg == WM_RBUTTONDOWN ||
                               msg == WM_MBUTTONDOWN || msg == WM_XBUTTONDOWN;
             if (down) {
+                if (GetForegroundWindow() == hwnd && GetFocus() != hwnd) SetFocus(hwnd);
                 SetCapture(hwnd);
                 app->pressed_buttons.insert(button);
                 LiSendMouseButtonEvent(BUTTON_ACTION_PRESS, button);
@@ -959,6 +945,9 @@ int WINAPI wWinMain(HINSTANCE hinstance, HINSTANCE, PWSTR, int) {
         emit_event("error", "无法创建远程桌面播放窗口。");
         return 1;
     }
+    // The host's IME handles physical keys by default. Local composition is
+    // available for this session from the Control menu.
+    ImmAssociateContextEx(app->hwnd, nullptr, 0);
     update_window_title(app.get());
     sync_overlay_state(app.get());
 
@@ -974,12 +963,10 @@ int WINAPI wWinMain(HINSTANCE hinstance, HINSTANCE, PWSTR, int) {
         set_relative_mouse(raw, enable);
     };
     overlay_actions.set_capture_system_keys = [raw = app.get()](bool enable) {
-        if (!raw) return;
-        raw->capture_system_keys = enable;
-        raw->overlay.show_toast(enable ? "已开启系统快捷键透传" : "已关闭系统快捷键透传");
-        update_window_title(raw);
-        sync_overlay_state(raw);
-        raw->video.redraw_overlay();
+        set_system_keys(raw, enable);
+    };
+    overlay_actions.set_local_ime = [raw = app.get()](bool enable) {
+        set_local_ime(raw, enable);
     };
     overlay_actions.set_scale_mode = [raw = app.get()](ScaleMode mode) {
         if (!raw) return;
@@ -1145,7 +1132,11 @@ int WINAPI wWinMain(HINSTANCE hinstance, HINSTANCE, PWSTR, int) {
 
     MSG msg{};
     while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
-        TranslateMessage(&msg);
+        // Physical key messages already go to the host. Only translate IME
+        // processing and Unicode packet input, never ordinary keydowns twice.
+        if (RemoteKeyboard::translate(msg, app->local_ime)) {
+            TranslateMessage(&msg);
+        }
         DispatchMessageW(&msg);
     }
 

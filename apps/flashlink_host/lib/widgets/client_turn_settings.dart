@@ -521,7 +521,7 @@ class ClientStreamSettingsCard extends StatelessWidget {
                     style: TextStyle(fontSize: 14, fontWeight: FontWeight.w600),
                   ),
                   subtitle: Text(
-                    '将 Win 键、Alt+Tab、Alt+F4、PrintScreen 发送至被控电脑（串流中可在悬浮栏或按 Ctrl+Alt+Shift+K 切换）',
+                    '点击串流画面即可用键盘打字。此开关只影响 Win、Alt+Tab 等系统快捷键。串流时按 Ctrl+Alt+Shift+K 切换。',
                     style: TextStyle(fontSize: 12, color: palette.muted),
                   ),
                   value: settings.captureSystemKeys,

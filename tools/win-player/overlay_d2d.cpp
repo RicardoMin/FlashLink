@@ -28,8 +28,9 @@ constexpr int ID_TOGGLE_HUD = 105;
 constexpr int ID_MOUSE_ABS = 201;
 constexpr int ID_MOUSE_REL = 202;
 constexpr int ID_TOGGLE_SYSKEYS = 203;
+constexpr int ID_TOGGLE_LOCAL_IME = 204;
 
-constexpr int ID_KEY_CAD = 301;
+constexpr int ID_KEY_RUN = 301;
 constexpr int ID_KEY_TASKMGR = 302;
 constexpr int ID_KEY_LOCK = 303;
 constexpr int ID_KEY_DESKTOP = 304;
@@ -367,7 +368,7 @@ PlayerOverlay::Layout PlayerOverlay::compute_layout_locked(float w_dip, float h_
             case MenuKind::Control:
                 anchor_id = ID_MENU_CONTROL;
                 menu_w = 252.0f;
-                menu_h = 166.0f;
+                menu_h = 201.0f;
                 break;
             case MenuKind::Shortcuts:
                 anchor_id = ID_MENU_SHORTCUTS;
@@ -418,12 +419,14 @@ PlayerOverlay::Layout PlayerOverlay::compute_layout_locked(float w_dip, float h_
             l.menu_items.push_back({D2D1::RectF(inner_l, my, inner_r, my + rh), ID_MOUSE_REL, false});
             my += rh + 10.0f;
             l.menu_items.push_back({D2D1::RectF(inner_l, my, inner_r, my + rh), ID_TOGGLE_SYSKEYS, false});
+            my += rh + 3.0f;
+            l.menu_items.push_back({D2D1::RectF(inner_l, my, inner_r, my + rh), ID_TOGGLE_LOCAL_IME, false});
         } else if (open_menu_ == MenuKind::Shortcuts) {
             my += 18.0f;
             const float cw = (inner_r - inner_l - 6.0f) * 0.5f;
             const float ch = 32.0f;
             const int ids[6] = {
-                ID_KEY_CAD, ID_KEY_TASKMGR,
+                ID_KEY_RUN, ID_KEY_TASKMGR,
                 ID_KEY_LOCK, ID_KEY_DESKTOP,
                 ID_KEY_ALTTAB, ID_KEY_SCREENSHOT,
             };
@@ -789,6 +792,11 @@ void PlayerOverlay::dispatch_hit_locked(int id, std::function<void()>& deferred)
                 deferred = [cb = actions_.set_relative_mouse] { cb(true); };
             }
             break;
+        case ID_TOGGLE_LOCAL_IME:
+            if (actions_.set_local_ime) {
+                deferred = [cb = actions_.set_local_ime, next = !state_.local_ime] { cb(next); };
+            }
+            break;
         case ID_TOGGLE_SYSKEYS: {
             const bool next = !state_.capture_system_keys;
             state_.capture_system_keys = next;
@@ -797,7 +805,7 @@ void PlayerOverlay::dispatch_hit_locked(int id, std::function<void()>& deferred)
             }
             break;
         }
-        case ID_KEY_CAD:
+        case ID_KEY_RUN:
         case ID_KEY_TASKMGR:
         case ID_KEY_LOCK:
         case ID_KEY_DESKTOP:
@@ -805,7 +813,7 @@ void PlayerOverlay::dispatch_hit_locked(int id, std::function<void()>& deferred)
         case ID_KEY_SCREENSHOT: {
             open_menu_ = MenuKind::None;
             if (!pinned_) expanded_ = false;
-            ShortcutCombo combo = ShortcutCombo::CtrlAltDel;
+            ShortcutCombo combo = ShortcutCombo::Run;
             if (id == ID_KEY_TASKMGR) combo = ShortcutCombo::TaskManager;
             else if (id == ID_KEY_LOCK) combo = ShortcutCombo::LockScreen;
             else if (id == ID_KEY_DESKTOP) combo = ShortcutCombo::ShowDesktop;
@@ -1053,6 +1061,7 @@ void PlayerOverlay::render(ID2D1DeviceContext* dc, IDWriteFactory* dwrite,
                         if (hi.id == ID_MOUSE_ABS) draw_row(hi, L"办公绝对鼠标", !state_.relative_mouse ? L"当前" : L"", !state_.relative_mouse);
                         else if (hi.id == ID_MOUSE_REL) draw_row(hi, L"游戏相对鼠标", L"Ctrl+Alt+Shift+M", state_.relative_mouse);
                         else if (hi.id == ID_TOGGLE_SYSKEYS) draw_row(hi, L"透传系统快捷键", state_.capture_system_keys ? L"已开启" : L"已关闭", state_.capture_system_keys);
+                        else if (hi.id == ID_TOGGLE_LOCAL_IME) draw_row(hi, L"使用本机输入法", state_.local_ime ? L"已开启" : L"已关闭", state_.local_ime);
                     }
                     brush->SetColor(palette_.muted);
                     draw_text_left(dc, fmt_small_.Get(), L"游戏模式下按 Ctrl+Alt+Shift+Z 释放指针",
@@ -1069,7 +1078,7 @@ void PlayerOverlay::render(ID2D1DeviceContext* dc, IDWriteFactory* dwrite,
                         brush->SetColor(hov ? with_alpha(palette_.accent, 0.55f) : palette_.outline);
                         dc->DrawRoundedRectangle(D2D1::RoundedRect(hi.rect, 9.0f, 9.0f), brush.Get(), 1.0f);
                         const wchar_t* label = L"";
-                        if (hi.id == ID_KEY_CAD) label = L"Ctrl + Alt + Del";
+                        if (hi.id == ID_KEY_RUN) label = L"运行 (Win+R)";
                         else if (hi.id == ID_KEY_TASKMGR) label = L"任务管理器";
                         else if (hi.id == ID_KEY_LOCK) label = L"锁定电脑 (Win+L)";
                         else if (hi.id == ID_KEY_DESKTOP) label = L"显示桌面 (Win+D)";
