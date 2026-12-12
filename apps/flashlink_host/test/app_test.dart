@@ -652,6 +652,118 @@ void main() {
     await tester.pumpWidget(const SizedBox());
   });
 
+  testWidgets('remote resolution uses physical display pixels and preserves 16:10',
+      (tester) async {
+    final (_, bridge) = await _pumpConnected(
+      tester,
+      sampleSnapshot(
+        client: const ClientSnapshot(
+          streamSettings: ClientStreamSettings(width: 1920, height: 1200),
+        ),
+      ),
+    );
+    tester.view.display.size = const Size(2560, 1600);
+    addTearDown(tester.view.display.resetSize);
+    tester.view.devicePixelRatio = 1.5;
+    tester.view.physicalSize = const Size(1800, 1200);
+    await tester.tap(find.byKey(const ValueKey<String>('nav-settings')));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('远控设置'));
+    await tester.pumpAndSettle();
+
+    void expectSize(int width, int height) {
+      final command = bridge.commands.last;
+      expect(command.type, 'client_save_stream_settings');
+      expect(command.args['width'], width);
+      expect(command.args['height'], height);
+    }
+
+    expect(find.textContaining('当前 1920×1200'), findsOneWidget);
+    expect(find.text('1920×1200'), findsNothing);
+    expect(find.text('1920×1280'), findsNothing);
+    await tester.tap(find.text('跟随当前显示屏 · 2560×1600'));
+    await tester.pumpAndSettle();
+    expectSize(2560, 1600);
+    await tester.tap(find.text('超清'));
+    await tester.pumpAndSettle();
+    expectSize(2560, 1600);
+    expect(bridge.commands.last.args['fps'], 120);
+
+    final beforeBrowsing = bridge.commands.length;
+    await tester.tap(find.text('其他分辨率'));
+    await tester.pumpAndSettle();
+    expect(find.text('1920×1200'), findsOneWidget);
+    await tester.tap(find.text('20:9'));
+    await tester.pumpAndSettle();
+    expect(find.text('2400×1080'), findsOneWidget);
+    await tester.tap(find.text('3:2'));
+    await tester.pumpAndSettle();
+    expect(bridge.commands, hasLength(beforeBrowsing));
+    expect(find.text('1920×1200'), findsNothing);
+    expect(find.text('3000×2000'), findsOneWidget);
+    await tester.tap(find.text('1920×1280'));
+    await tester.pumpAndSettle();
+    expectSize(1920, 1280);
+
+    await tester.tap(find.text('自定义分辨率'));
+    await tester.pumpAndSettle();
+    final before = bridge.commands.length;
+    await tester.enterText(find.byType(TextFormField).first, '2241');
+    await tester.enterText(find.byType(TextFormField).last, '2560');
+    await tester.tap(find.text('保存分辨率'));
+    await tester.pumpAndSettle();
+    expect(find.textContaining('的偶数'), findsNWidgets(2));
+    expect(bridge.commands, hasLength(before));
+    await tester.enterText(find.byType(TextFormField).first, '2240');
+    await tester.enterText(find.byType(TextFormField).last, '1400');
+    await tester.tap(find.text('保存分辨率'));
+    await tester.pumpAndSettle();
+    expectSize(2240, 1400);
+    bridge.emit(SnapshotMessage(
+      snapshot: sampleSnapshot(
+        client: const ClientSnapshot(
+          streamSettings: ClientStreamSettings(width: 2240, height: 1400),
+        ),
+      ),
+    ));
+    await tester.pumpAndSettle();
+    expect(find.text('2240×1400'), findsOneWidget);
+    expect(find.text('1920×1200'), findsOneWidget);
+    expect(find.text('1920×1280'), findsNothing);
+    await tester.pumpWidget(const SizedBox());
+  });
+
+  testWidgets('large controller display offers a labeled same-aspect size',
+      (tester) async {
+    final (_, bridge) = await _pumpConnected(
+      tester,
+      sampleSnapshot(client: const ClientSnapshot()),
+    );
+    addTearDown(tester.view.display.resetSize);
+    await tester.tap(find.byKey(const ValueKey<String>('nav-settings')));
+    await tester.pumpAndSettle();
+    for (final (w, h, targetW, targetH) in [
+      (3840, 2560, 3000, 2000),
+      (5120, 1440, 3840, 1080),
+    ]) {
+      tester.view.display.size = Size(w.toDouble(), h.toDouble());
+      await tester.tap(find.text('远控设置'));
+      await tester.pumpAndSettle();
+      expect(find.textContaining('当前 1920×1080'), findsOneWidget);
+      expect(find.text('自定义分辨率'), findsNothing);
+      expect(find.text('$targetW×$targetH'), findsNothing);
+      await tester.tap(find.text('本机 $w×$h 超出范围，改用 $targetW×$targetH'));
+      await tester.pumpAndSettle();
+      final saved = bridge.commands.last;
+      expect(saved.type, 'client_save_stream_settings');
+      expect(saved.args['width'], targetW);
+      expect(saved.args['height'], targetH);
+      await tester.tap(find.text('常规设置'));
+      await tester.pumpAndSettle();
+    }
+    await tester.pumpWidget(const SizedBox());
+  });
+
   testWidgets('settings remote tab renders quality presets and preferences',
       (tester) async {
     final (_, bridge) = await _pumpConnected(
