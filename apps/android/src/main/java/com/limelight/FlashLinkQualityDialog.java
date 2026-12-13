@@ -246,7 +246,7 @@ final class FlashLinkQualityDialog {
                 saveDeferredEdits(target, saved, nextSession);
                 if (automatic != savedAuto || target.bitrateKbps != active.bitrateKbps) {
                     // A deferred bitrate belongs to the next connection only.
-                    game.configureAutoBitrate(automatic && !nextSession, nextSession ? 0 : target.bitrateKbps);
+                    game.configureAutoBitrate(automatic && !nextSession);
                 }
                 if (nextSession) Toast.makeText(activity, "已保存，下次连接生效", Toast.LENGTH_SHORT).show();
                 else if (selected.matchVirtual || selected.tier != saved || !game.currentQuality().equals(live)) {
@@ -284,7 +284,7 @@ final class FlashLinkQualityDialog {
 
     private FlashLinkQuality liveTarget(FlashLinkQuality target, FlashLinkVideoMode.Tier saved, boolean automatic) {
         return active.liveTarget(game.currentQuality(), target, selected.matchVirtual || selected.tier != saved,
-                automatic ? 0 : game.autoBitrateCeiling());
+                automatic, game.autoBitrateCeiling());
     }
 
     // A change back to the current live value cancels a deferred edit without

@@ -45,13 +45,18 @@ public final class FlashLinkQualityTest {
         // Auto is using 8 Mbps against the saved 20 Mbps cap. Editing only FPS or size
         // must not raise the bitrate or undo an unrelated negotiated setting.
         FlashLinkQuality reduced = new FlashLinkQuality(1920, 1080, 59, 8000);
-        assert live.liveTarget(reduced, changeFps, false, 0).equals(new FlashLinkQuality(1920, 1080, 120, 8000));
-        assert live.liveTarget(reduced, resize, false, 0).equals(new FlashLinkQuality(2560, 1440, 59, 8000));
-        FlashLinkQuality restored = live.liveTarget(reduced, live, false, 20000);
+        assert live.liveTarget(reduced, changeFps, false, true, 20000).equals(new FlashLinkQuality(1920, 1080, 120, 8000));
+        assert live.liveTarget(reduced, resize, false, true, 20000).equals(new FlashLinkQuality(2560, 1440, 59, 8000));
+        FlashLinkQuality restored = live.liveTarget(reduced, live, false, false, 20000);
         assert restored.equals(negotiated) && reduced.nextChange(restored) == FlashLinkLiveSetting.Kind.BITRATE;
-        assert live.liveTarget(reduced, reduced, false, 20000).equals(reduced);
-        assert queued.liveTarget(reduced, queued, false, 20000).equals(reduced);
-        assert live.liveTarget(reduced, live, false, 0).equals(reduced);
+        assert live.liveTarget(reduced, reduced, false, false, 20000).equals(reduced);
+        assert queued.liveTarget(reduced, queued, false, false, 20000).equals(reduced);
+        assert live.liveTarget(reduced, live, false, true, 0).equals(reduced);
+        // A previously deferred 10 Mbps cap becomes actionable when enabling auto.
+        // Its accompanying deferred 4K / 30 fps must stay deferred.
+        FlashLinkQuality capped = queued.liveTarget(negotiated, queued, false, true, 0);
+        assert capped.equals(new FlashLinkQuality(1920, 1080, 59, 10000));
+        assert negotiated.nextChange(capped) == FlashLinkLiveSetting.Kind.BITRATE;
         assert target.nextChange(previous) == FlashLinkLiveSetting.Kind.RESOLUTION;
         // Matching the stream requires a virtual display reply with both exact dimensions.
         FlashLinkVideoMode.Desktop virtual = FlashLinkVideoMode.Desktop.parse("DESKTOP/1 OK 1920 1080 VIRTUAL");

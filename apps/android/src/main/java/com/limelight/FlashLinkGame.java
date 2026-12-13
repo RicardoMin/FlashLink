@@ -724,8 +724,8 @@ public final class FlashLinkGame extends Game {
 
     int autoBitrateCeiling() { return adaptiveBitrate.enabled() ? adaptiveBitrate.ceiling() : 0; }
 
-    void configureAutoBitrate(boolean enabled, int selectedKbps) {
-        adaptiveBitrate.edit(enabled, selectedKbps);
+    void configureAutoBitrate(boolean enabled) {
+        adaptiveBitrate.edit(enabled, FlashLinkDisplaySettings.quality(this).bitrateKbps);
     }
 
     @Override public void connectionStatusUpdate(int connectionStatus) {

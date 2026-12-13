@@ -25,10 +25,14 @@ final class FlashLinkAdaptiveBitrate {
         resetWindows();
     }
 
-    // A change to the already confirmed rate needs no SET. All other
-    // edits must wait for confirmation or belong to a future session.
-    void edit(boolean enabled, int selectedKbps) {
-        configure(enabled, selectedKbps > 0 && selectedKbps == confirmedKbps ? selectedKbps : ceilingKbps);
+    // Start from the persisted ceiling, including edits saved while the
+    // host was unavailable. A new live SET still needs its own acknowledgement.
+    void edit(boolean enabled, int savedKbps) {
+        if (bitrate.state() == FlashLinkLiveSetting.State.UNKNOWN) {
+            bitrate.supersedeUnconfirmed();
+            pendingKbps = 0;
+        }
+        configure(enabled, savedKbps);
     }
 
     boolean enabled() { return enabled; }
@@ -78,7 +82,7 @@ final class FlashLinkAdaptiveBitrate {
         // Use frame number gaps, not a low render rate, as evidence of loss.
         // Queueing is relative to this path's RTT, not an absolute WAN limit.
         boolean fresh = rttMs >= 0 && now >= rttAt && now - rttAt <= MAX_GAP_MS;
-        boolean queued = fresh && rttMs - minRttMs >= Math.max(40, minRttMs / 2);
+        boolean queued = fresh && newRtt && rttMs - minRttMs >= Math.max(40, minRttMs / 2);
         boolean loss = window.lost >= (poor ? 1 : 2)
                 && window.lost * 100L >= (window.received + (long)window.lost) * 5;
         boolean active = window.videoKbps >= confirmedKbps / 8 && window.received >= Math.min(5, fps);
@@ -88,7 +92,7 @@ final class FlashLinkAdaptiveBitrate {
         // A full local decoder queue can also cause frame number gaps.
         // Require corroboration in that case, and never count an RTT spike twice.
         boolean pressure = (loss && (!slowDecoder || poor || queued))
-                || (queued && newRtt && active && !slowDecoder);
+                || (queued && active && !slowDecoder);
         boolean stable = fresh && rttMs - minRttMs <= Math.max(15, minRttMs / 4)
                 && !poor && window.lost == 0 && active && !slowDecoder;
         congested = pressure ? congested + 1 : 0;

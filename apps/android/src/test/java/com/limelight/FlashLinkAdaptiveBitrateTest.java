@@ -133,8 +133,9 @@ public final class FlashLinkAdaptiveBitrateTest {
         assert !s.live.set(12000); // Wait for the automatic SET before opening the editor.
         s.confirm(24000);
         assert s.saved == 40000;
-        s.auto.edit(false, 12000);
+        s.auto.edit(false, s.saved);
         assert s.live.set(12000);
+        assert s.auto.ceiling() == 40000; // Not confirmed yet.
         s.confirm(12000);
         assert s.saved == 12000 && s.auto.confirmed() == 12000;
         for (int i = 0; i < 12; i++) s.loss();
@@ -150,6 +151,43 @@ public final class FlashLinkAdaptiveBitrateTest {
         assert s.auto.ceiling() == 12000;
         s.auto.edit(true, 7200); // User explicitly saves the already applied value.
         assert s.auto.ceiling() == 7200;
+    }
+
+    private static void deferredEdits() {
+        Session s = new Session(40000, true);
+        s.confirm(40000);
+        assert s.loss() == 0 && s.loss() == 24000;
+        s.confirm(24000);
+        s.auto.edit(false, s.saved);
+        assert s.live.set(40000); // Restore after turning auto off.
+        s.live.timeout(s.id);
+        s.live.timeout(s.id);
+        assert s.live.state() == FlashLinkLiveSetting.State.UNKNOWN;
+        s.saved = 10000; // New manual choice saved for the next session.
+        s.auto.edit(false, s.saved);
+        s.live.probe();
+        s.confirm(40000);
+        assert s.auto.confirmed() == 40000 && s.saved == 10000;
+        s.auto.edit(true, s.saved);
+        assert s.auto.ceiling() == 10000;
+        s.now += 30000;
+        assert s.loss() == 0 && s.loss() == 10000;
+        assert s.target == 10000;
+    }
+
+    private static void decoderOverflowWithOneRttSpike() {
+        Session s = new Session(40000, true);
+        s.confirm(40000);
+        VideoWindow overflow = new VideoWindow(1000, 45, 40, 15, 1125, 2500000);
+        s.auto.updateRtt(1000, 110L << 32);
+        s.auto.updateRtt(2000, 220L << 32);
+        assert s.auto.onWindow(2000, overflow, 60, false, false) == 0;
+        assert s.auto.onWindow(3000, overflow, 60, false, false) == 0;
+        assert s.sets == 0;
+        s.auto.updateRtt(4000, 220L << 32);
+        assert s.auto.onWindow(4000, overflow, 60, false, false) == 0;
+        s.auto.updateRtt(5000, 220L << 32);
+        assert s.auto.onWindow(5000, overflow, 60, false, false) == 24000;
     }
 
     private static void unsupportedAndRejected() {
@@ -188,8 +226,9 @@ public final class FlashLinkAdaptiveBitrateTest {
                 s.live.timeout(s.id);
                 assert s.live.state() == FlashLinkLiveSetting.State.UNKNOWN;
                 for (int i = 0; i < 32; i++) assert s.loss() == 0;
-                s.auto.edit(false, 20000);
                 s.live.probe(); // User reopens the editor after a lost verification.
+                assert s.live.state() == FlashLinkLiveSetting.State.VERIFYING;
+                assert s.auto.pending() == 12000; // No intervening edit superseded it.
             }
             s.confirm(12000);
             assert s.auto.confirmed() == 12000 && s.saved == 20000;
@@ -216,6 +255,8 @@ public final class FlashLinkAdaptiveBitrateTest {
         sustainedOverloadAndRecovery();
         independentSignals();
         manualPriority();
+        deferredEdits();
+        decoderOverflowWithOneRttSpike();
         unsupportedAndRejected();
         verificationAndReconnect();
         System.out.println("Android adaptive bitrate checks passed");
