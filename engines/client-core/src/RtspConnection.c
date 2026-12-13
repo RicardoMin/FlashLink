@@ -133,6 +133,8 @@ static char* sealRtspMessage(PRTSP_MESSAGE request, int* messageLen) {
     encryptedMessage->typeAndLength = BE32(ENCRYPTED_RTSP_BIT | plaintextLen);
     encryptedMessage->sequenceNumber = BE32(encryptionSequenceNumber);
 
+    // mbedTLS takes ciphertext capacity on input and returns bytes written.
+    *messageLen = plaintextLen;
     success = PltEncryptMessage(encryptionCtx, ALGORITHM_AES_GCM, 0,
                                 (uint8_t*)StreamConfig.remoteInputAesKey, sizeof(StreamConfig.remoteInputAesKey),
                                 iv, sizeof(iv),
@@ -919,6 +921,14 @@ bool parseSdpAttributeToInt(const char* payload, const char* name, int* val) {
     return true;
 }
 
+static uint16_t applyPortOffset(uint16_t port) {
+    int shifted = (int)port + PortNumberOffset;
+    if (shifted > 0 && shifted <= 65535) {
+        return (uint16_t)shifted;
+    }
+    return port;
+}
+
 // Perform RTSP Handshake with the streaming server machine as part of the connection process
 int performRtspHandshake(PSERVER_INFORMATION serverInfo) {
     int ret;
@@ -1153,6 +1163,11 @@ int performRtspHandshake(PSERVER_INFORMATION serverInfo) {
         else {
             Limelog("Audio port: %u\n", AudioPortNumber);
         }
+        if (PortNumberOffset != 0) {
+            // Apply port offset before notifying AudioStream so AudioPingThreadProc
+            // targets the shifted local bridge port from the very first packet.
+            AudioPortNumber = applyPortOffset(AudioPortNumber);
+        }
 
         // Parse the Sunshine ping payload protocol extension if present
         memset(&AudioPingPayload, 0, sizeof(AudioPingPayload));
@@ -1295,6 +1310,15 @@ int performRtspHandshake(PSERVER_INFORMATION serverInfo) {
         }
 
         freeMessage(&response);
+    }
+
+    if (PortNumberOffset != 0) {
+        // Shift video/control ports after ANNOUNCE (which carries the host's video port in SDP)
+        // and before RTSP handshake returns to control/video stream initialization.
+        VideoPortNumber = applyPortOffset(VideoPortNumber);
+        if (ControlPortNumber != 0) {
+            ControlPortNumber = applyPortOffset(ControlPortNumber);
+        }
     }
 
     // GFE 3.22 uses a single PLAY message

@@ -479,6 +479,10 @@ typedef struct _CONNECTION_LISTENER_CALLBACKS {
     ConnListenerRumbleTriggers rumbleTriggers;
     ConnListenerSetMotionEventState setMotionEventState;
     ConnListenerSetControllerLED setControllerLED;
+    void (*bitrateResult)(uint32_t id, uint32_t status, uint32_t kbps);
+    void (*resolutionResult)(uint32_t id, uint32_t status, uint32_t size);
+    void (*cursorResult)(uint32_t id, uint32_t status, uint32_t visibility);
+    void (*frameRateResult)(uint32_t id, uint32_t status, uint32_t fps);
 } CONNECTION_LISTENER_CALLBACKS, *PCONNECTION_LISTENER_CALLBACKS;
 
 // Use this function to zero the connection callbacks when allocated on the stack or heap
@@ -547,6 +551,19 @@ bool LiGetEstimatedRttInfo(uint32_t* estimatedRtt, uint32_t* estimatedRttVarianc
 
 // This function queues a relative mouse move event to be sent to the remote server.
 int LiSendMouseMoveEvent(short deltaX, short deltaY);
+
+// Query (kbps == 0) or update a paired Sunshine session's target bandwidth.
+// Serialize with connection start/stop. The bitrateResult callback confirms the host state.
+int LiSendBitrateRequest(uint32_t id, uint32_t kbps);
+
+// Get (0), show (1), or hide (2) the captured system cursor in the current session.
+int LiSendCursorRequest(uint32_t id, uint32_t visibility);
+
+// Query (size == 0) or set a packed stream size (width in high 16 bits).
+int LiSendResolutionRequest(uint32_t id, uint32_t size);
+
+// Query (fps == 0) or update the same session's frame rate. Replies use frameRateResult.
+int LiSendFrameRateRequest(uint32_t id, uint32_t fps);
 
 // This function queues a mouse position update event to be sent to the remote server.
 // This functionality is only reliably supported on GFE 3.20 or later. Earlier versions
@@ -944,6 +961,10 @@ void LiRequestIdrFrame(void);
 #define LI_FF_PEN_TOUCH_EVENTS        0x01 // LiSendTouchEvent()/LiSendPenEvent() supported
 #define LI_FF_CONTROLLER_TOUCH_EVENTS 0x02 // LiSendControllerTouchEvent() supported
 uint32_t LiGetHostFeatureFlags(void);
+
+// Optional signed port offset applied to negotiated UDP media/control ports
+// before any ping or media sockets start using them.
+void LiSetPortOffset(int offset);
 
 #ifdef __cplusplus
 }

@@ -29,6 +29,7 @@ uint16_t RtspPortNumber;
 uint16_t ControlPortNumber;
 uint16_t AudioPortNumber;
 uint16_t VideoPortNumber;
+int PortNumberOffset = 0;
 SS_PING AudioPingPayload;
 SS_PING VideoPingPayload;
 uint32_t ControlConnectData;
@@ -56,6 +57,10 @@ static const char* stageNames[STAGE_MAX] = {
 // Get the name of the current stage based on its number
 const char* LiGetStageName(int stage) {
     return stageNames[stage];
+}
+
+void LiSetPortOffset(int offset) {
+    PortNumberOffset = offset;
 }
 
 // Interrupt a pending connection attempt. This interruption happens asynchronously

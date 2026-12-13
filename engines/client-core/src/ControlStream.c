@@ -18,6 +18,15 @@ typedef struct _NVCTL_ENET_PACKET_HEADER_V2 {
     unsigned short payloadLength;
 } NVCTL_ENET_PACKET_HEADER_V2, *PNVCTL_ENET_PACKET_HEADER_V2;
 
+#define FLASHLINK_BITRATE_REQUEST 0x6A40
+#define FLASHLINK_BITRATE_RESULT  0x6A41
+#define FLASHLINK_FPS_REQUEST     0x6A42
+#define FLASHLINK_FPS_RESULT      0x6A43
+#define FLASHLINK_SIZE_REQUEST    0x6A44
+#define FLASHLINK_SIZE_RESULT     0x6A45
+#define FLASHLINK_CURSOR_REQUEST  0x6A46
+#define FLASHLINK_CURSOR_RESULT   0x6A47
+
 #define AES_GCM_TAG_LENGTH 16
 typedef struct _NVCTL_ENCRYPTED_PACKET_HEADER {
     unsigned short encryptedHeaderType; // Always LE 0x0001
@@ -62,6 +71,11 @@ typedef struct _QUEUED_ASYNC_CALLBACK {
             uint8_t g;
             uint8_t b;
         } setControllerLed;
+        struct {
+            uint32_t id;
+            uint32_t status;
+            uint32_t value;
+        } setting;
     } data;
     LINKED_BLOCKING_QUEUE_ENTRY entry;
 } QUEUED_ASYNC_CALLBACK, *PQUEUED_ASYNC_CALLBACK;
@@ -950,6 +964,22 @@ static void asyncCallbackThreadFunc(void* context) {
             ListenerCallbacks.setHdrMode(hdrEnabled);
             break;
 
+        case FLASHLINK_CURSOR_RESULT:
+            ListenerCallbacks.cursorResult(queuedCb->data.setting.id, queuedCb->data.setting.status,
+                                           queuedCb->data.setting.value);
+            break;
+        case FLASHLINK_SIZE_RESULT:
+            ListenerCallbacks.resolutionResult(queuedCb->data.setting.id, queuedCb->data.setting.status,
+                                               queuedCb->data.setting.value);
+            break;
+        case FLASHLINK_FPS_RESULT:
+            ListenerCallbacks.frameRateResult(queuedCb->data.setting.id, queuedCb->data.setting.status,
+                                              queuedCb->data.setting.value);
+            break;
+        case FLASHLINK_BITRATE_RESULT:
+            ListenerCallbacks.bitrateResult(queuedCb->data.setting.id, queuedCb->data.setting.status,
+                                            queuedCb->data.setting.value);
+            break;
         case IDX_SET_MOTION_EVENT:
             // These events are infrequent and cannot be batched
             ListenerCallbacks.setMotionEventState(queuedCb->data.setMotionEventState.controllerNumber,
@@ -967,7 +997,12 @@ static void asyncCallbackThreadFunc(void* context) {
 }
 
 static bool needsAsyncCallback(unsigned short packetType) {
-    return packetType == packetTypes[IDX_RUMBLE_DATA] ||
+    return (IS_SUNSHINE() && encryptedControlStream &&
+            ((packetType == FLASHLINK_BITRATE_RESULT && ListenerCallbacks.bitrateResult != NULL) ||
+             (packetType == FLASHLINK_FPS_RESULT && ListenerCallbacks.frameRateResult != NULL) ||
+             (packetType == FLASHLINK_CURSOR_RESULT && ListenerCallbacks.cursorResult != NULL) ||
+             (packetType == FLASHLINK_SIZE_RESULT && ListenerCallbacks.resolutionResult != NULL))) ||
+           packetType == packetTypes[IDX_RUMBLE_DATA] ||
            packetType == packetTypes[IDX_RUMBLE_TRIGGER_DATA] ||
            packetType == packetTypes[IDX_SET_MOTION_EVENT] ||
            packetType == packetTypes[IDX_SET_RGB_LED] ||
@@ -988,7 +1023,18 @@ static void queueAsyncCallback(PNVCTL_ENET_PACKET_HEADER_V1 ctlHdr, int packetLe
 
     BbInitializeWrappedBuffer(&bb, (char*)ctlHdr, sizeof(*ctlHdr), packetLength - sizeof(*ctlHdr), BYTE_ORDER_LITTLE);
 
-    if (ctlHdr->type == packetTypes[IDX_RUMBLE_DATA]) {
+    if (ctlHdr->type == FLASHLINK_BITRATE_RESULT || ctlHdr->type == FLASHLINK_FPS_RESULT || ctlHdr->type == FLASHLINK_SIZE_RESULT ||
+        ctlHdr->type == FLASHLINK_CURSOR_RESULT) {
+        if (packetLength != (int)sizeof(*ctlHdr) + 12 ||
+                !BbGet32(&bb, &queuedCb->data.setting.id) ||
+                !BbGet32(&bb, &queuedCb->data.setting.status) ||
+                !BbGet32(&bb, &queuedCb->data.setting.value)) {
+            free(queuedCb);
+            return;
+        }
+        queuedCb->typeIndex = ctlHdr->type;
+    }
+    else if (ctlHdr->type == packetTypes[IDX_RUMBLE_DATA]) {
         BbAdvanceBuffer(&bb, 4);
 
         BbGet16(&bb, &queuedCb->data.rumble.controllerNumber);
@@ -1575,6 +1621,36 @@ int stopControlStream(void) {
     }
 
     return 0;
+}
+
+// The caller serializes this with LiStartConnection() and LiStopConnection().
+static int sendLiveSettingRequest(uint16_t type, uint32_t id, uint32_t value) {
+    if (id == 0 ||
+            !IS_SUNSHINE() || !encryptedControlStream || peer == NULL || ConnectionInterrupted) {
+        return -1;
+    }
+    uint32_t payload[] = { LE32(id), LE32(value) };
+    return sendMessageEnet(type, sizeof(payload), payload,
+                           CTRL_CHANNEL_GENERIC, ENET_PACKET_FLAG_RELIABLE, false) ? 0 : -1;
+}
+
+int LiSendBitrateRequest(uint32_t id, uint32_t kbps) {
+    if (kbps != 0 && (kbps < 500 || kbps > 150000)) return -1;
+    return sendLiveSettingRequest(FLASHLINK_BITRATE_REQUEST, id, kbps);
+}
+
+int LiSendCursorRequest(uint32_t id, uint32_t visibility) {
+    if (visibility > 2) return -1;
+    return sendLiveSettingRequest(FLASHLINK_CURSOR_REQUEST, id, visibility);
+}
+
+int LiSendResolutionRequest(uint32_t id, uint32_t size) {
+    return sendLiveSettingRequest(FLASHLINK_SIZE_REQUEST, id, size);
+}
+
+int LiSendFrameRateRequest(uint32_t id, uint32_t fps) {
+    if (fps > 240) return -1;
+    return sendLiveSettingRequest(FLASHLINK_FPS_REQUEST, id, fps);
 }
 
 // Called by the input stream to send a packet for Gen 5+ servers
