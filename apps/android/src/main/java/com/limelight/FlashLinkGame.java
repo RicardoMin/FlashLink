@@ -736,8 +736,8 @@ public final class FlashLinkGame extends Game {
 
     int autoBitrateCeiling() { return adaptiveBitrate.enabled() ? adaptiveBitrate.ceiling() : 0; }
 
-    String qualityShortcutSummary() {
-        return activeQuality.shortcutSummary(bitrateState(), autoBitrateCeiling());
+    String qualityShortcutMode() {
+        return activeQuality.shortcutMode(bitrateState(), autoBitrateCeiling());
     }
 
     void configureAutoBitrate(boolean enabled) {

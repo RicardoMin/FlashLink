@@ -125,19 +125,9 @@ final class FlashLinkQuality {
     }
 
     // The saved preset may be deferred until the next session. Always label this stream.
-    String shortcutSummary(FlashLinkLiveSetting.State state, int autoCeilingKbps) {
-        String rate = mbps(bitrateKbps);
-        if (state == FlashLinkLiveSetting.State.UNAVAILABLE) {
-            return presetLabel() + " · 目标 " + rate + " Mbps";
-        }
-        String mode = autoCeilingKbps > 0 ? "自动" : presetLabel();
-        String ceiling = autoCeilingKbps > 0 ? " / 上限 " + mbps(autoCeilingKbps) : "";
-        if (state == FlashLinkLiveSetting.State.NEW || state == FlashLinkLiveSetting.State.PROBING) {
-            return mode + " · 目标待确认" + (ceiling.isEmpty() ? "" : ceiling + " Mbps");
-        }
-        String label = state != FlashLinkLiveSetting.State.READY ? "上次确认 "
-                : autoCeilingKbps > 0 ? "当前目标 " : "目标 ";
-        return mode + " · " + label + rate + ceiling + " Mbps";
+    String shortcutMode(FlashLinkLiveSetting.State state, int autoCeilingKbps) {
+        return autoCeilingKbps > 0 && state != FlashLinkLiveSetting.State.UNAVAILABLE
+                ? "自动" : presetLabel();
     }
 
     static String autoBitrateHint(FlashLinkQuality live, FlashLinkLiveSetting.State state,
@@ -147,11 +137,15 @@ final class FlashLinkQuality {
         if (state == FlashLinkLiveSetting.State.UNAVAILABLE) {
             return text + "\n当前连接无法实时调节，将保持固定码率。";
         }
+        String ceiling = autoCeilingKbps > 0 ? " / 上限 " + mbps(autoCeilingKbps) : "";
         if (state != FlashLinkLiveSetting.State.READY) {
-            return text + "\n当前目标码率尚未确认。\n" + live.shortcutSummary(state, autoCeilingKbps);
+            String mode = live.shortcutMode(state, autoCeilingKbps);
+            String detail = state == FlashLinkLiveSetting.State.NEW || state == FlashLinkLiveSetting.State.PROBING
+                    ? "目标待确认" + (ceiling.isEmpty() ? "" : ceiling + " Mbps")
+                    : "上次确认 " + mbps(live.bitrateKbps) + ceiling + " Mbps";
+            return text + "\n当前目标码率尚未确认。\n" + mode + " · " + detail;
         }
-        return text + "\n主机确认的目标码率 " + mbps(live.bitrateKbps)
-                + (autoCeilingKbps > 0 ? " / 上限 " + mbps(autoCeilingKbps) : "") + " Mbps";
+        return text + "\n主机确认的目标码率 " + mbps(live.bitrateKbps) + ceiling + " Mbps";
     }
 
     @Override public boolean equals(Object obj) {

@@ -288,7 +288,7 @@ final class FlashLinkStreamTools {
             layer.showModeHint(game.isTouchscreenTrackpad());
         });
         if (game.currentQuality() != null) {
-            qualityValue = primary(first, "画面设置", game.qualityShortcutSummary(), R.drawable.fl_display, () -> {
+            qualityValue = primary(first, "画面设置", game.qualityShortcutMode(), R.drawable.fl_display, () -> {
                 collapse();
                 game.showQualitySettings();
             });
@@ -474,10 +474,10 @@ final class FlashLinkStreamTools {
 
     void refreshQuality() {
         if (qualityValue == null || game.currentQuality() == null) return;
-        String summary = game.qualityShortcutSummary();
-        qualityValue.setText(summary);
-        qualityValue.setTextSize(summary.length() > 10 ? 12.5f : 16f);
-        if (qualityTile != null) qualityTile.setContentDescription("画面设置，" + summary);
+        String mode = game.qualityShortcutMode();
+        if (mode.contentEquals(qualityValue.getText())) return;
+        qualityValue.setText(mode);
+        if (qualityTile != null) qualityTile.setContentDescription("画面设置，" + mode);
     }
 
     private TextView primary(LinearLayout row, String title, String value, int icon, Runnable action) {
@@ -494,8 +494,7 @@ final class FlashLinkStreamTools {
         name.setCompoundDrawablePadding(dp(5));
         tile.addView(name);
         TextView selection = label(value, 16, palette.accent);
-        selection.setTextSize(value.length() > 10 ? 12.5f : 16f);
-        selection.setMaxLines(2);
+        selection.setMaxLines(1);
         selection.setEllipsize(TextUtils.TruncateAt.END);
         selection.setTypeface(Typeface.DEFAULT, Typeface.BOLD);
         tile.addView(selection);
