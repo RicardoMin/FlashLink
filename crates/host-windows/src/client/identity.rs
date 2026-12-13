@@ -15,6 +15,12 @@ use std::io;
 use std::path::Path;
 use std::sync::Arc;
 
+pub(crate) const IDENTITY_FILE: &str = "identity.json";
+pub(crate) const IDENTITY_LOCK: &str = "identity.lock";
+pub(crate) const LEGACY_KEY: &str = "client-key.pem";
+pub(crate) const LEGACY_CERT: &str = "client-cert.pem";
+pub(crate) const LEGACY_ID: &str = "client-id.txt";
+
 struct OsRng;
 
 impl RngCore for OsRng {
@@ -82,9 +88,9 @@ impl ClientIdentity {
             .write(true)
             .create(true)
             .truncate(false)
-            .open(dir.join("identity.lock"))?;
+            .open(dir.join(IDENTITY_LOCK))?;
         lock.lock()?;
-        let path = dir.join("identity.json");
+        let path = dir.join(IDENTITY_FILE);
         match fs::read(&path) {
             Ok(bytes) => {
                 let saved: SavedIdentity = serde_json::from_slice(&bytes)?;
@@ -93,9 +99,9 @@ impl ClientIdentity {
             Err(e) if e.kind() == io::ErrorKind::NotFound => {}
             Err(e) => return Err(e),
         }
-        let key = dir.join("client-key.pem");
-        let cert = dir.join("client-cert.pem");
-        let uid = dir.join("client-id.txt");
+        let key = dir.join(LEGACY_KEY);
+        let cert = dir.join(LEGACY_CERT);
+        let uid = dir.join(LEGACY_ID);
         if key.try_exists()? || cert.try_exists()? {
             let saved = SavedIdentity {
                 key: fs::read_to_string(key)?,
