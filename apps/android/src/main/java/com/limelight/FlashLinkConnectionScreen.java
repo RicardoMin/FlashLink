@@ -64,7 +64,7 @@ final class FlashLinkConnectionScreen extends Dialog {
         content.addView(wordmark);
 
         detail = new TextView(game);
-        detail.setText(FlashLinkConnectionProgress.initialFirstFrameDetail(reconnecting, routeLabel));
+        detail.setText(FlashLinkConnectionProgress.preparingStreamDetail(reconnecting, routeLabel));
         detail.setTextSize(15);
         detail.setGravity(Gravity.CENTER);
         detail.setTextColor(palette.muted);

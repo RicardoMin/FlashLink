@@ -62,11 +62,13 @@ enum EngineState {
 
 /// What the privacy control allows next.
 enum PrivacyControl {
+  install,
   enable,
   disable,
   busy;
 
   static PrivacyControl parse(Object? value) => switch (value) {
+        'install' => install,
         'disable' => disable,
         'busy' => busy,
         _ => enable,

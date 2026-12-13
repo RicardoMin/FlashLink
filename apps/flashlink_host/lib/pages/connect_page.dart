@@ -140,9 +140,14 @@ class _ConnectPageState extends State<ConnectPage> {
 
     return LayoutBuilder(
       builder: (context, constraints) {
-        final maxBannerHeight = constraints.hasBoundedHeight
-            ? math.max(220.0, constraints.maxHeight * 0.58)
-            : double.infinity;
+        // Pairing and recovery actions take priority over the device list.
+        // Let the card use its natural height even with enlarged system text.
+        final needsAction = phase == ClientSessionPhase.pairing ||
+            phase == ClientSessionPhase.failed;
+        final available = math.max(0.0, constraints.maxHeight - 4 - FlSpace.md);
+        final maxBannerHeight = needsAction
+            ? available
+            : math.min(available, math.max(220.0, constraints.maxHeight * 0.58));
 
         return Column(
           crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -158,6 +163,7 @@ class _ConnectPageState extends State<ConnectPage> {
                     ),
                     child: SingleChildScrollView(
                       key: const ValueKey<String>('session-status-pinned'),
+                      reverse: needsAction,
                       child: FlEntrance(
                         index: 0,
                         child: _SessionStatusCard(
@@ -893,10 +899,12 @@ class _NearbyLanSection extends StatelessWidget {
                       onPressed: scanning ? null : onScanLan,
                       icon: scanning
                           ? const SizedBox.square(
-                              dimension: 15,
-                              child: CircularProgressIndicator(strokeWidth: 2))
+                              dimension: 18,
+                              child: CircularProgressIndicator(
+                                  strokeWidth: 2, semanticsLabel: '扫描中'))
                           : const Icon(Icons.refresh_rounded, size: 18),
-                      label: Text(scanning ? '扫描中…' : '扫描局域网'),
+                      // Keep this row's width stable across scan refreshes.
+                      label: const Text('扫描局域网'),
                     ),
                   ]),
                 ],

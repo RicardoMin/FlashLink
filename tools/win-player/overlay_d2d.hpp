@@ -112,10 +112,11 @@ private:
         std::vector<HitItem> menu_items;
         std::vector<int> overflow_ids;
         bool compact_grip = false;
+        bool compact_more = false;
     };
 
     static Palette palette_for(const std::string& accent_key, bool dark);
-    Layout compute_layout_locked(float w_dip, float h_dip) const;
+    Layout compute_layout_locked(float w_dip, float h_dip);
     void apply_volume_from_x_locked(float x_dip, const D2D1_RECT_F& track, float& out_vol);
     void dispatch_hit_locked(int id, std::function<void()>& deferred_action);
 

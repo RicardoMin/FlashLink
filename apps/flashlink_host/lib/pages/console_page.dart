@@ -437,6 +437,7 @@ class _PrivacyCard extends StatelessWidget {
     final palette = FlPalette.of(context);
     final privacy = snapshot.privacy;
     final engineReady = snapshot.engine.state.isRunning;
+    final needsSetup = privacy.control == PrivacyControl.install;
     final canToggle =
         engineReady && !privacy.busy && (privacy.active || privacy.canEnable);
     final statusSubtitle = privacy.active
@@ -445,9 +446,11 @@ class _PrivacyCard extends StatelessWidget {
             ? '未开启 · 引擎未运行'
             : privacy.busy
                 ? '正在处理…'
-                : privacy.canEnable
-                    ? '未开启 · 当前会话可开启'
-                    : '未开启 · 暂不满足开启条件';
+                : needsSetup
+                    ? '未开启 · 需要准备防窥组件'
+                    : privacy.canEnable
+                        ? '未开启 · 当前会话可开启'
+                        : '未开启 · 暂不满足开启条件';
     final switchTooltip = canToggle
         ? '开启或关闭防窥虚拟屏'
         : (!engineReady || privacy.busy)
@@ -492,23 +495,31 @@ class _PrivacyCard extends StatelessWidget {
                       ],
                     ),
                   ),
-                  Tooltip(
-                    message: switchTooltip,
-                    child: Semantics(
-                      label: '防窥虚拟屏开关',
-                      child: Switch(
-                        key: const ValueKey<String>('privacy-toggle'),
-                        value: privacy.active,
-                        onChanged: canToggle
-                            ? (value) {
-                                if (value != privacy.active) {
-                                  unawaited(controller.togglePrivacy());
+                  if (needsSetup)
+                    TextButton(
+                      onPressed: engineReady
+                          ? () => unawaited(controller.togglePrivacy())
+                          : null,
+                      child: const Text('准备防窥组件'),
+                    )
+                  else
+                    Tooltip(
+                      message: switchTooltip,
+                      child: Semantics(
+                        label: '防窥虚拟屏开关',
+                        child: Switch(
+                          key: const ValueKey<String>('privacy-toggle'),
+                          value: privacy.active,
+                          onChanged: canToggle
+                              ? (value) {
+                                  if (value != privacy.active) {
+                                    unawaited(controller.togglePrivacy());
+                                  }
                                 }
-                              }
-                            : null,
+                              : null,
+                        ),
                       ),
                     ),
-                  ),
                 ],
               ),
               if (conditionText != null) ...[

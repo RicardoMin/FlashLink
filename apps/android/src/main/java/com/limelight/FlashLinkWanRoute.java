@@ -5,7 +5,6 @@ import android.content.Context;
 import android.os.SystemClock;
 import android.util.Base64;
 
-import com.limelight.binding.PlatformBinding;
 import com.limelight.nvstream.http.ComputerDetails;
 import com.limelight.nvstream.http.LimelightCryptoProvider;
 import org.json.JSONObject;
@@ -62,6 +61,7 @@ final class FlashLinkWanRoute implements AutoCloseable {
     private final Context app;
     private final X509Certificate hostCert;
     private final LimelightCryptoProvider identity;
+    private final FlashLinkReconnect recovery;
     private final String host, client;
     private final String session = UUID.randomUUID().toString().replace("-", "");
     private final File directory;
@@ -116,31 +116,27 @@ final class FlashLinkWanRoute implements AutoCloseable {
         }
     }
 
-    FlashLinkWanRoute(Context context, X509Certificate hostCert) throws Exception {
+    FlashLinkWanRoute(Context context, X509Certificate hostCert, LimelightCryptoProvider identity,
+                      FlashLinkReconnect recovery) throws Exception {
         app = context.getApplicationContext();
         cleanupAbandoned(app);
         this.hostCert = hostCert;
-        identity = PlatformBinding.getCryptoProvider(app);
+        this.identity = identity;
+        this.recovery = recovery;
         host = FlashLinkConsent.fingerprint(hostCert);
         client = FlashLinkConsent.fingerprint(identity.getClientCertificate());
         directory = new File(app.getCacheDir(), "wan-" + session);
         diagnostic = new FlashLinkWanDiagnostics(app, host, session);
     }
 
-    ComputerDetails.AddressTuple open(FlashLinkTurn savedTurn) throws Exception {
-        return open(savedTurn, null);
-    }
-
-    ComputerDetails.AddressTuple open(FlashLinkTurn savedTurn, Consumer<String> onProgress) throws Exception {
-        FlashLinkSignalProfile config;
-        try {
-            config = FlashLinkSignalStore.active(app, host);
-        } catch (Exception invalid) {
-            throw new Failure("信令配置无效。请在高级连接设置中重新导入，或选择官方信令。", invalid);
+    ComputerDetails.AddressTuple open(FlashLinkTurn savedTurn, FlashLinkSignalProfile config,
+                                      Consumer<String> onProgress) throws Exception {
+        if (config == null) {
+            throw new Rejected("信令配置无效。请在高级连接设置中重新导入，或选择官方信令。", null);
         }
         FlashLinkConnectionProgress progress = new FlashLinkConnectionProgress(savedTurn != null && savedTurn.relayOnly);
         Consumer<String> emitProgress = detail -> {
-            if (onProgress != null && !closed && detail != null) onProgress.accept(detail);
+            if (!closed) onProgress.accept(detail);
         };
         endpoint = config.origin.resolve("/v2/exchange").toURL();
         tls = pinnedService(config.pin);
@@ -150,6 +146,7 @@ final class FlashLinkWanRoute implements AutoCloseable {
         JSONObject location = exchange("locate", "");
         int base = location.getInt("base");
         if (base < 1032 || base > 65514) throw new IOException("Invalid host port");
+        recovery.located();
         diagnostic.mark("host_online");
         FlashLinkTurn turn = personalTurn(location, savedTurn);
         progress.onMilestone("host_online");
@@ -168,8 +165,6 @@ final class FlashLinkWanRoute implements AutoCloseable {
         JSONObject answer;
         while ((answer = exchange("read", "")) == null) {
             diagnostic.mark("answer_pending");
-            progress.onMilestone("answer_pending");
-            emitProgress.accept(progress.detailText());
             pause(Wait.ANSWER, deadline, 1150);
         }
         diagnostic.mark("answer_received");
@@ -328,6 +323,9 @@ final class FlashLinkWanRoute implements AutoCloseable {
 
     private void checkOpen() throws IOException {
         if (closed) throw new IOException("Session closed");
+        if (recovery.deadline > 0 && SystemClock.elapsedRealtime() >= recovery.deadline) {
+            throw new IOException("Recovery expired");
+        }
     }
 
     private JSONObject exchange(String op, String data) throws Exception {
@@ -354,6 +352,7 @@ final class FlashLinkWanRoute implements AutoCloseable {
             connection.setRequestProperty("Content-Type", "application/json");
             byte[] bytes = request.toString().getBytes(StandardCharsets.UTF_8);
             connection.setFixedLengthStreamingMode(bytes.length);
+            checkOpen();
             try (OutputStream out = connection.getOutputStream()) { out.write(bytes); }
             int status = connection.getResponseCode();
             checkOpen();
@@ -367,6 +366,11 @@ final class FlashLinkWanRoute implements AutoCloseable {
                 }
             }
             diagnostic.mark(op + "_http_" + status);
+            // A restarted coordinator cannot distinguish an unregistered host from an
+            // unauthorized client. Each retry uses a newly signed locate, never an old answer.
+            if (recovery.retryLocate(op, status, SystemClock.elapsedRealtime(), closed)) {
+                throw new Failure("正在等待已配对电脑重新上线。", null);
+            }
             if (status == 404) {
                 throw new Rejected("当前信令服务器找不到这台已配对电脑。请确认电脑在线、两端选择了同一信令服务，并检查手机授权。", null);
             }
@@ -377,6 +381,8 @@ final class FlashLinkWanRoute implements AutoCloseable {
                 throw new Rejected("连接请求验证失败。请检查两端的系统时间，并确认配对仍有效。", null);
             }
             throw new IOException("Coordinator returned " + status);
+        } catch (Failure retry) {
+            throw retry;
         } catch (IOException e) {
             if (FlashLinkWanProbe.identityFailure(e)) {
                 diagnostic.mark("coordinator_identity_rejected");

@@ -75,6 +75,7 @@ public final class FlashLinkGame extends Game {
     private final Runnable privacyPoll = () -> {
         if (foreground && !isFinishing() && !isDestroyed() && !switchingToIce) privacy().poll();
     };
+    private final Runnable privacyTimeout = () -> privacy().slowQuery();
     private final ExecutorService displaySender = Executors.newSingleThreadExecutor();
     private Future<?> displayTask;
     // A display list refresh can supersede another refresh, never an explicit virtual mode request.
@@ -113,7 +114,7 @@ public final class FlashLinkGame extends Game {
                 captureDisplayChanged();
             }
             if (tools != null && privacy().canPoll())
-                timer.postDelayed(privacyPoll, privacy().state() == FlashLinkPrivacyControl.State.PREPARING ? 700 : 2000);
+                timer.postDelayed(privacyPoll, privacy().pollDelayMs());
         }
         @Override public void disconnected(FlashLinkPrivacyControl.Reply reply) {
             privacySender.shutdownNow();
@@ -202,6 +203,7 @@ public final class FlashLinkGame extends Game {
         return new FlashLinkLiveSetting(kind, new FlashLinkLiveSetting.Listener() {
             @Override public void send(int id, int value) {
                 FlashLinkLiveSetting setting = size ? liveSize : fps ? liveFps : liveBitrate;
+                if (!size && !fps && tools != null) tools.refreshQuality();
                 settingSender.execute(() -> {
                     boolean queued;
                     if (size || fps) {
@@ -387,6 +389,7 @@ public final class FlashLinkGame extends Game {
         privacy.close();
         privacySender.shutdownNow();
         timer.removeCallbacks(privacyPoll);
+        timer.removeCallbacks(privacyTimeout);
         pendingQuality.cancel();
         cursor.close();
         liveBitrate.close();
@@ -508,8 +511,7 @@ public final class FlashLinkGame extends Game {
         if (startedAt == 0 || activeQuality == null || tools != null || isFinishing() || isDestroyed()
                 || settingSender.isShutdown()) return;
         FlashLinkWanRoute.playbackEvent(getIntent().getStringExtra(WAN_BRIDGE), "first_frame_presented");
-        FlashLinkWanSettings.record(this, getIntent().getStringExtra(FlashLinkActivity.ID),
-                getIntent().getStringExtra(FlashLinkWanSettings.ROUTE));
+        FlashLinkWanSettings.record(this, getIntent());
         startupDiagnostic = null;
         dismissConnectionProgress();
         // The connecting screen owned window focus, so pointer capture has to be re-armed.
@@ -525,6 +527,8 @@ public final class FlashLinkGame extends Game {
         virtualKeyboard.setLayerVisible(!isInPictureInPictureMode());
         tools.attachDock();
         tools.setVisible(!isInPictureInPictureMode());
+        // Another viewer may already have enabled privacy before our first frame.
+        timer.postDelayed(privacyPoll, 2000);
         refreshCursor();
         adaptiveBitrate.configure(FlashLinkDisplaySettings.autoBitrate(this), activeQuality.bitrateKbps);
         probeQuality();
@@ -622,7 +626,10 @@ public final class FlashLinkGame extends Game {
     }
 
     private void sendPrivacy(FlashLinkPrivacyControl.Action action) {
-        if (action != FlashLinkPrivacyControl.Action.QUERY) {
+        timer.removeCallbacks(privacyTimeout);
+        if (action == FlashLinkPrivacyControl.Action.QUERY) {
+            timer.postDelayed(privacyTimeout, 3000);
+        } else {
             ++fitGeneration;
             adaptAfterPrivacy = !action.leaving();
             cancelVirtualMatch();
@@ -638,7 +645,10 @@ public final class FlashLinkGame extends Game {
                 Log.d(LOG, "Privacy request unavailable: " + error.getClass().getSimpleName());
             }
             FlashLinkPrivacyControl.Reply reply = result;
-            timer.post(() -> privacy.complete(action, reply));
+            timer.post(() -> {
+                timer.removeCallbacks(privacyTimeout);
+                privacy.complete(action, reply);
+            });
         });
     }
 
@@ -722,19 +732,12 @@ public final class FlashLinkGame extends Game {
         });
     }
 
-    boolean liveBitrateAvailable() {
-        return liveBitrate.state() == FlashLinkLiveSetting.State.READY;
-    }
+    FlashLinkLiveSetting.State bitrateState() { return liveBitrate.state(); }
 
     int autoBitrateCeiling() { return adaptiveBitrate.enabled() ? adaptiveBitrate.ceiling() : 0; }
 
     String qualityShortcutSummary() {
-        return FlashLinkQuality.shortcutSummary(
-                FlashLinkDisplaySettings.quality(this),
-                activeQuality,
-                adaptiveBitrate.enabled(),
-                liveBitrateAvailable(),
-                adaptiveBitrate.ceiling());
+        return activeQuality.shortcutSummary(bitrateState(), autoBitrateCeiling());
     }
 
     void configureAutoBitrate(boolean enabled) {
@@ -925,7 +928,7 @@ public final class FlashLinkGame extends Game {
         boolean control = (ports & MoonBridge.ML_PORT_FLAG_UDP_47999) != 0;
         if (canRetryPublicRoute() && FlashLinkReconnect.retryPublicHandshake(rtsp, control, error)) {
             runOnUiThread(this::switchToIce);
-        } else if (recoveryDeadline > 0 && ports != 0 && (error == 0 || FlashLinkReconnect.transportLost(error))) {
+        } else if (recoveryDeadline > 0 && ports != 0 && FlashLinkReconnect.retryRecoveryHandshake(error)) {
             runOnUiThread(this::transportInterrupted);
         } else {
             timer.removeCallbacks(expire);
@@ -1014,7 +1017,7 @@ public final class FlashLinkGame extends Game {
                 (lease, restricted) -> runOnUiThread(() -> {
                     if (privacyLease != lease || isFinishing() || isDestroyed()) return;
                     desktopRestricted = restricted;
-                    if (connectingScreen != null) connectingScreen.awaitFirstFrame(restricted);
+                    if (connectingScreen != null && startedAt != 0) connectingScreen.awaitFirstFrame(restricted);
                     refreshStatusOverlay();
                 }));
     }

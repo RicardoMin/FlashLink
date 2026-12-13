@@ -851,13 +851,16 @@ void main() {
     await tester.pumpWidget(const SizedBox());
   });
 
-  for (final (label, size, pairedCount) in [
-    ('desktop 1180x780 content area', const Size(1180, 780), 3),
-    ('narrow 640x610 single column', const Size(640, 610), 2),
+  for (final (label, size, pairedCount, scale) in [
+    ('desktop 1180x780 content area', const Size(1180, 780), 3, 1.0),
+    ('narrow 640x610 single column', const Size(640, 610), 2, 1.0),
+    ('narrow with 125% text', const Size(640, 610), 2, 1.25),
   ]) {
     testWidgets(
         'pairing code, target host, cancel and retry stay visible without scrolling ($label)',
         (tester) async {
+      tester.platformDispatcher.textScaleFactorTestValue = scale;
+      addTearDown(tester.platformDispatcher.clearTextScaleFactorTestValue);
       final paired = List<PairedHostInfo>.generate(
         pairedCount,
         (i) => PairedHostInfo(
@@ -872,7 +875,7 @@ void main() {
       const nearby = <DiscoveredHostInfo>[
         DiscoveredHostInfo(
           id: 'nearby-1',
-          name: 'Nearby-PC',
+          name: 'DESKTOP-1234567',
           address: '192.168.1.99',
           port: 47989,
           paired: false,
@@ -883,7 +886,7 @@ void main() {
         ClientSessionInfo session = const ClientSessionInfo(),
       }) =>
           ClientSnapshot(
-            deviceName: 'FlashLink Windows LAPTOP',
+            deviceName: 'FlashLink Windows LAPTOP-12345678',
             scanning: scanning,
             paired: paired,
             discovered: nearby,
@@ -940,10 +943,11 @@ void main() {
             session: const ClientSessionInfo(
               phase: ClientSessionPhase.pairing,
               hostId: 'nearby-1',
-              hostName: 'Nearby-PC',
+              hostName: 'DESKTOP-1234567',
               route: '局域网直连',
-              stage: '等待被控电脑确认',
-              pairingCode: '482913',
+              stage: '本机名称为「FlashLink Windows LAPTOP-12345678」。'
+                  '确认两端的确认码一致后，在被控电脑上选择「允许连接」。',
+              pairingCode: 'ABCD 1234 789A 2345',
             ),
           ),
         ),
@@ -951,19 +955,21 @@ void main() {
       await tester.pump();
       await tester.pump(const Duration(milliseconds: 350));
 
-      final codeFinder = find.text('482913');
-      final targetFinder = find.text('目标 · Nearby-PC');
+      final codeFinder = find.text('ABCD 1234 789A 2345');
+      final targetFinder = find.text('目标 · DESKTOP-1234567');
       final cancelFinder = find.text('取消连接');
       expect(codeFinder, findsOneWidget);
       expect(targetFinder, findsOneWidget);
       expect(cancelFinder, findsOneWidget);
 
-      final codeRect = tester.getRect(codeFinder);
-      final cancelRect = tester.getRect(cancelFinder);
-      expect(codeRect.top, greaterThanOrEqualTo(0));
-      expect(codeRect.bottom, lessThanOrEqualTo(size.height));
-      expect(cancelRect.top, greaterThanOrEqualTo(0));
-      expect(cancelRect.bottom, lessThanOrEqualTo(size.height));
+      final banner = tester.getRect(
+          find.byKey(const ValueKey<String>('session-status-pinned')));
+      for (final item in [targetFinder, codeFinder, cancelFinder]) {
+        final rect = tester.getRect(item);
+        expect(rect.top, greaterThanOrEqualTo(banner.top));
+        expect(rect.bottom, lessThanOrEqualTo(banner.bottom));
+      }
+      expect(cancelFinder.hitTestable(), findsOneWidget);
 
       await tester.tap(cancelFinder);
       await tester.pump();
@@ -976,7 +982,7 @@ void main() {
             session: const ClientSessionInfo(
               phase: ClientSessionPhase.failed,
               hostId: 'nearby-1',
-              hostName: 'Nearby-PC',
+              hostName: 'DESKTOP-1234567',
               stage: '配对未完成',
               failureCategory: FailureCategory.pairingFailed,
               errorMessage: '电脑未确认本次连接。',
@@ -987,7 +993,7 @@ void main() {
       ));
       await tester.pumpAndSettle();
       final retryFinder = find.text('重试连接');
-      expect(retryFinder, findsOneWidget);
+      expect(retryFinder.hitTestable(), findsOneWidget);
       final retryRect = tester.getRect(retryFinder);
       expect(retryRect.top, greaterThanOrEqualTo(0));
       expect(retryRect.bottom, lessThanOrEqualTo(size.height));

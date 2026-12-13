@@ -59,6 +59,21 @@ const Map<String, Object?> _welcomeJson = <String, Object?>{
 };
 
 void main() {
+  test('privacy setup is separate from permission to enable privacy', () {
+    final setup = PrivacyInfo.fromJson(<String, Object?>{
+      'control': 'install',
+      'active': false,
+      'can_enable': false,
+      'message': '请准备防窥组件',
+      'condition': '已收到防窥心跳',
+    });
+    expect(setup.control, PrivacyControl.install);
+    expect(setup.canEnable, isFalse);
+    expect(setup.busy, isFalse);
+    expect(setup.message, '请准备防窥组件');
+    expect(setup.condition, '已收到防窥心跳');
+  });
+
   test('welcome decodes the full snapshot', () {
     final message = ServerMessage.decode(jsonEncode(_welcomeJson));
     expect(message, isA<WelcomeMessage>());

@@ -99,7 +99,18 @@ fn engine_info(state: EngineState, title: &str, details: &str) -> EngineInfo {
 }
 
 impl State {
-    pub fn new(host_name: String) -> Self {
+    /// Resolve the preference before the first panel snapshot, even if the panel
+    /// never completes the handshake and we fall back to the native window.
+    pub fn for_profile(dir: &Path) -> Self {
+        let mut state = Self::new(host_name());
+        state.host_enabled = load_host_enabled(dir);
+        if !state.host_enabled {
+            state.stopped();
+        }
+        state
+    }
+
+    fn new(host_name: String) -> Self {
         Self {
             signaling: None,
             wan: None,
@@ -123,6 +134,25 @@ impl State {
             firewall_busy: false,
             report_busy: false,
             dirty: true,
+        }
+    }
+
+    pub fn save_host_mode(&mut self, dir: &Path, enabled: bool) -> Result<(), String> {
+        save_host_enabled(dir, enabled).map_err(|e| e.to_string())?;
+        self.host_enabled = enabled;
+        Ok(())
+    }
+
+    pub fn start_if_enabled(
+        &self,
+        start: impl FnOnce() -> (mpsc::Sender<Action>, thread::JoinHandle<()>),
+    ) -> (mpsc::Sender<Action>, Option<thread::JoinHandle<()>>) {
+        if self.host_enabled {
+            let (commands, worker) = start();
+            (commands, Some(worker))
+        } else {
+            // Keep the UI loop alive with a disconnected command channel.
+            (mpsc::channel().0, None)
         }
     }
 
@@ -273,29 +303,31 @@ impl State {
             Event::Privacy(control, text) => {
                 self.privacy = PrivacyInfo {
                     control: match control {
+                        PrivacyControl::Install => ControlKind::Install,
                         PrivacyControl::Enable => ControlKind::Enable,
                         PrivacyControl::Disable => ControlKind::Disable,
                         PrivacyControl::Busy => ControlKind::Busy,
                     },
                     active: *control == PrivacyControl::Disable,
                     message: text.clone(),
-                    can_enable: *control == PrivacyControl::Enable,
+                    // Wait for a verified viewer before allowing a new activation.
+                    can_enable: false,
                     condition: None,
                 };
             }
             Event::PrivacyAvailability {
                 can_enable,
                 condition,
-                message,
             } => {
-                if !self.privacy.active {
-                    self.privacy = PrivacyInfo {
-                        control: ControlKind::Enable,
-                        active: false,
-                        message: message.clone(),
-                        can_enable: *can_enable,
-                        condition: condition.clone(),
-                    };
+                // A periodic update must never erase a recovery warning or change a
+                // pending, setup or disable action into a new enable request.
+                if matches!(
+                    self.privacy.control,
+                    ControlKind::Enable | ControlKind::Install
+                ) {
+                    self.privacy.can_enable =
+                        *can_enable && self.privacy.control == ControlKind::Enable;
+                    self.privacy.condition = Some(condition.clone());
                 }
             }
             Event::Gamepad(control, text) => {
@@ -756,7 +788,7 @@ struct HostModePref {
     host_enabled: bool,
 }
 
-fn load_host_enabled(dir: &Path) -> bool {
+pub(crate) fn load_host_enabled(dir: &Path) -> bool {
     match fs::read(dir.join(HOST_MODE_FILE)) {
         Ok(bytes) => serde_json::from_slice::<HostModePref>(&bytes).is_ok_and(|p| p.host_enabled),
         Err(e) => e.kind() == std::io::ErrorKind::NotFound,
@@ -778,7 +810,7 @@ pub struct Session {
     bridge: Option<Bridge>,
     frontend: Option<Frontend>,
     commands: mpsc::Sender<Action>,
-    worker: thread::JoinHandle<()>,
+    worker: Option<thread::JoinHandle<()>>,
     event_tx: mpsc::Sender<Event>,
     events: mpsc::Receiver<Event>,
     client: crate::client::ClientManager,
@@ -821,8 +853,6 @@ impl Session {
     ) -> Self {
         let (event_tx, events) = mpsc::channel();
         let profile = crate::service::profile_dir(&options).ok();
-        let host_enabled = profile.as_deref().is_some_and(load_host_enabled);
-        state.host_enabled = host_enabled;
         state.signaling = profile
             .as_deref()
             .map(crate::wan_http::SignalSettings::load);
@@ -836,13 +866,8 @@ impl Session {
             },
         );
         state.set_client(client.snapshot());
-        let (commands, worker) = if host_enabled {
-            start(options.clone(), event_tx.clone())
-        } else {
-            state.stopped();
-            let (tx, _rx) = mpsc::channel();
-            (tx, thread::spawn(|| {}))
-        };
+        let (commands, worker) =
+            state.start_if_enabled(|| start(options.clone(), event_tx.clone()));
         let (fw_tx, fw_rx) = mpsc::channel();
         let (report_tx, report_rx) = mpsc::channel();
         Self {
@@ -997,7 +1022,10 @@ impl Session {
     }
 
     fn poll_update(&mut self) {
-        let stopped = self.worker.is_finished();
+        let stopped = self
+            .worker
+            .as_ref()
+            .is_none_or(thread::JoinHandle::is_finished);
         if !self.updater.needs_idle() {
             self.update_idle = false;
         } else if !stopped && Instant::now() >= self.next_idle_probe {
@@ -1080,8 +1108,9 @@ impl Session {
 
     fn halt_worker(&mut self) {
         let _ = self.commands.send(Action::Stop);
-        let old = std::mem::replace(&mut self.worker, thread::spawn(|| {}));
-        let _ = old.join();
+        if let Some(old) = self.worker.take() {
+            let _ = old.join();
+        }
         self.update_idle = false;
         self.drain_events();
     }
@@ -1316,8 +1345,8 @@ impl Session {
         if !self.state.is_online() || control == ControlKind::Busy {
             return;
         }
-        let enable = control == ControlKind::Enable;
-        if enable && !self.state.privacy.can_enable {
+        let enable = control != ControlKind::Disable;
+        if control == ControlKind::Enable && !self.state.privacy.can_enable {
             return;
         }
         if self.commands.send(Action::SetPrivacy(enable)).is_ok() {
@@ -1437,15 +1466,15 @@ impl Session {
     }
 
     fn restart_engine(&mut self) {
-        self.state.host_enabled = true;
-        if let Ok(dir) = crate::service::profile_dir(&self.options) {
-            let _ = save_host_enabled(&dir, true);
+        if !self.state.host_enabled {
+            self.error("host_mode", "请先开启「允许其他设备连接本机」。");
+            return;
         }
         self.halt_worker();
         self.state.restarting();
-        let (commands, worker) = crate::gui::start(self.options.clone(), self.event_tx.clone());
-        self.commands = commands;
-        self.worker = worker;
+        (self.commands, self.worker) = self
+            .state
+            .start_if_enabled(|| crate::gui::start(self.options.clone(), self.event_tx.clone()));
     }
 
     fn stop_engine(&mut self) {
@@ -1459,12 +1488,11 @@ impl Session {
             return;
         }
         if let Err(e) = crate::service::profile_dir(&self.options)
-            .and_then(|dir| save_host_enabled(&dir, enabled).map_err(|e| e.to_string()))
+            .and_then(|dir| self.state.save_host_mode(&dir, enabled))
         {
             self.error("host_mode", &format!("无法保存被控模式设置：{e}"));
             return;
         }
-        self.state.host_enabled = enabled;
         if enabled {
             self.restart_engine();
         } else {
@@ -1510,6 +1538,16 @@ impl Session {
                 snapshot: Box::new(snapshot),
             });
         }
+        // Controller-only trials have no worker to emit Online or Paused. Confirm
+        // after sending the initialized client snapshot to the authenticated panel.
+        // A failed write closes the bridge, so exit and let the installer roll back.
+        if self.testing_startup && !self.state.host_enabled && !self.quit {
+            if self.state.client.is_some() && self.ui_attached() {
+                self.acknowledge_startup();
+            } else {
+                self.quit = true;
+            }
+        }
         if disconnected {
             self.bridge.take();
             self.frontend.take();
@@ -1527,7 +1565,9 @@ impl Session {
             frontend.finish(Duration::from_secs(3));
         }
         let _ = self.commands.send(Action::Stop);
-        let _ = self.worker.join();
+        if let Some(worker) = self.worker {
+            let _ = worker.join();
+        }
         if self.handoff {
             self.updater
                 .launch()
@@ -1577,6 +1617,89 @@ mod tests {
         fs::remove_dir_all(dir).unwrap();
     }
 
+    fn update_trial(name: &str, enabled: bool, check: impl FnOnce(&mut Session)) {
+        let root = temp_dir(name);
+        let profile = root.join("DemoHost");
+        save_host_enabled(&profile, enabled).unwrap();
+        let options = Options {
+            state_dir: Some(profile.clone()),
+            ..Options::default()
+        };
+        let mut state = State::new("pc".into());
+        state.host_enabled = load_host_enabled(&profile);
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut peer = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let token = new_token().unwrap();
+        writeln!(peer, "{}", hello(&token, PROTOCOL)).unwrap();
+        let bridge = Bridge::from_stream(
+            listener.accept().unwrap().0,
+            &token,
+            state.snapshot(),
+            HANDSHAKE,
+        )
+        .unwrap();
+        let mut session = Session::start_host(options, state, |_, _| {
+            assert!(enabled, "controller-only trials must not start the host");
+            (mpsc::channel().0, thread::spawn(|| {}))
+        });
+        session.bridge = Some(bridge);
+        session.testing_startup = true;
+        session.ui_visible = false;
+        check(&mut session);
+        session.finish().unwrap();
+        assert!(profile.join(HOST_MODE_FILE).is_file());
+        assert_eq!(load_host_enabled(&profile), enabled);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn update_trial_controller_acknowledges_without_a_host_event() {
+        update_trial("trial-controller", false, |session| {
+            assert!(session.state.client.is_some());
+            assert!(!session.tick());
+            assert!(!session.testing_startup);
+        });
+    }
+
+    #[test]
+    fn update_trial_controller_keeps_rollback_armed_when_panel_is_lost() {
+        update_trial("trial-disconnected", false, |session| {
+            session
+                .bridge
+                .as_ref()
+                .unwrap()
+                .closed
+                .store(true, Ordering::SeqCst);
+            assert!(session.tick());
+            assert!(session.testing_startup);
+        });
+    }
+
+    #[test]
+    fn update_trial_host_requires_online_or_paused() {
+        for ready in [online(), Event::Paused(Desktop::Locked)] {
+            update_trial("trial-host", true, |session| {
+                assert!(!session.tick());
+                assert!(session.testing_startup);
+                session.event_tx.send(ready).unwrap();
+                assert!(!session.tick());
+                assert!(!session.testing_startup);
+            });
+        }
+    }
+
+    #[test]
+    fn update_trial_failed_host_quits_without_acknowledging() {
+        update_trial("trial-failed", true, |session| {
+            session
+                .event_tx
+                .send(Event::Failed("startup".into()))
+                .unwrap();
+            assert!(session.tick());
+            assert!(session.testing_startup);
+        });
+    }
+
     #[test]
     fn bridge_stays_open_when_idle_longer_than_handshake_timeout() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -1619,20 +1742,72 @@ mod tests {
     }
 
     #[test]
+    fn disabled_profile_starts_neither_panel_nor_fallback_worker() {
+        let root = temp_dir("disabled-host");
+        let dir = root.join("DemoHost");
+        save_host_enabled(&dir, false).unwrap();
+        let state = State::for_profile(&dir);
+        let welcome = state.snapshot();
+        assert!(!welcome.host_enabled);
+        assert_eq!(welcome.engine.state, EngineState::Stopped);
+
+        // A failed handshake reaches the native startup with the same state.
+        let (tx, worker) = state.start_if_enabled(|| panic!("unexpected fallback worker"));
+        assert!(worker.is_none());
+        assert!(tx.send(Action::Stop).is_err());
+
+        let options = Options {
+            state_dir: Some(dir.clone()),
+            ..Options::default()
+        };
+        let mut session = Session::start_host(options, state, |_, _| panic!("unexpected worker"));
+        session.handle(ClientMsg::WindowVisibility { visible: false });
+        session.handle(ClientMsg::RestartEngine);
+        assert!(session.worker.is_none());
+        assert!(!session.state.snapshot().host_enabled);
+        assert!(!load_host_enabled(&dir));
+        session.finish().unwrap();
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn enabling_requires_a_saved_preference_and_survives_relaunch() {
+        let dir = temp_dir("enable-host");
+        let pref = dir.join(HOST_MODE_FILE);
+        fs::create_dir(&pref).unwrap();
+        let mut state = State::for_profile(&dir);
+        assert!(state.save_host_mode(&dir, true).is_err());
+        assert!(!state.snapshot().host_enabled);
+        fs::remove_dir(pref).unwrap();
+        state.save_host_mode(&dir, true).unwrap();
+        for enabled in [state, State::for_profile(&dir)] {
+            let (_, worker) =
+                enabled.start_if_enabled(|| (mpsc::channel().0, thread::spawn(|| {})));
+            worker.unwrap().join().unwrap();
+        }
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn a_lost_panel_keeps_the_worker_until_an_explicit_quit() {
-        let mut session =
-            Session::start_host(Options::default(), State::new("pc".into()), |_, events| {
-                let (commands, rx) = mpsc::channel();
-                let worker = thread::spawn(move || {
-                    events.send(online()).unwrap();
-                    while let Ok(command) = rx.recv() {
-                        if matches!(command, Action::Stop) {
-                            break;
-                        }
+        let root = temp_dir("lost-panel");
+        let dir = root.join("DemoHost");
+        let options = Options {
+            state_dir: Some(dir.clone()),
+            ..Options::default()
+        };
+        let mut session = Session::start_host(options, State::for_profile(&dir), |_, events| {
+            let (commands, rx) = mpsc::channel();
+            let worker = thread::spawn(move || {
+                events.send(online()).unwrap();
+                while let Ok(command) = rx.recv() {
+                    if matches!(command, Action::Stop) {
+                        break;
                     }
-                });
-                (commands, worker)
+                }
             });
+            (commands, worker)
+        });
         // Simulate EOF with the final incoming messages already in the reader's queue.
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let _peer = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
@@ -1647,12 +1822,13 @@ mod tests {
         });
         assert!(!session.tick());
         assert!(session.bridge.is_none());
-        assert!(!session.worker.is_finished());
+        assert!(!session.worker.as_ref().unwrap().is_finished());
         assert!(!session.needs_launcher(true));
         assert!(session.needs_launcher(false));
         session.tray(TrayAction::Exit);
         assert!(session.tick());
         session.finish().unwrap();
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -1820,24 +1996,25 @@ mod tests {
         assert_eq!(state.privacy_control(), ControlKind::Disable);
         state.apply(&Event::Privacy(PrivacyControl::Enable, String::new()));
         assert!(!state.snapshot().privacy.active);
-        assert!(state.snapshot().privacy.can_enable);
+        assert!(!state.snapshot().privacy.can_enable);
         assert_eq!(state.privacy_control(), ControlKind::Enable);
 
         state.apply(&Event::PrivacyAvailability {
             can_enable: false,
-            condition: Some("仅连接了 Windows 控制端".into()),
-            message: "暂无法开启".into(),
+            condition: "仅连接了 Windows 控制端".into(),
         });
         let blocked = state.snapshot().privacy;
         assert_eq!(blocked.control, ControlKind::Enable);
         assert!(!blocked.active);
         assert!(!blocked.can_enable);
-        assert_eq!(blocked.condition.as_deref(), Some("仅连接了 Windows 控制端"));
+        assert_eq!(
+            blocked.condition.as_deref(),
+            Some("仅连接了 Windows 控制端")
+        );
 
         state.apply(&Event::PrivacyAvailability {
             can_enable: true,
-            condition: Some("已有支持防窥心跳的设备在线".into()),
-            message: "可开启".into(),
+            condition: "已有支持防窥心跳的设备在线".into(),
         });
         let ready = state.snapshot().privacy;
         assert!(ready.can_enable);
@@ -1845,6 +2022,43 @@ mod tests {
             ready.condition.as_deref(),
             Some("已有支持防窥心跳的设备在线")
         );
+    }
+
+    #[test]
+    fn viewer_refresh_preserves_privacy_recovery_setup_and_disable_actions() {
+        let mut state = State::new("PC".into());
+        let available = Event::PrivacyAvailability {
+            can_enable: true,
+            condition: "已收到防窥心跳".into(),
+        };
+        let blocked = Event::PrivacyAvailability {
+            can_enable: false,
+            condition: "无法确认授权".into(),
+        };
+        let warning = "已自动关闭防窥模式，实体屏已恢复，串流继续。";
+        state.apply(&Event::Privacy(PrivacyControl::Enable, warning.into()));
+        state.apply(&available);
+        let snapshot = state.take_snapshot().unwrap();
+        assert_eq!(snapshot.privacy.message, warning);
+        assert!(snapshot.privacy.can_enable);
+        state.apply(&blocked);
+        assert_eq!(state.privacy.message, warning);
+        assert!(!state.privacy.can_enable);
+
+        state.apply(&Event::Privacy(PrivacyControl::Install, "待补装".into()));
+        state.apply(&available);
+        assert_eq!(state.privacy.control, ControlKind::Install);
+        assert!(!state.privacy.can_enable);
+        assert_eq!(state.privacy.message, "待补装");
+        assert_eq!(state.privacy.condition.as_deref(), Some("已收到防窥心跳"));
+
+        for control in [PrivacyControl::Busy, PrivacyControl::Disable] {
+            state.apply(&Event::Privacy(control, "处理中".into()));
+            let before = state.snapshot().privacy;
+            state.apply(&blocked);
+            state.apply(&available);
+            assert_eq!(state.snapshot().privacy, before);
+        }
     }
 
     #[test]

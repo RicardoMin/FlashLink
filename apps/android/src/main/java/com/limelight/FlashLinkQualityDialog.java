@@ -273,8 +273,7 @@ final class FlashLinkQualityDialog {
         hint.setTextColor(palette.muted);
         String text = FlashLinkQuality.autoBitrateHint(
                 game == null ? null : game.currentQuality(),
-                enabled,
-                game != null && game.liveBitrateAvailable(),
+                game == null ? null : game.bitrateState(),
                 game == null ? 0 : game.autoBitrateCeiling());
         hint.setText(text);
         form.addView(hint);

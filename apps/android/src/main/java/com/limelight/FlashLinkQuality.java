@@ -124,28 +124,34 @@ final class FlashLinkQuality {
         return BigDecimal.valueOf(kbps, 3).stripTrailingZeros().toPlainString();
     }
 
-    // Show the host-confirmed target bitrate (never measured throughput) in the in-stream shortcut.
-    static String shortcutSummary(FlashLinkQuality saved, FlashLinkQuality live,
-                                  boolean autoEnabled, boolean liveBitrateAvailable,
-                                  int autoCeilingKbps) {
-        int targetKbps = live != null ? live.bitrateKbps : saved.bitrateKbps;
-        if (autoEnabled && liveBitrateAvailable) {
-            int ceilingKbps = autoCeilingKbps > 0 ? autoCeilingKbps : saved.bitrateKbps;
-            return "自动 · 当前目标 " + mbps(targetKbps) + " / 上限 " + mbps(ceilingKbps) + " Mbps";
+    // The saved preset may be deferred until the next session. Always label this stream.
+    String shortcutSummary(FlashLinkLiveSetting.State state, int autoCeilingKbps) {
+        String rate = mbps(bitrateKbps);
+        if (state == FlashLinkLiveSetting.State.UNAVAILABLE) {
+            return presetLabel() + " · 目标 " + rate + " Mbps";
         }
-        return saved.presetLabel() + " · 目标 " + mbps(targetKbps) + " Mbps";
+        String mode = autoCeilingKbps > 0 ? "自动" : presetLabel();
+        String ceiling = autoCeilingKbps > 0 ? " / 上限 " + mbps(autoCeilingKbps) : "";
+        if (state == FlashLinkLiveSetting.State.NEW || state == FlashLinkLiveSetting.State.PROBING) {
+            return mode + " · 目标待确认" + (ceiling.isEmpty() ? "" : ceiling + " Mbps");
+        }
+        String label = state != FlashLinkLiveSetting.State.READY ? "上次确认 "
+                : autoCeilingKbps > 0 ? "当前目标 " : "目标 ";
+        return mode + " · " + label + rate + ceiling + " Mbps";
     }
 
-    static String autoBitrateHint(FlashLinkQuality live, boolean autoEnabled,
-                                  boolean liveBitrateAvailable, int autoCeilingKbps) {
+    static String autoBitrateHint(FlashLinkQuality live, FlashLinkLiveSetting.State state,
+                                  int autoCeilingKbps) {
         String text = "以所选码率为上限，网络拥堵时自动降低。手动修改码率会关闭自动调节。";
         if (live == null) return text;
-        if (!liveBitrateAvailable) return text + "\n当前连接无法实时调节，将保持固定码率。";
-        if (autoEnabled && autoCeilingKbps > 0) {
-            return text + "\n主机确认的目标码率 " + mbps(live.bitrateKbps)
-                    + " / 上限 " + mbps(autoCeilingKbps) + " Mbps";
+        if (state == FlashLinkLiveSetting.State.UNAVAILABLE) {
+            return text + "\n当前连接无法实时调节，将保持固定码率。";
         }
-        return text + "\n主机确认的目标码率 " + mbps(live.bitrateKbps) + " Mbps";
+        if (state != FlashLinkLiveSetting.State.READY) {
+            return text + "\n当前目标码率尚未确认。\n" + live.shortcutSummary(state, autoCeilingKbps);
+        }
+        return text + "\n主机确认的目标码率 " + mbps(live.bitrateKbps)
+                + (autoCeilingKbps > 0 ? " / 上限 " + mbps(autoCeilingKbps) : "") + " Mbps";
     }
 
     @Override public boolean equals(Object obj) {

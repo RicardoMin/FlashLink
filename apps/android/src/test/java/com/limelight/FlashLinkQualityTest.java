@@ -87,25 +87,36 @@ public final class FlashLinkQualityTest {
         // Shortcut summary & auto-bitrate hint distinguish host-confirmed target bitrate from preset/throughput.
         FlashLinkQuality savedHigh = new FlashLinkQuality(1920, 1080, 60, 20000);
         FlashLinkQuality steppedDown = new FlashLinkQuality(1920, 1080, 60, 12000);
-        assert FlashLinkQuality.shortcutSummary(savedHigh, steppedDown, true, true, 20000)
+        assert steppedDown.shortcutSummary(FlashLinkLiveSetting.State.READY, 20000)
                 .equals("自动 · 当前目标 12 / 上限 20 Mbps");
-        assert FlashLinkQuality.shortcutSummary(savedHigh, savedHigh, true, true, 20000)
+        assert savedHigh.shortcutSummary(FlashLinkLiveSetting.State.READY, 20000)
                 .equals("自动 · 当前目标 20 / 上限 20 Mbps");
+        // Lost SET/recheck replies must not turn the previous host target into a manual preset.
+        for (FlashLinkLiveSetting.State state : new FlashLinkLiveSetting.State[]{
+                FlashLinkLiveSetting.State.SETTING, FlashLinkLiveSetting.State.VERIFYING,
+                FlashLinkLiveSetting.State.UNKNOWN}) {
+            assert steppedDown.shortcutSummary(state, 20000).equals("自动 · 上次确认 12 / 上限 20 Mbps");
+            assert FlashLinkQuality.autoBitrateHint(steppedDown, state, 20000).contains("当前目标码率尚未确认");
+        }
+        assert savedHigh.shortcutSummary(FlashLinkLiveSetting.State.PROBING, 20000)
+                .equals("自动 · 目标待确认 / 上限 20 Mbps");
+        assert steppedDown.shortcutSummary(FlashLinkLiveSetting.State.READY, 0)
+                .equals("自定义 · 目标 12 Mbps");
         // Manual takeover disables auto and shows the preset/custom target bitrate.
         FlashLinkQuality manualSmooth = new FlashLinkQuality(1920, 1080, 60, 10000);
-        assert FlashLinkQuality.shortcutSummary(manualSmooth, manualSmooth, false, true, 0)
+        assert manualSmooth.shortcutSummary(FlashLinkLiveSetting.State.READY, 0)
                 .equals("流畅 · 目标 10 Mbps");
         FlashLinkQuality manualCustom = new FlashLinkQuality(1920, 1080, 60, 15000);
-        assert FlashLinkQuality.shortcutSummary(manualCustom, manualCustom, false, true, 0)
+        assert manualCustom.shortcutSummary(FlashLinkLiveSetting.State.READY, 0)
                 .equals("自定义 · 目标 15 Mbps");
         // Legacy host without live bitrate control must not claim active automatic adjustment.
-        assert FlashLinkQuality.shortcutSummary(savedHigh, savedHigh, true, false, 20000)
+        assert savedHigh.shortcutSummary(FlashLinkLiveSetting.State.UNAVAILABLE, 20000)
                 .equals("高清 · 目标 20 Mbps");
-        assert FlashLinkQuality.autoBitrateHint(steppedDown, true, true, 20000)
+        assert FlashLinkQuality.autoBitrateHint(steppedDown, FlashLinkLiveSetting.State.READY, 20000)
                 .contains("主机确认的目标码率 12 / 上限 20 Mbps");
-        assert FlashLinkQuality.autoBitrateHint(manualSmooth, false, true, 0)
+        assert FlashLinkQuality.autoBitrateHint(manualSmooth, FlashLinkLiveSetting.State.READY, 0)
                 .contains("主机确认的目标码率 10 Mbps");
-        assert FlashLinkQuality.autoBitrateHint(savedHigh, true, false, 20000)
+        assert FlashLinkQuality.autoBitrateHint(savedHigh, FlashLinkLiveSetting.State.UNAVAILABLE, 20000)
                 .contains("当前连接无法实时调节");
 
         System.out.println("Android stream quality checks passed");

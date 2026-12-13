@@ -10,8 +10,10 @@ public final class FlashLinkConnectionProgressTest {
         assert !direct.relayConfirmed();
 
         direct.onMilestone("host_online");
-        assert direct.stage() == FlashLinkConnectionProgress.Stage.WAITING_ANSWER;
-        assert direct.detailText().equals("正在等待电脑应答…");
+        assert direct.stage() == FlashLinkConnectionProgress.Stage.GATHERING;
+        assert direct.detailText().equals("正在收集手机连接地址…");
+        direct.onMilestone("offer_collected");
+        assert direct.stage() == FlashLinkConnectionProgress.Stage.GATHERING;
 
         direct.onMilestone("offer_accepted");
         direct.onMilestone("answer_pending");
@@ -30,9 +32,10 @@ public final class FlashLinkConnectionProgressTest {
         assert direct.stage() == FlashLinkConnectionProgress.Stage.TRYING_DIRECT;
 
         direct.onRouteSelected("ipv4");
-        assert direct.stage() == FlashLinkConnectionProgress.Stage.WAITING_FIRST_FRAME;
-        assert direct.detailText().equals("正在等待首帧…");
-        assert FlashLinkConnectionProgress.initialFirstFrameDetail(false, "IPv4 直连").equals("正在等待首帧…");
+        direct.onMilestone("ice_checking"); // A delayed bridge notification cannot rewind verification.
+        assert direct.stage() == FlashLinkConnectionProgress.Stage.VERIFYING_HOST;
+        assert direct.detailText().equals("正在验证电脑连接…");
+        assert FlashLinkConnectionProgress.preparingStreamDetail(false, "IPv4 直连").equals("正在建立串流…");
         assert FlashLinkConnectionProgress.awaitingFirstFrameDetail(false, "桌面受限", "IPv4 直连")
                 .equals("已连接，正在等待首帧…");
 
@@ -54,11 +57,13 @@ public final class FlashLinkConnectionProgressTest {
         assert fallback.stage() == FlashLinkConnectionProgress.Stage.USING_RELAY;
 
         fallback.onRouteSelected("relay");
-        assert fallback.stage() == FlashLinkConnectionProgress.Stage.USING_RELAY;
-        assert FlashLinkConnectionProgress.initialFirstFrameDetail(false, "自建 TURN 中继")
-                .equals("正在使用中继，等待首帧…");
-        assert FlashLinkConnectionProgress.initialFirstFrameDetail(true, "自建 TURN 中继")
-                .equals("已通过中继重连，正在等待首帧…");
+        fallback.onNativeConnected("relay", "srflx");
+        assert fallback.stage() == FlashLinkConnectionProgress.Stage.VERIFYING_HOST;
+        assert fallback.detailText().equals("正在使用中继验证电脑…");
+        assert FlashLinkConnectionProgress.preparingStreamDetail(false, "自建 TURN 中继")
+                .equals("正在使用中继建立串流…");
+        assert FlashLinkConnectionProgress.preparingStreamDetail(true, "自建 TURN 中继")
+                .equals("正在使用中继恢复串流…");
         assert FlashLinkConnectionProgress.awaitingFirstFrameDetail(false, "桌面受限", "自建 TURN 中继")
                 .equals("已通过中继连接，正在等待首帧…");
         assert FlashLinkConnectionProgress.awaitingFirstFrameDetail(true, "桌面受限", "自建 TURN 中继")
@@ -76,8 +81,8 @@ public final class FlashLinkConnectionProgressTest {
 
         relayOnly.onRouteSelected("relay");
         assert relayOnly.relayConfirmed();
-        assert relayOnly.stage() == FlashLinkConnectionProgress.Stage.USING_RELAY;
-        assert relayOnly.detailText().equals("正在使用中继建立连接…");
+        assert relayOnly.stage() == FlashLinkConnectionProgress.Stage.VERIFYING_HOST;
+        assert relayOnly.detailText().equals("正在使用中继验证电脑…");
 
         System.out.println("Android connection progress checks passed");
     }

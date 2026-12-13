@@ -4,6 +4,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <thread>
 #include <vector>
 
 namespace {
@@ -77,7 +78,7 @@ void verify_critical_buttons(float w_dip, float h_dip, float dpi) {
     check(disconnect_hits.count >= 28, "disconnect button visible and clickable (>=28 DIP)", w_dip, dpi);
     check(fullscreen_hits.max_x_dip < disconnect_hits.min_x_dip,
           "fullscreen sits cleanly to the left of disconnect", w_dip, dpi);
-    check(disconnect_hits.max_x_dip <= w_dip - 8.0f,
+    check(disconnect_hits.max_x_dip <= w_dip - (w_dip < 192.0f ? 6.0f : 8.0f),
           "disconnect stays inside right viewport margin", w_dip, dpi);
     check(fullscreen_hits.min_x_dip >= 8.0f,
           "fullscreen stays inside left viewport margin", w_dip, dpi);
@@ -92,7 +93,7 @@ void verify_critical_buttons(float w_dip, float h_dip, float dpi) {
         // through the overflow menu to trigger minimize.
         bool triggered_minimize_from_more = false;
         const int more_click_x = static_cast<int>(std::lround((fullscreen_hits.min_x_dip - 20.0f) * dpi));
-        for (int y_dip = 66; y_dip < 340; y_dip += 8) {
+        for (int y_dip = 66; y_dip < h_dip && y_dip < 340; y_dip += 4) {
             PlayerOverlay overlay;
             int min_count = 0;
             OverlayActions actions{};
@@ -115,6 +116,30 @@ void verify_critical_buttons(float w_dip, float h_dip, float dpi) {
         }
         check(triggered_minimize_from_more, "minimize remains clickable inside More menu", w_dip, dpi);
     }
+}
+
+void verify_resize_closes_more() {
+    PlayerOverlay overlay;
+    bool redraw = false;
+    int minimized = 0;
+    OverlayActions actions{};
+    actions.minimize_window = [&] { ++minimized; };
+    overlay.set_actions(actions);
+    expand_bar(overlay, 548, 480, 1.0f);
+    overlay.on_mouse_down(400, 30, 548, 480, 1.0f, redraw);
+    overlay.on_mouse_up(400, 30, 548, 480, 1.0f, redraw);
+    check(overlay.on_mouse_move(400, 200, 548, 480, 1.0f, redraw),
+          "More starts open", 548, 1.0f);
+
+    // Grow past the overflow breakpoint, then move back to the remote desktop.
+    overlay.on_mouse_move(400, 350, 900, 480, 1.0f, redraw);
+    std::this_thread::sleep_for(std::chrono::milliseconds(900));
+    overlay.tick();
+    check(!overlay.on_mouse_move(450, 35, 900, 480, 1.0f, redraw),
+          "hidden More does not prevent toolbar auto-hide", 900, 1.0f);
+    expand_bar(overlay, 548, 480, 1.0f);
+    check(!overlay.on_mouse_down(400, 200, 548, 480, 1.0f, redraw) && minimized == 0,
+          "shrinking again does not restore an old More menu", 548, 1.0f);
 }
 
 void verify_overflow_submenu_audio_at_548() {
@@ -188,7 +213,15 @@ int main() {
     for (const auto& [w_dip, dpi] : cases) {
         verify_critical_buttons(w_dip, 500.0f, dpi);
     }
+    // Only click inside the actual client area, including high-DPI split screens.
+    verify_critical_buttons(585.0f, 150.0f, 1.0f);
+    verify_critical_buttons(420.0f, 210.0f, 1.0f);
+    verify_critical_buttons(320.0f, 180.0f, 2.0f);
+    verify_critical_buttons(256.0f, 180.0f, 2.0f);
+    verify_critical_buttons(192.0f, 180.0f, 1.25f);
+    verify_critical_buttons(128.0f, 180.0f, 1.0f);
+    verify_resize_closes_more();
     verify_overflow_submenu_audio_at_548();
-    std::printf("overlay narrow-window tests passed (%zu width/DPI cases)\n", cases.size());
+    std::printf("overlay narrow-window tests passed (%zu width/DPI cases plus short-window and resize cases)\n", cases.size());
     return 0;
 }
