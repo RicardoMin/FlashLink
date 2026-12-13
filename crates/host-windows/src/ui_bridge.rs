@@ -78,6 +78,8 @@ fn busy_privacy(message: &str) -> PrivacyInfo {
         control: ControlKind::Busy,
         active: false,
         message: message.into(),
+        can_enable: false,
+        condition: None,
     }
 }
 
@@ -277,7 +279,24 @@ impl State {
                     },
                     active: *control == PrivacyControl::Disable,
                     message: text.clone(),
+                    can_enable: *control == PrivacyControl::Enable,
+                    condition: None,
                 };
+            }
+            Event::PrivacyAvailability {
+                can_enable,
+                condition,
+                message,
+            } => {
+                if !self.privacy.active {
+                    self.privacy = PrivacyInfo {
+                        control: ControlKind::Enable,
+                        active: false,
+                        message: message.clone(),
+                        can_enable: *can_enable,
+                        condition: condition.clone(),
+                    };
+                }
             }
             Event::Gamepad(control, text) => {
                 self.gamepad = GamepadInfo {
@@ -1298,6 +1317,9 @@ impl Session {
             return;
         }
         let enable = control == ControlKind::Enable;
+        if enable && !self.state.privacy.can_enable {
+            return;
+        }
         if self.commands.send(Action::SetPrivacy(enable)).is_ok() {
             self.state.privacy.control = ControlKind::Busy;
             self.state.mark_dirty();
@@ -1798,7 +1820,31 @@ mod tests {
         assert_eq!(state.privacy_control(), ControlKind::Disable);
         state.apply(&Event::Privacy(PrivacyControl::Enable, String::new()));
         assert!(!state.snapshot().privacy.active);
+        assert!(state.snapshot().privacy.can_enable);
         assert_eq!(state.privacy_control(), ControlKind::Enable);
+
+        state.apply(&Event::PrivacyAvailability {
+            can_enable: false,
+            condition: Some("仅连接了 Windows 控制端".into()),
+            message: "暂无法开启".into(),
+        });
+        let blocked = state.snapshot().privacy;
+        assert_eq!(blocked.control, ControlKind::Enable);
+        assert!(!blocked.active);
+        assert!(!blocked.can_enable);
+        assert_eq!(blocked.condition.as_deref(), Some("仅连接了 Windows 控制端"));
+
+        state.apply(&Event::PrivacyAvailability {
+            can_enable: true,
+            condition: Some("已有支持防窥心跳的设备在线".into()),
+            message: "可开启".into(),
+        });
+        let ready = state.snapshot().privacy;
+        assert!(ready.can_enable);
+        assert_eq!(
+            ready.condition.as_deref(),
+            Some("已有支持防窥心跳的设备在线")
+        );
     }
 
     #[test]

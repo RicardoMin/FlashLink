@@ -436,7 +436,30 @@ class _PrivacyCard extends StatelessWidget {
   Widget build(BuildContext context) {
     final palette = FlPalette.of(context);
     final privacy = snapshot.privacy;
-    final canToggle = snapshot.engine.state.isRunning && !privacy.busy;
+    final engineReady = snapshot.engine.state.isRunning;
+    final canToggle =
+        engineReady && !privacy.busy && (privacy.active || privacy.canEnable);
+    final statusSubtitle = privacy.active
+        ? '已开启 · 桌面仅推送到远程设备'
+        : !engineReady
+            ? '未开启 · 引擎未运行'
+            : privacy.busy
+                ? '正在处理…'
+                : privacy.canEnable
+                    ? '未开启 · 当前会话可开启'
+                    : '未开启 · 暂不满足开启条件';
+    final switchTooltip = canToggle
+        ? '开启或关闭防窥虚拟屏'
+        : (!engineReady || privacy.busy)
+            ? '串流引擎就绪后才能切换防窥模式'
+            : (privacy.condition ??
+                (privacy.message.isNotEmpty
+                    ? privacy.message
+                    : '需要支持防窥心跳的已授权设备连接后才能开启'));
+    final conditionText = !privacy.active ? privacy.condition : null;
+    final showMessage = privacy.message.isNotEmpty &&
+        privacy.message != conditionText;
+
     return FlCard(
       padding: const EdgeInsets.all(20),
       child: Column(
@@ -463,19 +486,18 @@ class _PrivacyCard extends StatelessWidget {
                         ),
                         const SizedBox(height: 3),
                         Text(
-                          privacy.active ? '已开启 · 桌面仅推送到远程设备' : '未开启',
+                          statusSubtitle,
                           style: TextStyle(fontSize: 12.5, color: palette.muted),
                         ),
                       ],
                     ),
                   ),
                   Tooltip(
-                    message: canToggle
-                        ? '开启或关闭防窥虚拟屏'
-                        : '串流引擎就绪后才能切换防窥模式',
+                    message: switchTooltip,
                     child: Semantics(
                       label: '防窥虚拟屏开关',
                       child: Switch(
+                        key: const ValueKey<String>('privacy-toggle'),
                         value: privacy.active,
                         onChanged: canToggle
                             ? (value) {
@@ -489,13 +511,58 @@ class _PrivacyCard extends StatelessWidget {
                   ),
                 ],
               ),
-              const SizedBox(height: 12),
-              Text(
-                privacy.message.isEmpty
-                    ? '开启后，桌面只显示在已连接的远程设备上。'
-                    : privacy.message,
-                style: TextStyle(color: palette.muted, height: 1.5),
-              ),
+              if (conditionText != null) ...[
+                const SizedBox(height: 12),
+                Container(
+                  width: double.infinity,
+                  padding:
+                      const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+                  decoration: BoxDecoration(
+                    color: privacy.canEnable
+                        ? palette.online.withValues(alpha: .10)
+                        : palette.paper,
+                    borderRadius: BorderRadius.circular(10),
+                    border: Border.all(
+                      color: privacy.canEnable
+                          ? palette.online.withValues(alpha: .35)
+                          : palette.outline,
+                    ),
+                  ),
+                  child: Row(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Icon(
+                        privacy.canEnable
+                            ? Icons.check_circle_outline_rounded
+                            : Icons.info_outline_rounded,
+                        size: 16,
+                        color:
+                            privacy.canEnable ? palette.online : palette.muted,
+                      ),
+                      const SizedBox(width: 8),
+                      Expanded(
+                        child: Text(
+                          conditionText,
+                          style: TextStyle(
+                            fontSize: 12.5,
+                            color: palette.ink,
+                            height: 1.45,
+                          ),
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              ],
+              if (showMessage || conditionText == null) ...[
+                const SizedBox(height: 10),
+                Text(
+                  privacy.message.isEmpty
+                      ? '开启后，桌面只显示在已连接的远程设备上。'
+                      : privacy.message,
+                  style: TextStyle(color: palette.muted, height: 1.5),
+                ),
+              ],
             ],
           ),
           Padding(

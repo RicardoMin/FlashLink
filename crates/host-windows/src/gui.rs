@@ -1082,6 +1082,18 @@ pub fn window(options: Options) -> Result<(), String> {
                     privacy_control(main, privacy_button, privacy);
                     set_text(note, &text);
                 }
+                Event::PrivacyAvailability {
+                    can_enable,
+                    condition,
+                    message,
+                } => {
+                    if privacy != PrivacyControl::Disable {
+                        privacy = PrivacyControl::Enable;
+                        privacy_control(main, privacy_button, privacy);
+                        enable(privacy_button, can_enable);
+                        set_text(note, condition.as_deref().unwrap_or(&message));
+                    }
+                }
                 Event::Gamepad(control, text) => {
                     gamepad = control;
                     gamepad_control(gamepad_button, gamepad);

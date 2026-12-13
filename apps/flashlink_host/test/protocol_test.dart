@@ -110,6 +110,17 @@ void main() {
     expect(snapshot.wan, isNull);
     expect(snapshot.engine.state, EngineState.starting);
     expect(snapshot.privacy.control, PrivacyControl.busy);
+    expect(snapshot.privacy.canEnable, isTrue);
+    expect(snapshot.privacy.condition, isNull);
+    final conditioned = PrivacyInfo.fromJson(const <String, Object?>{
+      'control': 'enable',
+      'active': false,
+      'message': '当前会话暂不支持防窥模式。',
+      'can_enable': false,
+      'condition': '当前仅连接了不支持防窥心跳的设备（如 Windows 控制端）。',
+    });
+    expect(conditioned.canEnable, isFalse);
+    expect(conditioned.condition, '当前仅连接了不支持防窥心跳的设备（如 Windows 控制端）。');
     expect(snapshot.gamepad.control, GamepadControl.busy);
     expect(snapshot.gamepad.canInstall, isFalse);
     expect(snapshot.update.progress, isNull);

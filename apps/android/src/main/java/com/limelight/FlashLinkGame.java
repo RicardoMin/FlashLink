@@ -244,6 +244,7 @@ public final class FlashLinkGame extends Game {
                 activeQuality = new FlashLinkQuality(activeQuality.width, activeQuality.height, activeQuality.fps, value);
             }
         }
+        if (!fps && tools != null) tools.refreshQuality();
         if (temporary) {
             Log.i(LOG, "AUTO_BITRATE_RESULT " + result + " kbps=" + value);
             if (deferredOversizedFrame != 0) {
@@ -418,7 +419,10 @@ public final class FlashLinkGame extends Game {
     }
 
     @Override protected void showConnectionProgress() {
-        connectingScreen = new FlashLinkConnectionScreen(this, getIntent().getLongExtra(DEADLINE, 0) > 0);
+        connectingScreen = new FlashLinkConnectionScreen(
+                this,
+                getIntent().getLongExtra(DEADLINE, 0) > 0,
+                getIntent().getStringExtra(FlashLinkWanSettings.ROUTE));
         connectingScreen.show();
     }
 
@@ -724,8 +728,18 @@ public final class FlashLinkGame extends Game {
 
     int autoBitrateCeiling() { return adaptiveBitrate.enabled() ? adaptiveBitrate.ceiling() : 0; }
 
+    String qualityShortcutSummary() {
+        return FlashLinkQuality.shortcutSummary(
+                FlashLinkDisplaySettings.quality(this),
+                activeQuality,
+                adaptiveBitrate.enabled(),
+                liveBitrateAvailable(),
+                adaptiveBitrate.ceiling());
+    }
+
     void configureAutoBitrate(boolean enabled) {
         adaptiveBitrate.edit(enabled, FlashLinkDisplaySettings.quality(this).bitrateKbps);
+        if (tools != null) tools.refreshQuality();
     }
 
     @Override public void connectionStatusUpdate(int connectionStatus) {

@@ -124,6 +124,30 @@ final class FlashLinkQuality {
         return BigDecimal.valueOf(kbps, 3).stripTrailingZeros().toPlainString();
     }
 
+    // Show the host-confirmed target bitrate (never measured throughput) in the in-stream shortcut.
+    static String shortcutSummary(FlashLinkQuality saved, FlashLinkQuality live,
+                                  boolean autoEnabled, boolean liveBitrateAvailable,
+                                  int autoCeilingKbps) {
+        int targetKbps = live != null ? live.bitrateKbps : saved.bitrateKbps;
+        if (autoEnabled && liveBitrateAvailable) {
+            int ceilingKbps = autoCeilingKbps > 0 ? autoCeilingKbps : saved.bitrateKbps;
+            return "自动 · 当前目标 " + mbps(targetKbps) + " / 上限 " + mbps(ceilingKbps) + " Mbps";
+        }
+        return saved.presetLabel() + " · 目标 " + mbps(targetKbps) + " Mbps";
+    }
+
+    static String autoBitrateHint(FlashLinkQuality live, boolean autoEnabled,
+                                  boolean liveBitrateAvailable, int autoCeilingKbps) {
+        String text = "以所选码率为上限，网络拥堵时自动降低。手动修改码率会关闭自动调节。";
+        if (live == null) return text;
+        if (!liveBitrateAvailable) return text + "\n当前连接无法实时调节，将保持固定码率。";
+        if (autoEnabled && autoCeilingKbps > 0) {
+            return text + "\n主机确认的目标码率 " + mbps(live.bitrateKbps)
+                    + " / 上限 " + mbps(autoCeilingKbps) + " Mbps";
+        }
+        return text + "\n主机确认的目标码率 " + mbps(live.bitrateKbps) + " Mbps";
+    }
+
     @Override public boolean equals(Object obj) {
         if (!(obj instanceof FlashLinkQuality)) return false;
         FlashLinkQuality other = (FlashLinkQuality)obj;

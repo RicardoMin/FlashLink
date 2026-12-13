@@ -406,9 +406,13 @@ public final class FlashLinkSessionActivity extends Activity {
     }
 
     private void setStage(String stage) {
+        setProgressDetail("正在" + stage + "…");
+    }
+
+    private void setProgressDetail(String text) {
         runOnUiThread(() -> {
             if (!stopped && phase != Phase.PAIRING && phase != Phase.ERROR) {
-                setDetail("正在" + stage + "…");
+                setDetail(text);
             }
         });
     }
@@ -648,14 +652,17 @@ public final class FlashLinkSessionActivity extends Activity {
                 }
                 if (details == null && !revoked) {
                     stage = "协商跨网连接";
-                    setStage(stage);
+                    setProgressDetail("正在查找电脑…");
                     FlashLinkWanRoute attempt = newWanRoute(trusted);
                     attempt.diagnostic.mark(FlashLinkWanProbe.pathFallback(useIce, turn));
-                    address = attempt.open(turn);
+                    address = attempt.open(turn, this::setProgressDetail);
                     bridged = true;
                     activeRoute = null;
                     route = attempt.selectedRoute();
                     rememberAddress = false;
+                    setProgressDetail("自建 TURN 中继".equals(route)
+                            ? "正在使用中继验证电脑…"
+                            : "正在验证电脑连接…");
                     http = client(address, address.port - 5, uid, trusted);
                     details = http.getComputerDetails(http.getAuthenticatedServerInfo());
                     if (details.pairState != PairingManager.PairState.PAIRED) {
@@ -741,13 +748,15 @@ public final class FlashLinkSessionActivity extends Activity {
             if (rememberAddress && !database.updateComputer(details)) {
                 throw new UserVisibleError("无法保存配对凭证，请检查设备存储。");
             }
+            final String activeRouteLabel = route;
             runOnUiThread(() -> {
                 if (!stopped) {
                     hidePin();
                     hideRetry();
                     updatePhase(Phase.CONNECTING);
                     setStatus("正在打开 Windows 桌面…");
-                    setDetail("已配对 · 正在准备串流");
+                    setDetail(FlashLinkConnectionProgress.initialFirstFrameDetail(
+                            recovery.deadline > 0, activeRouteLabel));
                 }
             });
             stage = "读取桌面列表";

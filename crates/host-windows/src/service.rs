@@ -37,6 +37,11 @@ pub enum Event {
     StoppedForUpdate,
     Paused(Desktop),
     Privacy(PrivacyControl, String),
+    PrivacyAvailability {
+        can_enable: bool,
+        condition: Option<String>,
+        message: String,
+    },
     Gamepad(GamepadControl, String),
     Devices(Result<Vec<super::management::PairedDevice>, String>),
     Status(String),
@@ -143,7 +148,7 @@ impl PrivacySetup {
             ),
             Self::Checked(Ok(Readiness::Ready)) => (
                 Enable,
-                "防窥模式已就绪，当前为普通模式。连接远程桌面后即可开启。".into(),
+                "防窥模式已就绪，需要支持防窥心跳的已授权设备（如 Android 版 FlashLink）连接桌面后才能开启。".into(),
             ),
             Self::Checked(Ok(Readiness::RestartRequired)) => (
                 Busy,
@@ -686,6 +691,7 @@ fn run_engine(
         ui,
         engine_handle.try_clone().map_err(|e| e.to_string())?,
     );
+    privacy.sync_availability(setup);
     let mut guard_outcome = None;
     let mut last_media = None;
     let mut restart_for_gamepad = false;
@@ -703,6 +709,8 @@ fn run_engine(
         }
         if let Some(owner) = setup.poll(&mut privacy.requested_owner, ui) {
             privacy.setup_finished(owner, active.is_some());
+        } else {
+            privacy.sync_availability(setup);
         }
         if let Some(outcome) = gamepad.poll() {
             if needs_gamepad_restart(engine_forwards_gamepads, &outcome) {
@@ -771,12 +779,14 @@ fn run_engine(
             }
             if exited {
                 privacy.guard = None;
+                privacy.invalidate_availability();
                 let _ = ui.send(Event::Privacy(
                     PrivacyControl::Enable,
                     guard_outcome
                         .take()
                         .unwrap_or_else(|| "防窥会话已结束。".into()),
                 ));
+                privacy.sync_availability(setup);
             }
         }
         if let Some(exit) =
@@ -880,7 +890,9 @@ fn run_engine(
         } else {
             "GAMEPAD/1 UNAVAILABLE 请先在电脑端「常规设置 → 手柄转发」安装虚拟手柄驱动。\n"
         };
-        privacy.remote(setup, active.is_some(), gamepad_reply);
+        if privacy.remote(setup, active.is_some(), gamepad_reply) {
+            privacy.sync_availability(setup);
+        }
         if Instant::now() >= next_audio_poll || check_update {
             audio.poll();
             next_audio_poll = Instant::now() + audio.poll_interval();
@@ -896,6 +908,7 @@ fn run_engine(
             return pause_engine(&engine_handle);
         }
         privacy.heartbeat();
+        privacy.sync_availability(setup);
         if privacy.guard.is_none()
             && Instant::now() >= next_deferred
             && super::privacy::reconcile_deferred_restore(dir)

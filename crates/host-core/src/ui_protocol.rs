@@ -249,6 +249,10 @@ pub struct PrivacyInfo {
     pub control: ControlKind,
     pub active: bool,
     pub message: String,
+    #[serde(default = "default_true")]
+    pub can_enable: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub condition: Option<String>,
 }
 
 /// What the gamepad control would do next; `busy` means it cannot be pressed now.

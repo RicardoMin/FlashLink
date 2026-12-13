@@ -79,7 +79,7 @@ public:
                 int client_w, int client_h, float dpi_scale);
 
 private:
-    enum class MenuKind { None, Display, Control, Shortcuts, Audio };
+    enum class MenuKind { None, Display, Control, Shortcuts, Audio, More };
 
     struct Palette {
         D2D1_COLOR_F surface;
@@ -110,6 +110,8 @@ private:
         D2D1_RECT_F volume_track_rect{};
         std::vector<HitItem> bar_items;
         std::vector<HitItem> menu_items;
+        std::vector<int> overflow_ids;
+        bool compact_grip = false;
     };
 
     static Palette palette_for(const std::string& accent_key, bool dark);
