@@ -42,6 +42,16 @@ public final class FlashLinkQualityTest {
         assert live.liveTarget(negotiated, resize, false).equals(new FlashLinkQuality(2560, 1440, 59, 20000));
         FlashLinkQuality changeFps = new FlashLinkQuality(1920, 1080, 120, 20000);
         assert live.liveTarget(negotiated, changeFps, false).equals(changeFps);
+        // Auto is using 8 Mbps against the saved 20 Mbps cap. Editing only FPS or size
+        // must not raise the bitrate or undo an unrelated negotiated setting.
+        FlashLinkQuality reduced = new FlashLinkQuality(1920, 1080, 59, 8000);
+        assert live.liveTarget(reduced, changeFps, false, 0).equals(new FlashLinkQuality(1920, 1080, 120, 8000));
+        assert live.liveTarget(reduced, resize, false, 0).equals(new FlashLinkQuality(2560, 1440, 59, 8000));
+        FlashLinkQuality restored = live.liveTarget(reduced, live, false, 20000);
+        assert restored.equals(negotiated) && reduced.nextChange(restored) == FlashLinkLiveSetting.Kind.BITRATE;
+        assert live.liveTarget(reduced, reduced, false, 20000).equals(reduced);
+        assert queued.liveTarget(reduced, queued, false, 20000).equals(reduced);
+        assert live.liveTarget(reduced, live, false, 0).equals(reduced);
         assert target.nextChange(previous) == FlashLinkLiveSetting.Kind.RESOLUTION;
         // Matching the stream requires a virtual display reply with both exact dimensions.
         FlashLinkVideoMode.Desktop virtual = FlashLinkVideoMode.Desktop.parse("DESKTOP/1 OK 1920 1080 VIRTUAL");
