@@ -636,7 +636,7 @@ impl SessionContext {
         self.update_session(|s| {
             s.host_id = Some(host_id.to_owned());
             s.host_name = Some(host_name.to_owned());
-            s.route = Some("局域网直连".into());
+            s.route = Some(LAN_ROUTE.into());
             s.stage = "正在验证本机客户端身份…".into();
         });
         let identity = match self.load_identity() {
@@ -693,7 +693,7 @@ impl SessionContext {
                             &record,
                             address,
                             0,
-                            "局域网直连",
+                            LAN_ROUTE,
                             false,
                         ) {
                             self.connect_saved_host(
@@ -744,7 +744,7 @@ impl SessionContext {
             address,
             port,
             0,
-            "局域网直连",
+            LAN_ROUTE,
             None,
         );
     }
@@ -855,7 +855,7 @@ impl SessionContext {
                         return;
                     }
                     let mut updated = saved.clone();
-                    if route_label == "局域网直连" {
+                    if route_label == LAN_ROUTE {
                         updated.address = addr.clone();
                         updated.port = port;
                     }
@@ -1097,7 +1097,6 @@ impl SessionContext {
                     cert_pem: String::from_utf8(encode_cert_pem(&located.host_cert_der))
                         .expect("PEM is ASCII"),
                     last_route: None,
-                    last_direct_address: None,
                     last_connected_unix: 0,
                 };
                 if let Err(e) = self.persist_paired(record) {
@@ -1256,7 +1255,6 @@ impl SessionContext {
                     remote_address: http_info.external_ip.clone(),
                     cert_pem,
                     last_route: None,
-                    last_direct_address: None,
                     last_connected_unix: 0,
                 })
             },
@@ -1323,7 +1321,6 @@ impl SessionContext {
             remote_address: info.external_ip.clone(),
             cert_pem,
             last_route: None,
-            last_direct_address: None,
             last_connected_unix: 0,
         };
         if let Err(reason) = self.launch_and_stream(
@@ -1599,9 +1596,6 @@ impl SessionContext {
                 saw_stream = true;
                 let mut updated = record.clone();
                 updated.last_route = Some(route_label.to_owned());
-                updated.last_direct_address = (payload.address == updated.address
-                    || updated.remote_address.as_ref() == Some(&payload.address))
-                    .then(|| payload.address.clone());
                 updated.last_connected_unix = now_unix();
                 self.remember_route(updated);
                 self.update_session(|s| {
@@ -1809,6 +1803,12 @@ fn client_device_name() -> String {
     format!("FlashLink Windows {}", name.chars().take(32).collect::<String>())
 }
 
+// These labels are persisted in last_route on first_frame. Distinguish the
+// advertised external IP from a local address reachable via a routed subnet.
+const LAN_ROUTE: &str = "局域网直连";
+const IP_ROUTE: &str = "IP 直连";
+const PUBLIC_ROUTE: &str = "公网地址直连";
+
 struct DirectProbe {
     address: String,
     port: u16,
@@ -1826,7 +1826,7 @@ fn direct_probes(
         probes.push(DirectProbe {
             address: host.address.to_string(),
             port: host.port,
-            route: "局域网直连",
+            route: LAN_ROUTE,
             timeout: Duration::from_secs(3),
         });
     }
@@ -1835,17 +1835,24 @@ fn direct_probes(
     // Off-link private addresses can still work over a routed VPN.
     let local = lan_address(Some(&saved.address));
     let remote = saved.remote_address.as_deref().unwrap_or_default();
+    let previous = match saved.last_route.as_deref() {
+        Some(LAN_ROUTE | IP_ROUTE) => local.as_str(),
+        Some(PUBLIC_ROUTE) => remote,
+        _ => "",
+    };
     let mut cached = [local.as_str(), remote].map(|address| {
         let nearby = address.parse().is_ok_and(&on_link);
-        let last = saved.last_direct_address.as_deref() == Some(address);
+        let last = previous == address;
         let priority = (!nearby, !last, address == local);
         let probe = DirectProbe {
             address: address.to_owned(),
             port: saved.port,
-            route: if nearby && address == local {
-                "局域网直连"
+            route: if address != local {
+                PUBLIC_ROUTE
+            } else if nearby {
+                LAN_ROUTE
             } else {
-                "IP 直连"
+                IP_ROUTE
             },
             timeout: Duration::from_millis(if nearby || last { 1200 } else { 750 }),
         };
@@ -1893,7 +1900,6 @@ mod routing_tests {
     use super::*;
 
     fn saved_host() -> PairedHost {
-        // Legacy records contain no last_direct_address.
         serde_json::from_str(
             r#"{
                 "id":"host","name":"PC","uuid":"uuid","cert_pem":"cert",
@@ -1906,7 +1912,7 @@ mod routing_tests {
     #[test]
     fn discovered_endpoint_wins_and_is_only_probed_once() {
         let mut host = saved_host();
-        host.last_direct_address = host.remote_address.clone();
+        host.last_route = Some(PUBLIC_ROUTE.into());
         let fresh = FoundHost {
             id: host.id.clone(),
             name: host.name.clone(),
@@ -1929,16 +1935,18 @@ mod routing_tests {
         assert_eq!(probes[1].address, host.address);
         assert_eq!(probes[1].timeout, Duration::from_millis(750));
 
-        host.last_direct_address = Some(host.address.clone());
+        host.last_route = Some(LAN_ROUTE.into());
         let vpn = direct_probes(&host, None, |_| false);
         assert_eq!(vpn[0].address, host.address);
         assert_eq!(vpn[0].route, "IP 直连");
         assert_eq!(vpn[0].timeout, Duration::from_millis(1200));
 
-        host.last_direct_address = Some(remote);
+        host.last_route = Some(PUBLIC_ROUTE.into());
         let local = direct_probes(&host, None, |ip| ip.is_private());
         assert_eq!(local[0].address, host.address);
         assert_eq!(local[0].route, "局域网直连");
+        assert_eq!(local[1].route, PUBLIC_ROUTE);
+        assert_eq!(local[1].timeout, Duration::from_millis(1200));
 
         host.remote_address = None;
         let removed = direct_probes(&host, None, |_| false);

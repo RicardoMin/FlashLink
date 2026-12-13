@@ -25,9 +25,6 @@ pub struct PairedHost {
     pub cert_pem: String,
     #[serde(default)]
     pub last_route: Option<String>,
-    // A ranking hint only. Never probe an address solely because it appears here.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub last_direct_address: Option<String>,
     #[serde(default)]
     pub last_connected_unix: u64,
 }
@@ -148,7 +145,6 @@ mod tests {
             remote_address: None,
             cert_pem: "-----BEGIN CERTIFICATE-----\nTEST\n-----END CERTIFICATE-----\n".into(),
             last_route: Some("局域网直连".into()),
-            last_direct_address: None,
             last_connected_unix: 100,
         }
     }
