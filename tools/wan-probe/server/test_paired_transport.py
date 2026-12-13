@@ -12,6 +12,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import unittest
 
 SDP = "v=0\r\nm=application 9 UDP/DTLS/SCTP webrtc-datachannel\r\n"
 ATTR = "a=x-flashlink-transport:1 "
@@ -106,6 +107,16 @@ def run(binary):
                 exercise(folder, port)
             finally:
                 server.terminate()
+
+
+class PairedTransportTest(unittest.TestCase):
+    def test_packaged_coordinator(self):
+        # The self-hosted server job builds this binary before unittest discovery.
+        name = "wan-coordinator.exe" if sys.platform == "win32" else "wan-coordinator"
+        binary = Path(__file__).resolve().parent / "target" / "release" / name
+        if not binary.is_file():
+            self.skipTest("build the release coordinator or pass a binary to this script")
+        run(binary)
 
 
 if __name__ == "__main__":
