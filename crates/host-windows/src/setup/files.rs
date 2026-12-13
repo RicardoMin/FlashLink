@@ -155,30 +155,40 @@ fn regular(path: &Path) -> io::Result<()> {
 
 // Some preference filenames are generic. Check the format before treating a
 // lone file as evidence of an existing installation in a custom directory.
-fn small_preference(path: &Path) -> Option<String> {
-    let meta = path.symlink_metadata().ok()?;
+fn small_preference(path: &Path) -> io::Result<Option<Vec<u8>>> {
+    let meta = path.symlink_metadata()?;
     if !meta.is_file()
         || meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
         || meta.len() > 8192
     {
-        return None;
+        return Ok(None);
     }
-    fs::read_to_string(path).ok()
+    fs::read(path).map(Some)
+}
+
+fn client_identity(path: &Path) -> io::Result<bool> {
+    Ok(small_preference(path)?.is_some_and(|bytes| identity::is_saved_identity(&bytes)))
 }
 
 fn preference(path: &Path) -> serde_json::Value {
     small_preference(path)
-        .and_then(|s| serde_json::from_str(&s).ok())
+        .ok()
+        .flatten()
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
         .unwrap_or_default()
 }
 
 fn known_theme(root: &Path) -> bool {
-    small_preference(&root.join("theme_accent.txt")).is_some_and(|s| {
-        matches!(
-            s.trim(),
-            "pink" | "blue" | "yellow" | "green" | "mono" | "black" | "white"
-        )
-    })
+    small_preference(&root.join("theme_accent.txt"))
+        .ok()
+        .flatten()
+        .and_then(|bytes| String::from_utf8(bytes).ok())
+        .is_some_and(|s| {
+            matches!(
+                s.trim(),
+                "pink" | "blue" | "yellow" | "green" | "mono" | "black" | "white"
+            )
+        })
 }
 
 fn stream_settings(path: &Path) -> bool {
@@ -210,8 +220,7 @@ fn retained_client(root: &Path) -> bool {
     dir.join(store::FILE_NAME).is_file()
         || dir.join(turn::TURN_FILE).is_file()
         || stream_settings(&dir.join(turn::STREAM_FILE))
-        || (dir.join(identity::IDENTITY_FILE).is_file()
-            && dir.join(identity::IDENTITY_LOCK).is_file())
+        || client_identity(&dir.join(identity::IDENTITY_FILE)).unwrap_or(false)
         || (dir.join(identity::LEGACY_CERT).is_file() && dir.join(identity::LEGACY_KEY).is_file())
 }
 
@@ -586,11 +595,16 @@ fn purge_profile(dir: &Path, profile: Profile) -> io::Result<()> {
                     .strip_prefix("wan-signaling-")
                     .and_then(|s| s.strip_suffix(".tmp"))
                     .is_some_and(|pid| pid.parse::<u32>().is_ok()));
-        if name == turn::STREAM_FILE && !stream_settings(&path) {
-            continue;
-        }
         if files.contains(&name) || atomic_temp(name, files) || host_temp {
             regular(&path)?;
+            // Even an unsuccessful load of a foreign identity.json creates a lock.
+            // Check the record itself and report read failures during cleanup.
+            if (name == identity::IDENTITY_FILE && !client_identity(&path)?)
+                || (name == identity::IDENTITY_LOCK && entry.metadata()?.len() != 0)
+                || (name == turn::STREAM_FILE && !stream_settings(&path))
+            {
+                continue;
+            }
             remove(&path, false)?;
         } else if name
             .strip_prefix(session_prefix)
@@ -731,6 +745,10 @@ mod tests {
 
     #[test]
     fn each_uninstall_choice_permits_reinstall_at_default_and_custom_locations() {
+        let seed = env::temp_dir().join(format!("身份-{}", bundle::nonce().unwrap()));
+        identity::ClientIdentity::load_or_create(&seed).unwrap();
+        let identity_bytes = fs::read(seed.join(identity::IDENTITY_FILE)).unwrap();
+        fs::remove_dir_all(seed).unwrap();
         for purge in [false, true] {
             for purge_client in [false, true] {
                 let root = env::temp_dir().join(format!("重装-{}", bundle::nonce().unwrap()));
@@ -748,9 +766,13 @@ mod tests {
                     fs::write(host.join(name), b"host").unwrap();
                 }
                 for name in CLIENT_FILES {
-                    if *name != store::FILE_NAME {
-                        fs::write(client.join(name), b"client").unwrap();
-                    }
+                    let contents: &[u8] = match *name {
+                        identity::IDENTITY_FILE => &identity_bytes,
+                        identity::IDENTITY_LOCK => b"",
+                        store::FILE_NAME | turn::STREAM_FILE => continue,
+                        _ => b"client",
+                    };
+                    fs::write(client.join(name), contents).unwrap();
                 }
                 turn::ClientConfigStore::new(&client)
                     .save_stream_settings(Default::default())
@@ -795,11 +817,25 @@ mod tests {
         fs::create_dir_all(&client).unwrap();
         fs::write(client.join("identity.json"), b"unrelated").unwrap();
         fs::write(client.join("stream-settings.json"), b"unrelated").unwrap();
+        assert!(identity::ClientIdentity::load_or_create(&client).is_err());
+        assert!(client.join(identity::IDENTITY_LOCK).is_file());
         assert!(check_target(&root, false).is_err());
         fs::write(client.join("paired-hosts.json"), br#"{"hosts":[]}"#).unwrap();
         check_target(&root, false).unwrap();
         fs::create_dir(root.join("DemoHost")).unwrap();
         assert!(check_target(&root, false).is_err());
+        remove_caches(
+            &root,
+            &Choices {
+                purge_client: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(!client.join(store::FILE_NAME).exists());
+        for name in [identity::IDENTITY_FILE, turn::STREAM_FILE] {
+            assert_eq!(fs::read(client.join(name)).unwrap(), b"unrelated");
+        }
         fs::remove_dir_all(root).unwrap();
     }
 

@@ -65,8 +65,12 @@ struct SavedIdentity {
 }
 
 impl SavedIdentity {
+    fn valid_id(&self) -> bool {
+        self.id.len() == 16 && self.id.bytes().all(|b| b.is_ascii_hexdigit())
+    }
+
     fn load(self) -> io::Result<ClientIdentity> {
-        if self.id.len() != 16 || !self.id.bytes().all(|b| b.is_ascii_hexdigit()) {
+        if !self.valid_id() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "无效的客户端设备 ID",
@@ -78,6 +82,15 @@ impl SavedIdentity {
             self.id.to_ascii_lowercase(),
         )
     }
+}
+
+// Setup must identify an existing record without creating an identity or lock.
+pub(crate) fn is_saved_identity(bytes: &[u8]) -> bool {
+    serde_json::from_slice::<SavedIdentity>(bytes).is_ok_and(|saved| {
+        saved.valid_id()
+            && saved.key.starts_with("-----BEGIN PRIVATE KEY-----")
+            && saved.cert.starts_with("-----BEGIN CERTIFICATE-----")
+    })
 }
 
 impl ClientIdentity {
