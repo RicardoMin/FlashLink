@@ -1,4 +1,4 @@
-# FlashLink Engine 路 shared client core
+# FlashLink Engine shared client core
 
 Android and the Windows player compile the sources in this directory. Make protocol
 changes here and rebuild both consumers, including their native bindings. The
@@ -18,7 +18,7 @@ with the core when reviewing upstream changes.
 
 ## FlashLink changes
 
-2026-12-13 路 FlashLink contributors integrated the Android encrypted live
+On 2026-12-13, FlashLink contributors integrated the Android encrypted live
 bitrate, frame rate, resolution and cursor control requests and callbacks, the
 Windows bridge port offset, and the encrypted RTSP message length fix into one
 source tree. Port offsets default to zero. Control result callbacks are optional.
