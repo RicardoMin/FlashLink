@@ -1095,6 +1095,7 @@ public final class FlashLinkGame extends Game {
         void unsupported();
 
         default void unavailable(String message) {}
+        default void status(String message) {}
     }
 
     private final FlashLinkCustomKeys.Recorder keyRecorder = new FlashLinkCustomKeys.Recorder();
@@ -1132,7 +1133,7 @@ public final class FlashLinkGame extends Game {
         }
         if (virtualKeyboard != null) virtualKeyboard.dockIfExpanded();
         computerRecording = new FlashLinkShortcutCapture(shortcutSender, timer::postDelayed,
-                timer::removeCallbacks, lease::shortcut, result -> {
+                timer::removeCallbacks, lease::shortcut, listener::status, result -> {
                     // Keep the strip visible until the user confirms or cancels on the phone.
                     if (result.error != null) computerRecording = null;
                     if (privacyLease != lease || !foreground || isFinishing() || isDestroyed()) return;

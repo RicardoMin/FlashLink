@@ -13,6 +13,7 @@ public final class FlashLinkShortcutCaptureTest {
         final ArrayDeque<Runnable> worker = new ArrayDeque<>();
         final Map<Runnable, Long> ui = new LinkedHashMap<>();
         final List<String> actions = new ArrayList<>();
+        final List<String> status = new ArrayList<>();
         final List<FlashLinkShortcutCapture.Result> results = new ArrayList<>();
         long now;
         String reply;
@@ -20,7 +21,8 @@ public final class FlashLinkShortcutCaptureTest {
         final FlashLinkShortcutCapture capture;
 
         Session() {
-            capture = new FlashLinkShortcutCapture(worker::add, this::post, ui::remove, this::exchange, results::add);
+            capture = new FlashLinkShortcutCapture(worker::add, this::post, ui::remove,
+                    this::exchange, status::add, results::add);
             capture.start();
             assert actions.isEmpty();
         }
@@ -109,10 +111,37 @@ public final class FlashLinkShortcutCaptureTest {
             lost.respond("SHORTCUT/1 OK 0 4");
             lost.advance(700);
             lost.respond(response);
+            if (response == null) {
+                for (int i = 0; i < 3; i++) {
+                    lost.advance(400);
+                    lost.respond(null);
+                }
+            }
             assert lost.results.size() == 2 && lost.results.get(1).error != null && lost.ui.isEmpty();
             if (response == null) lost.respond(null);
             assert lost.worker.isEmpty();
         }
+    }
+
+    private static void approvalOnlyWhenNeeded() {
+        Session s = new Session();
+        s.respond("SHORTCUT/1 NOT_READY");
+        s.advance(400);
+        s.respond("SHORTCUT/1 STARTING");
+        assert s.actions.equals(java.util.Arrays.asList("start", "start")) && s.status.isEmpty();
+        s.advance(200);
+        s.respond("SHORTCUT/1 APPROVAL");
+        assert s.status.size() == 1 && s.status.get(0).contains("允许录制");
+        s.advance(700);
+        s.respond("SHORTCUT/1 WAIT");
+        assert s.status.size() == 2 && s.status.get(1).contains("按下");
+        s.advance(700);
+        s.respond("SHORTCUT/1 OK 0 6");
+        s.advance(700);
+        s.respond("SHORTCUT/1 BUSY");
+        s.advance(400);
+        s.respond("SHORTCUT/1 WAIT");
+        assert s.result().modifiers == 6 && s.status.size() == 2;
     }
 
     private static void waitsForUser() {
@@ -181,6 +210,7 @@ public final class FlashLinkShortcutCaptureTest {
 
     public static void main(String[] args) {
         recording();
+        approvalOnlyWhenNeeded();
         pendingConfirmation();
         waitsForUser();
         unavailable();

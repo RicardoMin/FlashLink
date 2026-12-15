@@ -16,9 +16,27 @@ use std::{
 const RECENT_TICKET_TTL: Duration = Duration::from_secs(30);
 const POLL_GRACE: Duration = Duration::from_secs(4);
 const CANCELLED: &str = "SHORTCUT/1 CANCELLED\n";
+const STARTING: &str = "SHORTCUT/1 STARTING\n";
+const APPROVAL: &str = "SHORTCUT/1 APPROVAL\n";
 const WAIT: &str = "SHORTCUT/1 WAIT\n";
 const BUSY: &str = "SHORTCUT/1 BUSY\n";
 pub(crate) const UNAVAILABLE: &str = "SHORTCUT/1 UNAVAILABLE\n";
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum CaptureEvent {
+    Ready,
+    Approval,
+    Chord(u8, u8),
+    Unavailable,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Stage {
+    Starting,
+    Approval,
+    Ready,
+    Delivered,
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct Ticket {
@@ -32,8 +50,40 @@ struct Pending {
     started: Instant,
     last_poll: Instant,
     cancel: Arc<AtomicBool>,
-    result: Receiver<Option<(u8, u8)>>,
-    delivered: bool,
+    events: Receiver<CaptureEvent>,
+    stage: Stage,
+}
+
+impl Pending {
+    fn poll(&mut self, received_at: Instant) -> Result<String, &'static str> {
+        self.last_poll = self.last_poll.max(received_at);
+        // A first keystroke may arrive before the first poll. Drain the queued
+        // transitions together, and discard a queued chord if focus was lost.
+        let mut preview = None;
+        loop {
+            match self.events.try_recv() {
+                Err(TryRecvError::Empty) => break,
+                Err(TryRecvError::Disconnected) => return Err(CANCELLED),
+                Ok(CaptureEvent::Unavailable) => return Err(UNAVAILABLE),
+                Ok(_) if self.stage == Stage::Delivered => continue,
+                Ok(CaptureEvent::Approval) => self.stage = Stage::Approval,
+                Ok(CaptureEvent::Ready) => self.stage = Stage::Ready,
+                Ok(CaptureEvent::Chord(vk, mask)) => {
+                    if self.stage != Stage::Ready {
+                        return Err(UNAVAILABLE);
+                    }
+                    self.stage = Stage::Delivered;
+                    preview = Some(format!("SHORTCUT/1 OK {vk} {mask}\n"));
+                }
+            }
+        }
+        // Never retain or replay the selected keys. The phone holds the preview.
+        Ok(preview.unwrap_or_else(|| match self.stage {
+            Stage::Starting => STARTING.into(),
+            Stage::Approval => APPROVAL.into(),
+            Stage::Ready | Stage::Delivered => WAIT.into(),
+        }))
+    }
 }
 
 impl Drop for Pending {
@@ -76,13 +126,44 @@ impl Capture {
         }
     }
 
+    // A failed management read cannot authorize recording or delivering a chord.
+    // A frozen preview may survive briefly, but no failed check renews the lease.
+    pub(crate) fn snapshot_failed(&mut self, now: Instant) {
+        if self.pending.as_ref().is_some_and(|p| {
+            p.stage != Stage::Delivered || now.saturating_duration_since(p.last_poll) >= POLL_GRACE
+        }) {
+            self.cancel();
+        }
+    }
+
+    pub(crate) fn unverified_request(
+        &mut self,
+        owner: [u8; 32],
+        op: ShortcutOp,
+        token: u128,
+    ) -> &'static str {
+        if !self.pending.as_ref().is_some_and(|p| {
+            p.stage == Stage::Delivered && p.ticket.owner == owner && p.ticket.token == token
+        }) {
+            return UNAVAILABLE;
+        }
+        match op {
+            ShortcutOp::Cancel => {
+                self.cancel();
+                CANCELLED
+            }
+            ShortcutOp::Poll => BUSY,
+            ShortcutOp::Start => UNAVAILABLE,
+        }
+    }
+
     pub(crate) fn request(
         &mut self,
         session: MediaSession,
         op: ShortcutOp,
         token: u128,
         received_at: Instant,
-        capture: impl FnOnce(Arc<AtomicBool>, mpsc::Sender<Option<(u8, u8)>>) + Send + 'static,
+        capture: impl FnOnce(Arc<AtomicBool>, mpsc::Sender<CaptureEvent>) + Send + 'static,
     ) -> String {
         let now = Instant::now();
         self.check(Some(session), now);
@@ -115,29 +196,17 @@ impl Capture {
                 if received_at < p.started {
                     return CANCELLED.into();
                 }
-                p.last_poll = p.last_poll.max(received_at);
-                match p.result.try_recv() {
-                    Ok(Some((vk, mask))) if !p.delivered => {
-                        // Keep the strip visible until the phone confirms or cancels.
-                        // Further polls renew the lease without replaying the shortcut.
-                        p.delivered = true;
-                        format!("SHORTCUT/1 OK {vk} {mask}\n")
-                    }
-                    Ok(None) => {
-                        // Windows declined foreground activation at startup.
+                match p.poll(received_at) {
+                    Ok(reply) => reply,
+                    Err(stop) => {
                         self.cancel();
-                        UNAVAILABLE.into()
+                        stop.into()
                     }
-                    Err(TryRecvError::Disconnected) => {
-                        self.cancel();
-                        CANCELLED.into()
-                    }
-                    Ok(Some(_)) | Err(TryRecvError::Empty) => WAIT.into(),
                 }
             }
             ShortcutOp::Start => {
                 if matching.is_some() {
-                    return WAIT.into();
+                    return STARTING.into();
                 }
                 if known {
                     return CANCELLED.into();
@@ -147,7 +216,7 @@ impl Capture {
                 }
                 let cancel = Arc::new(AtomicBool::new(false));
                 let signal = Arc::clone(&cancel);
-                let (output, result) = mpsc::channel();
+                let (output, events) = mpsc::channel();
                 if thread::Builder::new()
                     .name("shortcut-recording-strip".into())
                     .spawn(move || {
@@ -165,10 +234,10 @@ impl Capture {
                     started: received_at,
                     last_poll: received_at,
                     cancel,
-                    result,
-                    delivered: false,
+                    events,
+                    stage: Stage::Starting,
                 });
-                WAIT.into()
+                STARTING.into()
             }
         }
     }
@@ -194,10 +263,10 @@ mod tests {
         }
     }
 
-    fn pending(now: Instant) -> (Capture, mpsc::Sender<Option<(u8, u8)>>, Arc<AtomicBool>) {
+    fn pending(now: Instant) -> (Capture, mpsc::Sender<CaptureEvent>, Arc<AtomicBool>) {
         let mut capture = Capture::default();
         let device = phone(now);
-        let (output, result) = mpsc::channel();
+        let (output, events) = mpsc::channel();
         let cancel = Arc::new(AtomicBool::new(false));
         let ticket = Ticket {
             owner: device.owner,
@@ -209,8 +278,8 @@ mod tests {
             started: now,
             last_poll: now,
             cancel: Arc::clone(&cancel),
-            result,
-            delivered: false,
+            events,
+            stage: Stage::Starting,
         });
         (capture, output, cancel)
     }
@@ -221,15 +290,16 @@ mod tests {
         let s = phone(now);
         let (mut c, output, signal) = pending(now);
         let mut request = |op, token| c.request(s, op, token, now, |_, _| {});
-        assert_eq!(request(Start, 1), WAIT);
+        assert_eq!(request(Start, 1), STARTING);
         assert_eq!(request(Start, 2), BUSY);
-        assert_eq!(request(Poll, 1), WAIT);
-        output.send(Some((0, 6))).unwrap();
+        assert_eq!(request(Poll, 1), STARTING);
+        output.send(CaptureEvent::Ready).unwrap();
+        output.send(CaptureEvent::Chord(0, 6)).unwrap();
         assert_eq!(request(Poll, 2), CANCELLED);
         assert_eq!(request(Cancel, 2), CANCELLED);
         assert_eq!(request(Poll, 1), "SHORTCUT/1 OK 0 6\n");
         assert_eq!(request(Poll, 1), WAIT);
-        output.send(Some((65, 0))).unwrap();
+        output.send(CaptureEvent::Chord(65, 0)).unwrap();
         assert_eq!(request(Poll, 1), WAIT);
         assert_eq!(request(Start, 3), BUSY);
         assert!(!signal.load(Ordering::Acquire));
@@ -240,10 +310,27 @@ mod tests {
     }
 
     #[test]
-    fn foreground_denied_is_unavailable_only_once() {
+    fn foreground_approval_is_pending_until_windows_confirms_focus() {
         let now = Instant::now();
         let (mut c, output, signal) = pending(now);
-        output.send(None).unwrap();
+        let mut poll = || c.request(phone(now), Poll, 1, now, |_, _| {});
+        assert_eq!(poll(), STARTING);
+        output.send(CaptureEvent::Approval).unwrap();
+        assert_eq!(poll(), APPROVAL);
+        assert_eq!(poll(), APPROVAL);
+        output.send(CaptureEvent::Ready).unwrap();
+        assert_eq!(poll(), WAIT);
+        assert_eq!(poll(), WAIT);
+        assert!(!signal.load(Ordering::Acquire));
+        output.send(CaptureEvent::Chord(0, 4)).unwrap();
+        assert_eq!(poll(), "SHORTCUT/1 OK 0 4\n");
+    }
+
+    #[test]
+    fn failed_window_is_unavailable_only_once() {
+        let now = Instant::now();
+        let (mut c, output, signal) = pending(now);
+        output.send(CaptureEvent::Unavailable).unwrap();
         drop(output);
         let mut poll = || c.request(phone(now), Poll, 1, now, |_, _| {});
         assert_eq!(poll(), UNAVAILABLE);
@@ -252,19 +339,63 @@ mod tests {
     }
 
     #[test]
+    fn no_chord_is_disclosed_while_waiting_for_foreground_approval() {
+        let now = Instant::now();
+        let (mut c, output, signal) = pending(now);
+        output.send(CaptureEvent::Approval).unwrap();
+        output.send(CaptureEvent::Chord(65, 2)).unwrap();
+        assert_eq!(c.request(phone(now), Poll, 1, now, |_, _| {}), UNAVAILABLE);
+        assert!(signal.load(Ordering::Acquire));
+    }
+
+    #[test]
     fn closing_the_strip_cancels_before_or_after_delivery() {
         let now = Instant::now();
         for delivered in [false, true] {
             let (mut c, output, signal) = pending(now);
             let mut poll = || c.request(phone(now), Poll, 1, now, |_, _| {});
+            output.send(CaptureEvent::Ready).unwrap();
+            output.send(CaptureEvent::Chord(65, 2)).unwrap();
             if delivered {
-                output.send(Some((65, 2))).unwrap();
                 assert_eq!(poll(), "SHORTCUT/1 OK 65 2\n");
             }
             drop(output);
             assert_eq!(poll(), CANCELLED);
             assert!(signal.load(Ordering::Acquire));
             assert!(!c.active());
+        }
+    }
+
+    #[test]
+    fn a_missed_snapshot_cannot_send_keys_or_extend_the_preview_lease() {
+        let now = Instant::now();
+        let s = phone(now);
+        let (mut c, output, signal) = pending(now);
+        output.send(CaptureEvent::Ready).unwrap();
+        output.send(CaptureEvent::Chord(65, 2)).unwrap();
+        c.snapshot_failed(now);
+        assert!(signal.load(Ordering::Acquire));
+        assert_eq!(c.request(s, Poll, 1, now, |_, _| {}), CANCELLED);
+
+        for cancel in [false, true] {
+            let (mut c, output, signal) = pending(now);
+            output.send(CaptureEvent::Ready).unwrap();
+            output.send(CaptureEvent::Chord(65, 2)).unwrap();
+            assert_eq!(
+                c.request(s, Poll, 1, now, |_, _| {}),
+                "SHORTCUT/1 OK 65 2\n"
+            );
+            c.snapshot_failed(now + Duration::from_secs(1));
+            assert_eq!(c.unverified_request(s.owner, Poll, 1), BUSY);
+            assert_eq!(c.unverified_request(s.owner, Cancel, 2), UNAVAILABLE);
+            assert_eq!(c.unverified_request([4; 32], Cancel, 1), UNAVAILABLE);
+            assert!(!signal.load(Ordering::Acquire));
+            if cancel {
+                assert_eq!(c.unverified_request(s.owner, Cancel, 1), CANCELLED);
+            } else {
+                c.snapshot_failed(now + POLL_GRACE);
+            }
+            assert!(signal.load(Ordering::Acquire));
         }
     }
 
@@ -284,7 +415,7 @@ mod tests {
             let (mut c, output, signal) = pending(now);
             c.check(live, now);
             assert!(signal.load(Ordering::Acquire));
-            assert!(output.send(None).is_err());
+            assert!(output.send(CaptureEvent::Ready).is_err());
         }
         let (c, _, signal) = pending(now);
         drop(c);
@@ -315,11 +446,12 @@ mod tests {
         let (tx, rx) = mpsc::channel();
         let (done, wait) = mpsc::channel::<()>();
         assert_eq!(
-            c.request(s, Start, 1, now, move |cancel, _output| {
+            c.request(s, Start, 1, now, move |cancel, output| {
+                output.send(CaptureEvent::Ready).unwrap();
                 tx.send(Arc::clone(&cancel)).unwrap();
                 let _ = wait.recv_timeout(Duration::from_secs(3));
             }),
-            WAIT
+            STARTING
         );
         let signal = rx.recv_timeout(Duration::from_secs(2)).unwrap();
         assert_eq!(c.request(s, Poll, 1, now, |_, _| {}), WAIT);

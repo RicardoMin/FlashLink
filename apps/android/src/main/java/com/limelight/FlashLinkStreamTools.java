@@ -798,6 +798,7 @@ final class FlashLinkStreamTools {
                     @Override public void recorded(int vk, byte modifiers) { listener.recorded(vk, modifiers); }
                     @Override public void unsupported() { listener.unsupported(); }
                     @Override public void unavailable(String message) { listener.unavailable(message); }
+                    @Override public void status(String message) { listener.status(message); }
                 };
                 if (computer) game.startComputerRecording(bridge);
                 else game.startKeyRecording(bridge);

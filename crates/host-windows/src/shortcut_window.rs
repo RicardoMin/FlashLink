@@ -1,29 +1,39 @@
 //! The phone explicitly requests one shortcut. Only receive ordinary key messages
 //! while this visible, non-modal recording strip has keyboard focus.
+use crate::shortcut_capture::CaptureEvent;
 use std::{
     cell::Cell,
+    os::windows::ffi::OsStrExt,
     ptr,
     sync::{
         atomic::{AtomicBool, Ordering},
         mpsc::Sender,
         Arc, OnceLock,
     },
+    time::{Duration, Instant},
 };
 use windows_sys::{
     core::w,
     Win32::{
-        Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM},
-        Graphics::Gdi::*,
+        Foundation::{HWND, LPARAM, LRESULT, WPARAM},
         System::LibraryLoader::GetModuleHandleW,
         UI::{
-            Input::KeyboardAndMouse::{GetFocus, SetActiveWindow, SetFocus},
+            HiDpi::{
+                GetDpiForSystem, SetThreadDpiAwarenessContext,
+                DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+            },
+            Input::KeyboardAndMouse::{
+                GetCapture, GetFocus, ReleaseCapture, SetActiveWindow, SetCapture, SetFocus,
+            },
             WindowsAndMessaging::*,
         },
     },
 };
 
-const WIDTH: i32 = 150;
-const HEIGHT: i32 = 40;
+// 150 x 40 visible pixels, plus 8 on each side for the translucent shadow.
+const WIDTH: i32 = 166;
+const HEIGHT: i32 = 56;
+const ACTIVATION_GRACE: Duration = Duration::from_millis(450);
 
 // Keep the allowlist aligned with FlashLinkCustomKeys.catalog(). There
 // is no WM_CHAR/Unicode translation, including for the OEM punctuation keys.
@@ -36,6 +46,7 @@ fn supported(vk: u8) -> bool {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Phase {
     Waiting,
+    Approval,
     Listening(u8),
     Unsupported,
     Complete(u8, u8),
@@ -65,6 +76,7 @@ impl Phase {
         }
     }
 
+    #[cfg(test)]
     fn selected(self) -> Option<(u8, u8)> {
         match self {
             Self::Complete(vk, modifiers) => Some((vk, modifiers)),
@@ -75,18 +87,53 @@ impl Phase {
 
 struct Request {
     cancel: Arc<AtomicBool>,
-    output: Sender<Option<(u8, u8)>>,
+    output: Sender<CaptureEvent>,
     phase: Cell<Phase>,
+    pressed: Cell<Option<bool>>,
     dpi: i32,
+    font: Vec<u16>,
+    activation: Cell<Instant>,
+}
+
+extern "C" {
+    fn flashlink_shortcut_badge(
+        hwnd: HWND,
+        width: i32,
+        height: i32,
+        path: *const u16,
+        title: *const u16,
+        state: i32,
+    ) -> i32;
+}
+
+fn font_path() -> Vec<u16> {
+    // The verified Flutter bundle is already unpacked by the host. DirectWrite
+    // falls back to the Windows system font for development or headless builds.
+    let Some(digest) = option_env!("FLASHLINK_UI_ZIP_SHA256") else {
+        return vec![0];
+    };
+    let Ok(base) = crate::bundle::appdata() else {
+        return vec![0];
+    };
+    base.join("UI")
+        .join(digest)
+        .join("data/flutter_assets/packages/flashlink/fonts/IBMPlexSansSC-SemiBold.otf")
+        .as_os_str()
+        .encode_wide()
+        .chain([0])
+        .collect()
 }
 
 impl Request {
-    fn new(cancel: Arc<AtomicBool>, dpi: i32, output: Sender<Option<(u8, u8)>>) -> Self {
+    fn new(cancel: Arc<AtomicBool>, dpi: i32, output: Sender<CaptureEvent>) -> Self {
         Self {
             cancel,
             dpi,
             output,
             phase: Cell::new(Phase::Waiting),
+            pressed: Cell::new(None),
+            font: font_path(),
+            activation: Cell::new(Instant::now()),
         }
     }
 
@@ -94,70 +141,75 @@ impl Request {
         self.cancel.load(Ordering::Acquire)
     }
 
-    fn key(&self, vk: u8, down: bool, repeat: bool) -> bool {
-        let phase = self.phase.get();
-        if self.cancelled() || phase.selected().is_some() {
-            return false;
-        }
-        let next = phase.key(vk, down, repeat);
-        if next == phase {
-            return false;
-        }
-        self.phase.set(next);
-        if let Some(shortcut) = next.selected() {
-            // Freeze the first chord. Only the phone can accept or discard it.
-            let _ = self.output.send(Some(shortcut));
-        }
-        true
-    }
-
     fn px(&self, n: i32) -> i32 {
         (n * self.dpi + 48) / 96
     }
 
-    unsafe fn paint(&self, dc: HDC) {
-        // FlashLink's over-video palette. GDI expects COLORREF (BGR).
-        let p = |n| self.px(n);
-        let saved = SaveDC(dc);
-        SelectObject(dc, GetStockObject(DC_BRUSH));
-        SelectObject(dc, GetStockObject(NULL_PEN));
-        SetDCBrushColor(dc, 0x1f1b1b);
-        Rectangle(dc, 0, 0, p(WIDTH) + 1, p(HEIGHT) + 1);
-        SetDCBrushColor(dc, 0x362e39);
-        Ellipse(dc, p(13), p(11), p(31), p(29));
-        SetDCBrushColor(dc, 0xc3a2f2);
-        Ellipse(dc, p(18), p(16), p(26), p(24));
-
-        let prompt = match self.phase.get() {
-            Phase::Waiting | Phase::Listening(_) => "正在录制按键",
-            Phase::Unsupported => "请换一个按键",
-            Phase::Complete(..) => "等待手机确认",
-        };
-        let face = font(p(15), FW_SEMIBOLD);
-        let old = SelectObject(dc, face);
-        SetBkMode(dc, TRANSPARENT as i32);
-        SetTextColor(dc, 0xf8f5f4);
-        let mut bounds = RECT {
-            left: p(35),
-            top: 0,
-            right: p(WIDTH - 11),
-            bottom: p(HEIGHT),
-        };
-        DrawTextW(
-            dc,
-            wide(prompt).as_ptr(),
-            -1,
-            &mut bounds,
-            DT_VCENTER | DT_SINGLELINE | DT_CENTER,
-        );
-        SelectObject(dc, old);
-        DeleteObject(face);
-        RestoreDC(dc, saved);
+    // The two action targets only exist if Windows declined to give us focus.
+    fn approval_button(&self, lp: LPARAM) -> Option<bool> {
+        let x = lp as i16 as i32;
+        let y = (lp >> 16) as i16 as i32;
+        if (self.px(8)..self.px(48)).contains(&y) && (self.px(8)..self.px(158)).contains(&x) {
+            Some(x >= self.px(68))
+        } else {
+            None
+        }
     }
-}
 
-fn wide(text: &str) -> Vec<u16> {
-    text.encode_utf16().chain([0]).collect()
+    unsafe fn paint(&self, hwnd: HWND, phase: Phase) -> bool {
+        let (title, state) = match phase {
+            Phase::Waiting => (w!("正在准备录制"), 0),
+            Phase::Listening(_) => (w!("正在录制按键"), 0),
+            Phase::Unsupported => (w!("请换一个按键"), 0),
+            Phase::Complete(..) => (w!("等待手机确认"), 1),
+            Phase::Approval => (w!("允许录制"), 2),
+        };
+        flashlink_shortcut_badge(
+            hwnd,
+            self.px(WIDTH),
+            self.px(HEIGHT),
+            self.font.as_ptr(),
+            title,
+            state,
+        ) != 0
+    }
+
+    unsafe fn transition(&self, hwnd: HWND, next: Phase) {
+        let old = self.phase.get();
+        if next == old || self.cancelled() {
+            return;
+        }
+        // Modifier changes do not change the label. Draw only on visible state changes.
+        if !matches!((old, next), (Phase::Listening(_), Phase::Listening(_)))
+            && !self.paint(hwnd, next)
+        {
+            let _ = self.output.send(CaptureEvent::Unavailable);
+            DestroyWindow(hwnd);
+            return;
+        }
+        self.phase.set(next);
+        let event = match next {
+            Phase::Approval => CaptureEvent::Approval,
+            Phase::Listening(_) if matches!(old, Phase::Waiting | Phase::Approval) => {
+                CaptureEvent::Ready
+            }
+            Phase::Complete(vk, mask) => CaptureEvent::Chord(vk, mask),
+            _ => return,
+        };
+        if self.output.send(event).is_err() {
+            DestroyWindow(hwnd);
+        }
+    }
+
+    unsafe fn activate(&self, hwnd: HWND) {
+        if has_focus(hwnd) {
+            self.transition(hwnd, Phase::Listening(0));
+        } else if self.activation.get().elapsed() >= ACTIVATION_GRACE {
+            // Foreground activation is asynchronous. Keep a non-modal approval
+            // action on screen if Windows leaves the previous application active.
+            self.transition(hwnd, Phase::Approval);
+        }
+    }
 }
 
 unsafe fn has_focus(hwnd: HWND) -> bool {
@@ -169,31 +221,60 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
     let Some(request) = (GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const Request).as_ref() else {
         return DefWindowProcW(hwnd, msg, wp, lp);
     };
+    let phase = request.phase.get();
     match msg {
         WM_DESTROY => PostQuitMessage(0),
-        WM_PAINT => {
-            let mut paint = PAINTSTRUCT::default();
-            let dc = BeginPaint(hwnd, &mut paint);
-            request.paint(dc);
-            EndPaint(hwnd, &paint);
-        }
-        WM_PRINTCLIENT => request.paint(wp as HDC),
         WM_KILLFOCUS | WM_ACTIVATE if msg == WM_KILLFOCUS || wp as u32 & 0xffff == WA_INACTIVE => {
-            if request.phase.replace(Phase::Waiting) != Phase::Waiting {
+            request.pressed.set(None);
+            if !matches!(phase, Phase::Waiting | Phase::Approval) {
+                request.cancel.store(true, Ordering::Release);
                 PostMessageW(hwnd, WM_CLOSE, 0, 0);
             }
         }
+        WM_LBUTTONDOWN if phase == Phase::Approval => {
+            request.pressed.set(request.approval_button(lp));
+            SetCapture(hwnd);
+        }
+        WM_LBUTTONUP if phase == Phase::Approval => {
+            let down = request.pressed.take();
+            if GetCapture() == hwnd {
+                ReleaseCapture();
+            }
+            if down == request.approval_button(lp) {
+                match down {
+                    Some(true) => {
+                        SetFocus(hwnd);
+                        if has_focus(hwnd) {
+                            request.transition(hwnd, Phase::Listening(0));
+                        }
+                    }
+                    Some(false) => {
+                        DestroyWindow(hwnd);
+                    }
+                    None => {}
+                }
+            }
+        }
+        WM_CAPTURECHANGED => request.pressed.set(None),
         WM_TIMER => {
-            if request.cancelled() || !has_focus(hwnd) {
+            if request.cancelled() {
+                DestroyWindow(hwnd);
+            } else if phase == Phase::Waiting {
+                request.activate(hwnd);
+            } else if phase != Phase::Approval && !has_focus(hwnd) {
                 DestroyWindow(hwnd);
             }
         }
         WM_KEYDOWN | WM_KEYUP | WM_SYSKEYDOWN | WM_SYSKEYUP => {
-            if wp <= 255 && has_focus(hwnd) {
-                let down = matches!(msg, WM_KEYDOWN | WM_SYSKEYDOWN);
-                if request.key(wp as u8, down, lp & (1 << 30) != 0) {
-                    InvalidateRect(hwnd, ptr::null(), 0);
+            if wp <= 255 && has_focus(hwnd) && !request.cancelled() {
+                // An activation may complete between timer messages. Only the
+                // explicit allow button can leave the approval state.
+                if phase == Phase::Waiting {
+                    request.activate(hwnd);
                 }
+                let down = matches!(msg, WM_KEYDOWN | WM_SYSKEYDOWN);
+                let next = request.phase.get().key(wp as u8, down, lp & (1 << 30) != 0);
+                request.transition(hwnd, next);
             }
         }
         _ => return DefWindowProcW(hwnd, msg, wp, lp),
@@ -201,53 +282,38 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
     0
 }
 
-unsafe fn font(size: i32, weight: u32) -> windows_sys::Win32::Graphics::Gdi::HFONT {
-    CreateFontW(
-        -size,
-        0,
-        0,
-        0,
-        weight as i32,
-        0,
-        0,
-        0,
-        DEFAULT_CHARSET as u32,
-        0,
-        0,
-        DEFAULT_QUALITY as u32,
-        0,
-        w!("Microsoft YaHei UI"),
-    )
-}
-
-pub(crate) fn capture(cancel: Arc<AtomicBool>, output: Sender<Option<(u8, u8)>>) {
+pub(crate) fn capture(cancel: Arc<AtomicBool>, output: Sender<CaptureEvent>) {
     static REGISTERED: OnceLock<bool> = OnceLock::new();
     unsafe {
-        let dpi = windows_sys::Win32::UI::HiDpi::GetDpiForSystem() as i32;
-        let request = Request::new(cancel, dpi.max(96), output);
+        // This thread is created for one badge only. Render at physical display
+        // resolution instead of stretching a 96-DPI bitmap on scaled monitors.
+        SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        let request = Request::new(cancel, (GetDpiForSystem() as i32).max(96), output);
         let instance = GetModuleHandleW(ptr::null());
         let class = w!("FlashLinkShortcutWindow");
-        if request.cancelled()
-            || !*REGISTERED.get_or_init(|| {
-                RegisterClassW(&WNDCLASSW {
-                    lpfnWndProc: Some(wndproc),
-                    hInstance: instance,
-                    hCursor: LoadCursorW(ptr::null_mut(), IDC_ARROW),
-                    lpszClassName: class,
-                    ..Default::default()
-                }) != 0
-            })
-        {
+        if request.cancelled() {
+            return;
+        }
+        if !*REGISTERED.get_or_init(|| {
+            RegisterClassW(&WNDCLASSW {
+                lpfnWndProc: Some(wndproc),
+                hInstance: instance,
+                hCursor: LoadCursorW(ptr::null_mut(), IDC_ARROW),
+                lpszClassName: class,
+                ..Default::default()
+            }) != 0
+        }) {
+            let _ = request.output.send(CaptureEvent::Unavailable);
             return;
         }
         let (width, height) = (request.px(WIDTH), request.px(HEIGHT));
         let hwnd = CreateWindowExW(
-            WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
+            WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_LAYERED,
             class,
             w!("FlashLink · 录制手机快捷键"),
             WS_POPUP,
             (GetSystemMetrics(SM_CXSCREEN) - width) / 2,
-            request.px(16),
+            request.px(8),
             width,
             height,
             ptr::null_mut(),
@@ -256,32 +322,27 @@ pub(crate) fn capture(cancel: Arc<AtomicBool>, output: Sender<Option<(u8, u8)>>)
             ptr::null(),
         );
         if hwnd.is_null() {
+            let _ = request.output.send(CaptureEvent::Unavailable);
             return;
-        }
-        let radius = request.px(HEIGHT);
-        let region = CreateRoundRectRgn(0, 0, width + 1, height + 1, radius, radius);
-        if !region.is_null() && SetWindowRgn(hwnd, region, 0) == 0 {
-            DeleteObject(region);
         }
         let data = ptr::from_ref(&request) as isize;
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, data);
-        if GetWindowLongPtrW(hwnd, GWLP_USERDATA) == data && SetTimer(hwnd, 1, 100, None) != 0 {
+        if GetWindowLongPtrW(hwnd, GWLP_USERDATA) == data
+            && SetTimer(hwnd, 1, 80, None) != 0
+            && request.paint(hwnd, Phase::Waiting)
+        {
+            request.activation.set(Instant::now());
             ShowWindow(hwnd, SW_SHOW);
-            // The phone initiates activation. Never wait for a click on the label
-            // or record input belonging to a different foreground application.
             SetForegroundWindow(hwnd);
             SetActiveWindow(hwnd);
             SetFocus(hwnd);
-            if has_focus(hwnd) {
-                request.phase.set(Phase::Listening(0));
-                UpdateWindow(hwnd);
-                let mut msg = MSG::default();
-                while !request.cancelled() && GetMessageW(&mut msg, ptr::null_mut(), 0, 0) > 0 {
-                    DispatchMessageW(&msg);
-                }
-            } else {
-                let _ = request.output.send(None);
+            request.activate(hwnd);
+            let mut msg = MSG::default();
+            while !request.cancelled() && GetMessageW(&mut msg, ptr::null_mut(), 0, 0) > 0 {
+                DispatchMessageW(&msg);
             }
+        } else {
+            let _ = request.output.send(CaptureEvent::Unavailable);
         }
         if IsWindow(hwnd) != 0 {
             DestroyWindow(hwnd);
@@ -325,17 +386,8 @@ mod tests {
     }
 
     #[test]
-    fn phone_gets_one_preview_and_controls_the_lifetime() {
-        let cancel = Arc::new(AtomicBool::new(false));
-        let (output, rx) = std::sync::mpsc::channel();
-        let request = Request::new(cancel.clone(), 96, output);
-        request.phase.set(Phase::Listening(0));
-        assert!(request.key(b'A', true, false));
-        assert_eq!(rx.try_recv(), Ok(Some((b'A', 0))));
-        assert!(!request.cancelled());
-        assert!(!request.key(b'B', true, false));
-        assert!(rx.try_recv().is_err());
-        cancel.store(true, Ordering::Release);
-        assert!(request.cancelled());
+    fn approval_does_not_capture_a_key_before_the_user_allows_it() {
+        assert_eq!(Phase::Approval.key(0x12, true, false), Phase::Approval);
+        assert_eq!(Phase::Approval.key(b'A', true, false), Phase::Approval);
     }
 }

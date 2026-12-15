@@ -41,6 +41,7 @@ final class FlashLinkCustomKeyDialog {
         /** The input method only produced text, which has no key code to record. */
         void unsupported();
         void unavailable(String message);
+        void status(String message);
     }
 
     interface Host {
@@ -68,7 +69,7 @@ final class FlashLinkCustomKeyDialog {
     private TextView clearButton;
     private TextView recordButton;
     private LinearLayout sourceRow;
-    private TextView computerPrompt;
+    private String computerStatus;
     private LinearLayout modRow;
     private HorizontalScrollView tabScroll;
     // A computer recording is tentative until the phone confirms it.
@@ -260,14 +261,6 @@ final class FlashLinkCustomKeyDialog {
         LinearLayout.LayoutParams sourceParams = new LinearLayout.LayoutParams(MATCH, WRAP);
         sourceParams.topMargin = dp(8);
         header.addView(sourceRow, sourceParams);
-
-        computerPrompt = new TextView(dialogContext);
-        computerPrompt.setTextColor(palette.accentText);
-        computerPrompt.setTextSize(13);
-        computerPrompt.setPadding(dp(10), dp(8), dp(10), dp(8));
-        computerPrompt.setBackground(FlashLinkDesign.shape(palette.soft, FlashLinkDesign.RADIUS_SM, activity));
-        computerPrompt.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE);
-        header.addView(computerPrompt, sourceParams);
 
         recordField = new EditText(dialogContext) {
             @Override public boolean onKeyPreIme(int keyCode, KeyEvent event) {
@@ -533,7 +526,6 @@ final class FlashLinkCustomKeyDialog {
         styleSelectable(recordButton, !idle);
         sourceRow.setVisibility(recording == Recording.CHOOSE ? View.VISIBLE : View.GONE);
         recordField.setVisibility(recording == Recording.PHONE ? View.VISIBLE : View.GONE);
-        computerPrompt.setVisibility(recording == Recording.COMPUTER ? View.VISIBLE : View.GONE);
 
         // Modifier buttons.
         int[] bits = modifierBits();
@@ -575,7 +567,7 @@ final class FlashLinkCustomKeyDialog {
         } else {
             switch (recording) {
                 case CHOOSE: previewBadge.setText("选择录制来源"); break;
-                case COMPUTER: previewBadge.setText("电脑键盘录制中"); break;
+                case COMPUTER: previewBadge.setText(computerStatus); break;
                 case PHONE: previewBadge.setText("请按下快捷键"); break;
                 default: previewBadge.setText("点选单键或组合键");
             }
@@ -589,7 +581,6 @@ final class FlashLinkCustomKeyDialog {
         boolean full = store.full();
         String message = customHint;
         boolean errorTone = false;
-        if (recording == Recording.CHOOSE) message = "选择键盘后即可录制一组快捷键。";
         if (computer) {
             errorTone = duplicate || full;
             message = full ? "快捷键已满，请先删除不用的按键。"
@@ -602,12 +593,6 @@ final class FlashLinkCustomKeyDialog {
             } else if (duplicate) {
                 message = "该快捷键已在列表中。";
                 errorTone = true;
-            } else if (!supported) {
-                message = "可单选 Alt，也可组合 Ctrl+Alt 或 Ctrl+C。";
-            } else if (draftVk == FlashLinkVirtualKeyboardLayout.VK_NONE) {
-                message = "可直接保存，或继续组合。再点已选键可取消。";
-            } else {
-                message = "再点已选键可取消，点其他按键可替换。";
             }
         }
         if (message != null && !message.isEmpty()) {
@@ -691,15 +676,20 @@ final class FlashLinkCustomKeyDialog {
     private void startRecording(Recording source) {
         if (recording != Recording.CHOOSE) return;
         recording = source;
-        if (source == Recording.COMPUTER) computerPrompt.setText("请在电脑键盘上按下要录制的快捷键。");
+        if (source == Recording.COMPUTER) computerStatus = "正在连接电脑键盘…";
         refreshDraft();
         host.startKeyRecording(source == Recording.COMPUTER, new RecordingListener() {
+            @Override public void status(String message) {
+                if (recording != source || dialog == null || !dialog.isShowing()) return;
+                computerStatus = message;
+                refreshDraft();
+            }
+
             @Override public void recorded(int vk, byte modifiers) {
                 if (recording != source || dialog == null || !dialog.isShowing()) return;
                 if (source == Recording.COMPUTER) {
                     recordedVk = vk;
                     recordedModifiers = modifiers;
-                    computerPrompt.setText("已录到一组按键，点「确定」保存。");
                     refreshDraft();
                     return;
                 }

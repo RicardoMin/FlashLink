@@ -38,19 +38,26 @@ final class FlashLinkShortcutCapture {
     private final ObjLongConsumer<Runnable> postDelayed;
     private final Consumer<Runnable> removeCallbacks;
     private final Request request;
+    private final Consumer<String> status;
     private final Consumer<Result> listener;
     private final String token = UUID.randomUUID().toString().replace("-", "");
     private final Runnable poll = () -> send("poll");
+    private final Runnable start = () -> send("start");
     private volatile boolean finished;
     private boolean sent; // Worker only.
     private boolean previewDelivered;
+    private boolean started;
+    private int retries;
+    private String lastStatus;
 
     FlashLinkShortcutCapture(Executor worker, ObjLongConsumer<Runnable> postDelayed,
-                              Consumer<Runnable> removeCallbacks, Request request, Consumer<Result> listener) {
+                              Consumer<Runnable> removeCallbacks, Request request,
+                              Consumer<String> status, Consumer<Result> listener) {
         this.worker = worker;
         this.postDelayed = postDelayed;
         this.removeCallbacks = removeCallbacks;
         this.request = request;
+        this.status = status;
         this.listener = listener;
     }
 
@@ -81,16 +88,43 @@ final class FlashLinkShortcutCapture {
 
     private void receive(String reply) {
         if (finished) return;
-        if ("SHORTCUT/1 WAIT".equals(reply)) {
-            postDelayed.accept(poll, POLL_MS);
+        // The first authenticated heartbeat can arrive shortly after the video stream.
+        // Only retry startup with the same ticket. Never restart a closed recording.
+        boolean notReady = "SHORTCUT/1 NOT_READY".equals(reply);
+        boolean busy = "SHORTCUT/1 BUSY".equals(reply);
+        if ((!started && notReady || started && (busy || reply == null)) && retries < 3) {
+            retries++;
+            postDelayed.accept(started ? poll : start, 400);
+            return;
+        }
+        retries = 0;
+        boolean starting = "SHORTCUT/1 STARTING".equals(reply);
+        boolean approval = "SHORTCUT/1 APPROVAL".equals(reply);
+        if (starting || approval || "SHORTCUT/1 WAIT".equals(reply)) {
+            started = true;
+            postDelayed.accept(poll, starting ? 200 : POLL_MS);
+            if (!previewDelivered && !starting && !reply.equals(lastStatus)) {
+                lastStatus = reply;
+                status.accept(approval ? "请在电脑上点「允许录制」" : "请在电脑上按下快捷键");
+            }
             return;
         }
         Result result;
         if ("NO".equals(reply)) {
-            result = new Result("请更新 Windows 端后再从电脑录制。");
+            result = new Result("请检查电脑配对，并确认两端都已更新。");
+        } else if ("SHORTCUT/1 PRIVACY".equals(reply)) {
+            result = new Result("请先关闭防窥模式。");
+        } else if ("SHORTCUT/1 LOCKED".equals(reply)) {
+            result = new Result("请先解锁电脑或退出系统安全界面。");
+        } else if ("SHORTCUT/1 MULTIPLE".equals(reply)) {
+            result = new Result("请先断开其他串流设备。");
+        } else if ("SHORTCUT/1 PAIRING".equals(reply)) {
+            result = new Result("请等待电脑完成配对。");
+        } else if (notReady) {
+            result = new Result("电脑尚未确认当前串流，请重试。");
         } else if ("SHORTCUT/1 CANCELLED".equals(reply)) {
             result = new Result("电脑已取消录制。");
-        } else if ("SHORTCUT/1 BUSY".equals(reply)) {
+        } else if (busy) {
             result = new Result("电脑正忙，请稍后重试。");
         } else if ("SHORTCUT/1 UNAVAILABLE".equals(reply)) {
             result = new Result("电脑暂时无法录制快捷键。");
@@ -107,7 +141,7 @@ final class FlashLinkShortcutCapture {
                 finish(new Result("暂不支持这个按键，请换一个。"), true);
                 return;
             }
-            // The same OK may be returned on every poll until the phone closes the preview.
+            started = true;
             postDelayed.accept(poll, POLL_MS);
             if (!previewDelivered) {
                 previewDelivered = true;
@@ -115,13 +149,14 @@ final class FlashLinkShortcutCapture {
             }
             return;
         }
-        finish(result, false);
+        finish(result, started && busy);
     }
 
     private void finish(Result result, boolean cancel) {
         if (finished) return;
         finished = true;
         removeCallbacks.accept(poll);
+        removeCallbacks.accept(start);
         if (cancel) worker.execute(() -> {
             if (sent) exchange("cancel");
         });

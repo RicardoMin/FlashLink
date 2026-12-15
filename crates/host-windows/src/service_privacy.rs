@@ -21,6 +21,7 @@ use std::{
 
 type Owner = [u8; 32];
 type SessionKey = (Owner, u32);
+const MULTIPLE: &str = "SHORTCUT/1 MULTIPLE\n";
 
 fn key(session: &MediaSession) -> SessionKey {
     (session.owner, session.id)
@@ -248,25 +249,59 @@ impl<'a> PrivacySession<'a> {
         Ok((self.viewers.active(running, &enabled), single_stream))
     }
 
+    fn shortcut_desktop(&self, pairing: bool) -> Result<(), &'static str> {
+        if pairing {
+            return Err("SHORTCUT/1 PAIRING\n");
+        }
+        if self.guard.is_some()
+            || self.requested_owner.is_some()
+            || self.dir.join(privacy::MARKER).try_exists().unwrap_or(true)
+        {
+            return Err("SHORTCUT/1 PRIVACY\n");
+        }
+        if privacy::locked() != Some(false) || privacy::input_desktop_restricted() {
+            return Err("SHORTCUT/1 LOCKED\n");
+        }
+        Ok(())
+    }
+
     fn shortcut_viewer(
         &self,
         online: &[MediaSession],
         single_stream: bool,
         pairing: bool,
-    ) -> Option<MediaSession> {
-        let [s] = online else { return None };
-        if !single_stream
-            || pairing
-            || self.guard.is_some()
-            || self.requested_owner.is_some()
-            || self.dir.join(privacy::MARKER).try_exists().unwrap_or(true)
-            || privacy::locked() != Some(false)
-            || privacy::input_desktop_restricted()
-            || heartbeat(self.nearby, s).is_none()
-        {
-            return None;
+    ) -> Result<MediaSession, &'static str> {
+        let [s] = online else {
+            return Err(shortcut_capture::UNAVAILABLE);
+        };
+        if !single_stream {
+            return Err(MULTIPLE);
         }
-        Some(*s)
+        self.shortcut_desktop(pairing)?;
+        if heartbeat(self.nearby, s).is_none() {
+            return Err("SHORTCUT/1 NOT_READY\n");
+        }
+        Ok(*s)
+    }
+
+    fn check_shortcut(
+        &mut self,
+        snapshot: &Result<(Vec<MediaSession>, bool), String>,
+        pairing: bool,
+    ) {
+        if !self.shortcut.active() {
+            return;
+        }
+        match snapshot {
+            Ok((online, single)) => {
+                let live = self.shortcut_viewer(online, *single, pairing).ok();
+                self.shortcut.check(live, Instant::now());
+            }
+            Err(_) if self.shortcut_desktop(pairing).is_ok() => {
+                self.shortcut.snapshot_failed(Instant::now());
+            }
+            Err(_) => self.shortcut.cancel(),
+        }
     }
 
     fn start(&mut self, beat: Instant, pairing: bool) -> Result<(), String> {
@@ -416,30 +451,43 @@ impl<'a> PrivacySession<'a> {
             return;
         }
         let mut snapshot = self.snapshot();
-        if self.shortcut.active() {
-            let live = snapshot
-                .as_ref()
-                .ok()
-                .and_then(|(online, single)| self.shortcut_viewer(online, *single, pairing));
-            self.shortcut.check(live, Instant::now());
-        }
+        self.check_shortcut(&snapshot, pairing);
         for request in requests {
             let reply = (|| {
                 if Instant::now() >= request.deadline {
                     return Err("请求已超时，请重试。".into());
                 }
+                if let StreamOp::Shortcut(op, token) = &request.op {
+                    let Ok((online, single)) = &snapshot else {
+                        return Ok(self
+                            .shortcut
+                            .unverified_request(request.owner, *op, *token)
+                            .into());
+                    };
+                    // Disclose a reason only to an active caller, including a duplicated
+                    // certificate that caller() must reject for every operation.
+                    if !*single
+                        && online.iter().any(|s| {
+                            s.owner == request.owner && s.started_by <= request.received_at
+                        })
+                    {
+                        self.shortcut.cancel();
+                        return Ok(MULTIPLE.into());
+                    }
+                }
                 let (online, single) = snapshot.as_mut().map_err(|e| e.clone())?;
-                if privacy::locked() != Some(false) {
+                let session = caller(online, request.owner, request.received_at)?;
+                if !matches!(request.op, StreamOp::Shortcut(..)) && privacy::locked() != Some(false)
+                {
                     return Err("请先在本机解锁 Windows。".into());
                 }
-                let session = caller(online, request.owner, request.received_at)?;
                 let op = match &request.op {
                     StreamOp::Privacy(op) => *op,
                     StreamOp::Gamepad => return Ok(gamepad_reply.to_owned()),
                     StreamOp::Shortcut(op, token) => {
-                        if self.shortcut_viewer(online, *single, pairing).is_none() {
+                        if let Err(reason) = self.shortcut_viewer(online, *single, pairing) {
                             self.shortcut.cancel();
-                            return Ok(shortcut_capture::UNAVAILABLE.into());
+                            return Ok(reason.into());
                         }
                         return Ok(self.shortcut.request(
                             session,
@@ -554,12 +602,10 @@ impl<'a> PrivacySession<'a> {
         if self.guard.is_none() && self.requested_owner.is_none() && !self.shortcut.active() {
             return;
         }
-        let (online, single) = self.snapshot().unwrap_or_default();
-        if self.shortcut.active() {
-            // Pairing cancels the recording in remote(), even on an empty request queue.
-            let live = self.shortcut_viewer(&online, single, false);
-            self.shortcut.check(live, Instant::now());
-        }
+        let snapshot = self.snapshot();
+        // Pairing cancels the recording in remote(), even on an empty request queue.
+        self.check_shortcut(&snapshot, false);
+        let (online, _) = snapshot.unwrap_or_default();
         if self
             .requested_owner
             .is_some_and(|owner| !online.iter().any(|s| key(s) == owner))
