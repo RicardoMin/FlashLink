@@ -1,6 +1,6 @@
 # FlashLink 当前架构
 
-FlashLink 在同一 IPv4 局域网内，把已登录、已解锁的 Windows 10/11 x64 桌面串流到 Android arm64 手机或平板。Windows 主机管理基于 Sunshine 定制的 FlashLink 串流引擎和首次授权，Android 应用发现主机并启动内嵌的 Moonlight 播放器。两端保存配对身份，后续连接可以直接进入桌面。
+当前已发布链路在同一 IPv4 局域网内，把已登录、已解锁的 Windows 10/11 x64 桌面串流到 Android arm64 手机或平板。Windows 主机管理基于 Sunshine 定制的 FlashLink 串流引擎和首次授权，Android 应用发现主机并启动内嵌的 Moonlight 播放器。两端保存配对身份，后续连接可以直接进入桌面。另有独立的 SwiftUI macOS 控制端，已实现 FlashLink 局域网发现、TLS 证书指纹固定、首次授权、Moonlight GameStream 配对和桌面串流；跨网尚未开始，真实 Windows + Mac 端到端验收待进行。
 
 ## 运行时与代码入口
 
@@ -33,6 +33,7 @@ flowchart LR
 | Windows 媒体引擎 | Sunshine 采集 Windows 桌面及系统声音，选择可用编码器，发送加密串流并执行回传输入。专用配置只发布名为 `Desktop` 的桌面入口。 | [引擎配置](../crates/host-windows/src/profile.rs) |
 | Android 界面与状态 | Flutter 展示附近设备、处理刷新和播放设置。Dart 调用 Rust 的 C ABI 校验目标并分配连接编号；同时只允许一个活动的播放器打开请求，重复点击和旧回调按编号处理。 | [Flutter 控制器](../apps/flashlink/lib/connection.dart)、[Rust C ABI](../crates/client/include/flashlink_client.h) |
 | Android 原生串流 | Java 适配器通过平台通道接收设备选择，负责发现、初次确认、查找已配对主机及启动桌面。Moonlight 完成协议握手、原生视频解码、声音播放和输入回传。媒体帧直接进入原生管线。 | [Android 宿主](../apps/android/src/main/java/com/limelight/FlashLinkActivity.java)、[会话入口](../apps/android/src/main/java/com/limelight/FlashLinkSessionActivity.java)、[Moonlight 集成补丁](../apps/android/moonlight-v12.1.patch) |
+| macOS 控制端 | SwiftUI 浏览器通过 UDP 47980 发现 FlashLink Host。首次连接时，Network.framework 在 TCP `B−8` 上以发现响应中的 SHA-256 指纹验证主机 TLS 证书并提交 `FLASHLINK_PAIR/1` 授权请求；Moonlight Qt 使用同一 token 构造 `FlashLink-{token}` GameStream 配对身份，并使用相同指纹校验 GameStream 主机证书。已配对的 Mac 直接发起 `Desktop` 串流，Windows 撤销配对后可重新走授权。配对数据存放在 FlashLink 专用目录。真实 Windows + Mac 端到端验收待进行。 | [SwiftUI 控制端](../apps/flashlink-macos/Sources/FlashLinkMacApp/main.swift)、[授权与证书固定](../apps/flashlink-macos/Sources/FlashLinkMacCore/FlashLinkPairing.swift)、[Moonlight 启动器](../apps/flashlink-macos/Sources/FlashLinkMacCore/MoonlightRuntime.swift)、[Moonlight 构建补丁](../apps/flashlink-macos/patches/moonlight-flashlink-lan.patch) |
 
 ## 从发现到直连
 

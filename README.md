@@ -122,6 +122,7 @@
 | **Linux (x64)** | 自建信令 / 中继服务端（可选） | ✅ 已支持 |
 | **iPadOS / iOS** | 手机 / 平板控制端（Client） | 🗓️ 规划中 |
 | **Windows** | 控制端（Client） | 🗓️ 规划中 |
+| **macOS** | 桌面控制端（Client） | 🧪 局域网配对与 Moonlight 桌面串流（待真实设备验收） |
 | **macOS / Linux** | 被控端（Host） | 🗓️ 规划中 |
 
 ***
@@ -143,9 +144,11 @@
 ### 🧪 开发中（尚未发布）
 
 * [x] 外设映射：控制端蓝牙 / USB 键盘、鼠标与手柄映射到 Windows，手柄支持震动回传，主机按需安装虚拟手柄驱动
+* [x] macOS SwiftUI 控制端局域网链路：设备发现、FlashLink TLS 首次授权、Moonlight 配对及桌面串流；待真实 Windows + Mac 验收
 
 ### 🚧 后续规划
 
+* [ ] macOS 控制端完成真实局域网验收；通过后再实现跨网
 * [ ] iPadOS / iOS 控制端、Windows 控制端、macOS / Linux 被控端
 * [ ] 文件传输与剪贴板同步
 * [ ] 完整 HDR / 10-bit 优化与更多编码器实时调参

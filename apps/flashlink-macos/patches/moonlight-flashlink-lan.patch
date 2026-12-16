@@ -1,0 +1,359 @@
+diff --git a/app/backend/computermanager.cpp b/app/backend/computermanager.cpp
+index 1ef3f68..3937916 100644
+--- a/app/backend/computermanager.cpp
++++ b/app/backend/computermanager.cpp
+@@ -974,7 +974,8 @@ private:
+ 
+                 // If this wasn't added via mDNS but it is a RFC 1918 IPv4 address and not a VPN,
+                 // go ahead and do the STUN request now to populate an external address.
+-                if (!m_Mdns && addressIsSiteLocalV4 && newComputer->getActiveAddressReachability() != NvComputer::RI_VPN) {
++                if (!qEnvironmentVariableIsSet("FLASHLINK_HOST_FINGERPRINT") &&
++                        !m_Mdns && addressIsSiteLocalV4 && newComputer->getActiveAddressReachability() != NvComputer::RI_VPN) {
+                     quint32 addr;
+                     int err = LiFindExternalAddressIP4("stun.moonlight-stream.org", 3478, &addr);
+                     if (err == 0) {
+diff --git a/app/backend/computerseeker.cpp b/app/backend/computerseeker.cpp
+index 574098a..1ee35a1 100644
+--- a/app/backend/computerseeker.cpp
++++ b/app/backend/computerseeker.cpp
+@@ -8,7 +8,7 @@ ComputerSeeker::ComputerSeeker(ComputerManager *manager, QString computerName, Q
+ {
+     // If we know this computer, send a WOL packet to wake it up in case it is asleep.
+     NvComputer* matchingComputer = findMatchingComputer();
+-    if (matchingComputer) {
++    if (matchingComputer && !qEnvironmentVariableIsSet("FLASHLINK_HOST_FINGERPRINT")) {
+         matchingComputer->wake();
+     }
+ 
+@@ -49,6 +49,11 @@ void ComputerSeeker::onComputerUpdated(NvComputer *computer)
+ 
+ bool ComputerSeeker::matchComputer(NvComputer *computer) const
+ {
++    if (qEnvironmentVariableIsSet("FLASHLINK_HOST_FINGERPRINT")) {
++        const auto addresses = computer->uniqueAddresses();
++        return !addresses.isEmpty() && addresses.first().toString() == m_ComputerName;
++    }
++
+     QString value = m_ComputerName.toLower();
+ 
+     if (computer->name.toLower() == value || computer->uuid.toLower() == value) {
+diff --git a/app/backend/nvcomputer.cpp b/app/backend/nvcomputer.cpp
+index c5a76b5..4e6e8fc 100644
+--- a/app/backend/nvcomputer.cpp
++++ b/app/backend/nvcomputer.cpp
+@@ -492,6 +492,16 @@ bool NvComputer::updateAppList(QVector<NvApp> newAppList) {
+ QVector<NvAddress> NvComputer::uniqueAddresses() const
+ {
+     QReadLocker readLocker(&lock);
++    const QString flashLinkAddress = qEnvironmentVariable("FLASHLINK_HOST_ADDRESS");
++    if (!flashLinkAddress.isEmpty()) {
++        if (activeAddress.toString() == flashLinkAddress) {
++            return {activeAddress};
++        }
++        if (manualAddress.toString() == flashLinkAddress) {
++            return {manualAddress};
++        }
++        return {};
++    }
+     QVector<NvAddress> uniqueAddressList;
+ 
+     // Start with addresses correctly ordered
+diff --git a/app/backend/nvhttp.cpp b/app/backend/nvhttp.cpp
+index 0322b9a..aa5d10a 100644
+--- a/app/backend/nvhttp.cpp
++++ b/app/backend/nvhttp.cpp
+@@ -3,6 +3,7 @@
+ #include <Limelight.h>
+ 
+ #include <QCoreApplication>
++#include <QCryptographicHash>
+ #include <QDebug>
+ #include <QUuid>
+ #include <QtNetwork/QNetworkReply>
+@@ -532,6 +533,15 @@ NvHTTP::openConnection(QUrl url,
+     Q_ASSERT(url.port(0) != 0);
+ 
+     QNetworkRequest request(url);
++    const QByteArray flashLinkFingerprint = qgetenv("FLASHLINK_HOST_FINGERPRINT");
++    const bool flashLinkTls = !flashLinkFingerprint.isEmpty() && url.scheme() == "https";
++    if (!flashLinkFingerprint.isEmpty()) {
++        request.setAttribute(QNetworkRequest::RedirectPolicyAttribute, QNetworkRequest::ManualRedirectPolicy);
++        if (flashLinkTls && (m_ServerCert.isNull() ||
++                m_ServerCert.digest(QCryptographicHash::Sha256).toHex() != flashLinkFingerprint)) {
++            throw GfeHttpResponseException(401, "FlashLink server certificate mismatch");
++        }
++    }
+ 
+     // Add our client certificate
+     request.setSslConfiguration(IdentityManager::get()->getSslConfig());
+@@ -562,6 +572,14 @@ NvHTTP::openConnection(QUrl url,
+     else {
+         reply = m_Nam->get(request);
+     }
++    if (flashLinkTls) {
++        connect(reply, &QNetworkReply::encrypted, reply, [reply, flashLinkFingerprint]() {
++            if (reply->sslConfiguration().peerCertificate().digest(QCryptographicHash::Sha256).toHex() !=
++                    flashLinkFingerprint) {
++                reply->abort();
++            }
++        });
++    }
+     QEventLoop loop;
+ 
+     // Connect the quit signals
+diff --git a/app/backend/nvpairingmanager.cpp b/app/backend/nvpairingmanager.cpp
+index 8eded6b..c088d08 100644
+--- a/app/backend/nvpairingmanager.cpp
++++ b/app/backend/nvpairingmanager.cpp
+@@ -2,6 +2,7 @@
+ 
+ #include <Limelight.h>
+ 
++#include <QCryptographicHash>
+ #include <QDebug>
+ #include <QScopedPointer>
+ #include <QUrl>
+@@ -49,6 +50,10 @@ NvPairingManager::pair(QString appVersion, QString pin, QSslCertificate& serverC
+     config.clientCertPem = clientCertPem.constData();
+     config.clientKeyPem = clientKeyPem.constData();
+     config.appVersion = appVersion.isEmpty() ? nullptr : appVersionUtf8.constData();
++    QByteArray flashLinkPairingName = qgetenv("FLASHLINK_PAIRING_NAME");
++    if (!flashLinkPairingName.isEmpty()) {
++        config.clientDeviceName = flashLinkPairingName.constData();
++    }
+ 
+     QScopedPointer<PAIRING_CONTEXT, PairingContextDeleter> ctx(LiAllocatePairingContext(&config));
+     if (!ctx) {
+@@ -67,6 +72,7 @@ NvPairingManager::pair(QString appVersion, QString pin, QSslCertificate& serverC
+         return url;
+     };
+ 
++    const QByteArray flashLinkFingerprint = qgetenv("FLASHLINK_HOST_FINGERPRINT");
+     QByteArray prevBody;
+     QSslCertificate unverifiedServerCert;
+     int status = LI_PS_SEND_REQ;
+@@ -108,10 +114,23 @@ NvPairingManager::pair(QString appVersion, QString pin, QSslCertificate& serverC
+         QString contentType = req->contentType != nullptr ? QString::fromUtf8(req->contentType) : QString();
+ 
+         try {
++            const bool flashLinkGetCert = !flashLinkFingerprint.isEmpty() &&
++                    url.query().contains("phrase=getservercert&");
+             prevBody = m_Http.openConnectionToByteArray(url,
+                                                         postBodyPtr,
+                                                         contentType,
+-                                                        static_cast<int>(req->timeoutMs));
++                                                        flashLinkGetCert ? 100000 : static_cast<int>(req->timeoutMs));
++            if (flashLinkGetCert) {
++                const auto pem = NvHTTP::getXmlStringFromHex(QString::fromUtf8(prevBody), "plaincert");
++                if (!pem.isEmpty()) {
++                    const QSslCertificate certificate(pem);
++                    if (certificate.isNull() ||
++                            certificate.digest(QCryptographicHash::Sha256).toHex() != flashLinkFingerprint) {
++                        qWarning() << "FlashLink pairing certificate mismatch";
++                        return PairState::FAILED;
++                    }
++                }
++            }
+         }
+         catch (...) {
+             PHTTP_REQUEST_DATA unpairReqData = nullptr;
+diff --git a/app/cli/pair.cpp b/app/cli/pair.cpp
+index 50929fd..82a5b77 100644
+--- a/app/cli/pair.cpp
++++ b/app/cli/pair.cpp
+@@ -3,6 +3,7 @@
+ #include "backend/computermanager.h"
+ #include "backend/computerseeker.h"
+ #include <QTimer>
++#include <QCoreApplication>
+ 
+ #define COMPUTER_SEEK_TIMEOUT 10000
+ 
+@@ -75,6 +76,10 @@ public:
+         case Event::ComputerFound:
+             if (m_State == StateSeekComputer) {
+                 if (event.computer->pairState == NvComputer::PS_PAIRED) {
++                    if (qEnvironmentVariableIsSet("FLASHLINK_PAIRING_NAME")) {
++                        QCoreApplication::exit(20);
++                        break;
++                    }
+                     m_State = StateFailure;
+                     QString msg = QObject::tr("%1 is already paired").arg(event.computer->name);
+                     emit q->failed(msg);
+diff --git a/app/cli/startstream.cpp b/app/cli/startstream.cpp
+index 38c0297..12d0d3c 100644
+--- a/app/cli/startstream.cpp
++++ b/app/cli/startstream.cpp
+@@ -4,6 +4,7 @@
+ #include "streaming/session.h"
+ 
+ #include <QTimer>
++#include <QCoreApplication>
+ 
+ #include <utility>
+ 
+@@ -85,8 +86,33 @@ public:
+                     m_Computer = event.computer;
+                     m_TimeoutTimer->start(APP_SEEK_TIMEOUT);
+                     emit q->searchingApp();
++                    if (qEnvironmentVariableIsSet("FLASHLINK_HOST_FINGERPRINT")) {
++                        // The seeker stops polling as soon as it finds an online computer.
++                        // Fetch Desktop directly so a cached app list cannot stall this launch.
++                        try {
++                            NvHTTP http(m_Computer);
++                            auto apps = http.getAppList();
++                            {
++                                QWriteLocker lock(&m_Computer->lock);
++                                m_Computer->appList = std::move(apps);
++                            }
++                            if (m_State == StateSeekApp) {
++                                handleEvent(Event(Event::ComputerUpdated));
++                            }
++                        } catch (const std::exception& error) {
++                            if (m_State == StateSeekApp) {
++                                m_State = StateFailure;
++                                m_TimeoutTimer->stop();
++                                emit q->failed(QString::fromUtf8(error.what()));
++                            }
++                        }
++                    }
+                 } else {
+                     m_State = StateFailure;
++                    if (qEnvironmentVariableIsSet("FLASHLINK_HOST_FINGERPRINT")) {
++                        QCoreApplication::exit(21);
++                        break;
++                    }
+                     QString msg = QObject::tr("Computer %1 has not been paired. "
+                                               "Please open Moonlight to pair before streaming.")
+                             .arg(event.computer->name);
+diff --git a/app/gui/CliPair.qml b/app/gui/CliPair.qml
+index 7ac7dd0..cb4db5d 100644
+--- a/app/gui/CliPair.qml
++++ b/app/gui/CliPair.qml
+@@ -9,7 +9,11 @@ Item {
+     }
+ 
+     function onPairing(pcName, pin) {
+-        stageLabel.text = qsTr("Pairing... Please enter '%1' on %2.").arg(pin).arg(pcName)
++        if (typeof flashLinkPairing !== "undefined" && flashLinkPairing) {
++            stageLabel.text = "请在 Windows 上核对验证码并批准配对。"
++        } else {
++            stageLabel.text = qsTr("Pairing... Please enter '%1' on %2.").arg(pin).arg(pcName)
++        }
+     }
+ 
+     function onFailed(message) {
+@@ -19,8 +23,10 @@ Item {
+     }
+ 
+     function onSuccess(appName) {
+-        stageIndicator.visible = false
+-        pairCompleteDialog.open()
++        if (typeof flashLinkPairing === "undefined" || !flashLinkPairing) {
++            stageIndicator.visible = false
++            pairCompleteDialog.open()
++        }
+     }
+ 
+     // Allow user to back out of pairing
+diff --git a/app/gui/CliStartStreamSegue.qml b/app/gui/CliStartStreamSegue.qml
+index cc1be12..f08fabc 100644
+--- a/app/gui/CliStartStreamSegue.qml
++++ b/app/gui/CliStartStreamSegue.qml
+@@ -69,7 +69,11 @@ Item {
+         id: errorDialog
+ 
+         onClosed: {
+-            Qt.quit();
++            if (typeof flashLinkStreaming !== "undefined" && flashLinkStreaming) {
++                Qt.exit(1)
++            } else {
++                Qt.quit()
++            }
+         }
+     }
+ 
+diff --git a/app/gui/main.qml b/app/gui/main.qml
+index 606fda8..68b02ec 100644
+--- a/app/gui/main.qml
++++ b/app/gui/main.qml
+@@ -503,7 +503,11 @@ ApplicationWindow {
+ 
+         onClosed: {
+             if (quitAfter) {
+-                Qt.quit()
++                if (typeof flashLinkStreaming !== "undefined" && flashLinkStreaming) {
++                    Qt.exit(1)
++                } else {
++                    Qt.quit()
++                }
+             }
+ 
+             // StreamSegue assumes its dialog will be re-created each time we
+diff --git a/app/main.cpp b/app/main.cpp
+index a88f904..88a1a9d 100644
+--- a/app/main.cpp
++++ b/app/main.cpp
+@@ -1042,6 +1042,9 @@ int main(int argc, char *argv[])
+             QString appName = streamParser.getAppName();
+             auto launcher   = new CliStartStream::Launcher(host, appName, preferences, &app);
+             engine.rootContext()->setContextProperty("launcher", launcher);
++            if (qEnvironmentVariableIsSet("FLASHLINK_HOST_FINGERPRINT")) {
++                engine.rootContext()->setContextProperty("flashLinkStreaming", true);
++            }
+             break;
+         }
+     case GlobalCommandLineParser::QuitRequested:
+@@ -1060,6 +1063,11 @@ int main(int argc, char *argv[])
+             pairParser.parse(app.arguments());
+             auto launcher = new CliPair::Launcher(pairParser.getHost(), pairParser.getPredefinedPin(), &app);
+             engine.rootContext()->setContextProperty("launcher", launcher);
++            if (qEnvironmentVariableIsSet("FLASHLINK_PAIRING_NAME")) {
++                QObject::connect(launcher, &CliPair::Launcher::success, &app, []() { QCoreApplication::exit(20); });
++                QObject::connect(launcher, &CliPair::Launcher::failed, &app, []() { QCoreApplication::exit(1); });
++                engine.rootContext()->setContextProperty("flashLinkPairing", true);
++            }
+             break;
+         }
+     case GlobalCommandLineParser::ListRequested:
+diff --git a/app/settings/streamingpreferences.cpp b/app/settings/streamingpreferences.cpp
+index 6d143af..90093fd 100644
+--- a/app/settings/streamingpreferences.cpp
++++ b/app/settings/streamingpreferences.cpp
+@@ -143,6 +143,10 @@ void StreamingPreferences::reload()
+     richPresence = settings.value(SER_RICHPRESENCE, true).toBool();
+     gamepadMouse = settings.value(SER_GAMEPADMOUSE, true).toBool();
+     detectNetworkBlocking = settings.value(SER_DETECTNETBLOCKING, true).toBool();
++    if (qEnvironmentVariableIsSet("FLASHLINK_HOST_FINGERPRINT")) {
++        enableMdns = false;
++        detectNetworkBlocking = false;
++    }
+     showPerformanceOverlay = settings.value(SER_SHOWPERFOVERLAY, false).toBool();
+     packetSize = settings.value(SER_PACKETSIZE, 0).toInt();
+     swapMouseButtons = settings.value(SER_SWAPMOUSEBUTTONS, false).toBool();
+diff --git a/app/streaming/session.cpp b/app/streaming/session.cpp
+index 33d6163..e2e9962 100644
+--- a/app/streaming/session.cpp
++++ b/app/streaming/session.cpp
+@@ -83,7 +83,9 @@ void Session::clStageFailed(int stage, int errorCode)
+ {
+     // Perform the port test now, while we're on the async connection thread and not blocking the UI.
+     unsigned int portFlags = LiGetPortFlagsFromStage(stage);
+-    s_ActiveSession->m_PortTestResults = LiTestClientConnectivity(CONN_TEST_SERVER, 443, portFlags);
++    if (!qEnvironmentVariableIsSet("FLASHLINK_HOST_FINGERPRINT")) {
++        s_ActiveSession->m_PortTestResults = LiTestClientConnectivity(CONN_TEST_SERVER, 443, portFlags);
++    }
+ 
+     char failingPorts[128];
+     LiStringifyPortFlags(portFlags, ", ", failingPorts, sizeof(failingPorts));
+@@ -93,7 +95,9 @@ void Session::clStageFailed(int stage, int errorCode)
+ void Session::clConnectionTerminated(int errorCode)
+ {
+     unsigned int portFlags = LiGetPortFlagsFromTerminationErrorCode(errorCode);
+-    s_ActiveSession->m_PortTestResults = LiTestClientConnectivity(CONN_TEST_SERVER, 443, portFlags);
++    if (!qEnvironmentVariableIsSet("FLASHLINK_HOST_FINGERPRINT")) {
++        s_ActiveSession->m_PortTestResults = LiTestClientConnectivity(CONN_TEST_SERVER, 443, portFlags);
++    }
+ 
+     // Display the termination dialog if this was not intended
+     switch (errorCode) {

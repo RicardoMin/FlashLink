@@ -39,3 +39,8 @@ __pycache__/
 *.pyc
 .DS_Store
 Thumbs.db
+
+# Swift macOS prototype build products
+/apps/flashlink-macos/.build/
+/apps/flashlink-macos/.artifacts/
+/apps/flashlink-macos/.moonlight/
