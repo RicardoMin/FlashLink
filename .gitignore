@@ -2,6 +2,8 @@
 /target/
 /dist/
 build/
+.build/
+.swiftpm/
 .dart_tool/
 .flutter-plugins-dependencies
 /apps/flashlink/.android/
