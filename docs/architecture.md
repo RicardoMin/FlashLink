@@ -83,13 +83,13 @@ Windows 先返回 `STARTING`，在前台异步激活录制标签。获取焦点�
 
 Windows 的 Intel Quick Sync 会话使用独立的 D3D 设备在后台准备替换编码器。码率、帧率和尺寸请求共用一个待处理位置。新编码器输出与当前帧序号一致的关键帧后，主机才切换编码器并确认参数。准备失败或超时则继续使用原编码器。只有尺寸改变才更新指针映射，只有帧率改变才调整采集节奏。音频、输入和防窥心跳继续使用原会话。
 
-Android 分别探测各项能力，按请求编号匹配回执。打开画面设置时会重试临时失败的查询，切换显示器或防窥状态后重新探测。设置请求超时后会查询实际值。一次应用多项设置时，降帧先于调整尺寸，升帧在尺寸切换后执行，最后调整码率。每步完成后才发下一条请求。当前会话不支持切换时可将设置保存至下次连接。[Sunshine 补丁](../integrations/sunshine/live-settings.patch) · [公共核心控制通道](../engines/client-core/src/ControlStream.c) · [Android 请求处理](../apps/android/src/main/java/com/limelight/FlashLinkLiveSetting.java)
+Android 分别探测各项能力，按请求编号匹配回执。打开画面设置时会重试临时失败的查询，切换显示器或防窥状态后重新探测。设置请求超时后会查询实际值。一次应用多项设置时，降帧先于调整尺寸，升帧在尺寸切换后执行，最后调整码率。每步完成后才发下一条请求。当前会话不支持切换时可将设置保存至下次连接。[主机控制通道](../engines/host/src/stream.cpp) · [公共核心控制通道](../engines/client-core/src/ControlStream.c) · [Android 请求处理](../apps/android/src/main/java/com/limelight/FlashLinkLiveSetting.java)
 
 ## 串流中的系统指针
 
 Android 在同一条加密控制通道发送 `0x6A46`。请求包含非零编号和操作值，`0` 查询、`1` 显示、`2` 隐藏。Windows 通过 `0x6A47` 返回请求编号、状态和当前显示策略。播放器切到触控板时请求显示指针，切回直接触控时恢复用户保存的偏好。
 
-Windows Desktop Duplication 在静止桌面上也会用缓存的画面重新合成指针。Windows Graphics Capture 使用采集会话自己的指针开关。两个客户端共享同一份桌面采集时优先显示，两者断开后新会话从默认显示开始。[Android 指针控制](../apps/android/src/main/java/com/limelight/FlashLinkCursor.java) · [Windows 采集实现](../integrations/sunshine/live-settings.patch)
+Windows Desktop Duplication 在静止桌面上也会用缓存的画面重新合成指针。Windows Graphics Capture 使用采集会话自己的指针开关。两个客户端共享同一份桌面采集时优先显示，两者断开后新会话从默认显示开始。[Android 指针控制](../apps/android/src/main/java/com/limelight/FlashLinkCursor.java) · [Windows 采集实现](../engines/host/src/platform/windows/)
 
 ## 串流声音与 Windows 主音量
 
@@ -99,7 +99,7 @@ Windows Desktop Duplication 在静止桌面上也会用缓存的画面重新合�
 
 「仅手机或平板播放」覆盖整个串流桌面。即使游戏走默认音箱、播放器单独走 USB 耳机，控制端也能听到两者。Windows 主机对就绪的播放端点施加临时静音，同时保留各端点的音量滑块，并在串流中检查新接入的设备。主机会记录自己施加的静音，以便切换播放位置或重启后恢复。原先由用户静音的设备保留原状态。[声音策略](../crates/host-windows/src/audio.rs) · [设备恢复记录](../crates/host-windows/src/audio_recovery.rs)
 
-串流引擎优先使用 Windows 进程回环采集引擎进程树以外的系统播放流。这条路径独立于物理输出，防窥模式使 HDMI 端点下线时可以继续采集。无法打开进程回环时，引擎分别打开可用播放端点的 WASAPI 回环，将音频转换为 48 kHz，按数据包的时间戳对齐并混音。此时各端点的实际采集电平仍取决于其驱动。切回「两端同时播放」或「仅电脑播放」后，引擎恢复原有的端点采集。[引擎补丁](../integrations/sunshine/live-settings.patch) · [微软进程回环说明](https://learn.microsoft.com/en-us/samples/microsoft/windows-classic-samples/applicationloopbackaudio-sample/)
+串流引擎优先使用 Windows 进程回环采集引擎进程树以外的系统播放流。这条路径独立于物理输出，防窥模式使 HDMI 端点下线时可以继续采集。无法打开进程回环时，引擎分别打开可用播放端点的 WASAPI 回环，将音频转换为 48 kHz，按数据包的时间戳对齐并混音。此时各端点的实际采集电平仍取决于其驱动。切回「两端同时播放」或「仅电脑播放」后，引擎恢复原有的端点采集。[Windows 音频](../engines/host/src/platform/windows/audio.cpp) · [微软进程回环说明](https://learn.microsoft.com/en-us/samples/microsoft/windows-classic-samples/applicationloopbackaudio-sample/)
 
 声音心跳超出宽限期时，主机检查 Sunshine 是否仍持有媒体音频端口。媒体仍在线时保留当前路由。会话结束时，「跟随」把控制端最后上报的音量和静音状态应用到 Windows 默认输出，其余设备撤销本次临时静音。「保持电脑静音」使仅手机播放时在用的输出继续静音，并保留各端点音量。[媒体端口检查](../crates/host-windows/src/media_transport.cpp) · [Windows Core Audio](../crates/host-windows/src/audio_endpoint.cpp)
 
@@ -129,7 +129,7 @@ Windows Desktop Duplication 在静止桌面上也会用缓存的画面重新合�
 
 `service.rs` 用 `GamepadSetup` 状态机在后台线程执行安装，主循环只轮询结果，不会阻塞引擎或正在进行的串流；每次启动引擎时，界面直接采用引擎配置所用的那一次 `gamepad::detect()` 结果，不会沿用上一轮会话的旧结论。引擎就绪等待期间收到的安装请求由 `StartupCommands` 保留，引擎就绪后立即执行——原生窗口发出请求后就禁用按钮，请求不能被静默丢弃。安装成功且没有活动会话、没有待授权请求、防窥未开启、媒体空闲时，主机结束并重启引擎，让 `controller=enabled` 生效；否则提示串流结束后自动重启。`ui_bridge.rs` 在快照里增加 `gamepad { control, message }`，并接受 `install_gamepad_driver` 命令。Flutter 控制面板在「常规设置」渲染手柄卡片，Win32 兜底窗口提供同一按钮。[主机状态机](../crates/host-windows/src/service.rs) · [界面桥接](../crates/host-windows/src/ui_bridge.rs) · [兜底窗口](../crates/host-windows/src/gui.rs) · [控制面板](../apps/flashlink_host/lib/pages/settings_page.dart)
 
-驱动就绪后，引擎为每个控制端手柄分配虚拟设备并注册震动通知，电脑端的震动与 DualShock 4 灯条颜色通过同一条加密控制通道回传。会话停止时引擎把键盘、鼠标和手柄状态一并归零，最后一个会话结束且没有运行应用时销毁虚拟手柄。这些行为来自固定版本的 Sunshine。[引擎构建](../crates/host-windows/build-sunshine.sh)
+驱动就绪后，引擎为每个控制端手柄分配虚拟设备并注册震动通知，电脑端的震动与 DualShock 4 灯条颜色通过同一条加密控制通道回传。会话停止时引擎把键盘、鼠标和手柄状态一并归零，最后一个会话结束且没有运行应用时销毁虚拟手柄。这部分逻辑位于[主机输入模块](../engines/host/src/input.cpp)。[引擎构建](../crates/host-windows/build-sunshine.sh)
 
 ViGEmBus 是已归档的第三方项目，仓库不内置其二进制。主机检测到系统开启内存完整性（HVCI）时只在界面提示风险，不阻止安装。
 
@@ -149,7 +149,7 @@ ViGEmBus 是已归档的第三方项目，仓库不内置其二进制。主机�
 
 [仓内主机引擎](../engines/host/README.md) 提供 Windows 和 macOS 的独立构建入口。两端共享 C++ 会话与媒体实现，平台目录负责采集和输入适配。CI 同时编译主机和客户端的协议实现，检查报文布局、RTSP 解析和纠错互通。此构建用于迁移验证，尚未接入以下发布流程。
 
-Windows 构建脚本从 Sunshine `v2026.914.233613` 的固定提交编译定制引擎。引擎嵌入 UTF-8 清单，通过 Windows 宽字符命令行读取路径，文件操作保留 Unicode。主机在普通引擎就绪前持续读取标准输出和标准错误，提前退出时提取本次启动的错误摘要。打包工具校验官方资源包和引擎构建记录，将引擎及归档的 SHA-256 编入 Rust 主程序，再生成单文件 EXE 和便携 ZIP。两种发行格式都内置同一套 Flutter 控制面板。[Sunshine 构建](../crates/host-windows/build-sunshine.sh) · [引擎补丁](../integrations/sunshine/live-settings.patch) · [启动日志](../crates/host-windows/src/engine_log.rs) · [Windows 打包](../crates/host-windows/bundle.py)
+Windows 直接从 `engines/host` 编译主机引擎和服务，共享由源码、依赖、工具链、版本与构建选项计算出的构建 ID。引擎嵌入 UTF-8 清单，通过 Windows 宽字符命令行读取路径，文件操作保留 Unicode。主机在普通引擎就绪前持续读取标准输出和标准错误，提前退出时提取本次启动的错误摘要。打包工具校验官方资源包和引擎构建记录，将引擎及归档的 SHA-256 编入 Rust 主程序，再生成单文件 EXE 和便携 ZIP。两种发行格式都内置同一套 Flutter 控制面板。[引擎构建](../crates/host-windows/build-engine.sh) · [产物校验](../crates/host-windows/engine_manifest.py) · [启动日志](../crates/host-windows/src/engine_log.rs) · [Windows 打包](../crates/host-windows/bundle.py)
 
 Android 与 Windows 播放器直接编译 [FlashLink 客户端公共核心](../engines/client-core/README.md)。两个平台共用建流、加密控制消息、端口偏移、音视频收包和纠错实现。Android 通过 [NDK 构建](../engines/client-core/Android.mk) 将静态库链接进 JNI，Windows 通过 [CMake](../tools/win-player/CMakeLists.txt) 将其链接进播放器。平台各自负责解码、渲染和输入适配。
 
