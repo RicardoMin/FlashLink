@@ -35,7 +35,7 @@ namespace platf {
 
   int nv12_zero_device::convert(platf::img_t &img) {
     auto pixel = static_cast<av_img_t &>(img).pixel_buffer();
-    if (!pixel || !av_frame) {
+    if (!pixel || img.data || !av_frame) {
       return -1;
     }
 

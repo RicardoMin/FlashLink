@@ -226,6 +226,12 @@ namespace video {
   util::Either<avcodec_buffer_t, int> vulkan_init_avcodec_hardware_input_buffer(platf::avcodec_encode_device_t *);
 
   int avcodec_software_encode_device_t::convert(platf::img_t &img) {
+#ifdef __APPLE__
+    // A VideoToolbox surface has no software-readable plane mapping.
+    if (!img.data || img.row_pitch <= 0 || img.pixel_pitch != 4) {
+      return -1;
+    }
+#endif
     // If we need to add aspect ratio padding, we need to scale into an intermediate output buffer
     bool requires_padding = (sw_frame->width != sws_output_frame->width || sw_frame->height != sws_output_frame->height);
 

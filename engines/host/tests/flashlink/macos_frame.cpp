@@ -80,14 +80,15 @@ namespace {
     FRAME_CHECK(a.releases == 1 && b.releases == 1);
   }
 
-  sample_t planar_sample(OSType format) {
+  sample_t planar_sample(OSType format, int width = 128, int height = 64) {
     CVPixelBufferRef pixel = nullptr;
-    FRAME_CHECK(CVPixelBufferCreate(kCFAllocatorDefault, 128, 64, format, nullptr, &pixel) == kCVReturnSuccess);
+    FRAME_CHECK(CVPixelBufferCreate(kCFAllocatorDefault, width, height, format, nullptr, &pixel) == kCVReturnSuccess);
     FRAME_CHECK(CVPixelBufferGetPlaneCount(pixel) == 2);
     return make_sample(pixel);
   }
 
   void check_planar(OSType format, int pitch, platf::pix_fmt_e encoder_format) {
+    bgra_storage storage;
     platf::av_img_t image, empty;
     auto first = planar_sample(format);
     auto invalid = planar_sample(format);
@@ -95,8 +96,8 @@ namespace {
     first.reset();
     auto pixel = image.pixel_buffer();
     FRAME_CHECK(image.pixel_pitch == pitch && image.width == 128 && image.height == 64);
-    FRAME_CHECK(image.data == CVPixelBufferGetBaseAddressOfPlane(pixel, 0));
-    FRAME_CHECK(image.row_pitch == static_cast<int>(CVPixelBufferGetBytesPerRowOfPlane(pixel, 0)));
+    FRAME_CHECK(!image.data && !image.row_pitch && CVPixelBufferGetPixelFormatType(pixel) == format);
+    FRAME_CHECK(CVPixelBufferGetPlaneCount(pixel) == 2);
     FRAME_CHECK(CMSampleBufferInvalidate(invalid.get()) == 0);
     FRAME_CHECK(!image.assign(invalid.get()) && image.pixel_buffer() == pixel);
 
@@ -115,6 +116,13 @@ namespace {
     FRAME_CHECK(device.convert(image) == 0 && frame->data[3] != queued->data);
     FRAME_CHECK(CVPixelBufferGetPixelFormatType(reinterpret_cast<CVPixelBufferRef>(queued->data)) == format);
     av_buffer_unref(&queued);
+
+    // Reusing a pool slot across backend changes must clear CPU mappings
+    // when returning to VideoToolbox, and release the old BGRA lock exactly once.
+    FRAME_CHECK(image.assign(storage.make(64, 32, 256, 41).get()));
+    FRAME_CHECK(image.data && image.data[0] == 41 && device.convert(image) != 0);
+    FRAME_CHECK(image.assign(planar_sample(format).get()));
+    FRAME_CHECK(!image.data && !image.row_pitch && storage.releases == 1);
   }
 
   // Reproduce the three shared wrappers previously constructed by display.mm.
@@ -168,21 +176,24 @@ namespace {
   template<class Image>
   double measure(const std::array<CMSampleBufferRef, 2> &frames, int count) {
     Image image;
+    const auto pixel = CMSampleBufferGetImageBuffer(frames.front());
+    const bool bgra = CVPixelBufferGetPixelFormatType(pixel) == kCVPixelFormatType_32BGRA;
     std::uint64_t checksum = 0;
     const auto start = std::chrono::steady_clock::now();
     for (int i = 0; i < count; ++i) {
       FRAME_CHECK(image.assign(frames[i % 2]));
-      checksum += image.data[0] + image.width + image.height + image.row_pitch + image.pixel_pitch;
+      checksum += image.width + image.height;
+      if (bgra) {
+        FRAME_CHECK(image.data);
+        checksum += image.data[0] + image.row_pitch + image.pixel_pitch;
+      }
     }
     const auto elapsed = std::chrono::steady_clock::now() - start;
-    FRAME_CHECK(checksum == static_cast<std::uint64_t>(count) * (21 + 1920 + 1080 + 7680 + 4));
+    FRAME_CHECK(checksum == static_cast<std::uint64_t>(count) * (1920 + 1080 + (bgra ? 7680 + 4 + 21 : 0)));
     return std::chrono::duration<double, std::nano>(elapsed).count() / count;
   }
 
-  void benchmark() {
-    bgra_storage a, b;
-    auto first = a.make(1920, 1080, 7680, 19);
-    auto second = b.make(1920, 1080, 7680, 23);
+  void benchmark(const char *name, sample_t first, sample_t second) {
     const std::array frames {first.get(), second.get()};
     measure<legacy_image>(frames, 500);
     measure<platf::av_img_t>(frames, 500);
@@ -193,8 +204,8 @@ namespace {
         const int index = (i + round) % 2;
         ns[index] = index ? measure<platf::av_img_t>(frames, count) : measure<legacy_image>(frames, count);
       }
-      std::printf("macOS BGRA frame reassignment round=%d frames=%d legacy_ns/frame=%.2f current_ns/frame=%.2f "
-                  "explicit_wrapper_make_shared_calls/frame=3->0\n", round + 1, count, ns[0], ns[1]);
+      std::printf("macOS %s frame reassignment round=%d frames=%d legacy_ns/frame=%.2f current_ns/frame=%.2f "
+                  "explicit_wrapper_make_shared_calls/frame=3->0\n", name, round + 1, count, ns[0], ns[1]);
     }
   }
 }  // namespace
@@ -204,7 +215,12 @@ int flashlink_macos_frame_tests() {
     check_bgra();
     check_planar(kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange, 1, platf::pix_fmt_e::nv12);
     check_planar(kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange, 2, platf::pix_fmt_e::p010);
-    benchmark();
+    bgra_storage a, b;
+    benchmark("BGRA", a.make(1920, 1080, 7680, 19), b.make(1920, 1080, 7680, 23));
+    for (auto format : std::array<OSType, 2> {kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange, kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange}) {
+      benchmark(format == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange ? "NV12" : "P010",
+                planar_sample(format, 1920, 1080), planar_sample(format, 1920, 1080));
+    }
   } catch (const std::exception &error) {
     std::fprintf(stderr, "macOS frame test failed: %s\n", error.what());
     return 1;
