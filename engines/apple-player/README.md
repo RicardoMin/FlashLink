@@ -34,54 +34,59 @@
 
 ## 干净检出后的构建命令
 
-### 1. 编译 `engines/client-core` 静态库（并运行 C 核心测试）
+### 1. 编译 `engines/client-core` 与打包 XCFramework（并运行 C 核心测试）
 
-在仓库根目录执行：
+在安装完整 Xcode 和 CMake 的 Mac 上，推荐一次构建 macOS、iOS 真机和 iOS 模拟器切片并生成 XCFramework（自动同步到 `engines/apple-player/.prebuilt/FlashLinkClientCore.xcframework`，`Package.swift` 将通过原生 `binaryTarget` 按目标平台自动选择切片，无需手动切换全局目录或环境变量）：
 
 ```bash
-# macOS 本机构建（自动检测 CMake+MbedTLS，若无 CMake 则使用直接 clang + 本地 OpenSSL / 离线 MbedTLS）
+# 一次构建 macOS + iOS 真机 + iOS 模拟器并打包 XCFramework，同时运行 C 核心测试
+engines/apple-player/scripts/build-client-core.sh \
+  --target macos-arm64 --target ios-arm64 --target ios-sim-arm64 \
+  --crypto mbedtls --xcframework --run-core-tests
+```
+
+在仅安装 CommandLineTools（无 Xcode / CMake）的 macOS 上，也可以仅构建本机 macOS 切片：
+
+```bash
 engines/apple-player/scripts/build-client-core.sh --target host --run-core-tests
 ```
 
-在安装完整 Xcode 和 CMake 的 Mac 上，构建 iOS 真机、模拟器和 macOS 全部切片，并可选打包 XCFramework：
+构建产物位于 `target/apple-player/prebuilt/<target>/libflashlink-client-core-all.a`，对应许可文件位于 `target/apple-player/prebuilt/licenses/`。支持通过环境变量 `FLASHLINK_MBEDTLS_DIR` 指定离线 Mbed TLS 3.6.x 源码目录。
+
+### 2. 编译与测试 Swift Package（macOS / iOS 16 真机与模拟器）
 
 ```bash
-# 使用 Mbed TLS 3.6.8 构建 iOS 真机切片（支持通过 FLASHLINK_MBEDTLS_DIR 指定离线源码）
-engines/apple-player/scripts/build-client-core.sh --target ios-arm64 --crypto mbedtls
-
-# 构建全平台切片并打包 XCFramework（可选）
-engines/apple-player/scripts/build-client-core.sh --target all-apple --crypto mbedtls --xcframework
-```
-
-构建产物位于 `target/apple-player/prebuilt/<target>/libflashlink-client-core-all.a`，对应许可文件位于 `target/apple-player/prebuilt/licenses/`。
-
-### 2. 编译与测试 Swift Package（macOS）
-
-```bash
+# macOS 单元测试
 cd engines/apple-player
 swift test
+
+# 以 iOS 16 为最低部署目标分别编译 iOS 真机与模拟器（需 Xcode 与已生成的 XCFramework）
+xcodebuild build -scheme FlashLinkApplePlayer -destination 'generic/platform=iOS' IPHONEOS_DEPLOYMENT_TARGET=16.0
+xcodebuild build -scheme FlashLinkApplePlayer -destination 'generic/platform=iOS Simulator' IPHONEOS_DEPLOYMENT_TARGET=16.0
 ```
 
 ### 3. 运行最小测试入口
 
-#### 离线 H.264 硬解与呈现自检（无需 Windows 主机）
+#### 离线 H.264 硬解与显示层入队自检（无需 Windows 主机）
 
-使用 VideoToolbox 在本地编码一串真实 H.264 关键帧与 P 帧（含分辨率变化），送入共享播放器管线验证 Annex B 解析、VideoToolbox 解码和 `AVSampleBufferDisplayLayer` 呈现时间点：
+使用 VideoToolbox 在本地编码一串真实 H.264 关键帧与 P 帧（含分辨率变化），送入共享播放器管线验证 Annex B 解析、VideoToolbox 解码、无窗口显示层入队与不误报上屏呈现：
 
 ```bash
 cd engines/apple-player
 swift run FlashLinkApplePlayerDemo --self-test
 ```
 
+> 离线自检使用未挂载到窗口的 `AVSampleBufferDisplayLayer`，只验证解码与入队里程碑（`firstFrameEnqueued`），不会误报 `firstFramePresented`，不能替代真机直连 Windows 的首帧上屏验收。
+
 #### 使用已授权会话参数连接 Windows 主机（局域网首帧验证）
 
-当外部会话逻辑（或 `#146` / `#142`）已通过 `/launch` 或 `/resume` 获取 `rtspSessionUrl`、`rikey`、`rikeyid` 等参数时，可直接传入并观察建流、首帧解码、首帧呈现三个时间点与错误分类：
+优先传入主机 `/serverinfo` 返回的真实 `appversion`；若缺失，默认回退为 `7.1.431.-1`（与 Windows 端对齐，确保 `engines/client-core` 识别 Sunshine 并协商视频加密）。
 
 ```bash
 cd engines/apple-player
 swift run FlashLinkApplePlayerDemo \
   --address 192.168.1.100 \
-  --app-version 7.1.431.0 \
+  --app-version 7.1.431.-1 \
   --rtsp-url rtsp://192.168.1.100:48010 \
   --rikey 0123456789abcdef0123456789abcdef \
   --rikeyid 1 \
@@ -94,13 +99,14 @@ swift run FlashLinkApplePlayerDemo \
 
 ### 4. 在 iPhone / iPad 真机运行（Xcode）
 
-1. 在装有 Xcode 与 CMake 的 Mac 上先构建真机静态库：
+1. 在装有 Xcode 与 CMake 的 Mac 上构建多平台 XCFramework（会自动同步到 `engines/apple-player/.prebuilt/FlashLinkClientCore.xcframework`）：
    ```bash
-   engines/apple-player/scripts/build-client-core.sh --target ios-arm64 --crypto mbedtls
+   engines/apple-player/scripts/build-client-core.sh \
+     --target macos-arm64 --target ios-arm64 --target ios-sim-arm64 \
+     --crypto mbedtls --xcframework
    ```
-2. 新建或打开 iOS App 工程（iOS 16+），添加本地 Swift Package `engines/apple-player`。
-3. 工程 Build Settings 中添加 `FLASHLINK_APPLE_CLIENT_CORE_LIB_DIR=<repo>/target/apple-player/prebuilt/ios-arm64`（或在构建出 `FlashLinkClientCore.xcframework` 后直接链接）。
-4. 将根视图设为 `AppleStreamPlayerTestView()`，部署到 iPhone / iPad 真机并输入已授权会话参数点击「连接」。
+2. 新建或打开 iOS App 工程（iOS 16+），添加本地 Swift Package `engines/apple-player`（无需额外配置环境变量，Xcode 自动从 XCFramework 选择 `ios-arm64` 或 `ios-sim-*` 切片）。
+3. 将根视图设为 `AppleStreamPlayerTestView()`，部署到 iPhone / iPad 真机并输入已授权会话参数点击「连接」。
 
 ## 首版呈现方案说明（`AVSampleBufferDisplayLayer` vs Metal）
 

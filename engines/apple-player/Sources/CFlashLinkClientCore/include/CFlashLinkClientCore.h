@@ -97,6 +97,9 @@ typedef struct FLCoreDecodeUnit {
     size_t length;
 } FLCoreDecodeUnit;
 
+typedef void (*FLContextRetainFn)(void* context);
+typedef void (*FLContextReleaseFn)(void* context);
+
 typedef void (*FLStageStartingFn)(void* context, uint64_t token, int32_t stage);
 typedef void (*FLStageCompleteFn)(void* context, uint64_t token, int32_t stage);
 typedef void (*FLStageFailedFn)(void* context, uint64_t token, int32_t stage, int32_t error_code);
@@ -111,7 +114,14 @@ typedef void (*FLVideoCleanupFn)(void* context, uint64_t token);
 typedef int32_t (*FLVideoSubmitDecodeUnitFn)(void* context, uint64_t token, const FLCoreDecodeUnit* unit);
 
 typedef struct FLCoreCallbacks {
+    // Context passed to callbacks. When retain_context/release_context are supplied,
+    // the bridge takes ownership of one initial reference on registration, retains a
+    // reference under the bridge mutex for every in-flight callback snapshot, and
+    // releases each reference after the callback returns or on detach.
     void* context;
+    FLContextRetainFn retain_context;
+    FLContextReleaseFn release_context;
+
     FLStageStartingFn stage_starting;
     FLStageCompleteFn stage_complete;
     FLStageFailedFn stage_failed;
@@ -137,7 +147,8 @@ void fl_core_interrupt_connection(void);
 // Stops an established connection. Must be serialized and never called concurrently with start/stop.
 void fl_core_stop_connection(void);
 
-// Detaches callbacks for `token` so any late C callbacks are discarded immediately.
+// Detaches callbacks for `token` so no new C callbacks are dispatched. In-flight callbacks
+// retain their own reference to `context` until they exit, preventing UAF without blocking.
 void fl_core_detach_callbacks(uint64_t token);
 
 // Requests an IDR keyframe from the host on the active stream.
@@ -148,6 +159,13 @@ const char* fl_core_get_stage_name(int32_t stage);
 
 // Returns true if the current client-core header matches this bridge ABI.
 bool fl_core_abi_self_check(void);
+
+// Test-only hooks to verify snapshot-vs-detach callback lifetime safety deterministically.
+void fl_core_test_register_callbacks(uint64_t token, const FLCoreCallbacks* callbacks);
+void fl_core_test_dispatch_stage_starting_with_hook(
+    int32_t stage,
+    void (*after_snapshot_before_callback)(void* hook_ctx),
+    void* hook_ctx);
 
 #ifdef __cplusplus
 }

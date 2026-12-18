@@ -5,6 +5,7 @@ import CoreMedia
 import CoreVideo
 import FlashLinkApplePlayer
 import Foundation
+import QuartzCore
 import VideoToolbox
 import XCTest
 
@@ -25,7 +26,7 @@ private final class TestLockedBox<Value>: @unchecked Sendable {
 }
 
 final class VideoToolboxPipelineTests: XCTestCase {
-    func testDecodesRealH264StreamPresentsAndHandlesResolutionChange() throws {
+    func testDecodesRealH264StreamPresentsOnMountedLayerAndHandlesResolutionChange() throws {
         let frames360p = encodeRealH264AnnexB(width: 640, height: 360, count: 3, basePtsMs: 0)
         let frames720p = encodeRealH264AnnexB(width: 1280, height: 720, count: 3, basePtsMs: 64)
         XCTAssertEqual(frames360p.count, 3)
@@ -34,8 +35,18 @@ final class VideoToolboxPipelineTests: XCTestCase {
         let decoder = VideoToolboxDecoder()
         let presenter = AVSampleBufferDisplayLayerPresenter()
 
+        // Mount displayLayer onto a host layer with non-zero bounds to simulate an attached view.
+        let hostLayer = CALayer()
+        hostLayer.bounds = CGRect(x: 0, y: 0, width: 640, height: 360)
+        presenter.displayLayer.frame = hostLayer.bounds
+        hostLayer.addSublayer(presenter.displayLayer)
+
+        let sessionToken: UInt64 = 1
+        presenter.beginSession(token: sessionToken)
+
         struct PipelineState {
             var decodedSizes: [(Int, Int, UInt64)] = []
+            var enqueuedSizes: [(Int, Int)] = []
             var presentedSizes: [(Int, Int)] = []
             var formatChanges: [(UInt64, Int, Int)] = []
             var failures: [(Bool, OSStatus, String)] = []
@@ -48,6 +59,7 @@ final class VideoToolboxPipelineTests: XCTestCase {
         let gotFirst720 = expectation(description: "first 720p frame presented")
 
         let configured = decoder.configure(
+            sessionToken: sessionToken,
             codec: .h264,
             initialWidth: 640,
             initialHeight: 360,
@@ -55,21 +67,27 @@ final class VideoToolboxPipelineTests: XCTestCase {
                 onFrameDecoded: { frame in
                     state.withLock { $0.decodedSizes.append((frame.width, frame.height, frame.formatGeneration)) }
 
-                    _ = presenter.enqueue(frame) { width, height in
-                        let (hit360, hit720): (Bool, Bool) = state.withLock { s in
-                            s.presentedSizes.append((width, height))
-                            let first360 = !s.fulfilled360 && width == 640 && height == 360
-                            if first360 { s.fulfilled360 = true }
-                            let first720 = !s.fulfilled720 && width == 1280 && height == 720
-                            if first720 { s.fulfilled720 = true }
-                            return (first360, first720)
+                    _ = presenter.enqueue(
+                        frame,
+                        onEnqueued: { width, height in
+                            state.withLock { $0.enqueuedSizes.append((width, height)) }
+                        },
+                        onPresented: { width, height in
+                            let (hit360, hit720): (Bool, Bool) = state.withLock { s in
+                                s.presentedSizes.append((width, height))
+                                let first360 = !s.fulfilled360 && width == 640 && height == 360
+                                if first360 { s.fulfilled360 = true }
+                                let first720 = !s.fulfilled720 && width == 1280 && height == 720
+                                if first720 { s.fulfilled720 = true }
+                                return (first360, first720)
+                            }
+                            if hit360 { gotFirst360.fulfill() }
+                            if hit720 { gotFirst720.fulfill() }
                         }
-                        if hit360 { gotFirst360.fulfill() }
-                        if hit720 { gotFirst720.fulfill() }
-                    }
+                    )
                 },
-                onFormatChanged: { generation, width, height in
-                    presenter.resetForFormatChange(generation: generation)
+                onFormatChanged: { tok, generation, width, height in
+                    presenter.resetForFormatChange(sessionToken: tok, generation: generation)
                     state.withLock { $0.formatChanges.append((generation, width, height)) }
                 },
                 onDecodeFailure: { isFirst, status, message in
@@ -95,7 +113,7 @@ final class VideoToolboxPipelineTests: XCTestCase {
         wait(for: [gotFirst720], timeout: 5.0)
 
         decoder.shutdown()
-        presenter.flushAndClear()
+        presenter.flushAndClear(sessionToken: sessionToken)
 
         let snapshot = state.withLock { $0 }
         XCTAssertTrue(snapshot.failures.isEmpty, "unexpected decode failures: \(snapshot.failures)")
@@ -104,42 +122,205 @@ final class VideoToolboxPipelineTests: XCTestCase {
         XCTAssertEqual(snapshot.formatChanges.first?.2, 360)
         XCTAssertEqual(snapshot.formatChanges.last?.1, 1280)
         XCTAssertEqual(snapshot.formatChanges.last?.2, 720)
+        XCTAssertTrue(snapshot.enqueuedSizes.contains(where: { $0.0 == 640 && $0.1 == 360 }))
         XCTAssertTrue(snapshot.presentedSizes.contains(where: { $0.0 == 640 && $0.1 == 360 }))
         XCTAssertTrue(snapshot.presentedSizes.contains(where: { $0.0 == 1280 && $0.1 == 720 }))
         XCTAssertGreaterThan(snapshot.formatChanges.last?.0 ?? 0, snapshot.formatChanges.first?.0 ?? 0)
     }
 
-    func testStaleGenerationFrameIsRejectedByPresenterAfterFormatChange() throws {
-        let presenter = AVSampleBufferDisplayLayerPresenter()
-        presenter.resetForFormatChange(generation: 5)
+    /// Regression test for P0-3: repeated early connection failures (before video setup) must NOT
+    /// drift the presenter's format generation ahead of the decoder and cause a black screen on retry.
+    func testRepeatedEarlyFailuresBeforeVideoSetupDoNotCauseBlackScreenOnThirdAttempt() throws {
+        let frames = encodeRealH264AnnexB(width: 640, height: 360, count: 6, basePtsMs: 0)
+        XCTAssertEqual(frames.count, 6)
 
-        var pb: CVPixelBuffer?
-        let status = CVPixelBufferCreate(
-            kCFAllocatorDefault,
-            320,
-            180,
-            kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
-            nil,
-            &pb
-        )
-        XCTAssertEqual(status, kCVReturnSuccess)
-        let pixelBuffer = try XCTUnwrap(pb)
+        final class SequenceBackend: StreamingCoreBackend, @unchecked Sendable {
+            let lock = NSLock()
+            var callCount = 0
+            let frames: [EncodedVideoUnit]
+            init(frames: [EncodedVideoUnit]) { self.frames = frames }
 
-        let staleFrame = DecodedVideoFrame(
-            pixelBuffer: pixelBuffer,
-            presentationTimeStamp: CMTime(value: 16, timescale: 1000),
-            width: 320,
-            height: 180,
-            formatGeneration: 4,
-            isKeyFrame: true,
-            hardwareAccelerated: true
-        )
+            func startConnection(
+                token: UInt64,
+                params: AppleStreamLaunchParameters,
+                callbacks: StreamingCoreCallbacks
+            ) -> Int32 {
+                lock.lock()
+                callCount += 1
+                let current = callCount
+                lock.unlock()
 
-        let presented = TestLockedBox(false)
-        let accepted = presenter.enqueue(staleFrame) { _, _ in
-            presented.withLock { $0 = true }
+                if current <= 2 {
+                    // Fail BEFORE video setup (e.g. RTSP handshake failed).
+                    callbacks.onStageFailed(token, 4, "RTSP handshake", 61)
+                    return -1
+                }
+
+                let setupRes = callbacks.onVideoSetup(token, params.codec.limelightFormatMask, params.width, params.height, params.fps)
+                guard setupRes == 0 else { return -1 }
+                callbacks.onVideoStart(token)
+                callbacks.onConnectionStarted(token)
+
+                DispatchQueue.global(qos: .userInitiated).async { [frames] in
+                    for unit in frames {
+                        _ = callbacks.onSubmitDecodeUnit(token, unit)
+                        usleep(5_000)
+                    }
+                }
+                return 0
+            }
+
+            func interruptConnection() {}
+            func stopConnection() {}
+            func detachCallbacks(token: UInt64) {}
+            func requestIdrFrame() {}
+            func stageName(for stage: Int32) -> String { "stage_\(stage)" }
         }
-        XCTAssertFalse(accepted)
+
+        let presenter = AVSampleBufferDisplayLayerPresenter()
+        let hostLayer = CALayer()
+        hostLayer.bounds = CGRect(x: 0, y: 0, width: 640, height: 360)
+        presenter.displayLayer.frame = hostLayer.bounds
+        hostLayer.addSublayer(presenter.displayLayer)
+
+        let backend = SequenceBackend(frames: frames)
+        let player = AppleStreamPlayer(
+            backend: backend,
+            decoder: VideoToolboxDecoder(),
+            presenter: presenter,
+            sessionGate: ProcessStreamingSessionGate()
+        )
+
+        func makeParams(_ id: UInt64) -> AppleStreamLaunchParameters {
+            AppleStreamLaunchParameters(
+                attemptId: id,
+                address: "127.0.0.1",
+                width: 640,
+                height: 360,
+                fps: 60,
+                bitrateKbps: 5_000,
+                codec: .h264,
+                remoteInputAesKey: Data(repeating: 0x33, count: 16),
+                remoteInputAesIv: AppleStreamLaunchParameters.makeAesIv(rikeyId: UInt32(id))
+            )
+        }
+
+        // Attempts 1 and 2 fail before video setup.
+        try player.start(with: makeParams(1))
+        player.waitUntilStopped()
+        try player.start(with: makeParams(2))
+        player.waitUntilStopped()
+
+        // Attempt 3 succeeds and streams 6 fixed-resolution H.264 frames.
+        let presentedExp = expectation(description: "attempt 3 first frame presented")
+        let fulfilled = TestLockedBox(false)
+        player.setEventHandler { event in
+            if case .firstFramePresented = event {
+                let shouldFulfill = fulfilled.withLock { done -> Bool in
+                    guard !done else { return false }
+                    done = true
+                    return true
+                }
+                if shouldFulfill { presentedExp.fulfill() }
+            }
+        }
+
+        try player.start(with: makeParams(3))
+        wait(for: [presentedExp], timeout: 5.0)
+
+        // Allow all 6 async VT frames to finish decoding and enqueuing.
+        let deadline = Date().addingTimeInterval(2.0)
+        while Date() < deadline {
+            if let snap = player.currentTimeline, snap.decodedFrames >= 6 && snap.enqueuedFrames >= 6 {
+                break
+            }
+            RunLoop.main.run(until: Date().addingTimeInterval(0.02))
+        }
+
+        let snap = try XCTUnwrap(player.currentTimeline)
+        XCTAssertEqual(snap.decodedFrames, 6)
+        XCTAssertEqual(snap.enqueuedFrames, 6)
+        XCTAssertEqual(snap.droppedFrames, 0)
+        XCTAssertGreaterThanOrEqual(snap.presentedFrames, 1)
+        XCTAssertEqual(player.lifecycleState, .playing(attemptId: 3))
+
+        player.stopAndWait()
+    }
+
+    /// Regression test for P1-1: an unmounted display layer (superlayer == nil) may report
+    /// `onEnqueued`, but MUST NOT report `onPresented`.
+    func testUnmountedDisplayLayerDoesNotReportPresentation() throws {
+        let presenter = AVSampleBufferDisplayLayerPresenter()
+        // Intentionally do NOT attach presenter.displayLayer to any superlayer.
+        XCTAssertNil(presenter.displayLayer.superlayer)
+        presenter.beginSession(token: 1)
+
+        let frame = try makeTestDecodedFrame(sessionToken: 1, generation: 1)
+        let enqueued = TestLockedBox(false)
+        let presented = TestLockedBox(false)
+
+        let accepted = presenter.enqueue(
+            frame,
+            onEnqueued: { _, _ in enqueued.withLock { $0 = true } },
+            onPresented: { _, _ in presented.withLock { $0 = true } }
+        )
+        XCTAssertTrue(accepted)
+        XCTAssertTrue(enqueued.withLock { $0 })
+
+        RunLoop.main.run(until: Date().addingTimeInterval(0.15))
+        XCTAssertFalse(presented.withLock { $0 }, "Unmounted display layer must not report on-screen presentation")
+    }
+
+    /// Regression test for P1-1: flushing immediately after enqueue on a mounted layer must
+    /// cancel pending presentation confirmation so it never falsely reports playback.
+    func testFlushImmediatelyAfterEnqueueSuppressesPresentationCallback() throws {
+        let presenter = AVSampleBufferDisplayLayerPresenter()
+        let hostLayer = CALayer()
+        hostLayer.bounds = CGRect(x: 0, y: 0, width: 320, height: 180)
+        presenter.displayLayer.frame = hostLayer.bounds
+        hostLayer.addSublayer(presenter.displayLayer)
+        presenter.beginSession(token: 1)
+
+        let frame = try makeTestDecodedFrame(sessionToken: 1, generation: 1)
+        let enqueued = TestLockedBox(false)
+        let presented = TestLockedBox(false)
+
+        let accepted = presenter.enqueue(
+            frame,
+            onEnqueued: { _, _ in enqueued.withLock { $0 = true } },
+            onPresented: { _, _ in presented.withLock { $0 = true } }
+        )
+        presenter.flushAndClear(sessionToken: 1)
+
+        XCTAssertTrue(accepted)
+        XCTAssertTrue(enqueued.withLock { $0 })
+
+        RunLoop.main.run(until: Date().addingTimeInterval(0.15))
+        XCTAssertFalse(presented.withLock { $0 }, "Frame flushed immediately after enqueue must not report presentation")
+    }
+
+    func testStaleGenerationAndStaleSessionFramesAreRejectedByPresenter() throws {
+        let presenter = AVSampleBufferDisplayLayerPresenter()
+        presenter.beginSession(token: 2)
+        presenter.resetForFormatChange(sessionToken: 2, generation: 5)
+
+        // Older format generation in the same session -> rejected.
+        let staleGenFrame = try makeTestDecodedFrame(sessionToken: 2, generation: 4)
+        let presented = TestLockedBox(false)
+        XCTAssertFalse(presenter.enqueue(
+            staleGenFrame,
+            onEnqueued: { _, _ in presented.withLock { $0 = true } },
+            onPresented: { _, _ in presented.withLock { $0 = true } }
+        ))
+        XCTAssertFalse(presented.withLock { $0 })
+
+        // Frame from an older session token even with higher generation -> rejected.
+        let staleSessionFrame = try makeTestDecodedFrame(sessionToken: 1, generation: 99)
+        XCTAssertFalse(presenter.enqueue(
+            staleSessionFrame,
+            onEnqueued: { _, _ in presented.withLock { $0 = true } },
+            onPresented: { _, _ in presented.withLock { $0 = true } }
+        ))
         XCTAssertFalse(presented.withLock { $0 })
     }
 
@@ -149,12 +330,13 @@ final class VideoToolboxPipelineTests: XCTestCase {
         let resultBox = TestLockedBox<(recordedIsFirst: Bool, fulfilled: Bool)>((false, false))
 
         XCTAssertTrue(decoder.configure(
+            sessionToken: 1,
             codec: .h264,
             initialWidth: 640,
             initialHeight: 360,
             callbacks: VideoDecoderCallbacks(
                 onFrameDecoded: { _ in },
-                onFormatChanged: { _, _, _ in },
+                onFormatChanged: { _, _, _, _ in },
                 onDecodeFailure: { isFirst, _, _ in
                     let shouldFulfill = resultBox.withLock { state -> Bool in
                         guard !state.fulfilled else { return false }
@@ -185,7 +367,6 @@ final class VideoToolboxPipelineTests: XCTestCase {
     }
 
     func testAspectFitVideoRectCalculation() {
-        // 16:9 video in wider 20:9 container -> pillarboxed horizontally.
         let pillar = AVSampleBufferDisplayLayerPresenter.aspectFitVideoRect(
             videoWidth: 1920,
             videoHeight: 1080,
@@ -196,7 +377,6 @@ final class VideoToolboxPipelineTests: XCTestCase {
         XCTAssertEqual(pillar.origin.x, 200, accuracy: 0.01)
         XCTAssertEqual(pillar.origin.y, 0, accuracy: 0.01)
 
-        // 16:9 video in taller 4:3 iPad container -> letterboxed vertically.
         let letter = AVSampleBufferDisplayLayerPresenter.aspectFitVideoRect(
             videoWidth: 1920,
             videoHeight: 1080,
@@ -208,7 +388,31 @@ final class VideoToolboxPipelineTests: XCTestCase {
         XCTAssertEqual(letter.origin.y, 150, accuracy: 0.01)
     }
 
-    // MARK: - Helper: real VideoToolbox H.264 encoder for test bitstreams
+    // MARK: - Helpers
+
+    private func makeTestDecodedFrame(sessionToken: UInt64, generation: UInt64) throws -> DecodedVideoFrame {
+        var pb: CVPixelBuffer?
+        let status = CVPixelBufferCreate(
+            kCFAllocatorDefault,
+            320,
+            180,
+            kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
+            nil,
+            &pb
+        )
+        XCTAssertEqual(status, kCVReturnSuccess)
+        let pixelBuffer = try XCTUnwrap(pb)
+        return DecodedVideoFrame(
+            pixelBuffer: pixelBuffer,
+            presentationTimeStamp: CMTime(value: 16, timescale: 1000),
+            width: 320,
+            height: 180,
+            sessionToken: sessionToken,
+            formatGeneration: generation,
+            isKeyFrame: true,
+            hardwareAccelerated: true
+        )
+    }
 
     private func encodeRealH264AnnexB(width: Int, height: Int, count: Int, basePtsMs: UInt32) -> [EncodedVideoUnit] {
         final class Box {

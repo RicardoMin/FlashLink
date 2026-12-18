@@ -36,6 +36,11 @@ public enum AppleStreamingMode: Int32, Sendable {
 /// Session launch parameters supplied by the session layer (#146) or test harness.
 /// The player never persists pairing credentials, selects relays, or initiates retries.
 public struct AppleStreamLaunchParameters: Sendable, Equatable {
+    /// Fallback Sunshine `appversion` matching `crates/host-windows/src/client/gamestream.rs`.
+    /// A negative 4th component (`-1`) is required by `engines/client-core` (`IS_SUNSHINE`)
+    /// to advertise Sunshine video encryption in SDP when `/serverinfo` did not supply one.
+    public static let defaultSunshineAppVersion = "7.1.431.-1"
+
     public var attemptId: UInt64
     public var address: String
     public var appVersion: String
@@ -61,8 +66,8 @@ public struct AppleStreamLaunchParameters: Sendable, Equatable {
     public init(
         attemptId: UInt64,
         address: String,
-        appVersion: String = "7.1.431.0",
-        gfeVersion: String? = nil,
+        appVersion: String = AppleStreamLaunchParameters.defaultSunshineAppVersion,
+        gfeVersion: String? = "3.23.0.74",
         rtspSessionURL: String? = nil,
         serverCodecModeSupport: Int32 = 0x00001,
         portOffset: Int32 = 0,
@@ -252,8 +257,11 @@ public enum PlayerLifecycleState: Sendable, Equatable {
 public enum PlayerEvent: Sendable, Equatable {
     case stageStarting(attemptId: UInt64, stage: Int32, stageName: String, isNetworkStage: Bool, timestampNs: UInt64)
     case connectionStarted(attemptId: UInt64, elapsedMs: Double, timestampNs: UInt64)
-    case firstFrameDecoded(attemptId: UInt64, width: Int, height: Int, hardwareAccelerated: Bool, elapsedMs: Double, timestampNs: UInt64)
-    /// Business-layer "first frame" milestone: emitted only once a frame is actually presented.
+    /// `hardwareAccelerated` is `nil` when unavailable (e.g. iOS 16 or property query failure).
+    case firstFrameDecoded(attemptId: UInt64, width: Int, height: Int, hardwareAccelerated: Bool?, elapsedMs: Double, timestampNs: UInt64)
+    /// First decoded frame accepted into the display layer queue (does not guarantee on-screen presentation).
+    case firstFrameEnqueued(attemptId: UInt64, width: Int, height: Int, elapsedMs: Double, timestampNs: UInt64)
+    /// Business-layer "first frame" milestone: emitted only after a frame is confirmed presented on a mounted display layer.
     case firstFramePresented(attemptId: UInt64, width: Int, height: Int, elapsedMs: Double, timestampNs: UInt64)
     case videoSizeChanged(attemptId: UInt64, width: Int, height: Int, timestampNs: UInt64)
     case failed(attemptId: UInt64, failure: PlayerFailure, timestampNs: UInt64)
@@ -265,6 +273,7 @@ public enum PlayerEvent: Sendable, Equatable {
         case let .stageStarting(id, _, _, _, _),
              let .connectionStarted(id, _, _),
              let .firstFrameDecoded(id, _, _, _, _, _),
+             let .firstFrameEnqueued(id, _, _, _, _),
              let .firstFramePresented(id, _, _, _, _),
              let .videoSizeChanged(id, _, _, _),
              let .failed(id, _, _),

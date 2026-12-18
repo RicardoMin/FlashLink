@@ -248,7 +248,11 @@ build_target_with_cmake() {
     if [[ "$target" == macos-* ]]; then
         cmake_args+=(-DCMAKE_OSX_DEPLOYMENT_TARGET="$MACOS_DEPLOYMENT_TARGET")
     else
-        cmake_args+=(-DCMAKE_OSX_DEPLOYMENT_TARGET="$IOS_DEPLOYMENT_TARGET")
+        cmake_args+=(
+            -DCMAKE_OSX_DEPLOYMENT_TARGET="$IOS_DEPLOYMENT_TARGET"
+            -DCMAKE_TRY_COMPILE_TARGET_TYPE=STATIC_LIBRARY
+            -DCMAKE_XCODE_ATTRIBUTE_CODE_SIGNING_ALLOWED=NO
+        )
     fi
 
     if [[ "$crypto" == "mbedtls" ]]; then
@@ -403,8 +407,20 @@ run_host_client_core_tests() {
         local openssl_dir
         openssl_dir="$(detect_openssl_prefix)"
         extra_inc=(-isystem "$openssl_dir/include")
-    elif [[ -n "$MBEDTLS_DIR" ]]; then
-        extra_inc=(-DUSE_MBEDTLS -isystem "$MBEDTLS_DIR/include")
+    else
+        local mbedtls_root="$MBEDTLS_DIR"
+        if [[ -z "$mbedtls_root" ]]; then
+            local fetched_dir="$REPO_ROOT/target/apple-player/cmake-${host_target}-mbedtls/_deps/mbedtls-src"
+            if [[ -d "$fetched_dir/include" ]]; then
+                mbedtls_root="$fetched_dir"
+            fi
+        fi
+        if [[ -n "$mbedtls_root" && -d "$mbedtls_root/include" ]]; then
+            extra_inc=(-DUSE_MBEDTLS -isystem "$mbedtls_root/include")
+        else
+            echo "Error: cannot locate Mbed TLS headers for running client-core tests." >&2
+            exit 1
+        fi
     fi
 
     echo "[apple-player] Running engines/client-core/tests against $lib_path"
@@ -434,6 +450,12 @@ package_xcframework() {
     rm -rf "$xcfw" "$headers_dir"
     mkdir -p "$headers_dir"
     cp "$CLIENT_CORE_DIR/src/Limelight.h" "$headers_dir/Limelight.h"
+    cat > "$headers_dir/module.modulemap" <<'EOF'
+module FlashLinkClientCoreBinary {
+    header "Limelight.h"
+    export *
+}
+EOF
 
     local args=()
     # Merge universal macOS slice if both architectures exist
@@ -474,6 +496,13 @@ package_xcframework() {
 
     xcodebuild -create-xcframework "${args[@]}" -output "$xcfw"
     echo "[apple-player] Created $xcfw"
+
+    local spm_stage_dir="$PLAYER_DIR/.prebuilt"
+    local spm_xcfw="$spm_stage_dir/FlashLinkClientCore.xcframework"
+    mkdir -p "$spm_stage_dir"
+    rm -rf "$spm_xcfw"
+    cp -R "$xcfw" "$spm_xcfw"
+    echo "[apple-player] Staged XCFramework for SwiftPM at $spm_xcfw"
 }
 
 for target in "${EXPANDED_TARGETS[@]}"; do

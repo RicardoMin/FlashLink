@@ -103,7 +103,13 @@ final class AppleStreamPlayerLifecycleTests: XCTestCase {
         var shutdownCalls = 0
         var submitHandler: (@Sendable (EncodedVideoUnit, VideoDecoderCallbacks?) -> DecodeSubmissionResult)?
 
-        func configure(codec: AppleVideoCodec, initialWidth: Int, initialHeight: Int, callbacks: VideoDecoderCallbacks) -> Bool {
+        func configure(
+            sessionToken: UInt64,
+            codec: AppleVideoCodec,
+            initialWidth: Int,
+            initialHeight: Int,
+            callbacks: VideoDecoderCallbacks
+        ) -> Bool {
             lock.lock()
             self.callbacks = callbacks
             lock.unlock()
@@ -134,10 +140,19 @@ final class AppleStreamPlayerLifecycleTests: XCTestCase {
         var autoPresent = true
         var pendingPresentCallback: (@Sendable () -> Void)?
 
+        func beginSession(token: UInt64) {
+            lock.lock()
+            flushCalls += 1
+            pendingPresentCallback = nil
+            lock.unlock()
+        }
+
         func enqueue(
             _ frame: DecodedVideoFrame,
+            onEnqueued: @escaping @Sendable (Int, Int) -> Void,
             onPresented: @escaping @Sendable (Int, Int) -> Void
         ) -> Bool {
+            onEnqueued(frame.width, frame.height)
             lock.lock()
             let immediate = autoPresent
             if !immediate {
@@ -159,9 +174,9 @@ final class AppleStreamPlayerLifecycleTests: XCTestCase {
             cb?()
         }
 
-        func resetForFormatChange(generation: UInt64) {}
+        func resetForFormatChange(sessionToken: UInt64, generation: UInt64) {}
 
-        func flushAndClear() {
+        func flushAndClear(sessionToken: UInt64?) {
             lock.lock()
             flushCalls += 1
             pendingPresentCallback = nil
@@ -178,7 +193,7 @@ final class AppleStreamPlayerLifecycleTests: XCTestCase {
         )
     }
 
-    private static func makeDecodedFrame(width: Int = 1920, height: Int = 1080) -> DecodedVideoFrame {
+    private static func makeDecodedFrame(sessionToken: UInt64 = 1, width: Int = 1920, height: Int = 1080) -> DecodedVideoFrame {
         var pb: CVPixelBuffer?
         CVPixelBufferCreate(kCFAllocatorDefault, width, height, kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange, nil, &pb)
         return DecodedVideoFrame(
@@ -186,6 +201,7 @@ final class AppleStreamPlayerLifecycleTests: XCTestCase {
             presentationTimeStamp: CMTime(value: 0, timescale: 1000),
             width: width,
             height: height,
+            sessionToken: sessionToken,
             formatGeneration: 1,
             isKeyFrame: true,
             hardwareAccelerated: true
@@ -194,7 +210,7 @@ final class AppleStreamPlayerLifecycleTests: XCTestCase {
 
     // MARK: - Lifecycle tests
 
-    func testTracksThreeDistinctMilestonesAndReportsFirstFrameOnlyOnPresentation() throws {
+    func testTracksDistinctMilestonesAndReportsFirstFrameOnlyOnPresentation() throws {
         let clock = FakeClock()
         let backend = MockStreamingBackend()
         let decoder = MockDecoder()
@@ -207,6 +223,7 @@ final class AppleStreamPlayerLifecycleTests: XCTestCase {
         let events = LockedValue<[PlayerEvent]>([])
         let connectedExp = expectation(description: "connected")
         let decodedExp = expectation(description: "first frame decoded")
+        let enqueuedExp = expectation(description: "first frame enqueued")
         let presentedExp = expectation(description: "first frame presented")
 
         player.setEventHandler { event in
@@ -214,6 +231,7 @@ final class AppleStreamPlayerLifecycleTests: XCTestCase {
             switch event {
             case .connectionStarted: connectedExp.fulfill()
             case .firstFrameDecoded: decodedExp.fulfill()
+            case .firstFrameEnqueued: enqueuedExp.fulfill()
             case .firstFramePresented: presentedExp.fulfill()
             default: break
             }
@@ -247,14 +265,15 @@ final class AppleStreamPlayerLifecycleTests: XCTestCase {
         backend.lock.unlock()
 
         _ = cb?.onSubmitDecodeUnit(token, EncodedVideoUnit(frameNumber: 1, isKeyFrame: true, presentationTimeMs: 0, annexBData: Data([0x00])))
-        wait(for: [decodedExp], timeout: 2.0)
+        wait(for: [decodedExp, enqueuedExp], timeout: 2.0)
 
-        // First frame has been decoded, NOT yet presented -> still waitingFirstFrame!
+        // First frame decoded & enqueued, NOT yet presented -> still waitingFirstFrame!
         XCTAssertEqual(player.lifecycleState, .waitingFirstFrame(attemptId: 101))
         XCTAssertNotNil(player.currentTimeline?.firstFrameDecodedAtNs)
+        XCTAssertNotNil(player.currentTimeline?.firstFrameEnqueuedAtNs)
         XCTAssertNil(player.currentTimeline?.firstFramePresentedAtNs)
 
-        // Now presenter commits the frame.
+        // Now presenter confirms on-screen commit.
         clock.advance(ms: 15)
         presenter.triggerPendingPresent()
         wait(for: [presentedExp], timeout: 2.0)
@@ -263,6 +282,7 @@ final class AppleStreamPlayerLifecycleTests: XCTestCase {
         let snapshot = try XCTUnwrap(player.currentTimeline)
         XCTAssertEqual(snapshot.connectionElapsedMs ?? -1, 25.0, accuracy: 0.001)
         XCTAssertEqual(snapshot.firstFrameDecodeElapsedMs ?? -1, 65.0, accuracy: 0.001)
+        XCTAssertEqual(snapshot.firstFrameEnqueueElapsedMs ?? -1, 65.0, accuracy: 0.001)
         XCTAssertEqual(snapshot.firstFramePresentElapsedMs ?? -1, 80.0, accuracy: 0.001)
 
         player.stopAndWait()
@@ -270,6 +290,54 @@ final class AppleStreamPlayerLifecycleTests: XCTestCase {
 
         let recorded = events.withLock { $0 }
         XCTAssertTrue(recorded.allSatisfy { $0.attemptId == 101 })
+    }
+
+    /// Regression test for P0-4: dropping the last strong reference to `AppleStreamPlayer` while
+    /// connected must complete teardown promptly without deadlocking, call `stopConnection` once,
+    /// and release the session gate so another player can connect immediately.
+    func testDeallocatingActivePlayerCompletesTeardownAndReleasesSessionGate() throws {
+        let backend = MockStreamingBackend()
+        let decoder = MockDecoder()
+        let presenter = MockPresenter()
+        let gate = ProcessStreamingSessionGate()
+
+        let deinitCompleted = DispatchSemaphore(value: 0)
+        let connected = DispatchSemaphore(value: 0)
+        let params501 = makeParams(attemptId: 501)
+
+        DispatchQueue.global().async {
+            var player: AppleStreamPlayer? = AppleStreamPlayer(
+                backend: backend,
+                decoder: decoder,
+                presenter: presenter,
+                sessionGate: gate
+            )
+            player?.setEventHandler { event in
+                if case .connectionStarted = event {
+                    connected.signal()
+                }
+            }
+            try? player?.start(with: params501)
+            _ = connected.wait(timeout: .now() + 2)
+            // Release the sole strong reference directly without calling stop().
+            player = nil
+            deinitCompleted.signal()
+        }
+
+        XCTAssertEqual(
+            deinitCompleted.wait(timeout: .now() + 2),
+            .success,
+            "Player deinit deadlocked waiting on teardown"
+        )
+
+        XCTAssertEqual(backend.stopCalls, 1)
+        XCTAssertNil(gate.currentAttemptId)
+
+        // A brand-new player sharing the same session gate must be able to start immediately.
+        let nextPlayer = AppleStreamPlayer(backend: backend, decoder: decoder, presenter: presenter, sessionGate: gate)
+        XCTAssertNoThrow(try nextPlayer.start(with: makeParams(attemptId: 502)))
+        nextPlayer.stopAndWait()
+        XCTAssertEqual(backend.stopCalls, 2)
     }
 
     func testCancelDuringStartupUsesInterruptAndWaitsBeforeNextSession() throws {
@@ -292,25 +360,21 @@ final class AppleStreamPlayerLifecycleTests: XCTestCase {
         try player.start(with: makeParams(attemptId: 1))
         XCTAssertEqual(enteredStart.wait(timeout: .now() + 2), .success)
 
-        // Cancel during startup -> must call LiInterruptConnection, NOT LiStopConnection.
         player.stop()
         XCTAssertEqual(backend.interruptCalls, 1)
         XCTAssertEqual(backend.stopCalls, 0)
         XCTAssertFalse(player.isAcceptingInput)
 
-        // While original LiStartConnection has NOT returned yet, starting attempt #2 must be rejected.
         XCTAssertThrowsError(try player.start(with: makeParams(attemptId: 2))) { err in
             XCTAssertEqual(err as? AppleStreamValidationError, .sessionAlreadyActive(activeAttemptId: 1))
         }
 
-        // Now let LiStartConnection return.
         releaseStart.signal()
         player.waitUntilStopped()
 
         XCTAssertEqual(backend.stopCalls, 0, "Failed/interrupted LiStartConnection must not call LiStopConnection")
         XCTAssertEqual(player.lifecycleState, .idle)
 
-        // Next attempt can now start cleanly.
         backend.startHandler = { token, params, cb in
             _ = cb.onVideoSetup(token, params.codec.limelightFormatMask, params.width, params.height, params.fps)
             cb.onConnectionStarted(token)
@@ -343,7 +407,6 @@ final class AppleStreamPlayerLifecycleTests: XCTestCase {
         wait(for: [connectedExp], timeout: 2.0)
         XCTAssertTrue(player.isAcceptingInput)
 
-        // Invoke stop concurrently from multiple threads; LiStopConnection must run strictly once.
         let group = DispatchGroup()
         for _ in 0..<5 {
             group.enter()
@@ -403,11 +466,9 @@ final class AppleStreamPlayerLifecycleTests: XCTestCase {
         try player.start(with: makeParams(attemptId: 20))
         wait(for: [connectedB], timeout: 2.0)
 
-        // Deliver late termination & video callbacks from attempt A.
         staleCallbacksA.onConnectionTerminated(staleTokenA, FL_ML_ERROR_NO_VIDEO_TRAFFIC, false)
         _ = staleCallbacksA.onSubmitDecodeUnit(staleTokenA, EncodedVideoUnit(frameNumber: 99, isKeyFrame: true, presentationTimeMs: 999, annexBData: Data([0x01])))
 
-        // Attempt B must remain healthy and active.
         XCTAssertEqual(player.lifecycleState, .waitingFirstFrame(attemptId: 20))
 
         player.stopAndWait()

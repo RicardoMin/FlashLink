@@ -13,8 +13,8 @@ import AppKit
 private struct CLIOptions {
     var selfTest = false
     var address: String?
-    var appVersion = "7.1.431.0"
-    var gfeVersion: String?
+    var appVersion = AppleStreamLaunchParameters.defaultSunshineAppVersion
+    var gfeVersion: String? = "3.23.0.74"
     var rtspSessionURL: String?
     var rikeyHex: String?
     var rikeyId: UInt32 = 1
@@ -93,7 +93,7 @@ private struct CLIOptions {
         print("""
         FlashLinkApplePlayerDemo — PR 1 最小播放器测试入口
 
-        离线硬解与呈现自检:
+        离线硬解与显示层入队自检（无窗口，不替代真机上屏验证）:
           swift run FlashLinkApplePlayerDemo --self-test
 
         使用已授权会话参数连接主机:
@@ -102,7 +102,7 @@ private struct CLIOptions {
             --rikey <32-hex-chars> \\
             [--rikeyid <uint32>] \\
             [--rtsp-url <url>] \\
-            [--app-version 7.1.431.0] \\
+            [--app-version 7.1.431.-1] \\
             [--port-offset 0] \\
             [--width 1920 --height 1080 --fps 60 --bitrate 20000] \\
             [--codec h264|hevc] \\
@@ -110,6 +110,14 @@ private struct CLIOptions {
             [--timeout 30] \\
             [--window]
         """)
+    }
+}
+
+private func formatHardwareFlag(_ hw: Bool?) -> String {
+    switch hw {
+    case .some(true): return "true"
+    case .some(false): return "false"
+    case .none: return "unknown"
     }
 }
 
@@ -317,6 +325,8 @@ private func runSelfTest() -> Int32 {
         return 1
     }
 
+    // Headless display layer (superlayer == nil): verifies decode, display-layer enqueue,
+    // resolution switch, and confirms unmounted layers do NOT falsely report on-screen presentation.
     let presenter = AVSampleBufferDisplayLayerPresenter()
     let backend = SelfTestStreamingBackend(units: allUnits)
     let player = AppleStreamPlayer(
@@ -330,7 +340,8 @@ private func runSelfTest() -> Int32 {
         let lock = NSLock()
         var sawConnected = false
         var sawDecoded = false
-        var sawPresented = false
+        var sawEnqueued = false
+        var sawFalselyPresented = false
         var sawResize720p = false
     }
 
@@ -344,10 +355,13 @@ private func runSelfTest() -> Int32 {
             print(String(format: "[self-test] attempt=#%llu 1. connectionStarted: %.2f ms", attempt, ms))
         case let .firstFrameDecoded(attempt, w, h, hw, ms, _):
             state.lock.lock(); state.sawDecoded = true; state.lock.unlock()
-            print(String(format: "[self-test] attempt=#%llu 2. firstFrameDecoded: %dx%d hw=%@ %.2f ms", attempt, w, h, hw ? "true" : "false", ms))
+            print(String(format: "[self-test] attempt=#%llu 2. firstFrameDecoded: %dx%d hw=%@ %.2f ms", attempt, w, h, formatHardwareFlag(hw), ms))
+        case let .firstFrameEnqueued(attempt, w, h, ms, _):
+            state.lock.lock(); state.sawEnqueued = true; state.lock.unlock()
+            print(String(format: "[self-test] attempt=#%llu 3. firstFrameEnqueued (headless layer): %dx%d %.2f ms", attempt, w, h, ms))
         case let .firstFramePresented(attempt, w, h, ms, _):
-            state.lock.lock(); state.sawPresented = true; state.lock.unlock()
-            print(String(format: "[self-test] attempt=#%llu 3. firstFramePresented: %dx%d %.2f ms", attempt, w, h, ms))
+            state.lock.lock(); state.sawFalselyPresented = true; state.lock.unlock()
+            fputs(String(format: "[self-test] UNEXPECTED firstFramePresented on unmounted layer: attempt=#%llu %dx%d %.2f ms\n", attempt, w, h, ms), stderr)
         case let .videoSizeChanged(attempt, w, h, _):
             print("[self-test] attempt=#\(attempt) videoSizeChanged: \(w)x\(h)")
             if w == 1280 && h == 720 {
@@ -358,7 +372,7 @@ private func runSelfTest() -> Int32 {
             fputs("[self-test] attempt=#\(attempt) FAILED: \(failure.category) — \(failure.message)\n", stderr)
             resizedSemaphore.signal()
         case let .stopped(attempt, reason, timeline, _):
-            print("[self-test] attempt=#\(attempt) stopped(\(reason)) received=\(timeline.receivedVideoUnits) decoded=\(timeline.decodedFrames) presented=\(timeline.presentedFrames) dropped=\(timeline.droppedFrames)")
+            print("[self-test] attempt=#\(attempt) stopped(\(reason)) received=\(timeline.receivedVideoUnits) decoded=\(timeline.decodedFrames) enqueued=\(timeline.enqueuedFrames) presented=\(timeline.presentedFrames) dropped=\(timeline.droppedFrames)")
         default:
             break
         }
@@ -390,16 +404,17 @@ private func runSelfTest() -> Int32 {
     state.lock.lock()
     let sawConnected = state.sawConnected
     let sawDecoded = state.sawDecoded
-    let sawPresented = state.sawPresented
+    let sawEnqueued = state.sawEnqueued
+    let sawFalselyPresented = state.sawFalselyPresented
     let sawResize720p = state.sawResize720p
     state.lock.unlock()
-    let ok = sawConnected && sawDecoded && sawPresented && sawResize720p
+    let ok = sawConnected && sawDecoded && sawEnqueued && !sawFalselyPresented && sawResize720p
 
     if ok {
-        print("[self-test] PASS: H.264 VideoToolbox decode, AVSampleBufferDisplayLayer presentation, resolution switch, and clean teardown verified.")
+        print("[self-test] PASS: H.264 VideoToolbox decode, headless layer enqueue, resolution switch, and clean teardown verified (on-screen presentation requires mounted window/device).")
         return 0
     } else {
-        fputs("[self-test] FAIL: missing expected milestones (connected=\(sawConnected), decoded=\(sawDecoded), presented=\(sawPresented), resize720p=\(sawResize720p))\n", stderr)
+        fputs("[self-test] FAIL: unexpected milestones (connected=\(sawConnected), decoded=\(sawDecoded), enqueued=\(sawEnqueued), falselyPresented=\(sawFalselyPresented), resize720p=\(sawResize720p))\n", stderr)
         return 1
     }
 }
@@ -445,15 +460,17 @@ private func runLiveSession(_ options: CLIOptions) -> Int32 {
         case let .connectionStarted(attempt, ms, _):
             print(String(format: "[attempt #%llu] MILESTONE 1 connectionStarted: %.2f ms", attempt, ms))
         case let .firstFrameDecoded(attempt, w, h, hw, ms, _):
-            print(String(format: "[attempt #%llu] MILESTONE 2 firstFrameDecoded: %dx%d hw=%@ %.2f ms", attempt, w, h, hw ? "true" : "false", ms))
+            print(String(format: "[attempt #%llu] MILESTONE 2 firstFrameDecoded: %dx%d hw=%@ %.2f ms", attempt, w, h, formatHardwareFlag(hw), ms))
+        case let .firstFrameEnqueued(attempt, w, h, ms, _):
+            print(String(format: "[attempt #%llu] MILESTONE 3 firstFrameEnqueued: %dx%d %.2f ms", attempt, w, h, ms))
         case let .firstFramePresented(attempt, w, h, ms, _):
-            print(String(format: "[attempt #%llu] MILESTONE 3 firstFramePresented: %dx%d %.2f ms", attempt, w, h, ms))
+            print(String(format: "[attempt #%llu] MILESTONE 4 firstFramePresented: %dx%d %.2f ms", attempt, w, h, ms))
         case let .videoSizeChanged(attempt, w, h, _):
             print("[attempt #\(attempt)] videoSizeChanged: \(w)x\(h)")
         case let .failed(attempt, failure, _):
             fputs("[attempt #\(attempt)] FAILED [\(failure.category)]: \(failure.message)\n", stderr)
         case let .stopped(attempt, reason, timeline, _):
-            print("[attempt #\(attempt)] stopped(\(reason)) receivedUnits=\(timeline.receivedVideoUnits) decoded=\(timeline.decodedFrames) presented=\(timeline.presentedFrames) dropped=\(timeline.droppedFrames)")
+            print("[attempt #\(attempt)] stopped(\(reason)) receivedUnits=\(timeline.receivedVideoUnits) decoded=\(timeline.decodedFrames) enqueued=\(timeline.enqueuedFrames) presented=\(timeline.presentedFrames) dropped=\(timeline.droppedFrames)")
             stopSignal.signal()
         case let .diagnosticLog(attempt, message, _):
             print("[attempt #\(attempt)] core: \(message)")

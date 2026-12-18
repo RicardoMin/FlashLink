@@ -7,7 +7,7 @@ import SwiftUI
 #if canImport(UIKit)
 import UIKit
 
-/// UIKit host view whose backing layer is the presenter's `AVSampleBufferDisplayLayer`.
+/// UIKit host view whose sublayer hosts the presenter's `AVSampleBufferDisplayLayer`.
 public final class DisplayLayerHostUIView: UIView {
     private let displayLayer: AVSampleBufferDisplayLayer
 
@@ -100,7 +100,7 @@ public struct AppleVideoDisplayView: NSViewRepresentable {
 @MainActor
 public final class AppleStreamPlayerTestModel: ObservableObject {
     @Published public var address = ""
-    @Published public var appVersion = "7.1.431.0"
+    @Published public var appVersion = AppleStreamLaunchParameters.defaultSunshineAppVersion
     @Published public var rtspSessionURL = ""
     @Published public var rikeyHex = ""
     @Published public var rikeyIdText = "1"
@@ -115,6 +115,7 @@ public final class AppleStreamPlayerTestModel: ObservableObject {
     @Published public private(set) var attemptId: UInt64 = 0
     @Published public private(set) var connectionElapsedMs: Double?
     @Published public private(set) var firstDecodeElapsedMs: Double?
+    @Published public private(set) var firstEnqueueElapsedMs: Double?
     @Published public private(set) var firstPresentElapsedMs: Double?
     @Published public private(set) var hardwareAccelerated: Bool?
     @Published public private(set) var videoDimensionsText = "-"
@@ -140,6 +141,7 @@ public final class AppleStreamPlayerTestModel: ObservableObject {
         lastErrorText = nil
         connectionElapsedMs = nil
         firstDecodeElapsedMs = nil
+        firstEnqueueElapsedMs = nil
         firstPresentElapsedMs = nil
         hardwareAccelerated = nil
         videoDimensionsText = "-"
@@ -157,10 +159,13 @@ public final class AppleStreamPlayerTestModel: ObservableObject {
         nextAttemptId &+= 1
         attemptId = currentAttempt
 
+        let resolvedAppVersion = appVersion.trimmingCharacters(in: .whitespacesAndNewlines)
         let params = AppleStreamLaunchParameters(
             attemptId: currentAttempt,
             address: address.trimmingCharacters(in: .whitespacesAndNewlines),
-            appVersion: appVersion.trimmingCharacters(in: .whitespacesAndNewlines),
+            appVersion: resolvedAppVersion.isEmpty
+                ? AppleStreamLaunchParameters.defaultSunshineAppVersion
+                : resolvedAppVersion,
             rtspSessionURL: rtspSessionURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                 ? nil
                 : rtspSessionURL.trimmingCharacters(in: .whitespacesAndNewlines),
@@ -202,7 +207,13 @@ public final class AppleStreamPlayerTestModel: ObservableObject {
             firstDecodeElapsedMs = elapsedMs
             hardwareAccelerated = hw
             videoDimensionsText = "\(width)x\(height)"
-            statusText = "首帧已解码，等待呈现..."
+            statusText = "首帧已解码，等待入队与上屏..."
+        case let .firstFrameEnqueued(_, width, height, elapsedMs, _):
+            firstEnqueueElapsedMs = elapsedMs
+            videoDimensionsText = "\(width)x\(height)"
+            if firstPresentElapsedMs == nil {
+                statusText = "首帧已入队，等待上屏呈现..."
+            }
         case let .firstFramePresented(_, width, height, elapsedMs, _):
             firstPresentElapsedMs = elapsedMs
             videoDimensionsText = "\(width)x\(height)"
@@ -279,6 +290,7 @@ public struct AppleStreamPlayerTestView: View {
             if !model.isRunning {
                 Form {
                     TextField("主机地址 (IPv4/Host)", text: $model.address)
+                    TextField("appversion (默认 7.1.431.-1)", text: $model.appVersion)
                     TextField("RTSP Session URL (可选)", text: $model.rtspSessionURL)
                     TextField("rikey (32 位 Hex)", text: $model.rikeyHex)
                     HStack {
@@ -319,8 +331,14 @@ public struct AppleStreamPlayerTestView: View {
     private var metricsSummary: String {
         let conn = model.connectionElapsedMs.map { String(format: "%.1fms", $0) } ?? "-"
         let dec = model.firstDecodeElapsedMs.map { String(format: "%.1fms", $0) } ?? "-"
+        let enq = model.firstEnqueueElapsedMs.map { String(format: "%.1fms", $0) } ?? "-"
         let pres = model.firstPresentElapsedMs.map { String(format: "%.1fms", $0) } ?? "-"
-        let hw = model.hardwareAccelerated.map { $0 ? "HW" : "SW" } ?? "-"
-        return "attempt=#\(model.attemptId) size=\(model.videoDimensionsText) dec=\(hw) | conn=\(conn) decode=\(dec) present=\(pres)"
+        let hw: String
+        switch model.hardwareAccelerated {
+        case .some(true): hw = "HW"
+        case .some(false): hw = "SW"
+        case .none: hw = "unknown"
+        }
+        return "attempt=#\(model.attemptId) size=\(model.videoDimensionsText) dec=\(hw) | conn=\(conn) decode=\(dec) enqueue=\(enq) present=\(pres)"
     }
 }

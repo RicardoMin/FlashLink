@@ -10,25 +10,39 @@ import QuartzCore
 /// Presenter abstraction so PR 1 ships with `AVSampleBufferDisplayLayer` while keeping a clean
 /// seam to benchmark a Metal renderer (`CVMetalTextureCache` + `MTKView`) against the same stream.
 public protocol AppleVideoPresenting: AnyObject, Sendable {
+    /// Associates the presenter with a new streaming session token and resets format tracking.
+    func beginSession(token: UInt64)
+
+    /// Enqueues a decoded frame for display.
+    /// - `onEnqueued`: fires when the frame is accepted into the display layer queue.
+    /// - `onPresented`: fires only when the frame is confirmed committed onto a mounted, visible
+    ///   display layer without having been cleared in the meantime.
     func enqueue(
         _ frame: DecodedVideoFrame,
+        onEnqueued: @escaping @Sendable (_ width: Int, _ height: Int) -> Void,
         onPresented: @escaping @Sendable (_ width: Int, _ height: Int) -> Void
     ) -> Bool
 
-    func resetForFormatChange(generation: UInt64)
-    func flushAndClear()
+    /// Updates the minimum accepted format generation for the given session and clears stale imagery.
+    func resetForFormatChange(sessionToken: UInt64, generation: UInt64)
+
+    /// Clears displayed imagery without modifying decoder-owned format generation numbering.
+    /// Pass `sessionToken == nil` to clear unconditionally and invalidate the active session slot.
+    func flushAndClear(sessionToken: UInt64?)
 }
 
 /// System display-layer presenter using `AVSampleBufferDisplayLayer`.
 ///
-/// Operations against `AVSampleBufferDisplayLayer` (`enqueue`, `flushAndRemoveImage`) are
-/// thread-safe per AVFoundation and serialized on `presentQueue` so decoder callbacks never block
-/// on or deadlock against the main thread.
+/// Format generation numbering is solely owned by the decoder (`VideoToolboxDecoder`); this
+/// presenter isolates cross-session stale frames via `sessionToken` and never increments
+/// `activeGeneration` on `flushAndClear`, avoiding generation drift after repeated early failures.
 public final class AVSampleBufferDisplayLayerPresenter: AppleVideoPresenting, @unchecked Sendable {
     public let displayLayer: AVSampleBufferDisplayLayer
 
     private let presentQueue = DispatchQueue(label: "com.flashlink.apple-player.display-layer", qos: .userInteractive)
+    private var activeSessionToken: UInt64 = 0
     private var activeGeneration: UInt64 = 0
+    private var clearEpoch: UInt64 = 0
     private var lastPresentedSize: (width: Int, height: Int) = (0, 0)
 
     public init(displayLayer: AVSampleBufferDisplayLayer = AVSampleBufferDisplayLayer()) {
@@ -37,19 +51,40 @@ public final class AVSampleBufferDisplayLayerPresenter: AppleVideoPresenting, @u
         self.displayLayer.backgroundColor = CGColor(red: 0, green: 0, blue: 0, alpha: 1)
     }
 
-    public func resetForFormatChange(generation: UInt64) {
+    public func beginSession(token: UInt64) {
         presentQueue.sync {
-            if generation >= activeGeneration {
-                activeGeneration = generation
-                lastPresentedSize = (0, 0)
-            }
+            activeSessionToken = token
+            activeGeneration = 0
+            clearEpoch &+= 1
+            lastPresentedSize = (0, 0)
             flushLayerAndRemoveImageOnQueue()
         }
     }
 
-    public func flushAndClear() {
+    public func resetForFormatChange(sessionToken: UInt64, generation: UInt64) {
         presentQueue.sync {
-            activeGeneration &+= 1
+            guard sessionToken == activeSessionToken else { return }
+            if generation >= activeGeneration {
+                activeGeneration = generation
+                clearEpoch &+= 1
+                lastPresentedSize = (0, 0)
+                flushLayerAndRemoveImageOnQueue()
+            }
+        }
+    }
+
+    public func flushAndClear(sessionToken: UInt64? = nil) {
+        presentQueue.sync {
+            if let sessionToken, sessionToken != activeSessionToken {
+                return
+            }
+            if sessionToken == nil {
+                activeSessionToken = 0
+                activeGeneration = 0
+            }
+            // Increment clearEpoch to cancel any pending presentation confirmation,
+            // while NEVER altering decoder-owned activeGeneration.
+            clearEpoch &+= 1
             lastPresentedSize = (0, 0)
             flushLayerAndRemoveImageOnQueue()
         }
@@ -57,12 +92,14 @@ public final class AVSampleBufferDisplayLayerPresenter: AppleVideoPresenting, @u
 
     public func enqueue(
         _ frame: DecodedVideoFrame,
+        onEnqueued: @escaping @Sendable (_ width: Int, _ height: Int) -> Void,
         onPresented: @escaping @Sendable (_ width: Int, _ height: Int) -> Void
     ) -> Bool {
-        var didEnqueue = false
+        var enqueuedSnapshot: (token: UInt64, generation: UInt64, epoch: UInt64)?
 
         presentQueue.sync {
-            guard frame.formatGeneration >= activeGeneration else {
+            guard frame.sessionToken == activeSessionToken,
+                  frame.formatGeneration >= activeGeneration else {
                 return
             }
             if frame.formatGeneration > activeGeneration {
@@ -83,14 +120,61 @@ public final class AVSampleBufferDisplayLayerPresenter: AppleVideoPresenting, @u
             }
             if !isLayerFailedOnQueue() {
                 enqueueSampleBufferOnQueue(sampleBuffer)
-                didEnqueue = true
+                enqueuedSnapshot = (activeSessionToken, activeGeneration, clearEpoch)
             }
         }
 
-        if didEnqueue {
-            onPresented(frame.width, frame.height)
+        guard let snapshot = enqueuedSnapshot else {
+            return false
         }
-        return didEnqueue
+
+        onEnqueued(frame.width, frame.height)
+
+        // Confirm on-screen presentation asynchronously on the main thread after a CoreAnimation
+        // commit cycle. An unmounted display layer (superlayer == nil) or one flushed immediately
+        // after enqueue will NOT report `onPresented`.
+        let width = frame.width
+        let height = frame.height
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            guard self.isDisplayLayerMountedAndVisibleOnMain(),
+                  self.isSnapshotValid(snapshot) else {
+                return
+            }
+
+            CATransaction.begin()
+            CATransaction.setCompletionBlock { [weak self] in
+                guard let self else { return }
+                guard self.isDisplayLayerMountedAndVisibleOnMain(),
+                      self.isSnapshotValid(snapshot) else {
+                    return
+                }
+                onPresented(width, height)
+            }
+            self.displayLayer.setNeedsDisplay()
+            CATransaction.commit()
+        }
+
+        return true
+    }
+
+    private func isSnapshotValid(_ snapshot: (token: UInt64, generation: UInt64, epoch: UInt64)) -> Bool {
+        presentQueue.sync {
+            activeSessionToken == snapshot.token &&
+            activeGeneration == snapshot.generation &&
+            clearEpoch == snapshot.epoch &&
+            !isLayerFailedOnQueue()
+        }
+    }
+
+    private func isDisplayLayerMountedAndVisibleOnMain() -> Bool {
+        guard displayLayer.superlayer != nil,
+              !displayLayer.isHidden,
+              displayLayer.bounds.width > 0,
+              displayLayer.bounds.height > 0 else {
+            return false
+        }
+        return true
     }
 
     private func isLayerFailedOnQueue() -> Bool {

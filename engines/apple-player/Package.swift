@@ -8,23 +8,96 @@ let packageDir = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
 let repoRoot = packageDir.deletingLastPathComponent().deletingLastPathComponent()
 let clientCoreSrcDir = repoRoot.appendingPathComponent("engines/client-core/src").path
 
-func defaultPrebuiltLibDir() -> String {
+// Preferred cross-platform path: XCFramework built by `scripts/build-client-core.sh --xcframework`
+// and staged at `engines/apple-player/.prebuilt/FlashLinkClientCore.xcframework`.
+// SwiftPM / Xcode automatically selects the exact slice for macOS, iOS device, and iOS Simulator
+// without relying on host architecture macros or environment variables.
+let stagedXCFrameworkRelPath = ".prebuilt/FlashLinkClientCore.xcframework"
+let stagedXCFrameworkAbsPath = packageDir.appendingPathComponent(stagedXCFrameworkRelPath).path
+let useXCFramework = FileManager.default.fileExists(atPath: stagedXCFrameworkAbsPath)
+
+// Fallback for macOS-only local builds without Xcode (CommandLineTools only):
+// Scoped strictly to `.when(platforms: [.macOS])` so iOS device/simulator builds can NEVER
+// accidentally link a macOS static archive.
+func macOSFallbackLibDir() -> String {
+    if let envDir = ProcessInfo.processInfo.environment["FLASHLINK_APPLE_MACOS_CLIENT_CORE_LIB_DIR"],
+       !envDir.isEmpty {
+        return envDir
+    }
     if let envDir = ProcessInfo.processInfo.environment["FLASHLINK_APPLE_CLIENT_CORE_LIB_DIR"],
        !envDir.isEmpty {
         return envDir
     }
     #if arch(arm64)
-    let hostSlice = "macos-arm64"
+    let macSlice = "macos-arm64"
     #else
-    let hostSlice = "macos-x86_64"
+    let macSlice = "macos-x86_64"
     #endif
     return repoRoot
         .appendingPathComponent("target/apple-player/prebuilt")
-        .appendingPathComponent(hostSlice)
+        .appendingPathComponent(macSlice)
         .path
 }
 
-let prebuiltLibDir = defaultPrebuiltLibDir()
+var targets: [Target] = []
+var cBridgeDeps: [Target.Dependency] = []
+var cBridgeCSettings: [CSetting] = []
+var cBridgeLinkerSettings: [LinkerSetting] = []
+
+if useXCFramework {
+    targets.append(
+        .binaryTarget(
+            name: "FlashLinkClientCoreBinary",
+            path: stagedXCFrameworkRelPath
+        )
+    )
+    cBridgeDeps.append("FlashLinkClientCoreBinary")
+} else {
+    cBridgeCSettings.append(
+        .unsafeFlags(["-I", clientCoreSrcDir])
+    )
+    cBridgeLinkerSettings.append(
+        .unsafeFlags(["-L", macOSFallbackLibDir()], .when(platforms: [.macOS]))
+    )
+    cBridgeLinkerSettings.append(
+        .linkedLibrary("flashlink-client-core-all", .when(platforms: [.macOS]))
+    )
+    if let iosLibDir = ProcessInfo.processInfo.environment["FLASHLINK_APPLE_IOS_CLIENT_CORE_LIB_DIR"],
+       !iosLibDir.isEmpty {
+        cBridgeLinkerSettings.append(
+            .unsafeFlags(["-L", iosLibDir], .when(platforms: [.iOS]))
+        )
+        cBridgeLinkerSettings.append(
+            .linkedLibrary("flashlink-client-core-all", .when(platforms: [.iOS]))
+        )
+    }
+}
+
+targets.append(contentsOf: [
+    .target(
+        name: "CFlashLinkClientCore",
+        dependencies: cBridgeDeps,
+        path: "Sources/CFlashLinkClientCore",
+        publicHeadersPath: "include",
+        cSettings: cBridgeCSettings,
+        linkerSettings: cBridgeLinkerSettings
+    ),
+    .target(
+        name: "FlashLinkApplePlayer",
+        dependencies: ["CFlashLinkClientCore"],
+        path: "Sources/FlashLinkApplePlayer"
+    ),
+    .executableTarget(
+        name: "FlashLinkApplePlayerDemo",
+        dependencies: ["FlashLinkApplePlayer"],
+        path: "Sources/FlashLinkApplePlayerDemo"
+    ),
+    .testTarget(
+        name: "FlashLinkApplePlayerTests",
+        dependencies: ["FlashLinkApplePlayer", "CFlashLinkClientCore"],
+        path: "Tests/FlashLinkApplePlayerTests"
+    ),
+])
 
 let package = Package(
     name: "FlashLinkApplePlayer",
@@ -42,33 +115,5 @@ let package = Package(
             targets: ["FlashLinkApplePlayerDemo"]
         ),
     ],
-    targets: [
-        .target(
-            name: "CFlashLinkClientCore",
-            path: "Sources/CFlashLinkClientCore",
-            publicHeadersPath: "include",
-            cSettings: [
-                .unsafeFlags(["-I", clientCoreSrcDir]),
-            ],
-            linkerSettings: [
-                .unsafeFlags(["-L", prebuiltLibDir]),
-                .linkedLibrary("flashlink-client-core-all"),
-            ]
-        ),
-        .target(
-            name: "FlashLinkApplePlayer",
-            dependencies: ["CFlashLinkClientCore"],
-            path: "Sources/FlashLinkApplePlayer"
-        ),
-        .executableTarget(
-            name: "FlashLinkApplePlayerDemo",
-            dependencies: ["FlashLinkApplePlayer"],
-            path: "Sources/FlashLinkApplePlayerDemo"
-        ),
-        .testTarget(
-            name: "FlashLinkApplePlayerTests",
-            dependencies: ["FlashLinkApplePlayer", "CFlashLinkClientCore"],
-            path: "Tests/FlashLinkApplePlayerTests"
-        ),
-    ]
+    targets: targets
 )

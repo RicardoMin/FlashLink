@@ -38,28 +38,21 @@ public final class ProcessStreamingSessionGate: @unchecked Sendable {
     }
 }
 
-/// Shared Apple native streaming player controller for iOS, iPadOS, and macOS.
+/// Owns all synchronized session state and asynchronous start/teardown execution independently
+/// of `AppleStreamPlayer`'s ARC lifetime.
 ///
-/// Lifecycle guarantees (Issue #147):
-/// 1. At most one active C streaming session in the process at a time.
-/// 2. Every emitted event carries the #146 `attemptId`; late callbacks from older sessions are ignored.
-/// 3. Tracks three distinct timestamps: connection established, first frame decoded, and first
-///    frame presented. Business-level "first frame" corresponds strictly to presentation.
-/// 4. Cancelling during startup invokes `LiInterruptConnection` and waits for `LiStartConnection`
-///    to return before allowing a subsequent session to start.
-/// 5. Stopping an established stream is serialized so `LiStopConnection` is called at most once,
-///    and user-initiated stop never relies on a remote termination callback to complete cleanup.
-/// 6. Clearly distinguishes connection setup failure, missing video packets (`-100`/`-101`),
-///    local decode failure, stream interruption, and user close.
-public final class AppleStreamPlayer: @unchecked Sendable {
-    private enum SessionPhase {
+/// Keeping teardown state in a dedicated coordinator ensures that dropping the last strong
+/// reference to `AppleStreamPlayer` (triggering `deinit -> stopAndWait()`) never deadlocks
+/// waiting on a weak-`self` closure.
+private final class PlayerSessionCoordinator: @unchecked Sendable {
+    enum SessionPhase {
         case starting
         case established
         case stopping
         case finished
     }
 
-    private final class ActiveSession: @unchecked Sendable {
+    final class ActiveSession: @unchecked Sendable {
         let token: UInt64
         let params: AppleStreamLaunchParameters
         var phase: SessionPhase = .starting
@@ -81,27 +74,27 @@ public final class AppleStreamPlayer: @unchecked Sendable {
         }
     }
 
-    private let backend: StreamingCoreBackend
-    private let decoder: AppleVideoDecoding
-    private let presenter: AppleVideoPresenting
-    private let clock: MonotonicClock
-    private let sessionGate: ProcessStreamingSessionGate
+    let backend: StreamingCoreBackend
+    let decoder: AppleVideoDecoding
+    let presenter: AppleVideoPresenting
+    let clock: MonotonicClock
+    let sessionGate: ProcessStreamingSessionGate
 
-    private let stateLock = NSLock()
-    private let startQueue = DispatchQueue(label: "com.flashlink.apple-player.start", qos: .userInitiated)
-    private let stopQueue = DispatchQueue(label: "com.flashlink.apple-player.stop", qos: .userInitiated)
-    private let eventQueue = DispatchQueue(label: "com.flashlink.apple-player.events", qos: .userInitiated)
+    let stateLock = NSLock()
+    let startQueue = DispatchQueue(label: "com.flashlink.apple-player.start", qos: .userInitiated)
+    let stopQueue = DispatchQueue(label: "com.flashlink.apple-player.stop", qos: .userInitiated)
+    let eventQueue = DispatchQueue(label: "com.flashlink.apple-player.events", qos: .userInitiated)
 
-    private var nextToken: UInt64 = 1
-    private var activeSession: ActiveSession?
-    private var eventHandler: (@Sendable (PlayerEvent) -> Void)?
+    var nextToken: UInt64 = 1
+    var activeSession: ActiveSession?
+    var eventHandler: (@Sendable (PlayerEvent) -> Void)?
 
-    public init(
-        backend: StreamingCoreBackend = ClientCoreStreamingBackend(),
-        decoder: AppleVideoDecoding = VideoToolboxDecoder(),
-        presenter: AppleVideoPresenting = AVSampleBufferDisplayLayerPresenter(),
-        clock: MonotonicClock = SystemMonotonicClock(),
-        sessionGate: ProcessStreamingSessionGate = .shared
+    init(
+        backend: StreamingCoreBackend,
+        decoder: AppleVideoDecoding,
+        presenter: AppleVideoPresenting,
+        clock: MonotonicClock,
+        sessionGate: ProcessStreamingSessionGate
     ) {
         self.backend = backend
         self.decoder = decoder
@@ -110,17 +103,13 @@ public final class AppleStreamPlayer: @unchecked Sendable {
         self.sessionGate = sessionGate
     }
 
-    deinit {
-        stopAndWait()
-    }
-
-    public func setEventHandler(_ handler: (@Sendable (PlayerEvent) -> Void)?) {
+    func setEventHandler(_ handler: (@Sendable (PlayerEvent) -> Void)?) {
         stateLock.lock()
         eventHandler = handler
         stateLock.unlock()
     }
 
-    public var lifecycleState: PlayerLifecycleState {
+    var lifecycleState: PlayerLifecycleState {
         stateLock.lock()
         defer { stateLock.unlock() }
         guard let session = activeSession else { return .idle }
@@ -139,22 +128,19 @@ public final class AppleStreamPlayer: @unchecked Sendable {
         }
     }
 
-    /// True only while an established session is active and not stopping.
-    public var isAcceptingInput: Bool {
+    var isAcceptingInput: Bool {
         stateLock.lock()
         defer { stateLock.unlock() }
         return activeSession?.acceptingInput ?? false
     }
 
-    public var currentTimeline: PlayerTimelineSnapshot? {
+    var currentTimeline: PlayerTimelineSnapshot? {
         stateLock.lock()
         defer { stateLock.unlock() }
         return activeSession?.timeline.snapshot()
     }
 
-    /// Starts a new streaming attempt. Throws `sessionAlreadyActive` if another session is
-    /// currently running, starting, or still winding down.
-    public func start(with params: AppleStreamLaunchParameters) throws {
+    func start(with params: AppleStreamLaunchParameters) throws {
         try params.validate()
 
         stateLock.lock()
@@ -175,29 +161,24 @@ public final class AppleStreamPlayer: @unchecked Sendable {
         activeSession = session
         stateLock.unlock()
 
-        presenter.flushAndClear()
+        presenter.beginSession(token: token)
 
         let callbacks = makeCoreCallbacks(for: session)
-        startQueue.async { [weak self] in
-            self?.runStartConnection(session: session, callbacks: callbacks)
+        startQueue.async {
+            self.runStartConnection(session: session, callbacks: callbacks)
         }
     }
 
-    /// Requests an asynchronous user-initiated stop (or cancellation during startup).
-    /// Safe to call multiple times; never relies on a remote termination callback.
-    public func stop() {
+    func stop() {
         _ = initiateStop(reason: .userClosed, emitFailure: nil)
     }
 
-    /// Stops the active session (if any) and blocks until `LiStartConnection` (if in flight),
-    /// serialized `LiStopConnection`, decoder shutdown, and presenter flush have all completed.
-    public func stopAndWait() {
+    func stopAndWait() {
         let group = initiateStop(reason: .userClosed, emitFailure: nil)
         group?.wait()
     }
 
-    /// Waits for the currently active session (if any) to reach `.idle` without requesting a stop.
-    public func waitUntilStopped() {
+    func waitUntilStopped() {
         stateLock.lock()
         let group = activeSession?.completionGroup
         stateLock.unlock()
@@ -355,8 +336,10 @@ public final class AppleStreamPlayer: @unchecked Sendable {
     }
 
     private func scheduleEstablishedTeardown(session: ActiveSession, reason: PlayerStopReason) {
-        stopQueue.async { [weak self] in
-            self?.finalizeSessionResources(session: session, reason: reason, callCoreStop: true)
+        // Strong capture of `self` (the coordinator, NOT AppleStreamPlayer) guarantees teardown
+        // always finishes and releases `completionGroup` and `sessionGate` even during player deinit.
+        stopQueue.async {
+            self.finalizeSessionResources(session: session, reason: reason, callCoreStop: true)
         }
     }
 
@@ -367,7 +350,7 @@ public final class AppleStreamPlayer: @unchecked Sendable {
     ) {
         backend.detachCallbacks(token: session.token)
         decoder.shutdown()
-        presenter.flushAndClear()
+        presenter.flushAndClear(sessionToken: session.token)
 
         if callCoreStop {
             backend.stopConnection()
@@ -375,7 +358,7 @@ public final class AppleStreamPlayer: @unchecked Sendable {
 
         // Re-flush after core stop in case any frame raced right before detach.
         decoder.shutdown()
-        presenter.flushAndClear()
+        presenter.flushAndClear(sessionToken: session.token)
 
         var snapshot: PlayerTimelineSnapshot?
         var shouldNotify = false
@@ -512,9 +495,9 @@ public final class AppleStreamPlayer: @unchecked Sendable {
                     onFrameDecoded: { [weak self] frame in
                         self?.handleDecodedFrame(token: token, attemptId: attemptId, frame: frame)
                     },
-                    onFormatChanged: { [weak self] generation, newWidth, newHeight in
-                        guard let self, self.isTokenCurrentAndActive(token) else { return }
-                        self.presenter.resetForFormatChange(generation: generation)
+                    onFormatChanged: { [weak self] sessionToken, generation, newWidth, newHeight in
+                        guard let self, self.isTokenCurrentAndActive(token), sessionToken == token else { return }
+                        self.presenter.resetForFormatChange(sessionToken: sessionToken, generation: generation)
                         self.emit(.videoSizeChanged(
                             attemptId: attemptId,
                             width: newWidth,
@@ -541,6 +524,7 @@ public final class AppleStreamPlayer: @unchecked Sendable {
                 )
 
                 let ok = self.decoder.configure(
+                    sessionToken: token,
                     codec: codec,
                     initialWidth: Int(width),
                     initialHeight: Int(height),
@@ -556,7 +540,7 @@ public final class AppleStreamPlayer: @unchecked Sendable {
             onVideoCleanup: { [weak self] cbToken in
                 guard let self, self.isTokenCurrentAndActive(cbToken) else { return }
                 self.decoder.shutdown()
-                self.presenter.flushAndClear()
+                self.presenter.flushAndClear(sessionToken: cbToken)
             },
             onSubmitDecodeUnit: { [weak self] cbToken, unit in
                 guard let self else { return .ok }
@@ -599,27 +583,51 @@ public final class AppleStreamPlayer: @unchecked Sendable {
             ))
         }
 
-        let enqueued = presenter.enqueue(frame) { [weak self] presentedWidth, presentedHeight in
-            guard let self else { return }
-            let presentNow = self.clock.nowNanoseconds()
-            var firstPresentElapsedMs: Double?
+        let enqueued = presenter.enqueue(
+            frame,
+            onEnqueued: { [weak self] enqueuedWidth, enqueuedHeight in
+                guard let self else { return }
+                let enqueueNow = self.clock.nowNanoseconds()
+                var firstEnqueueElapsedMs: Double?
 
-            self.stateLock.lock()
-            if let active = self.activeSession, active.token == token, !active.stopRequested {
-                firstPresentElapsedMs = active.timeline.recordFramePresented(at: presentNow)
-            }
-            self.stateLock.unlock()
+                self.stateLock.lock()
+                if let active = self.activeSession, active.token == token, !active.stopRequested {
+                    firstEnqueueElapsedMs = active.timeline.recordFrameEnqueued(at: enqueueNow)
+                }
+                self.stateLock.unlock()
 
-            if let firstPresentElapsedMs {
-                self.emit(.firstFramePresented(
-                    attemptId: attemptId,
-                    width: presentedWidth,
-                    height: presentedHeight,
-                    elapsedMs: firstPresentElapsedMs,
-                    timestampNs: presentNow
-                ))
+                if let firstEnqueueElapsedMs {
+                    self.emit(.firstFrameEnqueued(
+                        attemptId: attemptId,
+                        width: enqueuedWidth,
+                        height: enqueuedHeight,
+                        elapsedMs: firstEnqueueElapsedMs,
+                        timestampNs: enqueueNow
+                    ))
+                }
+            },
+            onPresented: { [weak self] presentedWidth, presentedHeight in
+                guard let self else { return }
+                let presentNow = self.clock.nowNanoseconds()
+                var firstPresentElapsedMs: Double?
+
+                self.stateLock.lock()
+                if let active = self.activeSession, active.token == token, !active.stopRequested {
+                    firstPresentElapsedMs = active.timeline.recordFramePresented(at: presentNow)
+                }
+                self.stateLock.unlock()
+
+                if let firstPresentElapsedMs {
+                    self.emit(.firstFramePresented(
+                        attemptId: attemptId,
+                        width: presentedWidth,
+                        height: presentedHeight,
+                        elapsedMs: firstPresentElapsedMs,
+                        timestampNs: presentNow
+                    ))
+                }
             }
-        }
+        )
 
         if !enqueued {
             stateLock.lock()
@@ -656,7 +664,7 @@ public final class AppleStreamPlayer: @unchecked Sendable {
         if let current = activeSession, current.token == cbToken, !current.stopRequested {
             current.lastStageFailure = failure
         }
-        stateLock.unlock()
+        self.stateLock.unlock()
     }
 
     private func emit(_ event: PlayerEvent) {
@@ -667,5 +675,83 @@ public final class AppleStreamPlayer: @unchecked Sendable {
         eventQueue.async {
             handler(event)
         }
+    }
+}
+
+/// Shared Apple native streaming player controller for iOS, iPadOS, and macOS.
+///
+/// Lifecycle guarantees (Issue #147):
+/// 1. At most one active C streaming session in the process at a time.
+/// 2. Every emitted event carries the #146 `attemptId`; late callbacks from older sessions are ignored.
+/// 3. Tracks distinct milestones: connection established, first frame decoded, first frame enqueued,
+///    and first frame presented. Business-level "first frame" corresponds strictly to presentation.
+/// 4. Cancelling during startup invokes `LiInterruptConnection` and waits for `LiStartConnection`
+///    to return before allowing a subsequent session to start.
+/// 5. Stopping an established stream is serialized so `LiStopConnection` is called at most once,
+///    and user-initiated stop / player deinit never deadlocks or depends on remote termination.
+/// 6. Clearly distinguishes connection setup failure, missing video packets (`-100`/`-101`),
+///    local decode failure, stream interruption, and user close.
+public final class AppleStreamPlayer: @unchecked Sendable {
+    private let coordinator: PlayerSessionCoordinator
+
+    public init(
+        backend: StreamingCoreBackend = ClientCoreStreamingBackend(),
+        decoder: AppleVideoDecoding = VideoToolboxDecoder(),
+        presenter: AppleVideoPresenting = AVSampleBufferDisplayLayerPresenter(),
+        clock: MonotonicClock = SystemMonotonicClock(),
+        sessionGate: ProcessStreamingSessionGate = .shared
+    ) {
+        self.coordinator = PlayerSessionCoordinator(
+            backend: backend,
+            decoder: decoder,
+            presenter: presenter,
+            clock: clock,
+            sessionGate: sessionGate
+        )
+    }
+
+    deinit {
+        coordinator.setEventHandler(nil)
+        coordinator.stopAndWait()
+    }
+
+    public func setEventHandler(_ handler: (@Sendable (PlayerEvent) -> Void)?) {
+        coordinator.setEventHandler(handler)
+    }
+
+    public var lifecycleState: PlayerLifecycleState {
+        coordinator.lifecycleState
+    }
+
+    /// True only while an established session is active and not stopping.
+    public var isAcceptingInput: Bool {
+        coordinator.isAcceptingInput
+    }
+
+    public var currentTimeline: PlayerTimelineSnapshot? {
+        coordinator.currentTimeline
+    }
+
+    /// Starts a new streaming attempt. Throws `sessionAlreadyActive` if another session is
+    /// currently running, starting, or still winding down.
+    public func start(with params: AppleStreamLaunchParameters) throws {
+        try coordinator.start(with: params)
+    }
+
+    /// Requests an asynchronous user-initiated stop (or cancellation during startup).
+    /// Safe to call multiple times; never relies on a remote termination callback.
+    public func stop() {
+        coordinator.stop()
+    }
+
+    /// Stops the active session (if any) and blocks until `LiStartConnection` (if in flight),
+    /// serialized `LiStopConnection`, decoder shutdown, and presenter flush have all completed.
+    public func stopAndWait() {
+        coordinator.stopAndWait()
+    }
+
+    /// Waits for the currently active session (if any) to reach `.idle` without requesting a stop.
+    public func waitUntilStopped() {
+        coordinator.waitUntilStopped()
     }
 }

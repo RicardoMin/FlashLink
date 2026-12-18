@@ -11,23 +11,27 @@ public struct DecodedVideoFrame: @unchecked Sendable {
     public let presentationTimeStamp: CMTime
     public let width: Int
     public let height: Int
+    public let sessionToken: UInt64
     public let formatGeneration: UInt64
     public let isKeyFrame: Bool
-    public let hardwareAccelerated: Bool
+    /// `nil` when hardware acceleration status is unavailable (e.g. iOS 16 or query failure).
+    public let hardwareAccelerated: Bool?
 
     public init(
         pixelBuffer: CVPixelBuffer,
         presentationTimeStamp: CMTime,
         width: Int,
         height: Int,
+        sessionToken: UInt64 = 1,
         formatGeneration: UInt64,
         isKeyFrame: Bool,
-        hardwareAccelerated: Bool
+        hardwareAccelerated: Bool?
     ) {
         self.pixelBuffer = pixelBuffer
         self.presentationTimeStamp = presentationTimeStamp
         self.width = width
         self.height = height
+        self.sessionToken = sessionToken
         self.formatGeneration = formatGeneration
         self.isKeyFrame = isKeyFrame
         self.hardwareAccelerated = hardwareAccelerated
@@ -36,13 +40,13 @@ public struct DecodedVideoFrame: @unchecked Sendable {
 
 public struct VideoDecoderCallbacks: Sendable {
     public var onFrameDecoded: @Sendable (_ frame: DecodedVideoFrame) -> Void
-    public var onFormatChanged: @Sendable (_ generation: UInt64, _ width: Int, _ height: Int) -> Void
+    public var onFormatChanged: @Sendable (_ sessionToken: UInt64, _ generation: UInt64, _ width: Int, _ height: Int) -> Void
     public var onDecodeFailure: @Sendable (_ isFirstFrame: Bool, _ osStatus: OSStatus, _ message: String) -> Void
     public var onFrameDropped: @Sendable () -> Void
 
     public init(
         onFrameDecoded: @escaping @Sendable (DecodedVideoFrame) -> Void,
-        onFormatChanged: @escaping @Sendable (UInt64, Int, Int) -> Void,
+        onFormatChanged: @escaping @Sendable (UInt64, UInt64, Int, Int) -> Void,
         onDecodeFailure: @escaping @Sendable (Bool, OSStatus, String) -> Void,
         onFrameDropped: @escaping @Sendable () -> Void
     ) {
@@ -54,7 +58,13 @@ public struct VideoDecoderCallbacks: Sendable {
 }
 
 public protocol AppleVideoDecoding: AnyObject, Sendable {
-    func configure(codec: AppleVideoCodec, initialWidth: Int, initialHeight: Int, callbacks: VideoDecoderCallbacks) -> Bool
+    func configure(
+        sessionToken: UInt64,
+        codec: AppleVideoCodec,
+        initialWidth: Int,
+        initialHeight: Int,
+        callbacks: VideoDecoderCallbacks
+    ) -> Bool
     func submit(_ unit: EncodedVideoUnit) -> DecodeSubmissionResult
     func shutdown()
 }
@@ -64,9 +74,9 @@ public protocol AppleVideoDecoding: AnyObject, Sendable {
 /// Key invariants:
 /// - Explicit buffer ownership: incoming Annex B bytes are converted and copied into an owned
 ///   CMBlockBuffer before invoking asynchronous VTDecompressionSessionDecodeFrame.
-/// - Format / resolution change safety: changing SPS/PPS/VPS increments `formatGeneration`,
-///   notifies the presenter to flush stale imagery, invalidates the previous VT session, and
-///   drops any late callbacks belonging to older generations.
+/// - Single authority for `formatGeneration`: each configured session starts its format generation
+///   at 0 and increments to 1, 2, ... on parameter-set / resolution changes, paired with `sessionToken`
+///   to isolate frames across sessions.
 /// - Clean shutdown: `shutdown()` synchronously invalidates the session on the decode queue and
 ///   suppresses all subsequent callbacks.
 public final class VideoToolboxDecoder: AppleVideoDecoding, @unchecked Sendable {
@@ -77,12 +87,20 @@ public final class VideoToolboxDecoder: AppleVideoDecoding, @unchecked Sendable 
     }
 
     private final class DecodeFrameContext {
+        let sessionToken: UInt64
         let generation: UInt64
         let isKeyFrame: Bool
         let presentationTimeStamp: CMTime
-        let hardwareAccelerated: Bool
+        let hardwareAccelerated: Bool?
 
-        init(generation: UInt64, isKeyFrame: Bool, presentationTimeStamp: CMTime, hardwareAccelerated: Bool) {
+        init(
+            sessionToken: UInt64,
+            generation: UInt64,
+            isKeyFrame: Bool,
+            presentationTimeStamp: CMTime,
+            hardwareAccelerated: Bool?
+        ) {
+            self.sessionToken = sessionToken
             self.generation = generation
             self.isKeyFrame = isKeyFrame
             self.presentationTimeStamp = presentationTimeStamp
@@ -95,6 +113,7 @@ public final class VideoToolboxDecoder: AppleVideoDecoding, @unchecked Sendable 
 
     // Protected by stateLock for cross-thread access from VT output callback and shutdown.
     private var isShutdown = false
+    private var activeSessionToken: UInt64 = 0
     private var activeGeneration: UInt64 = 0
     private var hasDecodedAnyFrame = false
     private var consecutiveDecodeErrors = 0
@@ -106,7 +125,7 @@ public final class VideoToolboxDecoder: AppleVideoDecoding, @unchecked Sendable 
     private var decompressionSession: VTDecompressionSession?
     private var parameterSignature: ParameterSetSignature?
     private var currentDimensions = CMVideoDimensions(width: 0, height: 0)
-    private var usingHardwareDecoder = false
+    private var usingHardwareDecoder: Bool?
     private var basePresentationTimeMs: UInt32?
     private var lastRelativePresentationTimeMs: Int64 = -1
 
@@ -120,6 +139,7 @@ public final class VideoToolboxDecoder: AppleVideoDecoding, @unchecked Sendable 
     }
 
     public func configure(
+        sessionToken: UInt64,
         codec: AppleVideoCodec,
         initialWidth: Int,
         initialHeight: Int,
@@ -132,11 +152,12 @@ public final class VideoToolboxDecoder: AppleVideoDecoding, @unchecked Sendable 
             self.basePresentationTimeMs = nil
             self.lastRelativePresentationTimeMs = -1
             self.parameterSignature = nil
-            self.usingHardwareDecoder = false
+            self.usingHardwareDecoder = nil
 
             stateLock.lock()
             self.isShutdown = false
-            self.activeGeneration &+= 1
+            self.activeSessionToken = sessionToken
+            self.activeGeneration = 0
             self.hasDecodedAnyFrame = false
             self.consecutiveDecodeErrors = 0
             self.callbacks = callbacks
@@ -200,10 +221,12 @@ public final class VideoToolboxDecoder: AppleVideoDecoding, @unchecked Sendable 
             }
 
             stateLock.lock()
+            let sessionToken = activeSessionToken
             let generation = activeGeneration
             stateLock.unlock()
 
             let frameContext = DecodeFrameContext(
+                sessionToken: sessionToken,
                 generation: generation,
                 isKeyFrame: unit.isKeyFrame || parsed.containsKeyFrameSlice,
                 presentationTimeStamp: pts,
@@ -276,6 +299,7 @@ public final class VideoToolboxDecoder: AppleVideoDecoding, @unchecked Sendable 
         // belonging to the old dimensions/format is discarded immediately.
         stateLock.lock()
         activeGeneration &+= 1
+        let sessionToken = activeSessionToken
         let nextGeneration = activeGeneration
         let cb = callbacks
         stateLock.unlock()
@@ -316,23 +340,25 @@ public final class VideoToolboxDecoder: AppleVideoDecoding, @unchecked Sendable 
 
         VTSessionSetProperty(createdSession, key: kVTDecompressionPropertyKey_RealTime, value: kCFBooleanTrue)
 
-        var hwProp: Unmanaged<CFBoolean>?
-        let hwStatus = withUnsafeMutablePointer(to: &hwProp) { ptr in
-            VTSessionCopyProperty(
-                createdSession,
-                key: kVTDecompressionPropertyKey_UsingHardwareAcceleratedVideoDecoder,
-                allocator: kCFAllocatorDefault,
-                valueOut: UnsafeMutableRawPointer(ptr)
-            )
-        }
-        if hwStatus == noErr, let cfBool = hwProp?.takeRetainedValue() {
-            usingHardwareDecoder = CFBooleanGetValue(cfBool)
+        // kVTDecompressionPropertyKey_UsingHardwareAcceleratedVideoDecoder is available on
+        // iOS 17.0+ and macOS 10.9+. On iOS 16 or if the query fails, report unknown (`nil`).
+        if #available(iOS 17.0, macOS 10.9, *) {
+            var hwProp: Unmanaged<CFBoolean>?
+            let hwStatus = withUnsafeMutablePointer(to: &hwProp) { ptr in
+                VTSessionCopyProperty(
+                    createdSession,
+                    key: kVTDecompressionPropertyKey_UsingHardwareAcceleratedVideoDecoder,
+                    allocator: kCFAllocatorDefault,
+                    valueOut: UnsafeMutableRawPointer(ptr)
+                )
+            }
+            if hwStatus == noErr, let cfBool = hwProp?.takeRetainedValue() {
+                usingHardwareDecoder = CFBooleanGetValue(cfBool)
+            } else {
+                usingHardwareDecoder = nil
+            }
         } else {
-            #if os(iOS) && !targetEnvironment(simulator)
-            usingHardwareDecoder = true
-            #else
-            usingHardwareDecoder = false
-            #endif
+            usingHardwareDecoder = nil
         }
 
         formatDescription = newFormat
@@ -340,7 +366,7 @@ public final class VideoToolboxDecoder: AppleVideoDecoding, @unchecked Sendable 
         parameterSignature = signature
         currentDimensions = newDimensions
 
-        cb?.onFormatChanged(nextGeneration, Int(newDimensions.width), Int(newDimensions.height))
+        cb?.onFormatChanged(sessionToken, nextGeneration, Int(newDimensions.width), Int(newDimensions.height))
         return noErr
     }
 
@@ -547,8 +573,10 @@ public final class VideoToolboxDecoder: AppleVideoDecoding, @unchecked Sendable 
         presentationTimeStamp: CMTime
     ) {
         stateLock.lock()
-        if isShutdown || frameContext.generation != activeGeneration {
-            // Discard stale frames from older format generations or after shutdown.
+        if isShutdown ||
+            frameContext.sessionToken != activeSessionToken ||
+            frameContext.generation != activeGeneration {
+            // Discard stale frames from older sessions, older format generations, or after shutdown.
             stateLock.unlock()
             return
         }
@@ -574,7 +602,9 @@ public final class VideoToolboxDecoder: AppleVideoDecoding, @unchecked Sendable 
         }
 
         stateLock.lock()
-        if isShutdown || frameContext.generation != activeGeneration {
+        if isShutdown ||
+            frameContext.sessionToken != activeSessionToken ||
+            frameContext.generation != activeGeneration {
             stateLock.unlock()
             return
         }
@@ -591,6 +621,7 @@ public final class VideoToolboxDecoder: AppleVideoDecoding, @unchecked Sendable 
             presentationTimeStamp: pts,
             width: width,
             height: height,
+            sessionToken: frameContext.sessionToken,
             formatGeneration: frameContext.generation,
             isKeyFrame: frameContext.isKeyFrame,
             hardwareAccelerated: frameContext.hardwareAccelerated

@@ -61,6 +61,12 @@ public protocol StreamingCoreBackend: Sendable {
 }
 
 /// Production backend backed directly by `engines/client-core` through `CFlashLinkClientCore`.
+///
+/// CallbackBox lifetime is reference-counted across the C bridge boundary:
+/// - Registration passes a +1 retained `CallbackBox` pointer to the C bridge slot.
+/// - Every C callback retains its own +1 reference under the bridge mutex inside `snapshot_bridge`
+///   and releases it after returning, so concurrent `detachCallbacks` can disable new dispatches
+///   without invalidating in-flight callbacks or deadlocking when called from a callback thread.
 public final class ClientCoreStreamingBackend: StreamingCoreBackend, @unchecked Sendable {
     private final class CallbackBox: @unchecked Sendable {
         let callbacks: StreamingCoreCallbacks
@@ -68,9 +74,6 @@ public final class ClientCoreStreamingBackend: StreamingCoreBackend, @unchecked 
             self.callbacks = callbacks
         }
     }
-
-    private let boxLock = NSLock()
-    private var activeBoxes: [UInt64: CallbackBox] = [:]
 
     public init() {}
 
@@ -80,14 +83,20 @@ public final class ClientCoreStreamingBackend: StreamingCoreBackend, @unchecked 
         callbacks: StreamingCoreCallbacks
     ) -> Int32 {
         let box = CallbackBox(callbacks)
-        boxLock.lock()
-        activeBoxes[token] = box
-        boxLock.unlock()
-
-        let rawContext = Unmanaged.passUnretained(box).toOpaque()
+        // Ownership of this +1 reference transfers to the C bridge slot and is released on detach
+        // or slot replacement, while each in-flight callback retains/releases its own reference.
+        let retainedContext = Unmanaged.passRetained(box).toOpaque()
 
         var cCallbacks = FLCoreCallbacks()
-        cCallbacks.context = rawContext
+        cCallbacks.context = retainedContext
+        cCallbacks.retain_context = { ctx in
+            guard let ctx else { return }
+            _ = Unmanaged<CallbackBox>.fromOpaque(ctx).retain()
+        }
+        cCallbacks.release_context = { ctx in
+            guard let ctx else { return }
+            Unmanaged<CallbackBox>.fromOpaque(ctx).release()
+        }
         cCallbacks.stage_starting = { ctx, tok, stage in
             guard let ctx else { return }
             let box = Unmanaged<CallbackBox>.fromOpaque(ctx).takeUnretainedValue()
@@ -213,9 +222,6 @@ public final class ClientCoreStreamingBackend: StreamingCoreBackend, @unchecked 
 
     public func detachCallbacks(token: UInt64) {
         fl_core_detach_callbacks(token)
-        boxLock.lock()
-        activeBoxes.removeValue(forKey: token)
-        boxLock.unlock()
     }
 
     public func requestIdrFrame() {
