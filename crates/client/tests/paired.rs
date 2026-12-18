@@ -9,6 +9,8 @@ const PORT: u16 = 47989;
 #[derive(Default)]
 struct Fake {
     opens: RefCell<Vec<Open>>,
+    open_results: RefCell<VecDeque<Result<(), Failure>>>,
+    recoveries: Cell<usize>,
     links: RefCell<Vec<Link>>,
     live: Rc<Cell<bool>>,
     cancel_open: Option<Rc<Request>>,
@@ -43,6 +45,10 @@ impl Platform for Fake {
             previous: self.previous,
             handle: (),
         }))
+    }
+
+    fn recovering(&self) {
+        self.recoveries.set(self.recoveries.get() + 1);
     }
 
     fn discover(&self, _: &str) -> Option<(String, u16)> {
@@ -336,6 +342,7 @@ impl Transport for Fake {
         assert!(!self.live.replace(true), "previous channel is still open");
         self.opens.borrow_mut().push(options);
         let handle = Lease(self.live.clone());
+        self.open_results.borrow_mut().pop_front().unwrap_or(Ok(()))?;
         if let Some(cancel) = &self.cancel_open {
             cancel.cancel();
         }
@@ -347,6 +354,11 @@ impl Transport for Fake {
             },
             unused_relay: !options.relay_only,
         })
+    }
+
+    fn diagnostic(&self, _: &Channel<Lease>) -> String {
+        assert!(self.live.get(), "bridge already released");
+        "ice_ready".into()
     }
 
     fn status(&self, _: &(), _: &Channel<Lease>) -> Result<Status<()>, Failure> {
@@ -465,4 +477,76 @@ fn interrupted_native_session_recovers_the_same_endpoint_with_a_new_attempt() {
     assert_eq!(*fake.saved.borrow(), [LOCAL, LOCAL]);
     assert_ne!(fake.attempts.borrow()[0], fake.attempts.borrow()[1]);
     assert!(fake.opens.borrow().is_empty());
+}
+
+#[test]
+fn recovery_retries_gather_timeout_but_not_an_invalid_relay() {
+    use flashlink_client::transport::{ChannelError, ChannelErrorKind};
+    for temporary in [true, false] {
+        let fake = Fake::default();
+        let error = ChannelError::new(ChannelErrorKind::RelayFailed, "gather", "trace");
+        let failure = if temporary { error.network_timeout() } else { error };
+        fake.open_results.borrow_mut().extend([Ok(()), Err(Failure::Channel(failure))]);
+        fake.scripts.borrow_mut().extend([
+            vec![Event::FirstFrame, Event::NetworkError("lost".into())],
+            vec![Event::FirstFrame, Event::UserClosed],
+        ]);
+        let result = bridge(&Request::default(), &fake, true);
+        if temporary {
+            result.unwrap();
+            assert_eq!(fake.opens.borrow().len(), 3);
+            assert_eq!(fake.recoveries.get(), 2);
+        } else {
+            assert!(matches!(result, Err(Failure::Channel(_))));
+            assert_eq!(fake.opens.borrow().len(), 2);
+        }
+        assert!(fake.opens.borrow().iter().all(|o| o.relay_only));
+        assert!(!fake.live.get());
+    }
+}
+
+#[test]
+fn lost_handshake_during_recovery_keeps_automatic_routing_and_backoff() {
+    let fake = Fake::default();
+    fake.scripts.borrow_mut().extend([
+        vec![Event::FirstFrame, Event::NetworkError("lost".into())],
+        vec![Event::NetworkError("RTSP".into())],
+        vec![Event::FirstFrame, Event::UserClosed],
+    ]);
+    bridge(&Request::default(), &fake, false).unwrap();
+    assert_eq!(fake.recoveries.get(), 2);
+    assert_eq!(fake.opens.borrow().len(), 3);
+    assert!(fake.opens.borrow().iter().all(|o| !o.relay_only));
+}
+
+#[test]
+fn failed_tls_after_direct_keeps_trace_and_original_error() {
+    let fake = Fake::default();
+    fake.responses.borrow_mut().extend([
+        Err(Failure::Transport("LAN".into())),
+        Err(Failure::Transport("public".into())),
+        Err(Failure::Transport("HTTPS".into())),
+        Err(Failure::Transport("relay HTTPS".into())),
+    ]);
+    let request = Request::default();
+    let result = request.run(&fake, "pc", DirectOptions::default(), Open::default());
+    assert_eq!(result, Err(Failure::Transport("relay HTTPS".into())));
+    assert!(!fake.live.get());
+    assert_eq!(
+        request.take_diagnostic().as_deref(),
+        Some("public\nice_ready\nHTTPS\nice_ready\nrelay HTTPS")
+    );
+}
+
+#[test]
+fn startup_relay_fallback_is_only_for_one_attempt() {
+    let fake = Fake::default();
+    fake.scripts.borrow_mut().extend([
+        vec![Event::NetworkError("RTSP".into())],
+        vec![Event::FirstFrame, Event::NetworkError("lost".into())],
+        vec![Event::FirstFrame, Event::UserClosed],
+    ]);
+    bridge(&Request::default(), &fake, false).unwrap();
+    let forced: Vec<_> = fake.opens.borrow().iter().map(|o| o.relay_only).collect();
+    assert_eq!(forced, [false, true, false]);
 }

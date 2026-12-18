@@ -58,6 +58,20 @@ public final class FlashLinkQuicExperimentTest {
                 FlashLinkQuicExperiment.choose(dir.toFile(), true, PIN, optional, ip);
                 throw new AssertionError("personal TURN accepted with experimental ICE");
             } catch (IOException expected) { }
+            Files.writeString(file, "quic-ice-turn-v1\n");
+            FlashLinkQuicExperiment relay = FlashLinkQuicExperiment.choose(dir.toFile(), true, PIN, forced, ip);
+            assert relay.wire == FlashLinkQuicDescription.Wire.TURN && relay.ice && relay.endpoint == null;
+            assert !relay.automatic && relay.selection().equals("quic-ice-turn-v1");
+            assert !relay.maySwitch("no_response", false, 100, 101);
+            assert !Arrays.equals(scope(relay), scope(ice));
+            assert FlashLinkQuicExperiment.choose(dir.toFile(), false, PIN, forced, ip) == null;
+            assert FlashLinkQuicExperiment.choose(dir.toFile(), true, null, forced, ip) == null;
+            for (FlashLinkTurn missing : new FlashLinkTurn[]{null, new FlashLinkTurn("turn.example", 3478, "u", "p", false)}) {
+                try {
+                    FlashLinkQuicExperiment.choose(dir.toFile(), true, PIN, missing, ip);
+                    throw new AssertionError("relay test accepted without required TURN");
+                } catch (IOException expected) { }
+            }
             assert !Arrays.equals(scope(auto), scope(v4));
             assert auto.maySwitch("no_response", false, 100, 101);
             assert !v4.maySwitch("no_response", false, 100, 101);
@@ -111,8 +125,10 @@ public final class FlashLinkQuicExperimentTest {
         assert FlashLinkQuicExperiment.safeStats(stats).equals(stats);
         assert FlashLinkQuicExperiment.safeStats(stats + "\nsecret").equals("state=unknown");
         String ice = stats + " path=ice_direct transport=quic-v2";
-        assert FlashLinkQuicExperiment.readyPath(FlashLinkQuicExperiment.safeStats(ice), false).equals("ice_direct");
-        assert FlashLinkQuicExperiment.readyPath(stats, false).equals("direct_udp");
+        assert FlashLinkQuicExperiment.readyPath(FlashLinkQuicExperiment.safeStats(ice), "direct_udp").equals("ice_direct");
+        String turn = stats + " path=personal_turn transport=quic-v2";
+        assert FlashLinkQuicExperiment.readyPath(FlashLinkQuicExperiment.safeStats(turn), "ice_direct").equals("personal_turn");
+        assert FlashLinkQuicExperiment.readyPath(stats, "personal_turn").equals("personal_turn");
         assert FlashLinkQuicExperiment.safeStats(ice + " secret").equals("state=unknown");
         assert FlashLinkQuicExperiment.safeStats(stats + " path=user-input transport=quic-v2").equals("state=unknown");
         assert !FlashLinkQuicExperiment.terminal(stats);

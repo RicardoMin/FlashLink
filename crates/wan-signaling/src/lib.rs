@@ -13,6 +13,10 @@ pub mod transport;
 pub const CLOCK_SKEW_SECS: u64 = 90;
 pub const MAX_DATA: usize = 32 * 1024;
 pub const PROTOCOL_VERSION: u8 = 2;
+/// A pinned HTTPS presence reply may advertise one extra, read-only wait.
+/// Old clients ignore the header. Old servers still see the original polls.
+pub const OFFER_WAIT_HEADER: &str = "flashlink-offer-wait";
+pub const OFFER_WAIT_SECS: u64 = 8;
 pub const SERVER_CAPABILITIES: &[&str] = &[
     "paired-v2",
     "client-turn",
@@ -20,6 +24,7 @@ pub const SERVER_CAPABILITIES: &[&str] = &[
     "paired-transport-v1",
     quic::CAPABILITY,
     ice::CAPABILITY,
+    ice::TURN_CAPABILITY,
 ];
 pub const PAIR_CODE_ALPHABET: &[u8] = b"23456789ABCDEFGHJKLMNPQRSTUVWXYZ";
 pub const PAIR_CODE_LEN: usize = 8;
@@ -37,6 +42,8 @@ pub enum Operation {
     PollTurnTransportV2,
     PollQuicIce,
     PollTurnQuicIce,
+    PollTurnQuicRelay,
+    WaitOffer,
     Locate,
     Offer,
     Answer,
@@ -58,6 +65,8 @@ impl Operation {
             "poll-turn-transport-v2" => Some(Self::PollTurnTransportV2),
             "poll-quic-ice" => Some(Self::PollQuicIce),
             "poll-turn-quic-ice" => Some(Self::PollTurnQuicIce),
+            "poll-turn-quic-relay" => Some(Self::PollTurnQuicRelay),
+            "wait-offer" => Some(Self::WaitOffer),
             "locate" => Some(Self::Locate),
             "offer" => Some(Self::Offer),
             "answer" => Some(Self::Answer),
@@ -80,6 +89,8 @@ impl Operation {
             Self::PollTurnTransportV2 => "poll-turn-transport-v2",
             Self::PollQuicIce => "poll-quic-ice",
             Self::PollTurnQuicIce => "poll-turn-quic-ice",
+            Self::PollTurnQuicRelay => "poll-turn-quic-relay",
+            Self::WaitOffer => "wait-offer",
             Self::Locate => "locate",
             Self::Offer => "offer",
             Self::Answer => "answer",
@@ -125,14 +136,26 @@ impl Operation {
     }
 
     pub fn supports_quic_ice(self) -> bool {
-        matches!(self, Self::PollQuicIce | Self::PollTurnQuicIce)
+        matches!(
+            self,
+            Self::PollQuicIce | Self::PollTurnQuicIce | Self::PollTurnQuicRelay
+        )
+    }
+
+    /// The older poll-turn-quic-ice supports direct ICE plus personal TURN
+    /// for bridge SDP. It cannot consume a relay-only QUIC offer.
+    pub fn supports_quic_relay(self) -> bool {
+        self == Self::PollTurnQuicRelay
     }
 
     /// The client supplies its own TURN service. The coordinator only signals.
     pub fn supports_client_turn(self) -> bool {
         matches!(
             self,
-            Self::PollTurn | Self::PollTurnTransportV2 | Self::PollTurnQuicIce
+            Self::PollTurn
+                | Self::PollTurnTransportV2
+                | Self::PollTurnQuicIce
+                | Self::PollTurnQuicRelay
         )
     }
 
@@ -253,6 +276,20 @@ impl Envelope {
         Operation::parse(&self.op)
     }
 
+    /// Bind the wait to the exact host registration, independently of
+    /// the wait request's own timestamp. A wait can never update the roster.
+    pub fn wait_registration(&self) -> Option<u64> {
+        if self.operation() != Some(Operation::WaitOffer)
+            || !self.client.is_empty()
+            || !self.session.is_empty()
+        {
+            return None;
+        }
+        let registered = self.data.parse::<u64>().ok()?;
+        (registered != 0 && registered <= self.time && registered.to_string() == self.data)
+            .then_some(registered)
+    }
+
     fn signer_id(&self) -> Result<&str, String> {
         if !lower_hex(&self.host, 64) || self.data.len() > MAX_DATA {
             return Err("invalid host or payload length".into());
@@ -260,6 +297,7 @@ impl Envelope {
         let client_ok = lower_hex(&self.client, 64);
         let session_ok = lower_hex(&self.session, 32);
         match self.operation() {
+            Some(Operation::WaitOffer) if self.wait_registration().is_some() => Ok(&self.host),
             Some(op)
                 if (op.is_presence()
                     || matches!(op, Operation::PairOpen | Operation::PairClose))
@@ -420,6 +458,31 @@ mod tests {
     }
 
     #[test]
+    fn wait_is_host_signed_for_one_canonical_registration_time() {
+        let mut request: Envelope =
+            serde_json::from_str(include_str!("../tests/offer.json")).unwrap();
+        request.op = "wait-offer".into();
+        request.client.clear();
+        request.session.clear();
+        request.time = 123;
+        for stamp in ["123", "122"] {
+            request.data = stamp.into();
+            assert_eq!(request.wait_registration(), Some(stamp.parse().unwrap()));
+            assert_eq!(request.signer_id().unwrap(), request.host);
+        }
+        for invalid in ["", "0", "0123", "+123", "123 ", "123\n", "124", "poll"] {
+            request.data = invalid.into();
+            assert!(request.signer_id().is_err());
+        }
+        request.data = "123".into();
+        request.session = "b".repeat(32);
+        assert!(request.signer_id().is_err());
+        request.session.clear();
+        request.client = "c".repeat(64);
+        assert!(request.signer_id().is_err());
+    }
+
+    #[test]
     fn operation_parsing_roundtrips_all_supported_ops() {
         for op in [
             Operation::Poll,
@@ -428,6 +491,8 @@ mod tests {
             Operation::PollTurnTransportV2,
             Operation::PollQuicIce,
             Operation::PollTurnQuicIce,
+            Operation::PollTurnQuicRelay,
+            Operation::WaitOffer,
             Operation::Locate,
             Operation::Offer,
             Operation::Answer,
@@ -440,7 +505,11 @@ mod tests {
             Operation::PairRead,
         ] {
             assert_eq!(Operation::parse(op.as_str()), Some(op));
+            assert_eq!(op.supports_quic_relay(), op == Operation::PollTurnQuicRelay);
         }
+        let relay = Operation::PollTurnQuicRelay;
+        assert!(relay.is_presence() && relay.supports_quic_ice() && relay.supports_client_turn());
+        assert!(!relay.is_pairing() && !relay.supports_transport_v2());
         assert_eq!(Operation::parse("unknown-op"), None);
         assert!(Operation::PollTurn.is_presence());
         for turn in [true, false] {
@@ -460,6 +529,8 @@ mod tests {
             }
         }
         assert!(!Operation::PairOpen.is_presence());
+        assert!(!Operation::WaitOffer.is_presence());
+        assert!(!Operation::WaitOffer.is_pairing());
         assert!(Operation::PairLocate.is_pairing());
         assert!(!Operation::Locate.is_pairing());
     }

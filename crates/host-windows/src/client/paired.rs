@@ -177,6 +177,7 @@ impl SessionContext {
         use FailureCategory::{
             AuthRevoked, ConnectionSetupFailed, PlayerFailed, StreamConnectionFailed,
         };
+        let diagnostic = self.request.take_diagnostic();
         let (category, message) = match error {
             Failure::Cancelled => return,
             Failure::RecoveryExpired => (
@@ -184,7 +185,11 @@ impl SessionContext {
                 "未能及时恢复连接。请检查网络后重试。".into(),
             ),
             Failure::Channel(error) => {
-                return self.fail(None, None, wan_category(error.kind), error.message, Some(error.detail));
+                let detail = match diagnostic {
+                    Some(previous) => format!("{previous}\n{}", error.detail),
+                    None => error.detail,
+                };
+                return self.fail(None, None, wan_category(error.kind), error.message, Some(detail));
             }
             Failure::MissingPairing => (
                 AuthRevoked,
@@ -212,7 +217,7 @@ impl SessionContext {
             | Failure::Interrupted(reason)
             | Failure::Protocol(reason) => (StreamConnectionFailed, reason),
         };
-        self.fail(None, None, category, message, None);
+        self.fail(None, None, category, message, diagnostic);
     }
 }
 
@@ -259,6 +264,10 @@ impl Transport for SessionContext {
             unused_relay: bridge.has_unused_relay(),
             handle: bridge,
         })
+    }
+
+    fn diagnostic(&self, channel: &Channel<Self::Handle>) -> String {
+        channel.handle.diagnostic_summary()
     }
 
     fn status(&self, device: &Saved, channel: &Channel<Self::Handle>) -> Result<Status<Self::Peer>, Failure> {

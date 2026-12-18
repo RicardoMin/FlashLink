@@ -129,6 +129,7 @@ fn signal(
     exchange(cancel, || {
         coordinator.exchange_json_guarded(
             envelope,
+            |host, port| cancel.resolve(host, port),
             |limit| cancel.timeout(limit).map_err(|_| io::ErrorKind::Interrupted.into()),
             |socket| {
                 let socket = socket.try_clone()?;
@@ -891,7 +892,7 @@ fn wait_file(
         check_alive(session, cancel, stage)?;
         if Instant::now() >= deadline {
             let detail = format!("{} (timeout)", session.diagnostic_summary());
-            return Err(bridge_failure(stage, session.relay, detail));
+            return Err(bridge_failure(stage, session.relay, detail).network_timeout());
         }
         thread::sleep(Duration::from_millis(80));
     }
@@ -1015,6 +1016,18 @@ mod tests {
         assert_eq!(attempts, 3);
         cancel.cancel();
         assert!(exchange::<()>(&cancel, || panic!("cancelled")).is_err());
+    }
+
+    #[test]
+    fn ice_timeouts_are_retryable_without_reclassifying_configuration_errors() {
+        for relay in [RelayState::Required, RelayState::Disabled] {
+            let setup = bridge_failure(BridgeStage::Gather, relay, "exit".into());
+            let timeout = bridge_failure(BridgeStage::Gather, relay, "timeout".into()).network_timeout();
+            assert!(!setup.transient());
+            assert!(timeout.transient());
+            assert_eq!(timeout.kind, setup.kind);
+            assert_eq!(timeout.message, setup.message);
+        }
     }
 
     #[test]

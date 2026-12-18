@@ -1,14 +1,16 @@
 //! Short, bounded signaling requests. Media and peer traffic never enter this connection.
-use flashlink_wan_signaling::{fingerprint, quic, Envelope, Operation, PROTOCOL_VERSION};
+use flashlink_wan_signaling::{
+    fingerprint, quic, Envelope, Operation, OFFER_WAIT_HEADER, OFFER_WAIT_SECS, PROTOCOL_VERSION,
+};
 use rustls::pki_types::{pem::PemObject, CertificateDer, ServerName};
 use rustls::{ClientConfig, ClientConnection, RootCertStore, StreamOwned};
 use serde::{Deserialize, Serialize};
 use std::fmt;
 use std::fs;
 use std::io::{self, Read, Write};
-use std::net::{TcpStream, ToSocketAddrs};
+use std::net::{Shutdown, SocketAddr, TcpStream, ToSocketAddrs};
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 const PROFILE: &str = "wan-signaling.json";
@@ -168,6 +170,37 @@ pub struct Coordinator {
     pub stun_alternate: Option<String>,
 }
 
+/// The supervisor can interrupt an idle HTTPS read without waiting for
+/// the worker thread. A cancellation before connect also prevents a POST.
+#[derive(Default)]
+pub(crate) struct WaitSocket(Mutex<WaitState>);
+
+#[derive(Default)]
+enum WaitState {
+    #[default]
+    Connecting,
+    Reading(TcpStream),
+    Cancelled,
+}
+
+impl WaitSocket {
+    fn attach(&self, stream: &TcpStream) -> io::Result<()> {
+        let mut state = self.0.lock().unwrap();
+        if !matches!(*state, WaitState::Connecting) {
+            return Err(io::ErrorKind::Interrupted.into());
+        }
+        *state = WaitState::Reading(stream.try_clone()?);
+        Ok(())
+    }
+
+    pub(crate) fn cancel(&self) {
+        let mut state = self.0.lock().unwrap();
+        if let WaitState::Reading(stream) = std::mem::replace(&mut *state, WaitState::Cancelled) {
+            let _ = stream.shutdown(Shutdown::Both);
+        }
+    }
+}
+
 // Older coordinators may wrap the signed offer with TURN credentials. Accept
 // either response shape, but only deserialize the signed offer.
 #[derive(Deserialize)]
@@ -301,48 +334,74 @@ impl Coordinator {
         transport_v2_capability(self.request(None))
     }
 
-    pub(crate) fn supports_quic_ice(&self) -> io::Result<bool> {
-        capability(self.request(None), flashlink_wan_signaling::ice::CAPABILITY)
+    pub(crate) fn paired_capabilities(&self) -> io::Result<PairedCapabilities> {
+        paired_capabilities(self.request(None))
     }
 
     pub fn exchange(&self, request: &Envelope) -> io::Result<Option<OfferResponse>> {
-        match self.request(Some(request))? {
-            None => Ok(None),
-            Some(bytes) => Ok(Some(serde_json::from_slice(&bytes)?)),
-        }
+        Ok(self.host_exchange(request, None)?.0)
+    }
+
+    pub(crate) fn host_exchange(
+        &self,
+        request: &Envelope,
+        wait: Option<&WaitSocket>,
+    ) -> io::Result<(Option<OfferResponse>, bool)> {
+        let response = self.request_with_headers(Some(request), wait)?;
+        let offer = response
+            .body
+            .as_deref()
+            .map(serde_json::from_slice)
+            .transpose()?;
+        Ok((
+            offer,
+            response.can_wait && request.operation().is_some_and(Operation::is_presence),
+        ))
     }
 
     pub fn exchange_json(&self, request: &Envelope) -> io::Result<Option<serde_json::Value>> {
-        self.exchange_json_guarded(request, Ok, |_| Ok(()))
+        self.request(Some(request))?
+            .as_deref()
+            .map(serde_json::from_slice)
+            .transpose()
+            .map_err(Into::into)
     }
 
-    /// Client sessions can bound connect time and keep an interrupt guard on
-    /// the socket through the TLS handshake and the entire response.
+    /// The client owns cancellation for DNS, each TCP connect and the TLS socket.
     pub fn exchange_json_guarded<G>(
         &self,
         request: &Envelope,
+        resolve: impl FnOnce(&str, u16) -> io::Result<Vec<SocketAddr>>,
         timeout: impl Fn(Duration) -> io::Result<Duration>,
         watch: impl FnOnce(&TcpStream) -> io::Result<G>,
     ) -> io::Result<Option<serde_json::Value>> {
-        match self.request_guarded(Some(request), timeout, watch)? {
-            None => Ok(None),
-            Some(bytes) => Ok(Some(serde_json::from_slice(&bytes)?)),
-        }
+        let addresses = resolve(&self.host, self.port)?;
+        let reply = self.request_guarded(Some(request), None, addresses.into_iter(), timeout, watch)?;
+        reply.body.as_deref().map(serde_json::from_slice).transpose().map_err(Into::into)
     }
 
     fn request(&self, request: Option<&Envelope>) -> io::Result<Option<Vec<u8>>> {
-        self.request_guarded(request, Ok, |_| Ok(()))
+        Ok(self.request_with_headers(request, None)?.body)
     }
 
-    // Both operations have fixed paths on the same pinned HTTPS origin.
+    fn request_with_headers(
+        &self,
+        request: Option<&Envelope>,
+        wait: Option<&WaitSocket>,
+    ) -> io::Result<SignalResponse> {
+        let addresses = (self.host.as_str(), self.port).to_socket_addrs()?;
+        self.request_guarded(request, wait, addresses, Ok, |_| Ok(()))
+    }
+
     fn request_guarded<G>(
         &self,
         request: Option<&Envelope>,
+        wait: Option<&WaitSocket>,
+        address: impl Iterator<Item = SocketAddr>,
         timeout: impl Fn(Duration) -> io::Result<Duration>,
         watch: impl FnOnce(&TcpStream) -> io::Result<G>,
-    ) -> io::Result<Option<Vec<u8>>> {
+    ) -> io::Result<SignalResponse> {
         let time = Duration::from_secs(5);
-        let address = (self.host.as_str(), self.port).to_socket_addrs()?;
         let mut connected = None;
         for addr in address.take(4) {
             if let Ok(socket) = TcpStream::connect_timeout(&addr, timeout(time)?) {
@@ -356,6 +415,9 @@ impl Coordinator {
         let _guard = watch(&socket)?;
         socket.set_read_timeout(Some(time))?;
         socket.set_write_timeout(Some(time))?;
+        if let Some(wait) = wait {
+            wait.attach(&socket)?;
+        }
         let name = ServerName::try_from(self.host.clone()).map_err(io::Error::other)?;
         let tls = ClientConnection::new(self.tls.clone(), name).map_err(io::Error::other)?;
         let mut conn = StreamOwned::new(tls, socket);
@@ -387,15 +449,27 @@ impl Coordinator {
             )?;
         }
         conn.flush()?;
-        read_response_bytes(conn)
+        if wait.is_some() {
+            conn.sock
+                .set_read_timeout(Some(Duration::from_secs(OFFER_WAIT_SECS + 2)))?;
+        }
+        read_signal_response(conn)
     }
 }
 
 fn transport_v2_capability(response: io::Result<Option<Vec<u8>>>) -> io::Result<bool> {
-    capability(response, quic::CAPABILITY)
+    Ok(paired_capabilities(response)?.direct)
 }
 
-fn capability(response: io::Result<Option<Vec<u8>>>, name: &str) -> io::Result<bool> {
+#[derive(Default, Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct PairedCapabilities {
+    pub direct: bool,
+    pub ice: bool,
+    pub relay: bool,
+}
+
+fn paired_capabilities(response: io::Result<Option<Vec<u8>>>) -> io::Result<PairedCapabilities> {
+    use flashlink_wan_signaling::ice;
     #[derive(Deserialize)]
     struct Capabilities {
         protocol: u8,
@@ -409,7 +483,7 @@ fn capability(response: io::Result<Option<Vec<u8>>>, name: &str) -> io::Result<b
     };
     let body = match response {
         // Only the fixed capabilities URL on a pinned pre-v1.3 service may be missing.
-        Err(e) if http_status(&e) == Some(404) => return Ok(false),
+        Err(e) if http_status(&e) == Some(404) => return Ok(PairedCapabilities::default()),
         other => other?.ok_or_else(invalid)?,
     };
     if body.len() > 8192 {
@@ -429,10 +503,25 @@ fn capability(response: io::Result<Option<Vec<u8>>>, name: &str) -> io::Result<b
     {
         return Err(invalid());
     }
-    Ok(caps.capabilities.iter().any(|v| v == name))
+    let has = |name| caps.capabilities.iter().any(|v| v == name);
+    Ok(PairedCapabilities {
+        direct: has(quic::CAPABILITY),
+        ice: has(ice::CAPABILITY),
+        relay: has(ice::TURN_CAPABILITY),
+    })
 }
 
+struct SignalResponse {
+    body: Option<Vec<u8>>,
+    can_wait: bool,
+}
+
+#[cfg(test)]
 fn read_response_bytes(stream: impl Read) -> io::Result<Option<Vec<u8>>> {
+    Ok(read_signal_response(stream)?.body)
+}
+
+fn read_signal_response(stream: impl Read) -> io::Result<SignalResponse> {
     // The coordinator returns a fixed-length JSON envelope or an empty 204.
     use std::io::{BufRead, BufReader};
     let mut reader = BufReader::new(stream);
@@ -465,8 +554,18 @@ fn read_response_bytes(stream: impl Read) -> io::Result<Option<Vec<u8>>> {
         ));
     }
     let status = status_line.next().filter(|s| s.len() == 3);
+    // A missing, duplicated or unrecognized hint keeps ordinary polling.
+    let mut hints = lines
+        .clone()
+        .filter_map(|line| line.split_once(':'))
+        .filter(|(key, _)| key.eq_ignore_ascii_case(OFFER_WAIT_HEADER))
+        .map(|(_, value)| value.trim());
+    let can_wait = hints.next() == Some("1") && hints.next().is_none();
     match status {
-        Some("204") => Ok(None),
+        Some("204") => Ok(SignalResponse {
+            body: None,
+            can_wait,
+        }),
         Some("200") => {
             let size = lines
                 .filter_map(|line| line.split_once(':'))
@@ -476,7 +575,10 @@ fn read_response_bytes(stream: impl Read) -> io::Result<Option<Vec<u8>>> {
                 .ok_or_else(|| io::Error::other("invalid signaling response size"))?;
             let mut data = vec![0; size];
             reader.read_exact(&mut data)?;
-            Ok(Some(data))
+            Ok(SignalResponse {
+                body: Some(data),
+                can_wait,
+            })
         }
         _ => {
             let code = status
@@ -572,22 +674,64 @@ mod tests {
     use super::*;
 
     #[test]
-    fn new_ice_capability_never_enables_a_fixed_udp_poll_or_vice_versa() {
-        use flashlink_wan_signaling::ice;
-        for (name, other) in [
-            (quic::CAPABILITY, ice::CAPABILITY),
-            (ice::CAPABILITY, quic::CAPABILITY),
+    fn only_a_single_recognized_wait_hint_on_success_opts_in() {
+        for (headers, enabled) in [
+            ("", false),
+            ("FlashLink-Offer-Wait: 1\r\n", true),
+            ("flashlink-offer-wait: 2\r\n", false),
+            ("flashlink-offer-wait: 1, 1\r\n", false),
+            (
+                "flashlink-offer-wait: 1\r\nFLASHLINK-OFFER-WAIT: 1\r\n",
+                false,
+            ),
         ] {
-            let response = || {
-                Ok(Some(
-                    format!(r#"{{"protocol":2,"capabilities":["{name}"]}}"#).into_bytes(),
-                ))
-            };
-            assert!(capability(response(), name).unwrap());
-            assert!(!capability(response(), other).unwrap());
+            let empty = format!("HTTP/1.1 204 No Content\r\n{headers}\r\n");
+            let reply = read_signal_response(empty.as_bytes()).unwrap();
+            assert_eq!(reply.can_wait, enabled);
+            assert!(reply.body.is_none());
+            let full = format!("HTTP/1.1 200 OK\r\n{headers}Content-Length: 2\r\n\r\n{{}}");
+            let reply = read_signal_response(full.as_bytes()).unwrap();
+            assert_eq!(reply.can_wait, enabled);
+            assert_eq!(reply.body.unwrap(), b"{}");
         }
+        let rejected = b"HTTP/1.1 401 Unauthorized\r\nFlashLink-Offer-Wait: 1\r\n\r\n";
+        assert!(read_signal_response(&rejected[..]).is_err());
     }
 
+    #[test]
+    fn retiring_a_wait_cancels_a_connection_before_or_after_attach() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let stream = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (mut peer, _) = listener.accept().unwrap();
+        peer.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let retired = WaitSocket::default();
+        retired.cancel();
+        assert_eq!(
+            retired.attach(&stream).unwrap_err().kind(),
+            io::ErrorKind::Interrupted
+        );
+        let active = WaitSocket::default();
+        active.attach(&stream).unwrap();
+        active.cancel();
+        active.cancel();
+        assert_eq!(peer.read(&mut [0]).unwrap(), 0);
+    }
+
+    #[test]
+    fn service_capabilities_are_independent_and_read_in_one_response() {
+        use flashlink_wan_signaling::ice;
+        for (name, direct, ice, relay) in [
+            (quic::CAPABILITY, true, false, false),
+            (ice::CAPABILITY, false, true, false),
+            (ice::TURN_CAPABILITY, false, false, true),
+        ] {
+            let payload = format!(r#"{{"protocol":2,"capabilities":["{name}"]}}"#);
+            assert_eq!(
+                paired_capabilities(Ok(Some(payload.into_bytes()))).unwrap(),
+                PairedCapabilities { direct, ice, relay }
+            );
+        }
+    }
     #[test]
     fn only_authenticated_legacy_capabilities_allow_an_old_poll() {
         let status = |n| transport_v2_capability(Err(io::Error::other(HttpStatus(n))));

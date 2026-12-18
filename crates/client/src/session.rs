@@ -93,6 +93,7 @@ pub struct Request {
     id: u64,
     attempt: AtomicU64,
     cancelled: AtomicBool,
+    pub(crate) diagnostic: Mutex<Option<String>>,
     pub(crate) deadline: Mutex<Option<Instant>>,
     interrupt: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
@@ -116,6 +117,7 @@ impl Default for Request {
             cancelled: AtomicBool::new(false),
             interrupt: Mutex::new(None),
             deadline: Mutex::new(None),
+            diagnostic: Mutex::new(None),
         }
     }
 }

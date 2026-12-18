@@ -71,6 +71,8 @@ pub struct Channel<T> {
 pub trait Transport: Platform {
     type Handle;
     fn open(&self, device: &Self::Device, options: Open) -> Result<Channel<Self::Handle>, Failure>;
+    /// Snapshot the sanitized bridge trace before the handle is released.
+    fn diagnostic(&self, channel: &Channel<Self::Handle>) -> String;
     fn status(
         &self,
         device: &Self::Device,
@@ -112,6 +114,10 @@ impl Recovery {
 }
 
 impl Request {
+    pub fn take_diagnostic(&self) -> Option<String> {
+        self.diagnostic.lock().unwrap().take()
+    }
+
     /// Only a saved identity can reach this entry point. No pairing code is
     /// retained or accepted by the transport, including after a disconnect.
     pub fn run<P: Transport>(
@@ -121,19 +127,27 @@ impl Request {
         mut direct: DirectOptions<'_>,
         mut open: Open,
     ) -> Result<(), Failure> {
+        *self.diagnostic.lock().unwrap() = None;
         direct.bridge_only |= open.relay_only;
         let Outcome::Fallback { device, uuid, reason } =
             self.direct(platform, id, direct, true)?
         else {
             return Ok(());
         };
-        let mut previous = reason;
+        let mut diagnostics: Vec<String> = reason.into_iter().collect();
+        let mut played = false;
+        let mut fallback = false;
         let result = self.attempts(platform, Some(TUNNEL), |player, switch| {
-            let channel = platform.open(&device, open)?;
+            let options = Open {
+                relay_only: open.relay_only || fallback,
+                ..open
+            };
+            fallback = false;
+            let channel = platform.open(&device, options)?;
             self.check()?;
             open.wait_for_registration = false;
             let relay = channel.link.path == Path::Relay;
-            if open.relay_only && !relay {
+            if options.relay_only && !relay {
                 return Err(Failure::Protocol("relay required".into()));
             }
             let result = platform.status(&device, &channel).and_then(|status| {
@@ -141,22 +155,39 @@ impl Request {
                 crate::pairing::verify_peer(&uuid, &status.uuid, status.paired)?;
                 platform.play(&device, &channel, status.handle, player)
             });
-            if !player.presented() && !open.relay_only && !relay && channel.unused_relay {
-                if let Err(Failure::Transport(reason)) = &result {
-                    previous = Some(reason.clone());
-                    open.relay_only = true;
+            if player.presented() {
+                played = true;
+                diagnostics.clear();
+            }
+            if let Err(error) = &result {
+                let trace = platform.diagnostic(&channel);
+                let detail = match error {
+                    Failure::Transport(reason) | Failure::Interrupted(reason) => {
+                        format!("{trace}\n{reason}")
+                    }
+                    _ => trace,
+                };
+                // Bound history even over repeated recoveries.
+                if diagnostics.len() == 3 {
+                    diagnostics.remove(1);
+                }
+                diagnostics.push(detail);
+                if matches!(error, Failure::Transport(_))
+                    && !played
+                    && !options.relay_only
+                    && !relay
+                    && channel.unused_relay
+                {
+                    fallback = true;
                     *switch = true;
                 }
             }
             result
         });
-        result.map_err(|error| match (error, previous) {
-            (Failure::Channel(mut err), Some(reason)) => {
-                err.detail = format!("{reason}\n{}", err.detail);
-                Failure::Channel(err)
-            }
-            (error, _) => error,
-        })
+        if result.is_err() && !diagnostics.is_empty() {
+            *self.diagnostic.lock().unwrap() = Some(diagnostics.join("\n"));
+        }
+        result
     }
 
     // Interrupt a blocking TLS read on expiry, not just the next operation.
@@ -239,6 +270,7 @@ pub struct ChannelError {
     pub kind: ChannelErrorKind,
     pub message: String,
     pub detail: String,
+    retryable: bool,
 }
 
 impl ChannelError {
@@ -247,14 +279,24 @@ impl ChannelError {
             kind,
             message: message.into(),
             detail: detail.into(),
+            retryable: matches!(
+                kind,
+                ChannelErrorKind::HostOffline | ChannelErrorKind::DirectConnectFailed | ChannelErrorKind::Network
+            ),
         }
     }
 
-    fn transient(&self) -> bool {
-        matches!(
-            self.kind,
-            ChannelErrorKind::HostOffline | ChannelErrorKind::DirectConnectFailed | ChannelErrorKind::Network
-        )
+    /// A setup/relay timeout is temporary even when the same UI category
+    /// also covers permanent configuration errors.
+    pub fn network_timeout(mut self) -> Self {
+        if matches!(self.kind, ChannelErrorKind::RelayFailed | ChannelErrorKind::ConnectionSetupFailed) {
+            self.retryable = true;
+        }
+        self
+    }
+
+    pub fn transient(&self) -> bool {
+        self.retryable
     }
 }
 
