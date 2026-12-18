@@ -2,9 +2,6 @@
  * @file src/platform/macos/nv12_zero_device.cpp
  * @brief Definitions for NV12 zero copy device on macOS.
  */
-// standard includes
-#include <utility>
-
 // local includes
 #include "src/platform/macos/av_img_t.h"
 #include "src/platform/macos/nv12_zero_device.h"
@@ -33,9 +30,20 @@ namespace platf {
     CVPixelBufferRelease((CVPixelBufferRef) data);
   }
 
+  std::uint32_t videotoolbox_surface_t::pixel_format() const {
+    return format == pix_fmt_e::nv12 ? kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange : kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange;
+  }
+
+  nv12_zero_device::nv12_zero_device(videotoolbox_surface_t surface):
+      surface(surface) {
+    // The shared encoder setup uses this marker to select hardware conversion.
+    data = this;
+  }
+
   int nv12_zero_device::convert(platf::img_t &img) {
     auto pixel = static_cast<av_img_t &>(img).pixel_buffer();
-    if (!pixel || img.data || !av_frame) {
+    if (!pixel || img.data || !av_frame || img.width != av_frame->width || img.height != av_frame->height ||
+        CVPixelBufferGetPixelFormatType(pixel) != surface.pixel_format()) {
       return -1;
     }
 
@@ -55,26 +63,12 @@ namespace platf {
   }
 
   int nv12_zero_device::set_frame(AVFrame *frame, AVBufferRef *hw_frames_ctx) {
-    this->frame = frame;
-
+    if (!frame || frame->width != surface.width || frame->height != surface.height) {
+      av_frame_free(&frame);
+      return -1;
+    }
     av_frame.reset(frame);
-
-    resolution_fn(this->display, frame->width, frame->height);
-
+    this->frame = frame;
     return 0;
   }
-
-  int nv12_zero_device::init(void *display, pix_fmt_e pix_fmt, resolution_fn_t resolution_fn, const pixel_format_fn_t &pixel_format_fn) {
-    pixel_format_fn(display, pix_fmt == pix_fmt_e::nv12 ? kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange : kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange);
-
-    this->display = display;
-    this->resolution_fn = std::move(resolution_fn);
-
-    // we never use this pointer, but its existence is checked/used
-    // by the platform independent code
-    data = this;
-
-    return 0;
-  }
-
 }  // namespace platf

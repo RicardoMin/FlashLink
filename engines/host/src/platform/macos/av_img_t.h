@@ -28,10 +28,9 @@ namespace platf {
     // Called from AVCaptureVideoDataOutput's didOutput callback for delivered
     // video frames. Only the image is used downstream, never sample metadata.
     [[nodiscard]] bool assign(CMSampleBufferRef sample) noexcept {
-      if (!sample || !CMSampleBufferIsValid(sample)) {
-        return false;
-      }
-      auto pixel = CMSampleBufferGetImageBuffer(sample);
+      // The accessor returns null on error, including invalidated samples.
+      // A separate validity query cannot protect against concurrent invalidation.
+      auto pixel = sample ? CMSampleBufferGetImageBuffer(sample) : nullptr;
       if (!pixel) {
         return false;
       }

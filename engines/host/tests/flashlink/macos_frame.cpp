@@ -103,15 +103,37 @@ namespace {
 
     // Exercise the actual FFmpeg handoff. A queued encoder frame can outlive
     // both the pool slot's previous sample and the device's reference.
-    platf::nv12_zero_device device;
-    FRAME_CHECK(device.init(nullptr, encoder_format, [](void *, int, int) {}, [](void *, int) {}) == 0);
+    const platf::videotoolbox_surface_t surface {128, 64, encoder_format};
+    FRAME_CHECK(surface.pixel_format() == format);
+    platf::nv12_zero_device device(surface);
     FRAME_CHECK(device.convert(image) != 0);
     auto frame = av_frame_alloc();
-    FRAME_CHECK(frame && device.set_frame(frame, nullptr) == 0);
+    FRAME_CHECK(frame);
+    frame->width = 128;
+    frame->height = 64;
+    FRAME_CHECK(device.set_frame(frame, nullptr) == 0);
     FRAME_CHECK(device.convert(image) == 0 && frame->data[3] == reinterpret_cast<uint8_t *>(pixel));
     auto queued = av_buffer_ref(frame->buf[0]);
     FRAME_CHECK(queued);
     FRAME_CHECK(device.convert(empty) != 0 && frame->buf[0]->data == queued->data);
+    // Another viewer must not switch the active encoder's bit depth or size.
+    auto wrong_frame = av_frame_alloc();
+    FRAME_CHECK(wrong_frame);
+    wrong_frame->width = 256;
+    wrong_frame->height = 64;
+    FRAME_CHECK(device.set_frame(wrong_frame, nullptr) != 0 && device.frame == frame);
+    const auto other = encoder_format == platf::pix_fmt_e::nv12 ? platf::pix_fmt_e::p010 : platf::pix_fmt_e::nv12;
+    const std::array<platf::videotoolbox_surface_t, 3> incompatible {{
+      {128, 64, other},
+      {256, 64, encoder_format},
+      {128, 96, encoder_format},
+    }};
+    for (const auto &mismatch : incompatible) {
+      FRAME_CHECK(mismatch != surface);
+      FRAME_CHECK(image.assign(planar_sample(mismatch.pixel_format(), mismatch.width, mismatch.height).get()));
+      FRAME_CHECK(device.convert(image) != 0);
+      FRAME_CHECK(frame->data[3] == queued->data && frame->buf[0]->data == queued->data);
+    }
     FRAME_CHECK(image.assign(planar_sample(format).get()));
     FRAME_CHECK(device.convert(image) == 0 && frame->data[3] != queued->data);
     FRAME_CHECK(CVPixelBufferGetPixelFormatType(reinterpret_cast<CVPixelBufferRef>(queued->data)) == format);
@@ -195,10 +217,10 @@ namespace {
 
   void benchmark(const char *name, sample_t first, sample_t second) {
     const std::array frames {first.get(), second.get()};
-    measure<legacy_image>(frames, 500);
-    measure<platf::av_img_t>(frames, 500);
-    constexpr int count = 10000;
-    for (int round = 0; round < 3; ++round) {
+    measure<legacy_image>(frames, 5000);
+    measure<platf::av_img_t>(frames, 5000);
+    constexpr int count = 100000;
+    for (int round = 0; round < 9; ++round) {
       std::array<double, 2> ns {};
       for (int i = 0; i < 2; ++i) {
         const int index = (i + round) % 2;

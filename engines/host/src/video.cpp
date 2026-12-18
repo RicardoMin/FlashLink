@@ -3478,6 +3478,11 @@ namespace video {
         continue;
       }
 
+      if (!display->can_share_capture(config)) {
+        BOOST_LOG(warning) << "This session needs a different capture size or pixel format"sv;
+        return;
+      }
+
       const auto &preferred = *ref->encoder_p;
       std::shared_ptr<platf::img_t> startup_image;
       auto run_on_display = [&](const encoder_t &backend) {
