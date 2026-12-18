@@ -23,10 +23,13 @@ flowchart TB
   S --> K["平台密钥、持久化与权限"]
   H --> T["传输接口 · 建立、取消、统计、释放"]
   C --> T
+  S -.->|已验证的会话描述| T
+  T -.->|受限签名请求| K
   T --> N["原生直连"]
   T --> B["WebRTC 桥"]
   T --> Q["QUIC 隧道 · 实验"]
-  B --> P["路径适配 · 已知端点、ICE、个人 TURN"]
+  N --> P["路径适配 · 已知端点、ICE、个人 TURN"]
+  B --> P
   Q --> P
   H --> Sun["Sunshine"]
   C --> Moon["Moonlight 公共协议核心"]
@@ -39,6 +42,8 @@ flowchart TB
 - **会话层拥有一次尝试。** 主机负责核实名册、撤销与控制端口。客户端负责尝试编号、截止时间、换路与播放器。取消 A 后，A 的迟到事件只能清理 A。界面订阅状态，高频音视频与输入留在引擎和传输之间。
 - **承载与路径分别记录。** 同一条直接可达的路径可以跑不同承载。协调端只传信令，个人 TURN 才承担中继流量。强制中继在路径收集前排除直连，本阶段没有可用于该策略的 QUIC 后端。图中 QUIC 仅验证已知 UDP 端点。
 - **平台能力按需注入。** 密钥句柄、网络绑定和权限由系统适配器提供。Rust 传输层只取得本次需要的签名能力。会话层统一决定失败后是否重试，后端不能自行换路、改用旧桥或重新配对。
+
+以 Android 为例，[应用适配器](../apps/android/src/main/java/com/limelight/FlashLinkQuicSigner.java)接收签名请求，配对身份由[原生播放器的 PlatformBinding](../engines/android-player/app/src/main/java/com/limelight/binding/PlatformBinding.java)提供。[公共 C 核心](../engines/client-core)处理串流协议。迁移其他平台时保留这条分工，平台只需提供自己的密钥、播放器和系统能力适配器。
 
 ## 实验协议
 
@@ -81,7 +86,7 @@ python apps/android/build.py --abi x86_64 --output build/wan
 python apps/android/test_quic_signer.py emulator-5554 build/wan
 ```
 
-探针分别使用调试应用的 Moonlight 配对身份和临时 AndroidKeyStore 密钥，后者用于验证不可导出密钥与不允许 PSS 的情况。成功标记为 `quic_identity=passed`。
+探针分别使用调试应用的配对身份和临时 AndroidKeyStore 密钥，后者用于验证不可导出密钥与不允许 PSS 的情况。脚本读取 `build/wan/player/x86_64/debug/app` 下的 APK 和编译产物。成功标记为 `quic_identity=passed`。
 
 | 后续阶段 | 进入下一阶段前的证据 |
 | --- | --- |

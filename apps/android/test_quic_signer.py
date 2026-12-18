@@ -25,16 +25,20 @@ def main():
     args = parser.parse_args()
     if not re.fullmatch(r"emulator-[0-9]+", args.emulator):
         parser.error("Choose a disposable emulator.")
-    apps = list(args.output.glob("moonlight-*/app/build/outputs/apk/nonRoot/debug/app-nonRoot-debug.apk"))
-    if len(apps) != 1:
-        parser.error("Expected one nonRoot debug build.")
-    app = apps[0].resolve()
-    classes = app.parents[4] / "intermediates/javac/nonRootDebug/compileNonRootDebugJavaWithJavac/classes"
     sdk = Path(os.environ["ANDROID_HOME"])
     jar = sdk / "platforms/android-36/android.jar"
     tools = sdk / "build-tools/35.0.0"
     key = Path.home() / ".android/debug.keystore"
     adb = [sdk / "platform-tools" / ("adb.exe" if os.name == "nt" else "adb"), "-s", args.emulator]
+
+    abi = subprocess.check_output([*adb, "shell", "getprop", "ro.product.cpu.abi"], text=True).strip()
+    if abi not in ("x86_64", "arm64-v8a"):
+        parser.error("Choose an x86_64 or arm64-v8a emulator.")
+    player = args.output.resolve() / "player" / abi / "debug/app"
+    app = player / "outputs/apk/nonRoot/debug/app-nonRoot-debug.apk"
+    classes = player / "intermediates/javac/nonRootDebug/compileNonRootDebugJavaWithJavac/classes"
+    if not app.is_file() or not classes.is_dir():
+        parser.error(f"Expected a {abi} nonRoot debug build in {player}.")
 
     def tool(name):
         if os.name == "nt":
