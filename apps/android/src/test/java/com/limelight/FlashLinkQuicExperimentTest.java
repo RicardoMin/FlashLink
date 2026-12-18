@@ -110,6 +110,11 @@ public final class FlashLinkQuicExperimentTest {
         String stats = "state=ready video_rx=123 audio_rx=45 control_tx=6 control_rx=7 video_bytes=890";
         assert FlashLinkQuicExperiment.safeStats(stats).equals(stats);
         assert FlashLinkQuicExperiment.safeStats(stats + "\nsecret").equals("state=unknown");
+        String ice = stats + " path=ice_direct transport=quic-v2";
+        assert FlashLinkQuicExperiment.readyPath(FlashLinkQuicExperiment.safeStats(ice), false).equals("ice_direct");
+        assert FlashLinkQuicExperiment.readyPath(stats, false).equals("direct_udp");
+        assert FlashLinkQuicExperiment.safeStats(ice + " secret").equals("state=unknown");
+        assert FlashLinkQuicExperiment.safeStats(stats + " path=user-input transport=quic-v2").equals("state=unknown");
         assert !FlashLinkQuicExperiment.terminal(stats);
         assert !FlashLinkQuicExperiment.terminal("state=timeout");
         assert !FlashLinkQuicExperiment.terminal("state=network");

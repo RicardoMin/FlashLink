@@ -313,22 +313,47 @@ impl Coordinator {
     }
 
     pub fn exchange_json(&self, request: &Envelope) -> io::Result<Option<serde_json::Value>> {
-        match self.request(Some(request))? {
+        self.exchange_json_guarded(request, Ok, |_| Ok(()))
+    }
+
+    /// Client sessions can bound connect time and keep an interrupt guard on
+    /// the socket through the TLS handshake and the entire response.
+    pub fn exchange_json_guarded<G>(
+        &self,
+        request: &Envelope,
+        timeout: impl Fn(Duration) -> io::Result<Duration>,
+        watch: impl FnOnce(&TcpStream) -> io::Result<G>,
+    ) -> io::Result<Option<serde_json::Value>> {
+        match self.request_guarded(Some(request), timeout, watch)? {
             None => Ok(None),
             Some(bytes) => Ok(Some(serde_json::from_slice(&bytes)?)),
         }
     }
 
-    // Both operations have fixed paths on the same pinned HTTPS origin.
     fn request(&self, request: Option<&Envelope>) -> io::Result<Option<Vec<u8>>> {
+        self.request_guarded(request, Ok, |_| Ok(()))
+    }
+
+    // Both operations have fixed paths on the same pinned HTTPS origin.
+    fn request_guarded<G>(
+        &self,
+        request: Option<&Envelope>,
+        timeout: impl Fn(Duration) -> io::Result<Duration>,
+        watch: impl FnOnce(&TcpStream) -> io::Result<G>,
+    ) -> io::Result<Option<Vec<u8>>> {
         let time = Duration::from_secs(5);
         let address = (self.host.as_str(), self.port).to_socket_addrs()?;
-        let socket = address
-            .take(4)
-            .find_map(|addr| TcpStream::connect_timeout(&addr, time).ok())
-            .ok_or_else(|| {
-                io::Error::new(io::ErrorKind::NotConnected, "coordinator unreachable")
-            })?;
+        let mut connected = None;
+        for addr in address.take(4) {
+            if let Ok(socket) = TcpStream::connect_timeout(&addr, timeout(time)?) {
+                connected = Some(socket);
+                break;
+            }
+        }
+        let socket = connected.ok_or_else(|| {
+            io::Error::new(io::ErrorKind::NotConnected, "coordinator unreachable")
+        })?;
+        let _guard = watch(&socket)?;
         socket.set_read_timeout(Some(time))?;
         socket.set_write_timeout(Some(time))?;
         let name = ServerName::try_from(self.host.clone()).map_err(io::Error::other)?;

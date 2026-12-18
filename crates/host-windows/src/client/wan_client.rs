@@ -121,6 +121,25 @@ fn loopback_block_available(base: u16, allow_pair: bool) -> bool {
     true
 }
 
+fn signal(
+    cancel: &Request,
+    coordinator: &Coordinator,
+    envelope: &Envelope,
+) -> io::Result<Option<serde_json::Value>> {
+    exchange(cancel, || {
+        coordinator.exchange_json_guarded(
+            envelope,
+            |limit| cancel.timeout(limit).map_err(|_| io::ErrorKind::Interrupted.into()),
+            |socket| {
+                let socket = socket.try_clone()?;
+                cancel.pending(move || {
+                    let _ = socket.shutdown(std::net::Shutdown::Both);
+                }).map_err(|_| io::ErrorKind::Interrupted.into())
+            },
+        )
+    })
+}
+
 // Keep a single signed session across transient losses, especially after
 // pair-offer has claimed a one-time code but its acknowledgement was lost.
 fn exchange<T>(cancel: &Request, mut send: impl FnMut() -> io::Result<T>) -> io::Result<T> {
@@ -140,10 +159,7 @@ fn exchange<T>(cancel: &Request, mut send: impl FnMut() -> io::Result<T>) -> io:
                     | io::ErrorKind::NotConnected
             ) && cancel.check().is_ok() =>
         {
-            thread::sleep(Duration::from_millis(300));
-            if cancel.check().is_err() {
-                return Err(io::ErrorKind::Interrupted.into());
-            }
+            cancel.wait(Duration::from_millis(300)).map_err(|_| io::ErrorKind::Interrupted)?;
             send()
         }
         result => result,
@@ -212,7 +228,7 @@ pub fn open_paired_session(
         .map_err(signing_failure)?;
     let started = Instant::now();
     let locate_body = loop {
-        match exchange(cancel, || coordinator.exchange_json(&locate_env)) {
+        match signal(cancel, &coordinator, &locate_env) {
             Ok(Some(body)) => break body,
             Err(e) => {
                 let Some(delay) = registration_retry_delay(
@@ -226,7 +242,9 @@ pub fn open_paired_session(
                     return Err(classify_signaling_error(&e, false));
                 }
                 progress("配对已完成，正在等待被控电脑更新授权信息…");
-                thread::sleep(delay);
+                if cancel.wait(delay).is_err() {
+                    return Err(classify_signaling_error(&e, false));
+                }
             }
             Ok(None) => {
                 return Err(WanError::new(
@@ -319,7 +337,7 @@ pub fn open_pairing_session(
             &code,
         )
         .map_err(signing_failure)?;
-    let locate_body = exchange(cancel, || coordinator.exchange_json(&locate_env))
+    let locate_body = signal(cancel, &coordinator, &locate_env)
         .map_err(|e| classify_signaling_error(&e, true))?
         .ok_or_else(|| {
             WanError::new(
@@ -654,7 +672,7 @@ fn negotiate_bridge(
     let offer_env = wan_id
         .sign(offer_op, host_id, wan_id.id(), session_id, &offer_data)
         .map_err(signing_failure)?;
-    exchange(cancel, || coordinator.exchange_json(&offer_env))
+    signal(cancel, coordinator, &offer_env)
         .map_err(|e| classify_signaling_error(&e, allow_pair))?;
 
     progress("已发送连接请求，正在等待被控电脑响应…");
@@ -665,7 +683,7 @@ fn negotiate_bridge(
         let read_env = wan_id
             .sign(read_op, host_id, wan_id.id(), session_id, "")
             .map_err(signing_failure)?;
-        match exchange(cancel, || coordinator.exchange_json(&read_env)) {
+        match signal(cancel, coordinator, &read_env) {
             Ok(Some(json)) => {
                 let env: Envelope = serde_json::from_value(json).map_err(|_| {
                     WanError::new(
@@ -686,7 +704,8 @@ fn negotiate_bridge(
                 session.diagnostic_summary(),
             ));
         }
-        thread::sleep(Duration::from_millis(1000));
+        // check_alive observes cancellation or expiry before the next poll.
+        let _ = cancel.wait(Duration::from_secs(1));
     };
 
     // Cryptographically verify the host's answer against the pinned host certificate.
@@ -779,7 +798,7 @@ fn negotiate_bridge(
         "relay" => NetworkPath::Relay,
         "ipv6" => NetworkPath::Ipv6,
         "ipv4" => NetworkPath::Ipv4,
-        "direct" | "srflx" | "prflx" | "host" => NetworkPath::Direct,
+        "direct" | "srflx" | "prflx" | "host" => NetworkPath::IceDirect,
         _ => NetworkPath::Unknown,
     };
     Ok(session)

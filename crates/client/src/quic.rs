@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 //! One generation-scoped Android tunnel. No Java pointer is used as a handle.
 //! Only the worker calling connect/close may wait for setup or port teardown.
+use crate::transport::{Carrier, Link, Path};
 use flashlink_wan_tunnel::{
     ClientBridge, ClientBridgeConfig, Identity, PairedSession, TunnelError,
 };
@@ -24,7 +25,7 @@ enum Phase {
     Reserved,
     #[cfg(feature = "native-ice")]
     Gathered(flashlink_wan_tunnel::ice_agent::Agent),
-    Ready(Box<ClientBridge>),
+    Ready(Box<ClientBridge>, Link),
     Ended,
 }
 
@@ -126,7 +127,7 @@ impl Attempt {
         session: PairedSession,
         automatic: bool,
     ) -> Result<(), TunnelError> {
-        self.run(|phase| async move {
+        self.run(Path::DirectUdp, |phase| async move {
             if !matches!(phase, Phase::Reserved) {
                 return Err(TunnelError::Binding);
             }
@@ -138,12 +139,12 @@ impl Attempt {
         })
     }
 
-    fn run<F>(&self, connect: impl FnOnce(Phase) -> F) -> Result<(), TunnelError>
+    fn run<F>(&self, path: Path, connect: impl FnOnce(Phase) -> F) -> Result<(), TunnelError>
     where
         F: std::future::Future<Output = Result<ClientBridge, TunnelError>>,
     {
         let mut phase = self.phase.lock().map_err(|_| TunnelError::Local)?;
-        if matches!(*phase, Phase::Ready(_) | Phase::Ended) {
+        if matches!(*phase, Phase::Ready(..) | Phase::Ended) {
             return Err(TunnelError::Closed);
         }
         let initial = std::mem::replace(&mut *phase, Phase::Ended);
@@ -166,7 +167,10 @@ impl Attempt {
             self.runtime.block_on(bridge.shutdown());
             return Err(error);
         }
-        *phase = Phase::Ready(Box::new(bridge));
+        *phase = Phase::Ready(
+            Box::new(bridge),
+            Link { path, carrier: Carrier::QuicV2 },
+        );
         Ok(())
     }
 
@@ -174,22 +178,24 @@ impl Attempt {
         let Ok(phase) = self.phase.try_lock() else {
             return "state=connecting".into();
         };
-        let bridge = match &*phase {
+        let (bridge, link) = match &*phase {
             Phase::Reserved => return "state=connecting".into(),
             #[cfg(feature = "native-ice")]
             Phase::Gathered(_) => return "state=connecting".into(),
             Phase::Ended => return "state=closed".into(),
-            Phase::Ready(bridge) => bridge,
+            Phase::Ready(bridge, link) => (bridge, link),
         };
         let state = bridge.close_reason().map_or("ready", category);
         let t = bridge.telemetry();
         format!(
-            "state={state} video_rx={} audio_rx={} control_tx={} control_rx={} video_bytes={}",
+            "state={state} video_rx={} audio_rx={} control_tx={} control_rx={} video_bytes={} path={} transport={}",
             t.video.recv_packets,
             t.audio.recv_packets,
             t.control.sent_packets,
             t.control.recv_packets,
-            t.video.recv_bytes
+            t.video.recv_bytes,
+            link.path.name(),
+            link.carrier.name(),
         )
     }
 }
@@ -327,7 +333,7 @@ pub extern "system" fn Java_com_limelight_FlashLinkQuicTunnel_connectIce(
             base,
         )?;
         let nomination_ms = &attempt.nomination_ms;
-        attempt.run(|phase| async move {
+        attempt.run(Path::IceDirect, |phase| async move {
             let Phase::Gathered(agent) = phase else {
                 return Err(TunnelError::Closed);
             };
@@ -403,7 +409,7 @@ pub extern "system" fn Java_com_limelight_FlashLinkQuicTunnel_close(
     let Ok(mut phase) = attempt.phase.lock() else {
         return;
     };
-    if let Phase::Ready(bridge) = std::mem::replace(&mut *phase, Phase::Ended) {
+    if let Phase::Ready(bridge, _) = std::mem::replace(&mut *phase, Phase::Ended) {
         attempt.runtime.block_on(bridge.shutdown());
     }
     if let Ok(mut seat) = SEAT.lock() {

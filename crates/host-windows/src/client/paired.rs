@@ -16,7 +16,8 @@ pub(super) fn label(path: NetworkPath) -> &'static str {
         NetworkPath::Address(Route::Public) => PUBLIC_ROUTE,
         NetworkPath::Relay => "个人中继",
         NetworkPath::Ipv6 => "跨网 IPv6 直连",
-        NetworkPath::Ipv4 | NetworkPath::Direct => "跨网 P2P 直连",
+        NetworkPath::DirectUdp => "跨网 UDP 直连",
+        NetworkPath::Ipv4 | NetworkPath::IceDirect => "跨网 P2P 直连",
         NetworkPath::Unknown => "跨网连接",
     }
 }
@@ -183,7 +184,7 @@ impl SessionContext {
                 "未能及时恢复连接。请检查网络后重试。".into(),
             ),
             Failure::Channel(error) => {
-                return self.fail(None, None, error.kind.into(), error.message, Some(error.detail));
+                return self.fail(None, None, wan_category(error.kind), error.message, Some(error.detail));
             }
             Failure::MissingPairing => (
                 AuthRevoked,

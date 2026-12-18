@@ -328,7 +328,7 @@ final class FlashLinkWanRoute implements AutoCloseable {
                     int elapsed = FlashLinkQuicTunnel.iceNominationMillis(quicHandle);
                     if (elapsed >= 0) diagnostic.mark("ice_nomination_ms=" + elapsed);
                 }
-                quicPath = policy.ice ? "ice_direct" : "direct_udp";
+                quicPath = FlashLinkQuicExperiment.readyPath(status, policy.ice);
                 selectedRoute = "QUIC 直连";
                 diagnostic.mark("quic_ready path=" + quicPath + " transport=quic-v2 fallback=none");
                 return new ComputerDetails.AddressTuple("127.0.0.1", pair.base);

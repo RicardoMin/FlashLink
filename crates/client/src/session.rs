@@ -123,6 +123,10 @@ impl Default for Request {
 impl Request {
     pub fn cancel(&self) {
         self.cancelled.store(true, Ordering::Release);
+        self.interrupt_pending();
+    }
+
+    pub(crate) fn interrupt_pending(&self) {
         let interrupt = self.interrupt.lock().unwrap().take();
         if let Some(interrupt) = interrupt {
             interrupt();
@@ -156,6 +160,27 @@ impl Request {
         } else {
             Ok(())
         }
+    }
+
+    /// Bound TCP connect, before the adapter has a socket it can interrupt.
+    pub fn timeout(&self, maximum: Duration) -> Result<Duration, Failure> {
+        self.check()?;
+        match *self.deadline.lock().unwrap() {
+            Some(end) => end.checked_duration_since(Instant::now())
+                .filter(|remaining| !remaining.is_zero())
+                .map(|remaining| remaining.min(maximum))
+                .ok_or(Failure::RecoveryExpired),
+            None => Ok(maximum),
+        }
+    }
+
+    pub fn wait(&self, delay: Duration) -> Result<(), Failure> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let _pending = self.pending(move || {
+            let _ = tx.send(());
+        })?;
+        let _ = rx.recv_timeout(self.timeout(delay)?);
+        self.check()
     }
 
     pub fn next_attempt(&self) -> Playback<'_> {

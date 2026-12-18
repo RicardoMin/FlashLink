@@ -6,7 +6,8 @@ use std::time::{Duration, Instant};
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Path {
     Address(crate::session::Route),
-    Direct,
+    DirectUdp,
+    IceDirect,
     Ipv4,
     Ipv6,
     Relay,
@@ -43,10 +44,11 @@ impl Path {
             Self::Address(Route::Lan) => "lan",
             Self::Address(Route::Ip) => "ip",
             Self::Address(Route::Public) => "public",
-            Self::Direct => "direct",
+            Self::DirectUdp => "direct_udp",
+            Self::IceDirect => "ice_direct",
             Self::Ipv4 => "ipv4",
             Self::Ipv6 => "ipv6",
-            Self::Relay => "relay",
+            Self::Relay => "personal_turn",
             Self::Unknown => "unknown",
         }
     }
@@ -157,6 +159,29 @@ impl Request {
         })
     }
 
+    // Interrupt a blocking TLS read on expiry, not just the next operation.
+    // The watcher is scoped to this attempt and disarmed by the first frame.
+    fn with_deadline<T>(&self, run: impl FnOnce() -> T) -> T {
+        let deadline = *self.deadline.lock().unwrap();
+        let Some(end) = deadline else {
+            return run();
+        };
+        std::thread::scope(|scope| {
+            let (done, rx) = std::sync::mpsc::channel::<()>();
+            scope.spawn(move || {
+                let remaining = end.saturating_duration_since(Instant::now());
+                if matches!(rx.recv_timeout(remaining), Err(std::sync::mpsc::RecvTimeoutError::Timeout))
+                    && self.check() == Err(Failure::RecoveryExpired)
+                {
+                    self.interrupt_pending();
+                }
+            });
+            let result = run();
+            drop(done);
+            result
+        })
+    }
+
     pub(crate) fn attempts(
         &self,
         platform: &impl Platform,
@@ -168,7 +193,7 @@ impl Request {
             self.check()?;
             let mut player = self.next_attempt();
             let mut switch = false;
-            let result = attempt(&mut player, &mut switch);
+            let result = self.with_deadline(|| attempt(&mut player, &mut switch));
             self.check()?;
             match result {
                 Err(Failure::Transport(_) | Failure::Interrupted(_)) if player.presented() => {
@@ -178,7 +203,11 @@ impl Request {
                             other => other,
                         });
                     };
-                    recovery.lost(player.lost.unwrap_or_else(Instant::now), player.started.unwrap(), window);
+                    recovery.lost(
+                        player.lost.unwrap_or_else(Instant::now),
+                        player.started.unwrap(),
+                        window,
+                    );
                     *self.deadline.lock().unwrap() = recovery.deadline;
                 }
                 Err(Failure::Transport(_)) if switch => continue,
@@ -188,13 +217,10 @@ impl Request {
             }
             platform.recovering();
             let delay = recovery.next(Instant::now()).ok_or(Failure::RecoveryExpired)?;
-            let (tx, rx) = std::sync::mpsc::channel();
-            let _pending = self.pending(move || { let _ = tx.send(()); })?;
-            let _ = rx.recv_timeout(delay);
+            self.wait(delay)?;
         }
     }
 }
-
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ChannelErrorKind {
@@ -225,7 +251,10 @@ impl ChannelError {
     }
 
     fn transient(&self) -> bool {
-        matches!(self.kind, ChannelErrorKind::HostOffline | ChannelErrorKind::DirectConnectFailed | ChannelErrorKind::Network)
+        matches!(
+            self.kind,
+            ChannelErrorKind::HostOffline | ChannelErrorKind::DirectConnectFailed | ChannelErrorKind::Network
+        )
     }
 }
 
@@ -249,6 +278,16 @@ mod tests {
             assert_eq!(recovery.deadline, Some(end + window));
             assert_eq!(recovery.next(end), Some(Duration::from_millis(750)));
         }
+    }
+
+    #[test]
+    fn expiry_interrupts_a_blocked_operation_without_cancelling_the_request() {
+        let request = Request::default();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let _guard = request.pending(move || tx.send(()).unwrap()).unwrap();
+        *request.deadline.lock().unwrap() = Some(Instant::now() + Duration::from_millis(50));
+        request.with_deadline(|| rx.recv_timeout(Duration::from_secs(3)).unwrap());
+        assert_eq!(request.check(), Err(Failure::RecoveryExpired));
     }
 
     #[test]

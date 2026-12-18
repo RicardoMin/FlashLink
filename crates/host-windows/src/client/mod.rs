@@ -35,17 +35,15 @@ pub use flashlink_host_core::ui_protocol::{
     PairedHostInfo,
 };
 
-impl From<WanErrorKind> for FailureCategory {
-    fn from(kind: WanErrorKind) -> Self {
-        match kind {
-            WanErrorKind::HostOffline => Self::HostOffline,
-            WanErrorKind::AuthRevoked => Self::AuthRevoked,
-            WanErrorKind::ConnectionSetupFailed => Self::ConnectionSetupFailed,
-            WanErrorKind::DirectConnectFailed => Self::DirectConnectFailed,
-            WanErrorKind::RelayFailed => Self::RelayFailed,
-            WanErrorKind::SignalingUnavailable | WanErrorKind::Network => Self::SignalingUnavailable,
-            WanErrorKind::PairCodeInvalid => Self::PairingFailed,
-        }
+fn wan_category(kind: WanErrorKind) -> FailureCategory {
+    match kind {
+        WanErrorKind::HostOffline => FailureCategory::HostOffline,
+        WanErrorKind::AuthRevoked => FailureCategory::AuthRevoked,
+        WanErrorKind::ConnectionSetupFailed => FailureCategory::ConnectionSetupFailed,
+        WanErrorKind::DirectConnectFailed => FailureCategory::DirectConnectFailed,
+        WanErrorKind::RelayFailed => FailureCategory::RelayFailed,
+        WanErrorKind::SignalingUnavailable | WanErrorKind::Network => FailureCategory::SignalingUnavailable,
+        WanErrorKind::PairCodeInvalid => FailureCategory::PairingFailed,
     }
 }
 
@@ -723,7 +721,7 @@ impl SessionContext {
         }) {
             Ok(pair) => pair,
             Err(err) => {
-                let category = err.kind.into();
+                let category = wan_category(err.kind);
                 self.fail(None, None, category, err.message, Some(err.detail));
                 return;
             }
@@ -1116,5 +1114,4 @@ mod routing_tests {
         assert!(!manager.snapshot().session.can_retry);
         std::fs::remove_dir_all(root).unwrap();
     }
-
 }
