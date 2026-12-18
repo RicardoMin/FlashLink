@@ -156,6 +156,7 @@ impl Request {
             request: self,
             id: AttemptId(self.id, self.attempt.fetch_add(1, Ordering::AcqRel) + 1),
             phase: Phase::Starting,
+            presented: false,
             error: None,
         }
     }
@@ -200,6 +201,11 @@ impl Request {
                 self.check()?;
                 match result {
                     Ok(()) => return Ok(Outcome::Finished),
+                    // A platform may return directly instead of sending NetworkError.
+                    // Stopping the player must not erase evidence of playback.
+                    Err(Failure::Transport(error)) if player.presented => {
+                        return Err(Failure::Interrupted(error));
+                    }
                     Err(Failure::Transport(error)) => reason = Some(error),
                     Err(error) => return Err(error),
                 }
@@ -310,6 +316,7 @@ pub struct Playback<'a> {
     request: &'a Request,
     id: AttemptId,
     phase: Phase,
+    presented: bool,
     error: Option<Failure>,
 }
 
@@ -335,6 +342,7 @@ impl Playback<'_> {
                 self.phase = Phase::WaitingForFrame
             }
             Event::FirstFrame if matches!(self.phase, Phase::Starting | Phase::WaitingForFrame) => {
+                self.presented = true;
                 self.phase = Phase::Playing
             }
             Event::UserClosed => {
@@ -346,7 +354,7 @@ impl Playback<'_> {
                 self.phase = Phase::Stopping;
             }
             Event::NetworkError(reason) if self.phase != Phase::Stopping => {
-                self.error = Some(if self.phase == Phase::Playing {
+                self.error = Some(if self.presented {
                     Failure::Interrupted(reason)
                 } else {
                     Failure::Transport(reason)

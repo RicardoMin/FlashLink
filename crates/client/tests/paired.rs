@@ -17,6 +17,7 @@ struct Fake {
     previous: Option<Route>,
     on_link: bool,
     undiscovered: bool,
+    return_transport: bool,
 }
 
 impl Fake {
@@ -80,6 +81,9 @@ impl Platform for Fake {
                 self.saved.borrow_mut().push(probe.address.clone());
             }
         }
+        if self.return_transport {
+            return Err(Failure::Transport("lost".into()));
+        }
         player.stopped(None)
     }
 }
@@ -104,6 +108,25 @@ fn first_frame_alone_commits_the_path_and_transport_loss_before_it_advances_once
     assert_eq!(probes[1].address, REMOTE);
     assert_ne!(fake.attempts.borrow()[0], fake.attempts.borrow()[1]);
     assert_eq!(*fake.saved.borrow(), [REMOTE]);
+}
+
+#[test]
+fn transport_returned_by_platform_after_a_frame_never_advances() {
+    for events in [
+        vec![Event::FirstFrame],
+        vec![Event::FirstFrame, Event::NetworkError("lost".into())],
+    ] {
+        let fake = Fake {
+            return_transport: true,
+            ..Fake::default()
+        };
+        fake.scripts.borrow_mut().push_back(events);
+        assert_eq!(
+            fake.connect(Default::default()).err(),
+            Some(Failure::Interrupted("lost".into()))
+        );
+        assert_eq!(fake.probes.borrow().len(), 1);
+    }
 }
 
 #[test]
