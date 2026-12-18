@@ -76,7 +76,7 @@ impl Default for TransportTuning {
             // Keep a multi-frame keyframe burst intact while the bottleneck
             // drains. Time, rather than a fixed number of frames, limits lag.
             video_queue_capacity: 512,
-            video_max_queue_age: Duration::from_millis(36),
+            video_max_queue_age: Duration::from_millis(50),
             loopback_udp_buf_size: 2 * 1024 * 1024,
             max_tcp_flows: MAX_TCP_FLOWS,
             host_loopback_source: Ipv4Addr::new(127, 0, 0, 2),
