@@ -7,6 +7,9 @@ pub mod session;
 use std::net::IpAddr;
 use std::sync::Mutex;
 
+#[cfg(target_os = "android")]
+mod quic;
+
 const INVALID: i64 = -1;
 const BUSY: i64 = -2;
 const UNAVAILABLE: i64 = -3;

@@ -6,7 +6,6 @@ pub(super) struct Saved {
     pub host: PairedHost,
     pub identity: ClientIdentity,
     pub cert: Vec<u8>,
-    pub engine: PathBuf,
     pub player: PathBuf,
 }
 
@@ -61,7 +60,7 @@ impl session::Platform for SessionContext {
         let cert = host.verified_certificate()?;
         let identity = self.load_identity().map_err(Failure::Setup)?;
         self.request.check()?;
-        let (engine, player) = self.resolve_player().map_err(Failure::Setup)?;
+        let player = self.resolve_player().map_err(Failure::Setup)?;
         Ok(Some(Device {
             uuid: host.uuid.clone(),
             local: lan_address(Some(&host.address)),
@@ -77,7 +76,6 @@ impl session::Platform for SessionContext {
                 host,
                 identity,
                 cert,
-                engine,
                 player,
             },
         }))

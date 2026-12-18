@@ -482,7 +482,7 @@ impl SessionContext {
         });
     }
 
-    fn remember_route(&self, host: PairedHost) {
+    fn remember_route(&self, host: &PairedHost, route: &str) {
         let mut updated = false;
         {
             let mut guard = self.state.lock().unwrap();
@@ -490,7 +490,7 @@ impl SessionContext {
                 return;
             }
             let store = PairedHostStore::new(&self.client_dir);
-            match store.upsert(host) {
+            match store.remember_route(host, route, now_unix()) {
                 Ok(paired) => {
                     guard.paired = paired;
                     updated = true;
@@ -547,22 +547,18 @@ impl SessionContext {
             .map_err(|e| format!("无法加载本机客户端凭证：{e}"))
     }
 
-    // Locating the player does not require starting the host or opening a WAN bridge.
-    fn resolve_player(&self) -> Result<(PathBuf, PathBuf), String> {
-        let engine = crate::bundle::prepare_engine(self.sunshine_override.as_deref())
-            .map_err(|e| format!("无法准备运行时组件：{e}"))?;
-        let player = crate::bundle::win_player(&engine.path)
-            .map_err(|e| format!("缺少 Windows 播放器组件 flashlink-player.exe：{e}"))?;
-        Ok((engine.path, player))
+    fn resolve_player(&self) -> Result<PathBuf, String> {
+        crate::bundle::prepare_player(self.sunshine_override.as_deref())
+            .map_err(|e| format!("无法准备 Windows 播放器 flashlink-player.exe：{e}"))
     }
 
-    fn resolve_bridge(engine: &Path) -> Result<PathBuf, String> {
-        crate::bundle::wan_bridge(engine).map_err(|e| format!("缺少跨网组件 wan_bridge.exe：{e}"))
+    fn resolve_bridge(&self) -> Result<PathBuf, String> {
+        crate::bundle::prepare_bridge(self.sunshine_override.as_deref())
+            .map_err(|e| format!("无法准备跨网组件 wan_bridge.exe：{e}"))
     }
 
     fn resolve_tools(&self) -> Result<(PathBuf, PathBuf), String> {
-        let (engine, player) = self.resolve_player()?;
-        Ok((Self::resolve_bridge(&engine)?, player))
+        Ok((self.resolve_bridge()?, self.resolve_player()?))
     }
 
     fn connect_manual(&self, address: &str, port: Option<u16>) {
@@ -695,13 +691,12 @@ impl SessionContext {
             host: saved,
             identity,
             cert: cert_der,
-            engine,
             player: player_exe,
         } = device;
         let host_id = saved.id.as_str();
         let host_name = saved.name.clone();
         let force_relay = turn_cfg.as_ref().is_some_and(|t| t.enabled && t.relay_only);
-        let bridge_exe = match Self::resolve_bridge(&engine) {
+        let bridge_exe = match self.resolve_bridge() {
             Ok(bridge) => bridge,
             Err(e) => return self.session_failed(Failure::Setup(e)),
         };
@@ -1049,10 +1044,7 @@ impl SessionContext {
                     self.update_session(|s| s.stage = "已连接，正在等待桌面画面…".into())
                 }
                 Some(Phase::Playing) => {
-                    let mut updated = record.clone();
-                    updated.last_route = Some(route_label.to_owned());
-                    updated.last_connected_unix = now_unix();
-                    self.remember_route(updated);
+                    self.remember_route(record, route_label);
                     self.update_session(|s| {
                         s.phase = ClientSessionPhase::Streaming;
                         s.route = Some(route_label.to_owned());

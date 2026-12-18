@@ -4,9 +4,12 @@ package com.limelight;
 import android.content.Context;
 import android.os.SystemClock;
 import android.util.Base64;
+import android.util.JsonReader;
+import android.util.JsonToken;
 
 import com.limelight.nvstream.http.ComputerDetails;
 import com.limelight.nvstream.http.LimelightCryptoProvider;
+import org.json.JSONArray;
 import org.json.JSONObject;
 
 import java.io.BufferedReader;
@@ -18,6 +21,7 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.io.InputStreamReader;
 import java.io.OutputStream;
+import java.io.StringReader;
 import java.net.URL;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
@@ -26,6 +30,7 @@ import java.security.cert.CertificateException;
 import java.security.cert.X509Certificate;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.HashSet;
 import java.util.List;
 import java.util.UUID;
 import java.util.concurrent.ExecutorService;
@@ -38,7 +43,7 @@ import javax.net.ssl.SSLSocketFactory;
 import javax.net.ssl.TrustManager;
 import javax.net.ssl.X509TrustManager;
 
-/** One paired connection attempt. Only signed ICE descriptions go to the coordinator. */
+/** One paired connection attempt. The coordinator handles signaling only. */
 final class FlashLinkWanRoute implements AutoCloseable {
     static final class Failure extends IOException {
         Failure(String message, Throwable cause) { super(message, cause); }
@@ -68,6 +73,10 @@ final class FlashLinkWanRoute implements AutoCloseable {
     final FlashLinkWanDiagnostics diagnostic;
     private URL endpoint;
     private SSLSocketFactory tls;
+    private boolean strictJson;
+    private long setupDeadline = Long.MAX_VALUE;
+    private volatile long quicHandle;
+    private volatile boolean quicReady;
     private Process child;
     private Thread bridgeOutput;
     private volatile HttpsURLConnection activeHttp;
@@ -106,7 +115,17 @@ final class FlashLinkWanRoute implements AutoCloseable {
     }
 
     static synchronized void playbackEvent(String id, String event) {
-        if (ownsPlayback(id)) playing.diagnostic.mark(event);
+        if (!ownsPlayback(id)) return;
+        playing.diagnostic.mark(event);
+        if (playing.quicReady) playing.diagnostic.mark("quic_stats " + playing.quicStats());
+    }
+
+    static synchronized boolean quicPlayback(String id) {
+        return ownsPlayback(id) && playing.quicReady;
+    }
+
+    static synchronized boolean playbackRejected(String id) {
+        return ownsPlayback(id) && playing.quicTerminal();
     }
 
     static synchronized void endPlayback(String id) {
@@ -129,21 +148,227 @@ final class FlashLinkWanRoute implements AutoCloseable {
         diagnostic = new FlashLinkWanDiagnostics(app, host, session);
     }
 
-    ComputerDetails.AddressTuple open(FlashLinkTurn savedTurn, FlashLinkSignalProfile config,
-                                      Consumer<String> onProgress) throws Exception {
+    private synchronized void configure(FlashLinkSignalProfile config, boolean strictJson) throws Exception {
+        if (endpoint != null) throw new Rejected("本次连接请求已发送。", null);
         if (config == null) {
             throw new Rejected("信令配置无效。请在高级连接设置中重新导入，或选择官方信令。", null);
         }
+        endpoint = config.origin.resolve("/v2/exchange").toURL();
+        tls = pinnedService(config.pin);
+        this.strictJson = strictJson;
+    }
+
+    // The native tunnel will independently verify both envelopes and the local nonce.
+    static final class QuicTranscript {
+        final String offer, answer, session;
+        final int base;
+
+        QuicTranscript(JSONObject offer, JSONObject answer, String session, int base) {
+            this.offer = offer.toString();
+            this.answer = answer.toString();
+            this.session = session;
+            this.base = base;
+        }
+    }
+
+    interface NewRoom {
+        FlashLinkWanRoute create() throws Exception;
+    }
+
+    static final class Opened {
+        final FlashLinkWanRoute route;
+        final ComputerDetails.AddressTuple address;
+
+        Opened(FlashLinkWanRoute route, ComputerDetails.AddressTuple address) {
+            this.route = route;
+            this.address = address;
+        }
+    }
+
+    // This is the only place an automatic attempt may start a second room.
+    // A failed signature, TLS exception or generic timeout never reaches it.
+    Opened openPreferred(FlashLinkQuicExperiment policy, FlashLinkTurn turn,
+                         FlashLinkSignalProfile config, Consumer<String> progress,
+                         NewRoom fresh) throws Exception {
+        if (policy == null || !FlashLinkQuicDescription.eligible(true, true, turn, policy.endpoint)) {
+            return new Opened(this, openBridge(turn, config, progress, null, null));
+        }
+        if (!policy.automatic && !BuildConfig.DEBUG)
+            throw new Rejected("此版本不支持强制 QUIC 测试。", null);
+
+        long now = SystemClock.elapsedRealtime();
+        // One overall setup budget across both transports. Recovery may be shorter.
+        setupDeadline = recovery.deadline > 0 ? recovery.deadline :
+                now + Wait.OFFER.timeout + Wait.ANSWER.timeout + Wait.CHANNEL.timeout;
+        String key = policy.key(host, networkHandle());
+        if (policy.automatic && FlashLinkQuicExperiment.cooldown.active(key, now)) {
+            diagnostic.mark("quic_cooldown");
+            return new Opened(this, openBridge(turn, config, progress, null, "quic_cooldown"));
+        }
+        configure(config, true);
+        progress.accept("正在查找电脑…");
+        JSONObject location = exchange("locate", "");
+        String unsupported = availability(location);
+        if (unsupported != null) {
+            diagnostic.mark(unsupported);
+            if (policy.automatic) {
+                // No offer has been sent. Use the authorized locate response
+                // directly, with no extra GET or second locate for old hosts.
+                return new Opened(this, openBridge(turn, config, progress, location, unsupported));
+            }
+            if ("quic_description_host_unavailable".equals(unsupported)
+                    && recovery.retryRegistration(SystemClock.elapsedRealtime(), closed))
+                throw new Failure("等待电脑重新注册 QUIC 直连端点。", null);
+            throw new Rejected("当前信令服务或电脑不支持 QUIC 直连测试。", null);
+        }
+        recovery.located();
+        ComputerDetails.AddressTuple address = openQuic(policy, location, progress);
+        if (address != null) return new Opened(this, address);
+
+        checkOpen();
+        close();
+        progress.accept("直连没有响应，正在尝试其他跨网线路…");
+        FlashLinkWanRoute next = fresh.create();
+        next.setupDeadline = setupDeadline;
+        next.diagnostic.mark("transport_fallback=quic_no_response");
+        next.checkOpen();
+        FlashLinkQuicExperiment.cooldown.missed(key, SystemClock.elapsedRealtime());
+        return new Opened(next, next.openBridge(turn, config, progress, null, "quic_no_response"));
+    }
+
+    private long networkHandle() {
+        android.net.ConnectivityManager manager = app.getSystemService(android.net.ConnectivityManager.class);
+        android.net.Network network = manager == null ? null : manager.getActiveNetwork();
+        return network == null ? 0 : network.getNetworkHandle();
+    }
+
+    private String availability(JSONObject location) throws Exception {
+        try {
+            if (!FlashLinkQuicDescription.hostSupports(location.opt("pairedTransportV2"), location.opt("base")))
+                return "quic_description_host_unavailable";
+            JSONObject service = request("capabilities", null);
+            return service == null || !supportsQuicDescriptions(service)
+                    ? "quic_description_service_unavailable" : null;
+        } catch (IllegalArgumentException | org.json.JSONException invalid) {
+            throw new Rejected("跨网服务或电脑返回了无效的传输能力。", invalid);
+        }
+    }
+
+    private QuicTranscript negotiateQuic(JSONObject location, String trusted) throws Exception {
+        try {
+            JSONObject offer = signedRequest("offer", FlashLinkQuicDescription.OFFER);
+            request("offer", offer);
+            long deadline = Wait.ANSWER.deadline();
+            JSONObject answer;
+            while ((answer = exchange("read", "")) == null) waitForResponse(Wait.ANSWER, deadline, 1150);
+            Object time = answer.opt("time");
+            if (answer.length() != 8 || !(time instanceof Integer || time instanceof Long)
+                    || answer.getString("cert").length() > 8192 || answer.getString("sig").length() > 1400)
+                throw new CertificateException("Invalid WAN envelope");
+            FlashLinkQuicDescription.checkAnswer(verifiedAnswer(answer), dataHash(FlashLinkQuicDescription.OFFER),
+                    trusted, location.getInt("base"));
+            checkOpen();
+            diagnostic.mark("quic_description_verified");
+            return new QuicTranscript(offer, answer, session, location.getInt("base"));
+        } catch (java.security.GeneralSecurityException | IllegalArgumentException | org.json.JSONException invalid) {
+            throw new Rejected("无法验证本次 QUIC 连接的签名、授权或端点。", invalid);
+        }
+    }
+
+    // A null result is reserved for a sent Initial with no incoming datagram.
+    private ComputerDetails.AddressTuple openQuic(FlashLinkQuicExperiment policy, JSONObject location,
+                                                  Consumer<String> onProgress) throws Exception {
+        try {
+            String trusted = FlashLinkQuicDescription.endpoint(policy.endpoint);
+            X509Certificate cert = identity.getClientCertificate();
+            FlashLinkQuicSigner signer = new FlashLinkQuicSigner(identity.getClientPrivateKey(), cert.getPublicKey());
+            Future<?> previous = pendingShutdown;
+            if (previous != null) previous.get();
+            synchronized (this) {
+                checkOpen();
+                quicHandle = FlashLinkQuicTunnel.create();
+                if (quicHandle <= 0) throw new Rejected("已有 QUIC 连接正在运行。", null);
+            }
+            onProgress.accept("正在验证已配对电脑的 QUIC 连接信息…");
+            QuicTranscript pair = negotiateQuic(location, trusted);
+            onProgress.accept("正在建立 QUIC 直连…");
+            String error = FlashLinkQuicTunnel.connect(quicHandle, pair.offer, pair.answer, pair.session, host,
+                    trusted, pair.base, cert.getEncoded(), signer, policy.automatic);
+            checkOpen();
+            String status = error == null ? quicStats() : FlashLinkQuicExperiment.safeStats("state=" + error);
+            if (error != null || !status.startsWith("state=ready")) {
+                diagnostic.mark("quic_connect_failed " + status);
+                if (policy.maySwitch(error, closed, SystemClock.elapsedRealtime(), setupDeadline)) return null;
+                if (FlashLinkQuicExperiment.terminal(status))
+                    throw new Rejected("QUIC 连接已拒绝。请核对配对身份、端点和电脑端授权。", null);
+                if (policy.automatic)
+                    throw new Rejected("未能完成 QUIC 验证，请检查两端网络后重新连接。", null);
+                throw new Failure("无法建立 QUIC 直连，请检查两端 UDP 网络。", null);
+            }
+            synchronized (this) {
+                checkOpen();
+                quicReady = true;
+                selectedRoute = "QUIC 直连";
+                diagnostic.mark("quic_ready path=direct_udp transport=quic-v2 fallback=none");
+                return new ComputerDetails.AddressTuple("127.0.0.1", pair.base);
+            }
+        } catch (LinkageError missing) {
+            close();
+            throw new Rejected("此版本缺少 QUIC 传输组件。", missing);
+        } catch (Exception failure) {
+            close();
+            throw failure;
+        }
+    }
+
+    boolean usingQuic() { return quicReady; }
+    String quicStats() {
+        return FlashLinkQuicExperiment.safeStats(FlashLinkQuicTunnel.stats(quicHandle));
+    }
+
+    boolean quicTerminal() {
+        return quicReady && FlashLinkQuicExperiment.terminal(quicStats());
+    }
+
+    boolean canStartPlayback() {
+        return !closed && (!quicReady || quicStats().startsWith("state=ready"));
+    }
+
+    private static boolean supportsQuicDescriptions(JSONObject service) throws org.json.JSONException {
+        JSONArray list = service.getJSONArray("capabilities");
+        Object[] names = new Object[list.length()];
+        for (int i = 0; i < names.length; i++) names[i] = list.get(i);
+        return FlashLinkQuicDescription.supports(service.opt("protocol"), names);
+    }
+
+    // Android JSONObject accepts duplicate keys and trailing input by default.
+    // A malformed feature response must never be mistaken for an older peer.
+    private static void requireUniqueFields(String body) throws Rejected {
+        try (JsonReader reader = new JsonReader(new StringReader(body))) {
+            HashSet<String> fields = new HashSet<>();
+            reader.beginObject();
+            while (reader.hasNext()) {
+                if (!fields.add(reader.nextName())) throw new IOException("Duplicate signaling field");
+                reader.skipValue();
+            }
+            reader.endObject();
+            if (reader.peek() != JsonToken.END_DOCUMENT) throw new IOException("Trailing signaling data");
+        } catch (IOException | IllegalStateException invalid) {
+            throw new Rejected("协调服务返回了无效的连接信息。", invalid);
+        }
+    }
+
+    private ComputerDetails.AddressTuple openBridge(FlashLinkTurn savedTurn, FlashLinkSignalProfile config,
+            Consumer<String> onProgress, JSONObject location, String fallback) throws Exception {
+        if (location == null) configure(config, fallback != null);
         FlashLinkConnectionProgress progress = new FlashLinkConnectionProgress(savedTurn != null && savedTurn.relayOnly);
         Consumer<String> emitProgress = detail -> {
             if (!closed) onProgress.accept(detail);
         };
-        endpoint = config.origin.resolve("/v2/exchange").toURL();
-        tls = pinnedService(config.pin);
         if (!config.alternate.isEmpty()) diagnostic.mark("stun_alternate_configured");
         progress.onMilestone("locating");
         emitProgress.accept(progress.detailText());
-        JSONObject location = exchange("locate", "");
+        if (location == null) location = exchange("locate", "");
         int base = location.getInt("base");
         if (base < 1032 || base > 65514) throw new IOException("Invalid host port");
         recovery.located();
@@ -154,6 +379,7 @@ final class FlashLinkWanRoute implements AutoCloseable {
         // A previous player can still be releasing its loopback ports and TURN allocation.
         Future<?> previous = pendingShutdown;
         if (previous != null) previous.get();
+        checkOpen();
         startBridge(config.stun, config.alternate, base, turn, progress, emitProgress);
         String offer = FlashLinkWanTransport.offer(waitFile("local.sdp", Wait.OFFER, MAX_SDP), turn != null);
         diagnostic.mark("offer_collected");
@@ -208,10 +434,11 @@ final class FlashLinkWanRoute implements AutoCloseable {
             diagnostic.mark("unexpected_route");
             throw new Rejected("实际连接路径与此电脑的中继设置不符。请检查自建中继并重试。", null);
         }
+        checkOpen();
         selectedRoute = FlashLinkWanProbe.routeLabel(selected);
         progress.onRouteSelected(selected);
         emitProgress.accept(progress.detailText());
-        diagnostic.mark(selection.readyEvent(selected));
+        diagnostic.mark(selection.readyEvent(selected, fallback));
         return new ComputerDetails.AddressTuple("127.0.0.1", base);
     }
 
@@ -303,6 +530,10 @@ final class FlashLinkWanRoute implements AutoCloseable {
             }
             throw new Failure(stage.description + "时，手机的连接引擎已退出。可复制连接诊断。", null);
         } catch (IllegalThreadStateException running) { }
+        waitForResponse(stage, deadline, millis);
+    }
+
+    private void waitForResponse(Wait stage, long deadline, long millis) throws Exception {
         long remaining = deadline - SystemClock.elapsedRealtime();
         if (remaining <= 0) {
             diagnostic.mark(stage.name() + "_timeout");
@@ -323,22 +554,32 @@ final class FlashLinkWanRoute implements AutoCloseable {
 
     private void checkOpen() throws IOException {
         if (closed) throw new IOException("Session closed");
+        if (SystemClock.elapsedRealtime() >= setupDeadline) throw new Failure("跨网连接超时。", null);
         if (recovery.deadline > 0 && SystemClock.elapsedRealtime() >= recovery.deadline) {
             throw new IOException("Recovery expired");
         }
     }
 
     private JSONObject exchange(String op, String data) throws Exception {
+        return request(op, signedRequest(op, data));
+    }
+
+    private JSONObject signedRequest(String op, String data) throws Exception {
         checkOpen();
         long time = System.currentTimeMillis() / 1000;
         Signature signature = Signature.getInstance("SHA256withRSA");
         signature.initSign(identity.getClientPrivateKey());
         signature.update(signedBytes(op, time, data));
-        JSONObject request = new JSONObject().put("op", op).put("host", host).put("client", client)
+        return new JSONObject().put("op", op).put("host", host).put("client", client)
                 .put("session", session).put("time", time).put("data", data)
                 .put("cert", Base64.encodeToString(identity.getClientCertificate().getEncoded(), Base64.NO_WRAP))
                 .put("sig", Base64.encodeToString(signature.sign(), Base64.NO_WRAP));
-        HttpsURLConnection connection = (HttpsURLConnection) endpoint.openConnection();
+    }
+
+    private JSONObject request(String op, JSONObject request) throws Exception {
+        boolean capabilities = "capabilities".equals(op);
+        URL url = capabilities ? new URL(endpoint, "/v2/capabilities") : endpoint;
+        HttpsURLConnection connection = (HttpsURLConnection) url.openConnection();
         activeHttp = connection;
         try {
             checkOpen();
@@ -347,19 +588,26 @@ final class FlashLinkWanRoute implements AutoCloseable {
             connection.setConnectTimeout(4500);
             connection.setReadTimeout(5500);
             connection.setUseCaches(false);
-            connection.setRequestMethod("POST");
-            connection.setDoOutput(true);
-            connection.setRequestProperty("Content-Type", "application/json");
-            byte[] bytes = request.toString().getBytes(StandardCharsets.UTF_8);
-            connection.setFixedLengthStreamingMode(bytes.length);
-            checkOpen();
-            try (OutputStream out = connection.getOutputStream()) { out.write(bytes); }
+            if (capabilities) {
+                connection.setRequestMethod("GET");
+            } else {
+                connection.setRequestMethod("POST");
+                connection.setDoOutput(true);
+                connection.setRequestProperty("Content-Type", "application/json");
+                byte[] bytes = request.toString().getBytes(StandardCharsets.UTF_8);
+                connection.setFixedLengthStreamingMode(bytes.length);
+                checkOpen();
+                try (OutputStream out = connection.getOutputStream()) { out.write(bytes); }
+            }
             int status = connection.getResponseCode();
             checkOpen();
+            if (capabilities && status == 404) return null;
             if (status == 204 && (op.equals("offer") || op.equals("read"))) return null;
-            if (status == 200 && (op.equals("read") || op.equals("locate"))) {
+            if (status == 200 && (capabilities || op.equals("read") || op.equals("locate"))) {
                 try (InputStream in = connection.getInputStream()) {
-                    return new JSONObject(read(in, 96 * 1024));
+                    String body = read(in, capabilities ? 8192 : 96 * 1024);
+                    if (strictJson) requireUniqueFields(body);
+                    return new JSONObject(body);
                 } catch (org.json.JSONException malformed) {
                     diagnostic.mark(op + "_invalid_json");
                     throw new Rejected("协调服务返回了无法解析的连接信息。", malformed);
@@ -464,7 +712,17 @@ final class FlashLinkWanRoute implements AutoCloseable {
         activeHttp = null;
         if (http != null) http.disconnect();
         Process process = child;
-        pendingShutdown = shutdown.submit(() -> stopBridge(process, directory));
+        pendingShutdown = shutdown.submit(() -> {
+            if (quicHandle > 0) {
+                try {
+                    if (quicReady) diagnostic.mark("quic_final " + quicStats());
+                } finally {
+                    FlashLinkQuicTunnel.close(quicHandle);
+                }
+            } else {
+                stopBridge(process, directory);
+            }
+        });
     }
 
     private static void stopBridge(Process process, File directory) {

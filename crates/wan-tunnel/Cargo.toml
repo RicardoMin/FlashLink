@@ -6,6 +6,10 @@ rust-version = "1.89"
 license.workspace = true
 publish = false
 
+# Only the manually linked benchmark loads the pinned native ICE adapter.
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(flashlink_ice_lab)'] }
+
 [dependencies]
 bytes = "1"
 flashlink-wan-signaling = { path = "../wan-signaling" }
@@ -13,10 +17,13 @@ quinn = { version = "0.11", default-features = false, features = ["runtime-tokio
 rustls = { version = "0.23", default-features = false, features = ["std", "ring"] }
 serde = { version = "1", features = ["derive"] }
 sha2 = "0.10"
+subtle = "2.6"
 socket2 = { version = "0.6", features = ["all"] }
 tokio = { version = "1", features = ["io-util", "macros", "net", "rt", "rt-multi-thread", "sync", "time"] }
 
 [dev-dependencies]
+flashlink-host-core = { path = "../host-core" }
+rsa = "0.9"
 rcgen = { version = "0.13", default-features = false, features = ["ring", "pem"] }
 serde_json = "1"
 
