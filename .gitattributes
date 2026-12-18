@@ -9,4 +9,5 @@ engines/android-player/** text=auto eol=lf
 engines/android-player/**/*.png binary
 engines/android-player/**/*.a binary
 engines/android-player/**/*.jar binary
+# Preserve the original CRLF blob for upstream comparisons.
 engines/android-player/app/src/main/res/values/styles.xml -text

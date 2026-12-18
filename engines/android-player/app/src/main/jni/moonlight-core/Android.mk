@@ -19,7 +19,7 @@ endif
 
 LOCAL_LDLIBS := -llog
 
-LOCAL_STATIC_LIBRARIES := flashlink-client-core libopus libssl libcrypto
+LOCAL_STATIC_LIBRARIES := flashlink-client-core libopus libcrypto
 LOCAL_LDFLAGS += -Wl,--exclude-libs,ALL
 
 include $(BUILD_SHARED_LIBRARY)

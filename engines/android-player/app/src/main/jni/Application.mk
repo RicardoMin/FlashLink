@@ -1,4 +1,2 @@
-# Application.mk for Moonlight
-
-# Our minimum version is Android 4.1
+# FlashLink supports Android 7.0 and later.
 APP_PLATFORM := android-24
