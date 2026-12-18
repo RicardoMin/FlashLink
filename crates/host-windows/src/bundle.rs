@@ -166,7 +166,9 @@ pub fn win_player(engine: &Path) -> io::Result<PathBuf> {
             return Err(io::Error::other("Windows 播放器组件校验失败"));
         }
     } else if !path.is_file() {
-        return Err(io::Error::other("缺少 Windows 播放器组件 flashlink-player.exe"));
+        return Err(io::Error::other(
+            "缺少 Windows 播放器组件 flashlink-player.exe",
+        ));
     }
     Ok(path)
 }
