@@ -81,7 +81,7 @@ jobs:
           persist-credentials: false
           sparse-checkout: engines/host
       - name: Install native build dependencies
-        run: brew install cmake ninja pkgconf miniupnpc openssl@3 opus curl icu4c nlohmann-json
+        run: brew install cmake ninja pkgconf miniupnpc openssl@3 opus curl nlohmann-json
       - name: Build the command-line host
         run: bash engines/host/build.sh target/host-baseline
       - name: Rebuild after a host source edit

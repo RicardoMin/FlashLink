@@ -24,7 +24,7 @@ bash engines/host/build.sh target/host-baseline
 使用 Xcode 命令行工具和 Homebrew，最低部署版本为 macOS 14.2。
 
 ```bash
-brew install cmake ninja pkgconf miniupnpc openssl@3 opus curl icu4c nlohmann-json
+brew install cmake ninja pkgconf miniupnpc openssl@3 opus curl nlohmann-json
 bash engines/host/build.sh target/host-baseline
 ```
 

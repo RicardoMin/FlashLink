@@ -16,12 +16,11 @@ case "$(uname -s)" in
         prefix=$(brew --prefix)
         ssl=$(brew --prefix openssl@3)
         curl=$(brew --prefix curl)
-        icu=$(brew --prefix icu4c)
-        export PKG_CONFIG_PATH="$curl/lib/pkgconfig:$ssl/lib/pkgconfig:$icu/lib/pkgconfig:${PKG_CONFIG_PATH:-}"
+        export PKG_CONFIG_PATH="$curl/lib/pkgconfig:$ssl/lib/pkgconfig:${PKG_CONFIG_PATH:-}"
         args+=("-DCMAKE_OSX_DEPLOYMENT_TARGET=14.2"
-               "-DCMAKE_PREFIX_PATH=$prefix;$ssl;$curl;$icu"
+               "-DCMAKE_PREFIX_PATH=$prefix;$ssl;$curl"
                "-DOPENSSL_ROOT_DIR=$ssl" "-DOpus_ROOT_DIR=$(brew --prefix opus)"
-               "-DICU_ROOT=$icu" "-DCMAKE_INSTALL_PREFIX=$build")
+               "-DCMAKE_INSTALL_PREFIX=$build")
         ;;
     *) echo "Use macOS or the MSYS2 UCRT64 shell" >&2; exit 1 ;;
 esac
