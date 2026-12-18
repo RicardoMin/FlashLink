@@ -1,22 +1,25 @@
-"""Offline checks for the bundled display driver and Flutter Desktop host UI."""
+"""Offline checks for the native engine, Windows runtime and Flutter host bundle."""
 
-import importlib.util
 import hashlib
 import io
 import json
+import os
 import struct
 from pathlib import Path
 import shutil
+import subprocess
 import tempfile
 import unittest
+from unittest import mock
 import zipfile
 
-import service_runtime
-
-HERE = Path(__file__).resolve().parent
-SPEC = importlib.util.spec_from_file_location("host_bundle", HERE / "bundle.py")
-bundle = importlib.util.module_from_spec(SPEC)
-SPEC.loader.exec_module(bundle)
+if __package__:
+    from . import bundle, engine_manifest, runtime_assets, service_runtime
+else:
+    import bundle
+    import engine_manifest
+    import runtime_assets
+    import service_runtime
 
 RELEASE_FILES = {
     "flashlink_host.exe": b"host ui",
@@ -31,27 +34,193 @@ RELEASE_FILES = {
 }
 
 
-class EngineLibraries(unittest.TestCase):
-    @staticmethod
-    def archive(files):
-        out = io.BytesIO()
-        with zipfile.ZipFile(out, "w") as package:
-            for name, contents in files.items():
-                package.writestr(name, contents)
-        return out.getvalue()
+class RuntimeAssets(unittest.TestCase):
+    def setUp(self):
+        binaries = {"sunshine.exe": b"engine", "sunshinesvc.exe": b"runner"}
+        self.files = runtime_assets.collect(bundle.ROOT, {"id": "fixture"}, binaries, b"wan", b"player")
 
-    def test_pins_nested_dlls_from_final_archive(self):
-        files = {"Sunshine/zlib1.dll": b"zip", "Sunshine/tools/Extra.DLL": b"dependency",
-                 "Sunshine/FlashLinkStream.exe": b"engine"}
-        manifest = json.loads(bundle.runtime_libraries(self.archive(files)))
-        self.assertEqual(manifest, {"zlib1.dll": hashlib.sha256(b"zip").hexdigest(),
-                                    "tools/extra.dll": hashlib.sha256(b"dependency").hexdigest()})
+    def test_only_tracked_shader_set_and_managed_desktop(self):
+        base = bundle.ROOT / "engines/host/src_assets/windows/assets/shaders/directx"
+        shaders = {path.relative_to(base).as_posix() for path in base.rglob("*.hlsl")}
+        self.assertEqual(shaders, set(runtime_assets.SHADERS))
+        self.assertEqual(len(shaders), len(runtime_assets.SHADERS))
+        self.assertEqual(json.loads(self.files["assets/apps.json"]),
+                         {"env": {}, "apps": [{"name": "Desktop", "image-path": "desktop.png"}]})
+        for icon in ("desktop", "box"):
+            self.assertEqual(self.files[f"assets/{icon}.png"],
+                             (bundle.ROOT / f"engines/host/src_assets/common/assets/{icon}.png").read_bytes())
 
-    def test_rejects_missing_duplicate_and_traversing_dlls(self):
-        for files in [{}, {"Sunshine/ZLIB1.DLL": b"x", "Sunshine/zlib1.dll": b"y"},
-                      {"Sunshine/zlib1.dll": b"x", "Sunshine/../external.dll": b"y"}]:
-            with self.subTest(files=files), self.assertRaises(ValueError):
-                bundle.runtime_libraries(self.archive(files))
+    def test_deterministic_archive_and_shared_asset_hashes(self):
+        service = service_runtime.service_files(self.files)
+        self.files[runtime_assets.MSI] = b"msi"
+        archive = bundle.runtime_archive(self.files)
+        self.assertEqual(archive, bundle.runtime_archive(dict(reversed(list(self.files.items())))))
+        hashes = json.loads(runtime_assets.asset_manifest(self.files))
+        self.assertEqual(set(hashes), {*runtime_assets.ASSETS, "flashlink-engine.json"})
+        inventory = json.loads(runtime_assets.inventory(self.files, b"launcher", service))
+        self.assertEqual(set(inventory["Sunshine/"]), set(self.files))
+        self.assertEqual(set(inventory["service"]), set(service))
+        self.assertEqual(inventory["service"]["sunshine.exe"], {"same_as": "FlashLinkStream.exe"})
+        with zipfile.ZipFile(io.BytesIO(archive)) as package:
+            self.assertEqual(set(package.namelist()), {"Sunshine/" + name for name in self.files})
+            for name, content in self.files.items():
+                data = package.read("Sunshine/" + name)
+                self.assertEqual(content, data)
+                digest = hashlib.sha256(data).hexdigest()
+                self.assertEqual(inventory["Sunshine/"][name]["sha256"], digest)
+                if name in hashes:
+                    self.assertEqual(hashes[name], digest)
+                    self.assertEqual(service[name], data)
+        self.files["assets/desktop.png"] += b"x"
+        self.assertNotEqual(hashes, json.loads(runtime_assets.asset_manifest(self.files)))
+
+    def test_runtime_rejects_missing_empty_or_unexpected_members(self):
+        self.files[runtime_assets.MSI] = b"msi"
+        for name in self.files:
+            missing = self.files.copy()
+            del missing[name]
+            for bad in (missing, {**self.files, name: b""}):
+                with self.subTest(name=name), self.assertRaises(ValueError):
+                    bundle.runtime_archive(bad)
+        for name in ("zlib1.dll", "tools/Extra.DLL", "assets/web/index.html", "Assets/Box.png",
+                     "assets/aux.dll", "../external.dll", "assets/.. /external.dll", "flashlink-config/state.json"):
+            with self.subTest(name=name), self.assertRaises(ValueError):
+                bundle.runtime_archive({**self.files, name: b"unexpected"})
+            with self.subTest(msi=name), self.assertRaisesRegex(ValueError, "service runtime member"):
+                service_runtime.build_msi({**service_runtime.service_files(self.files), name: b"bad"}, "1.0.1")
+
+    def test_rejects_missing_or_empty_asset(self):
+        with tempfile.TemporaryDirectory() as root:
+            name = "missing.png"
+            with self.assertRaises(ValueError):
+                runtime_assets.read_asset(Path(root), name)
+            (Path(root) / name).touch()
+            with self.assertRaises(ValueError):
+                runtime_assets.read_asset(Path(root), name)
+
+
+class EngineBuild(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory(prefix="flashlink-engine-")
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        self.engine = self.root / "output"
+        self.engine.mkdir()
+        self.source = self.root / "engines/host/src/main.cpp"
+        self.lock = self.root / "engines/host/cmake/dependencies/flashlink.cmake"
+        for name in (*engine_manifest.BUILD_FILES, "engines/host/build.sh", "engines/host/CMakeLists.txt",
+                     "engines/host/LICENSE", "engines/host/src/main.cpp",
+                     "engines/host/cmake/dependencies/flashlink.cmake",
+                     "engines/host/cmake/dependencies/Boost_Sunshine.cmake", "release/versions.json"):
+            path = self.root / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(name.encode())
+        self.release = self.root / "release/versions.json"
+        self.release.write_bytes(b'{"windows":{"version":"1.3.0","build":327}}')
+        subprocess.run(["git", "init", "-q"], cwd=self.root, check=True)
+        subprocess.run(["git", "-c", "core.autocrlf=false", "add", "."], cwd=self.root, check=True)
+        self.tools = dict.fromkeys(engine_manifest.PACKAGES, "1.0-1")
+        self.recipe = engine_manifest.inputs(self.root, self.tools)
+        identity = engine_manifest.build_id(self.recipe)
+        for name, role in engine_manifest.BINARIES.items():
+            (self.engine / name).write_bytes(b"MZ" + role + f"FlashLink-Build-ID={identity}\0".encode())
+        shutil.copyfile(self.root / "engines/host/LICENSE", self.engine / "Sunshine-LICENSE")
+        self.record, self.binaries = engine_manifest.manifest(self.root, self.engine, self.recipe)
+        self.path = self.engine / engine_manifest.MANIFEST
+        self.path.write_text(json.dumps(self.record))
+
+    def test_package_versions_use_ucrt64_and_pacman_casing(self):
+        listing = "gcc 0.1\n" + "".join(f"mingw-w64-ucrt-x86_64-{name} {version}\n"
+                                        for name, version in self.tools.items()).replace("minhook", "MinHook")
+        target = "x86_64-w64-mingw32\r\n"
+        with mock.patch.object(os, "environ", {"MSYSTEM": "UCRT64"}), mock.patch.object(
+                subprocess, "check_output", side_effect=[target, listing, target, "gcc 0.1\n"]):
+            self.assertEqual(engine_manifest.toolchain(), self.tools)
+            with self.assertRaisesRegex(ValueError, "Missing UCRT64"):
+                engine_manifest.toolchain()
+
+    def test_prepare_emits_only_the_id_and_invalidates_previous_record(self):
+        with mock.patch.object(engine_manifest, "ROOT", self.root), mock.patch.object(
+                engine_manifest, "toolchain", return_value=self.tools), mock.patch(
+                "sys.argv", ["engine_manifest.py", "prepare", str(self.engine)]), mock.patch(
+                "sys.stdout", new_callable=io.StringIO) as output:
+            engine_manifest.main()
+        self.assertEqual(output.getvalue(), self.record["build_id"])
+        self.assertFalse(self.path.exists())
+
+    def test_packages_the_verified_pair_and_preserves_runtime_layout(self):
+        record, binaries = engine_manifest.verify(self.root, self.engine)
+        # A later file swap cannot substitute different bytes in the archive.
+        (self.engine / "sunshine.exe").write_bytes(b"replaced")
+        files = runtime_assets.collect(bundle.ROOT, record, binaries, b"wan", b"player")
+        data = bundle.runtime_archive({**files, runtime_assets.MSI: b"msi"})
+        with zipfile.ZipFile(io.BytesIO(data)) as package:
+            self.assertNotIn(bundle.LEGACY_MEMBER, package.namelist())
+            self.assertFalse(any(name.endswith(".patch") for name in package.namelist()))
+            self.assertEqual(json.loads(package.read("Sunshine/flashlink-engine.json")), self.record)
+            self.assertEqual(package.read("Sunshine/wan_bridge.exe"), b"wan")
+            self.assertEqual(package.read("Sunshine/flashlink-player.exe"), b"player")
+        files = service_runtime.service_files(files)
+        self.assertEqual(files["sunshine.exe"], self.binaries["sunshine.exe"])
+        self.assertEqual(files["tools/sunshinesvc.exe"], self.binaries["sunshinesvc.exe"])
+        self.assertEqual(json.loads(files["flashlink-engine.json"]), self.record)
+
+    def test_rejects_stale_source_lock_icon_and_release(self):
+        for path in (self.source, self.lock, self.root / engine_manifest.BUILD_FILES[0], self.release):
+            with self.subTest(path=path):
+                before = path.read_bytes()
+                path.write_bytes(before.replace(b"327", b"328") if path == self.release else before + b"x")
+                with self.assertRaisesRegex(ValueError, "build ID"):
+                    engine_manifest.verify(self.root, self.engine)
+                path.write_bytes(before)
+
+    def test_rejects_untracked_inputs_including_ignored_headers(self):
+        (self.root / ".gitignore").write_text("*.h\n")
+        for name in ("untracked.h", "CMakeLists.txt", "version.h.in"):
+            with self.subTest(name=name):
+                path = self.source.with_name(name)
+                path.write_bytes(b"unexpected input")
+                with self.assertRaisesRegex(ValueError, "Untracked"):
+                    engine_manifest.verify(self.root, self.engine)
+                path.unlink()
+
+    def test_cannot_record_engine_as_service_even_with_matching_build_id(self):
+        shutil.copyfile(self.engine / "sunshine.exe", self.engine / "sunshinesvc.exe")
+        with self.assertRaisesRegex(ValueError, "sunshinesvc.exe"):
+            engine_manifest.manifest(self.root, self.engine, self.recipe)
+
+    def test_rejects_modified_manifest_and_legacy_record(self):
+        for field, value in (("options", {"configuration": "Debug"}),
+                             ("toolchain", {**self.tools, "gcc": "different"}),
+                             ("source_sha256", "old"), ("dependencies_sha256", "old")):
+            with self.subTest(field=field):
+                current = {**self.record, "inputs": {**self.recipe, field: value}}
+                self.path.write_text(json.dumps(current))
+                with self.assertRaises(ValueError):
+                    engine_manifest.verify(self.root, self.engine)
+        self.path.unlink()
+        (self.engine / "flashlink-engine.txt").write_text("legacy")
+        with self.assertRaisesRegex(ValueError, "Missing"):
+            engine_manifest.verify(self.root, self.engine)
+
+    def test_rejects_tampering_and_mixed_build_ids_even_with_updated_hashes(self):
+        for name, data in self.binaries.items():
+            with self.subTest(name=name):
+                path = self.engine / name
+                path.write_bytes(data + b"changed")
+                with self.assertRaisesRegex(ValueError, "Stale"):
+                    engine_manifest.verify(self.root, self.engine)
+                wrong = data.replace(self.record["build_id"].encode(), b"f" * 64)
+                path.write_bytes(wrong)
+                hashes = {**self.record["sha256"], name: hashlib.sha256(wrong).hexdigest()}
+                self.path.write_text(json.dumps({**self.record, "sha256": hashes}))
+                with self.assertRaisesRegex(ValueError, "build ID"):
+                    engine_manifest.verify(self.root, self.engine)
+                self.path.write_text(json.dumps(self.record))
+                path.write_bytes(data)
+        (self.engine / "Sunshine-LICENSE").write_bytes(b"wrong license")
+        with self.assertRaisesRegex(ValueError, "license"):
+            engine_manifest.verify(self.root, self.engine)
 
 
 class ServiceRuntime(unittest.TestCase):
@@ -64,22 +233,16 @@ class ServiceRuntime(unittest.TestCase):
         self.assertNotEqual(service_runtime.product_code(version, original),
                             service_runtime.product_code(version, rebuilt))
 
-    def test_runner_resolves_the_patched_engine_without_packaging_the_ui_or_user_profile(self):
-        files = {
-            bundle.ENGINE_MEMBER: b"patched engine",
-            bundle.LEGACY_MEMBER: b"portable UI launcher",
-            "Sunshine/tools/sunshinesvc.exe": b"upstream service",
-            "Sunshine/zlib1.dll": b"zlib",
-            "Sunshine/assets/desktop.png": b"desktop image",
-            "Sunshine/assets/apps.json": b"upstream app launch commands",
-            "Sunshine/flashlink-config/sunshine.conf": b"user config",
-            "Sunshine/machine-stream.conf": b"prep_cmd = unwanted",
-            "Sunshine/wan_bridge.exe": b"user WAN bridge",
-        }
-        image = service_runtime.service_files(EngineLibraries.archive(files))
-        self.assertEqual(set(image), {"sunshine.exe", "tools/sunshinesvc.exe", "zlib1.dll",
-                                      "assets/desktop.png", "assets/apps.json", "machine-stream.conf"})
-        self.assertEqual(image["sunshine.exe"], b"patched engine")
+    def test_runner_resolves_the_engine_without_packaging_the_ui_or_user_profile(self):
+        files = runtime_assets.collect(bundle.ROOT, {"id": "fixture"},
+                                       {"sunshine.exe": b"managed engine", "sunshinesvc.exe": b"service"},
+                                       b"user WAN bridge", b"client")
+        files.update({"sunshine.exe": b"portable launcher", "assets/web/index.html": b"legacy",
+                      "flashlink-config/sunshine.conf": b"user config", "machine-stream.conf": b"prep_cmd = unwanted"})
+        image = service_runtime.service_files(files)
+        self.assertEqual(set(image), {"sunshine.exe", "tools/sunshinesvc.exe", "flashlink-engine.json",
+                                      "machine-stream.conf", *runtime_assets.ASSETS})
+        self.assertEqual(image["sunshine.exe"], b"managed engine")
         settings = dict(line.split(" = ") for line in image["machine-stream.conf"].decode().splitlines()
                         if line and not line.startswith("#"))
         self.assertEqual(settings["file_apps"], "../assets/apps.json")
@@ -88,9 +251,9 @@ class ServiceRuntime(unittest.TestCase):
         self.assertNotIn("prep_cmd", settings)
         self.assertEqual(json.loads(image["assets/apps.json"]),
                          {"env": {}, "apps": [{"name": "Desktop", "image-path": "desktop.png"}]})
-        del files[bundle.ENGINE_MEMBER]
-        with self.assertRaisesRegex(ValueError, "Missing service runtime member"):
-            service_runtime.service_files(EngineLibraries.archive(files))
+        del files[runtime_assets.ENGINE]
+        with self.assertRaises(KeyError):
+            service_runtime.service_files(files)
 
 
 class BundledDriver(unittest.TestCase):

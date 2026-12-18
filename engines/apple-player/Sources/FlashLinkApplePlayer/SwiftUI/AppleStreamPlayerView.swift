@@ -59,10 +59,9 @@ public final class DisplayLayerHostNSView: NSView {
         self.displayLayer = displayLayer
         super.init(frame: .zero)
         wantsLayer = true
-        let rootLayer = CALayer()
-        rootLayer.backgroundColor = NSColor.black.cgColor
-        rootLayer.addSublayer(displayLayer)
-        layer = rootLayer
+        // Use AppKit's backing layer so the presenter can identify the owning view and window.
+        layer?.backgroundColor = NSColor.black.cgColor
+        layer?.addSublayer(displayLayer)
     }
 
     @available(*, unavailable)

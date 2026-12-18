@@ -1,0 +1,119 @@
+// SPDX-License-Identifier: GPL-3.0-only
+package com.limelight;
+
+import java.io.IOException;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.Arrays;
+
+public final class FlashLinkQuicExperimentTest {
+    private static final String PIN = "ab".repeat(32);
+
+    private static byte[] scope(FlashLinkQuicExperiment experiment) throws Exception {
+        return FlashLinkReconnect.scope(PIN, "uuid", "client", "uid", null, null, "", experiment);
+    }
+
+    public static void main(String[] args) throws Exception {
+        Path dir = Files.createTempDirectory("paired-wan");
+        Path file = dir.resolve("wan-test-" + PIN + ".txt");
+        try {
+            assert FlashLinkQuicExperiment.load(dir.toFile(), true, PIN, null) == null;
+            Files.writeString(file, "quic-v2 192.0.2.1:443\r\n");
+            assert FlashLinkQuicExperiment.load(dir.toFile(), false, PIN, null) == null;
+            assert FlashLinkQuicExperiment.load(dir.toFile(), true, null, null) == null;
+            assert FlashLinkQuicExperiment.load(dir.toFile(), true, "cd".repeat(32), null) == null;
+            FlashLinkQuicExperiment v4 = FlashLinkQuicExperiment.load(dir.toFile(), true, PIN, null);
+            assert v4.selection().equals("quic-v2 192.0.2.1:443");
+            Files.writeString(file, "quic-v2 [2001:db8::2]:34567");
+            FlashLinkQuicExperiment v6 = FlashLinkQuicExperiment.load(dir.toFile(), true, PIN, null);
+            assert v6.selection().equals("quic-v2 [2001:db8::2]:34567");
+            Files.writeString(file, "bridge-v1\n");
+            FlashLinkQuicExperiment bridge = FlashLinkQuicExperiment.load(dir.toFile(), true, PIN, null);
+            assert bridge.endpoint == null;
+            assert !Arrays.equals(scope(v4), scope(v6));
+            assert !Arrays.equals(scope(v4), scope(bridge));
+            assert !Arrays.equals(scope(bridge), scope(null));
+            assert Arrays.equals(scope(null), FlashLinkReconnect.scope(PIN, "uuid", "client", "uid", null, null, ""));
+
+            FlashLinkTurn forced = new FlashLinkTurn("turn.example", 3478, "u", "p", true);
+            String ip = "192.0.2.1:443";
+            assert FlashLinkQuicExperiment.choose(dir.toFile(), false, null, null, ip) == null;
+            assert FlashLinkQuicExperiment.choose(dir.toFile(), false, "bad", null, ip) == null;
+            assert FlashLinkQuicExperiment.choose(dir.toFile(), false, PIN, forced, "bad") == null;
+            assert FlashLinkQuicExperiment.choose(dir.toFile(), false, PIN, null, "") == null;
+            assert FlashLinkQuicExperiment.choose(dir.toFile(), true, PIN, null, ip).endpoint == null;
+            FlashLinkQuicExperiment auto = FlashLinkQuicExperiment.choose(dir.toFile(), false, PIN, null, ip);
+            assert auto.automatic && auto.endpoint.equals(v4.endpoint);
+            Files.writeString(file, "quic-ice-v1\r\n");
+            FlashLinkQuicExperiment ice = FlashLinkQuicExperiment.choose(dir.toFile(), true, PIN, null, ip);
+            assert ice.ice && ice.endpoint == null && !ice.automatic && ice.selection().equals("quic-ice-v1");
+            assert !ice.maySwitch("no_response", false, 100, 101);
+            assert !Arrays.equals(scope(ice), scope(bridge)) && !Arrays.equals(scope(ice), scope(auto));
+            assert FlashLinkQuicExperiment.choose(dir.toFile(), true, null, null, ip) == null;
+            assert FlashLinkQuicExperiment.choose(dir.toFile(), true, PIN, forced, ip) == null;
+            assert FlashLinkQuicExperiment.choose(dir.toFile(), false, PIN, null, "") == null;
+            assert FlashLinkQuicExperiment.choose(dir.toFile(), false, PIN, null, ip).automatic;
+            try {
+                FlashLinkTurn optional = new FlashLinkTurn("turn.example", 3478, "u", "p", false);
+                FlashLinkQuicExperiment.choose(dir.toFile(), true, PIN, optional, ip);
+                throw new AssertionError("personal TURN accepted with experimental ICE");
+            } catch (IOException expected) { }
+            assert !Arrays.equals(scope(auto), scope(v4));
+            assert auto.maySwitch("no_response", false, 100, 101);
+            assert !v4.maySwitch("no_response", false, 100, 101);
+            assert !auto.maySwitch("no_response", true, 100, 101);
+            assert !auto.maySwitch("no_response", false, 101, 101);
+            for (String status : new String[]{"identity", "binding", "revoked", "network", "timeout", "ready",
+                    "protocol", "unknown", "cancelled", "local", "closed", null})
+                assert !auto.maySwitch(status, false, 100, 101);
+            for (String bad : new String[]{"127.0.0.1:443", "[::1]:443", "169.254.3.4:443", "[fe80::1]:443",
+                    "host.test:443", "192.0.2.1:0443", "192.0.2.1:65536", "192.0.2.1:443\n"}) {
+                try {
+                    FlashLinkQuicExperiment.choose(dir.toFile(), false, PIN, null, bad);
+                    throw new AssertionError("invalid automatic endpoint accepted");
+                } catch (IOException | IllegalArgumentException expected) { }
+            }
+            FlashLinkQuicExperiment.Cooldown cooldown = new FlashLinkQuicExperiment.Cooldown();
+            String key = auto.key(PIN, 1);
+            cooldown.missed(key, 10);
+            assert cooldown.active(key, 120009);
+            assert !cooldown.active(key, 120010);
+            assert !cooldown.active(auto.key(PIN, 2), 11);
+            assert !cooldown.active(auto.key("cd".repeat(32), 1), 11);
+            assert !cooldown.active(FlashLinkQuicExperiment.choose(dir.toFile(), false, PIN, null,
+                    "[2001:db8::2]:34567").key(PIN, 1), 11);
+            for (int n = 2; n <= 9; n++) cooldown.missed(auto.key(PIN, n), 11);
+            assert !cooldown.active(key, 12);
+            assert cooldown.active(auto.key(PIN, 2), 12);
+            cooldown.reset(PIN);
+            assert !cooldown.active(auto.key(PIN, 2), 13);
+            assert FlashLinkWanTransport.Selection.NEGOTIATED.readyEvent("direct", "quic_no_response")
+                    .equals("bridge_ready path=ice_direct transport=bridge-v1 fallback=quic_no_response");
+            assert FlashLinkWanTransport.Selection.LEGACY.readyEvent("relay", "quic_cooldown")
+                    .equals("bridge_ready path=personal_turn transport=bridge-v1 fallback=quic_cooldown");
+            for (String bad : new String[]{"", "bridge-v1\n\n", "quic-ice-v1 192.0.2.1:443", "quic-ice-v1\nbridge-v1",
+                    "x".repeat(128), "quic-v2 192.0.2.1:443\nbridge-v1",
+                    "quic-v2 192.0.2.1", "quic-v2 192.0.2.1:0", "quic-v2 192.0.2.1:65536", "quic-v2 service.test:123",
+                    "quic-v2 0.0.0.0:123", "quic-v2 224.0.0.1:123", "quic-v2 [::ffff:c000:201]:123",
+                    "quic-v2 [fe80::1%3]:123", "quic-v2 [::]:123", "quic-v2 [bad]:123"}) {
+                Files.writeString(file, bad);
+                assert FlashLinkQuicExperiment.load(dir.toFile(), true, PIN, forced) == null;
+                try {
+                    FlashLinkQuicExperiment.load(dir.toFile(), true, PIN, null);
+                    throw new AssertionError("invalid test override accepted");
+                } catch (IOException | IllegalArgumentException expected) { }
+            }
+        } finally {
+            Files.deleteIfExists(file);
+            Files.deleteIfExists(dir);
+        }
+        String stats = "state=ready video_rx=123 audio_rx=45 control_tx=6 control_rx=7 video_bytes=890";
+        assert FlashLinkQuicExperiment.safeStats(stats).equals(stats);
+        assert FlashLinkQuicExperiment.safeStats(stats + "\nsecret").equals("state=unknown");
+        assert !FlashLinkQuicExperiment.terminal(stats);
+        assert !FlashLinkQuicExperiment.terminal("state=timeout");
+        assert !FlashLinkQuicExperiment.terminal("state=network");
+        for (String state : new String[]{"revoked", "identity", "protocol", "binding", "cancelled", "local", "closed", "other"})
+            assert FlashLinkQuicExperiment.terminal(FlashLinkQuicExperiment.safeStats("state=" + state));
+    }
+}

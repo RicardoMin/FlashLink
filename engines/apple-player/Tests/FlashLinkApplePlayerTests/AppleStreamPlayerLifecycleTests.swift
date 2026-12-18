@@ -436,6 +436,8 @@ final class AppleStreamPlayerLifecycleTests: XCTestCase {
 
         let connectedA = expectation(description: "connected A")
         let connectedB = expectation(description: "connected B")
+        let stoppedA = expectation(description: "stopped A delivered")
+        let stoppedB = expectation(description: "stopped B delivered")
         let tracking = LockedValue<(enabled: Bool, events: [PlayerEvent])>((false, []))
 
         player.setEventHandler { event in
@@ -448,6 +450,9 @@ final class AppleStreamPlayerLifecycleTests: XCTestCase {
             if case let .connectionStarted(attempt, _, _) = event {
                 if attempt == 10 { connectedA.fulfill() }
                 if attempt == 20 { connectedB.fulfill() }
+            } else if case let .stopped(attempt, _, _, _) = event {
+                if attempt == 10 { stoppedA.fulfill() }
+                if attempt == 20 { stoppedB.fulfill() }
             }
         }
 
@@ -461,6 +466,8 @@ final class AppleStreamPlayerLifecycleTests: XCTestCase {
 
         player.stopAndWait()
 
+        // stopAndWait waits for teardown, not delivery on the asynchronous event queue.
+        wait(for: [stoppedA], timeout: 2.0)
         tracking.withLock { $0.enabled = true }
 
         try player.start(with: makeParams(attemptId: 20))
@@ -473,6 +480,7 @@ final class AppleStreamPlayerLifecycleTests: XCTestCase {
 
         player.stopAndWait()
 
+        wait(for: [stoppedB], timeout: 2.0)
         let capturedB = tracking.withLock { $0.events }
         XCTAssertTrue(capturedB.allSatisfy { $0.attemptId == 20 }, "Stale attempt A leaked into B events: \(capturedB)")
     }

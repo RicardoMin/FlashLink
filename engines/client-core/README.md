@@ -20,15 +20,16 @@ cmake --build target/client-core-tests --parallel 4
 ctest --test-dir target/client-core-tests --output-on-failure
 ```
 
-Windows 播放器使用 Mbed TLS。下面的 PowerShell 命令适用于 Visual Studio x64 生成器。最后一步需要 Python 的 `cryptography` 包，它通过本机模拟主机检查加密握手。
+Windows 播放器使用 Mbed TLS。下面的 PowerShell 命令适用于 Visual Studio x64 生成器。`test_audio` 使用固定密文验证连续音频包的解密、去填充和解码回调，不需要音频设备。最后一步需要 Python 的 `cryptography` 包，它通过本机模拟主机检查加密握手。
 
 ```powershell
 cmake -S tools/win-player -B target/win-player-build -A x64 -DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded
-cmake --build target/win-player-build --config Release --target flashlink-player --parallel 4
+cmake --build target/win-player-build --config Release --target flashlink-player test_audio --parallel 4
+./target/win-player-build/Release/test_audio.exe
 python tools/win-player/test_encrypted_rtsp.py target/win-player-build/Release/flashlink-player.exe
 ```
 
-Android 按[项目构建说明](../../docs/usage.md#从源码构建)准备开发环境后运行 `python apps/android/build.py --output build/android-test`。构建脚本将公共核心路径交给 [NDK](Android.mk)，静态库链接进 `libmoonlight-core.so`。播放器外壳仍由 `apps/android` 下的补丁生成。修改核心后重新执行同一条构建命令即可，无需清理外壳缓存。
+Android 按[项目构建说明](../../docs/usage.md#从源码构建)准备开发环境后运行 `python apps/android/build.py --output build/android-test`。构建脚本将公共核心路径交给 [NDK](Android.mk)，静态库链接进 `libmoonlight-core.so`。[Android 播放器](../android-player/README.md)直接编译仓内源码。修改核心后重新执行同一条构建命令即可。
 
 ## 同步上游
 

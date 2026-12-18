@@ -1,21 +1,36 @@
 # SPDX-License-Identifier: GPL-3.0-only
-"""Exercise the v2 wire format against a local coordinator binary, including v1.2.0."""
+"""Local HTTPS matrix for legacy, SDP negotiation and experimental paired QUIC peers."""
 import base64
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 import hashlib
 import http.client
 import itertools
 import json
 from pathlib import Path
 import secrets
+import select
+import socket
 import ssl
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 
 SDP = "v=0\r\nm=application 9 UDP/DTLS/SCTP webrtc-datachannel\r\n"
 ATTR = "a=x-flashlink-transport:1 "
+BRIDGE = SDP.replace("m=", ATTR + "offer bridge-v1\r\nm=")
+QUIC = "FlashLink-QUIC/1 offer quic-v2 direct"
+POLL_V2 = "poll-transport-v2"
+POLL_TURN_V2 = "poll-turn-transport-v2"
+POLL_ICE = "poll-quic-ice"
+POLL_TURN_ICE = "poll-turn-quic-ice"
+ICE_DESC = ("a=ice-ufrag:Abcd\r\na=ice-pwd:0123456789abcdefghij+/\r\n"
+            "a=candidate:1 1 UDP 2130706431 192.168.1.3 45000 typ host\r\n"
+            "a=candidate:2 1 UDP 1694498815 192.0.2.1 45001 typ srflx raddr 0.0.0.0 rport 0\r\n"
+            "a=end-of-candidates\r\na=ice-options:ice2\r\n")
+ICE = "FlashLink-QUIC/1 offer quic-v2 ice-udp\r\n" + ICE_DESC
 
 
 def digest(text):
@@ -34,69 +49,338 @@ def identity(folder, name):
     return hashlib.sha256(der).hexdigest(), base64.b64encode(der).decode(), key
 
 
-def exercise(folder, port):
-    host, client = identity(folder, "host"), identity(folder, "client")
-    tls = ssl.create_default_context(cafile=str(folder / "server.pem"))
-    now = int(time.time())
+def bridge_answer(offer):
+    choice = "answer bridge-v1 selected=bridge-v1 offer-sha256=" + digest(offer)
+    return SDP.replace("m=", ATTR + choice + "\r\nm=")
 
-    def signed(op, data, session="", offset=0):
-        signer = host if op in ("poll-turn", "answer") else client
-        peer = client[0] if session else ""
-        stamp = now + offset
-        body = f"FlashLink-WAN/2\n{op}\n{host[0]}\n{peer}\n{session}\n{stamp}\n{digest(data)}"
+
+def quic_answer(port):
+    return f"FlashLink-QUIC/1 answer quic-v2 direct {digest(QUIC)} 127.0.0.1:{port} 47989"
+
+
+def ice_answer():
+    desc = ICE_DESC.replace("Abcd", "Wxyz").replace("ij+/", "xy+/").replace("4500", "4600")
+    return f"FlashLink-QUIC/1 answer quic-v2 ice-udp {digest(ICE)} 47989\r\n{desc}"
+
+
+class Exchange:
+    def __init__(self, folder, port):
+        self.host = identity(folder, "host")
+        self.client = identity(folder, "client")
+        self.roster = "47989\n" + self.client[0]
+        self.tls = ssl.create_default_context(cafile=str(folder / "server.pem"))
+        self.port = port
+        self.now = int(time.time())
+        self.poll_times = itertools.count()
+        self.wait_supported = None
+
+    def signed(self, op, data, session="", offset=0):
+        signer = self.host if not session or op in ("answer", "pair-answer") else self.client
+        peer = self.client[0] if session else ""
+        stamp = self.now + offset
+        body = f"FlashLink-WAN/2\n{op}\n{self.host[0]}\n{peer}\n{session}\n{stamp}\n{digest(data)}"
         sig = subprocess.check_output(["openssl", "dgst", "-sha256", "-sign", signer[2]], input=body.encode())
-        return dict(op=op, host=host[0], client=peer, session=session, time=stamp, data=data,
+        return dict(op=op, host=self.host[0], client=peer, session=session, time=stamp, data=data,
                     cert=signer[1], sig=base64.b64encode(sig).decode())
 
-    def post(message, expected):
-        conn = http.client.HTTPSConnection("127.0.0.1", port, context=tls, timeout=5)
+    def request(self, method, path, expected, message=None):
+        timeout = 12 if message and message["op"] == "wait-offer" else 5
+        conn = http.client.HTTPSConnection("127.0.0.1", self.port, context=self.tls, timeout=timeout)
         try:
-            conn.request("POST", "/v2/exchange", json.dumps(message), {"Content-Type": "application/json"})
+            body = json.dumps(message) if message else None
+            conn.request(method, path, body, {"Content-Type": "application/json"})
             res = conn.getresponse()
-            if res.status != expected:
-                raise AssertionError((message["op"], res.status, expected))
-            if expected == 200:
-                return json.loads(res.read())
+            if res.status not in expected:
+                raise AssertionError((message["op"] if message else path, res.status, expected))
+            advertised = res.getheader("flashlink-offer-wait")
+            if message and message["op"].startswith("poll") and res.status in (200, 204):
+                if advertised not in (None, "1"):
+                    raise AssertionError("invalid offer wait header")
+                # A busy server can omit this hint for a single registration.
+                self.wait_supported = advertised == "1"
+            elif advertised is not None:
+                raise AssertionError("offer wait support outside successful host registration")
+            reply = None
+            if res.status == 200:
+                reply = json.loads(res.read())
+                if not isinstance(reply, dict):
+                    raise AssertionError("unexpected coordinator response")
+            return res.status, reply
         finally:
             conn.close()
 
-    roster = "47989\n" + client[0]
-    post(signed("poll-turn", roster), 204)
-    for i, (new_client, new_host) in enumerate(itertools.product([False, True], repeat=2), 1):
+    def post(self, message, expected):
+        return self.request("POST", "/v2/exchange", (expected,), message)[1]
+
+    def poll(self, op, expected=204, revoke=False):
+        # Poll timestamps must increase, even for several changes in the same second.
+        roster = "47989" if revoke else self.roster
+        return self.post(self.signed(op, roster, offset=next(self.poll_times)), expected)
+
+    def capabilities(self):
+        _, caps = self.request("GET", "/v2/capabilities", (200, 404))
+        if caps is None:  # v1.2.0
+            return []
+        features = caps["capabilities"]
+        if caps["protocol"] != 2 or not isinstance(features, list) or "paired-transport-v1" not in features:
+            raise AssertionError("unexpected coordinator capabilities")
+        return features
+
+
+def exercise(service, require_current):
+    features = service.capabilities()
+    supports_v2 = "paired-transport-v2" in features
+    supports_ice = "paired-quic-ice-v1" in features
+    if require_current and not (supports_v2 and supports_ice):
+        raise AssertionError("built coordinator lacks paired QUIC capabilities")
+    signed, post = service.signed, service.post
+    # Simulate peers that choose a common format before signing any offer.
+    # Forced debug modes can instead stop here when their format is unavailable.
+    for client, host in itertools.product(("legacy", "2A", "2B", "ICE"), repeat=2):
+        registered = host == "2B" and supports_v2
+        ice_host = host == "ICE" and supports_ice
+        poll = POLL_TURN_ICE if ice_host else POLL_TURN_V2 if registered else "poll-turn"
+        service.poll(poll)
         session = secrets.token_hex(16)
         location = post(signed("locate", "", session), 200)
         if location["base"] != 47989 or not location["clientTurnSupported"]:
             raise AssertionError("paired discovery or personal TURN support changed")
-        offer = SDP.replace("m=", ATTR + "offer bridge-v1\r\nm=") if new_client else SDP
-        answer = SDP
-        if new_client and new_host:
-            choice = "answer bridge-v1 selected=bridge-v1 offer-sha256=" + digest(offer)
-            answer = SDP.replace("m=", ATTR + choice + "\r\nm=")
+        if location.get("pairedTransportV2", False) is not registered:
+            raise AssertionError("locate does not match signed host registration")
+        if location.get("pairedQuicIceV1", False) is not ice_host:
+            raise AssertionError("ICE presence does not match signed host registration")
+        if client == "ICE" and supports_ice and location.get("pairedQuicIceV1"):
+            offer, answer = ICE, ice_answer()
+        elif client == "2B" and supports_v2 and location.get("pairedTransportV2"):
+            offer, answer = QUIC, quic_answer(45678)
+        else:
+            offer = BRIDGE if client != "legacy" else SDP
+            answer = bridge_answer(offer) if host != "legacy" and offer == BRIDGE else SDP
         request = signed("offer", offer, session)
         reply = signed("answer", answer, session)
-        if new_client:
+        if client != "legacy":
             post(dict(request, data=SDP), 401)
             post(signed("offer", offer, session, offset=-120), 401)
         post(request, 204)
-        if post(signed("poll-turn", roster, offset=i), 200) != request:
+        if service.poll(poll, 200) != request:
             raise AssertionError("coordinator changed the signed offer")
         if answer != SDP:
             post(dict(reply, data=SDP), 401)
-            post(dict(reply, data=answer.replace("selected=bridge-v1", "selected=quic-v2")), 401)
+            tampered = answer.replace("direct", "relay").replace(
+                "selected=bridge-v1", "selected=quic-v2").replace("46001", "46002")
+            post(dict(reply, data=tampered), 401)
             post(dict(reply, session=secrets.token_hex(16)), 401)
-            post(dict(reply, cert=client[1]), 401)
+            post(dict(reply, cert=service.client[1]), 401)
         post(reply, 204)
         read = signed("read", "", session)
         if post(read, 200) != reply:
             raise AssertionError("coordinator changed the signed answer")
-        print(f"new_client={new_client} new_host={new_host} signed round trip OK")
-    post(signed("poll-turn", "47989", offset=5), 204)
+        kind = "ICE" if offer == ICE else "QUIC descriptor" if offer == QUIC else "SDP"
+        print(f"client={client} host={host} signed {kind} OK")
+    # The final room uses the most capable client and host on this server.
+    service.poll(poll, revoke=True)
+    post(signed("locate", "", session), 404)
+    post(request, 404)
     post(read, 404)
-    post(signed("poll-turn", roster, offset=6), 204)
+    service.poll(poll)
+    post(request, 404)
+    post(reply, 404)
     post(read, 404)
+    if supports_ice:
+        ice_boundaries(service)
+    else:
+        post(signed("offer", ICE, secrets.token_hex(16)), 400)
+    if supports_v2:
+        quic_boundaries(service, supports_ice)
+    else:
+        post(signed("offer", QUIC, secrets.token_hex(16)), 400)
+    if service.wait_supported:
+        offer_wait_boundaries(service)
+    elif require_current:
+        raise AssertionError("built coordinator did not advertise signed offer waits")
+    else:
+        print("No wait support advertised, periodic polls only")
 
 
-def run(binary):
+def offer_wait_boundaries(service):
+    signed, post = service.signed, service.post
+
+    def register(op, roster):
+        offset = next(service.poll_times)
+        poll = signed(op, roster, offset=offset)
+        post(poll, 204)
+        return signed("wait-offer", str(poll["time"]), offset=offset)
+
+    def pending(pool, message):
+        # Two identical signed requests race. The first 409 proves the other
+        # request has subscribed. No sleep or latency threshold is needed.
+        jobs = [pool.submit(service.request, "POST", "/v2/exchange", (200, 204, 409), message)
+                for _ in range(2)]
+        done, waiting = wait(jobs, return_when=FIRST_COMPLETED)
+        if len(done) != 1 or done.pop().result() != (409, None):
+            raise AssertionError("expected one pending wait and one rejected replay")
+        return waiting.pop()
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        # A failed signature cannot consume a registration's one permitted wait.
+        message = register("poll-turn", service.roster)
+        post(dict(message, data=str(message["time"] - 1)), 401)
+        post(dict(message, cert=service.client[1]), 401)
+        post(signed("wait-offer", "0" + message["data"], offset=message["time"] - service.now), 401)
+        future = pending(pool, message)
+        session = secrets.token_hex(16)
+        offer = signed("offer", SDP, session)
+        post(dict(offer, data=BRIDGE), 401)
+        post(offer, 204)
+        if future.result() != (200, offer):
+            raise AssertionError("pending wait did not return the signed legacy offer")
+        post(signed("answer", SDP, session), 204)
+        # Replaying the original poll must not re-arm the same wait.
+        post(signed("poll-turn", service.roster, offset=message["time"] - service.now), 204)
+        post(message, 409)
+
+        # A wait belongs to one signed roster. Re-adding the same client cannot
+        # let that waiter intercept an offer for the new registration.
+        stale = register(POLL_TURN_ICE, service.roster)
+        future = pending(pool, stale)
+        withdrawn = register(POLL_TURN_ICE, "47989")
+        post(withdrawn, 404)
+        current = register(POLL_TURN_ICE, service.roster)
+        session = secrets.token_hex(16)
+        offer = signed("offer", ICE, session)
+        post(offer, 204)
+        if future.result() != (204, None):
+            raise AssertionError("withdrawn wait received a new offer")
+        post(stale, 409)
+        if post(current, 200) != offer:
+            raise AssertionError("a queued ICE offer was lost between registration and wait")
+        post(signed("answer", ice_answer(), session), 204)
+    print("Signed HTTPS offer wait, wakeup, replay and revocation OK")
+
+
+def ice_boundaries(service):
+    signed, post = service.signed, service.post
+    post(dict(signed("poll-turn", service.roster), op=POLL_TURN_ICE), 401)
+    session = secrets.token_hex(16)
+    request = signed("offer", ICE, session)
+    read = signed("read", "", session)
+    service.poll(POLL_V2)
+    post(request, 400)
+    service.poll(POLL_ICE)
+    if post(signed("locate", "", session), 200) != {"base": 47989, "pairedQuicIceV1": True}:
+        raise AssertionError("ICE presence must not imply configured direct or TURN support")
+    for invalid in (QUIC, ICE.replace("ice-udp", "ice-direct"), ICE.replace("srflx", "relay"),
+                    ICE + SDP, SDP + ICE, ICE.replace("UDP", "TCP"), ICE + "a=x-flashlink-client-turn:1\r\n"):
+        post(signed("offer", invalid, session), 400)
+    post(dict(request, data=ICE.replace("45000", "45002")), 401)
+    post(request, 204)
+    post(signed("offer", ICE, session, offset=1), 204)
+    post(signed("offer", ICE.replace("45000", "45002"), session), 409)
+    if service.poll(POLL_TURN_ICE, 200) != request:
+        raise AssertionError("ICE offer retry replaced the original")
+    answer = ice_answer()
+    for invalid in (SDP, quic_answer(45000), answer.replace("47989", "47990"),
+                    answer.replace(digest(ICE), digest(ICE.replace("45000", "45002")))):
+        post(signed("answer", invalid, session), 400)
+    post(read, 204)
+    reply = signed("answer", answer, session)
+    post(reply, 204)
+    post(signed("answer", answer.replace("46001", "46002"), session), 409)
+    if post(read, 200) != reply:
+        raise AssertionError("ICE answer retry replaced the original")
+    pending = signed("offer", ICE, secrets.token_hex(16))
+    post(pending, 204)
+    service.poll(POLL_V2)
+    post(signed(POLL_TURN_ICE, service.roster), 409)
+    service.poll(POLL_ICE)
+    for message in (read, pending, reply):
+        post(message, 404)
+    print("Signed ICE registration, offer binding and withdrawal OK")
+
+
+def quic_boundaries(service, supports_ice):
+    signed, post = service.signed, service.post
+    post(dict(signed("poll-turn", service.roster), op=POLL_TURN_V2), 401)
+    service.poll(POLL_V2)
+    session = secrets.token_hex(16)
+    request = signed("offer", QUIC, session)
+    read = signed("read", "", session)
+    # The coordinator must not send a probe or media to a signed endpoint.
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sink:
+        sink.bind(("127.0.0.1", 0))
+        answer = quic_answer(sink.getsockname()[1])
+        reply = signed("answer", answer, session)
+        for invalid in (QUIC + " extra", QUIC.replace("direct", "relay"), QUIC + "\n" + SDP, SDP + QUIC + "\r\n"):
+            post(signed("offer", invalid, session), 400)
+        post(signed("offer", QUIC.ljust(32769), session), 401)
+        post(signed("offer", QUIC.ljust(65536), session), 413)
+        post(dict(request, unknown=True), 400)
+        post(request, 204)
+        post(signed("offer", QUIC, session, offset=1), 204)
+        post(signed("offer", SDP, session), 409)
+        if service.poll(POLL_V2, 200) != request:
+            raise AssertionError("offer retry replaced the original")
+        for invalid in (SDP, answer + " extra", answer.replace("direct", "relay"),
+                        answer.replace(digest(QUIC), "0" * 64), answer.replace("47989", "47990"),
+                        answer.replace("127.0.0.1", "localhost")):
+            post(signed("answer", invalid, session), 400)
+        post(read, 204)
+        post(reply, 204)
+        post(signed("answer", answer, session, offset=1), 204)
+        post(signed("answer", answer.replace("127.0.0.1", "127.0.0.2"), session), 409)
+        if post(read, 200) != reply:
+            raise AssertionError("answer retry replaced the original")
+        if select.select([sink], [], [], 0.1)[0]:
+            raise AssertionError("coordinator sent UDP to the signed endpoint")
+
+    # A downgrade must invalidate both pending offers and answered rooms.
+    pending = signed("offer", QUIC, secrets.token_hex(16))
+    post(pending, 204)
+    service.poll("poll-turn")
+    post(signed(POLL_V2, service.roster), 409)
+    post(read, 404)
+    post(signed("offer", QUIC, secrets.token_hex(16)), 400)
+    service.poll(POLL_V2)
+    post(pending, 404)
+    post(read, 404)
+    if post(signed("locate", "", session), 200) != {"base": 47989, "pairedTransportV2": True}:
+        raise AssertionError("transport-v2 must not imply TURN support")
+
+    # Forced personal TURN stays on signed bridge SDP, even with two capable peers.
+    turn = BRIDGE + "a=x-flashlink-client-turn:1\r\na=candidate:1 1 UDP 1 127.0.0.1 45000 typ relay\r\n"
+    session = secrets.token_hex(16)
+    offer = signed("offer", turn, session)
+    post(offer, 400)
+    for poll in [POLL_TURN_V2] + ([POLL_TURN_ICE] if supports_ice else []):
+        service.poll(poll)
+        session = secrets.token_hex(16)
+        offer = signed("offer", turn, session)
+        post(offer, 204)
+        if service.poll(poll, 200) != offer:
+            raise AssertionError("personal TURN offer changed")
+        post(signed("answer", answer, session), 400)
+        post(signed("answer", ice_answer(), session), 400)
+        reply = signed("answer", bridge_answer(turn), session)
+        post(reply, 204)
+        if post(signed("read", "", session), 200) != reply:
+            raise AssertionError("personal TURN bridge answer changed")
+
+    # First pairing is a separate, plain-SDP protocol.
+    code = "ABCD2345"
+    session = secrets.token_hex(16)
+    post(signed("pair-open", f"47989\n{code}\nTest PC"), 204)
+    post(signed("pair-offer", code + "\n" + QUIC, session), 400)
+    post(signed("pair-offer", code + "\n" + ICE, session), 400)
+    post(signed("pair-offer", code + "\n" + SDP + ICE, session), 400)
+    post(signed("pair-offer", code + "\n" + SDP + QUIC + "\r\n", session), 400)
+    post(signed("pair-offer", code + "\n" + SDP, session), 204)
+    post(signed("pair-answer", answer, session), 400)
+    post(signed("pair-answer", ice_answer(), session), 400)
+    post(signed("pair-answer", SDP, session), 204)
+    print("QUIC boundaries, revocation, pairing and personal TURN OK")
+
+
+def run(binary, require_current=False):
     with tempfile.TemporaryDirectory() as temp:
         folder = Path(temp)
         identity(folder, "server")
@@ -104,7 +388,9 @@ def run(binary):
                                "--key", folder / "server.key"], stderr=subprocess.PIPE, text=True) as server:
             try:
                 port = int(server.stderr.readline().strip().rsplit(":", 1)[1])
-                exercise(folder, port)
+                # Drain the trace pipe throughout the matrix, including on Windows.
+                threading.Thread(target=server.stderr.read, daemon=True).start()
+                exercise(Exchange(folder, port), require_current)
             finally:
                 server.terminate()
 
@@ -116,12 +402,12 @@ class PairedTransportTest(unittest.TestCase):
         binary = Path(__file__).resolve().parent / "target" / "release" / name
         if not binary.is_file():
             self.skipTest("build the release coordinator or pass a binary to this script")
-        run(binary)
+        run(binary, require_current=True)
 
 
 if __name__ == "__main__":
     if len(sys.argv) < 2:
         sys.exit("usage: test_paired_transport.py WAN_COORDINATOR [OLD_WAN_COORDINATOR ...]")
-    for executable in sys.argv[1:]:
+    for index, executable in enumerate(sys.argv[1:]):
         print(executable)
-        run(executable)
+        run(executable, require_current=index == 0)
