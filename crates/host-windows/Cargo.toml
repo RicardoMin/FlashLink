@@ -7,6 +7,9 @@ rust-version = "1.89"
 license.workspace = true
 publish = false
 
+[features]
+native-ice = ["flashlink-host-core/native-ice"]
+
 [dependencies]
 flashlink-host-core = { path = "../host-core" }
 aes = "0.8"
@@ -22,6 +25,7 @@ socket2 = "0.6"
 rustls = { version = "0.23.35", default-features = false, features = ["std", "ring", "tls12"] }
 
 [target.'cfg(windows)'.dependencies]
+flashlink-client = { path = "../client" }
 roxmltree = "0.21"
 flashlink-wan-signaling = { path = "../wan-signaling" }
 flashlink-update = { path = "../update" }

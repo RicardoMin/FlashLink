@@ -3,7 +3,8 @@
 import CoreGraphics
 import CoreMedia
 import CoreVideo
-import FlashLinkApplePlayer
+import AVFoundation
+@testable import FlashLinkApplePlayer
 import Foundation
 import QuartzCore
 import VideoToolbox
@@ -26,6 +27,27 @@ private final class TestLockedBox<Value>: @unchecked Sendable {
 }
 
 final class VideoToolboxPipelineTests: XCTestCase {
+    // Headless CI has no WindowServer-backed view. Simulate only the output readiness
+    // signal; enqueue, Core Animation completion and generation checks remain real.
+    private func simulatedVisiblePresenter() -> AVSampleBufferDisplayLayerPresenter {
+        AVSampleBufferDisplayLayerPresenter(displayLayer: AVSampleBufferDisplayLayer(), canPresent: { _ in true })
+    }
+
+    func testDetachedLayerTreeDoesNotReportPresentation() throws {
+        let presenter = AVSampleBufferDisplayLayerPresenter()
+        let root = CALayer()
+        root.bounds = CGRect(x: 0, y: 0, width: 320, height: 180)
+        presenter.displayLayer.frame = root.bounds
+        root.addSublayer(presenter.displayLayer)
+        presenter.beginSession(token: 1)
+        let frame = try makeTestDecodedFrame(sessionToken: 1, generation: 1)
+        let presented = expectation(description: "detached layer must not report a visible frame")
+        presented.isInverted = true
+        XCTAssertTrue(presenter.enqueue(frame, onEnqueued: { _, _ in },
+                                       onPresented: { _, _ in presented.fulfill() }))
+        withExtendedLifetime(root) { wait(for: [presented], timeout: 0.15) }
+    }
+
     func testDecodesRealH264StreamPresentsOnMountedLayerAndHandlesResolutionChange() throws {
         let frames360p = encodeRealH264AnnexB(width: 640, height: 360, count: 3, basePtsMs: 0)
         let frames720p = encodeRealH264AnnexB(width: 1280, height: 720, count: 3, basePtsMs: 64)
@@ -33,7 +55,7 @@ final class VideoToolboxPipelineTests: XCTestCase {
         XCTAssertEqual(frames720p.count, 3)
 
         let decoder = VideoToolboxDecoder()
-        let presenter = AVSampleBufferDisplayLayerPresenter()
+        let presenter = simulatedVisiblePresenter()
 
         // Mount displayLayer onto a host layer with non-zero bounds to simulate an attached view.
         let hostLayer = CALayer()
@@ -177,7 +199,7 @@ final class VideoToolboxPipelineTests: XCTestCase {
             func stageName(for stage: Int32) -> String { "stage_\(stage)" }
         }
 
-        let presenter = AVSampleBufferDisplayLayerPresenter()
+        let presenter = simulatedVisiblePresenter()
         let hostLayer = CALayer()
         hostLayer.bounds = CGRect(x: 0, y: 0, width: 640, height: 360)
         presenter.displayLayer.frame = hostLayer.bounds
@@ -274,7 +296,7 @@ final class VideoToolboxPipelineTests: XCTestCase {
     /// Regression test for P1-1: flushing immediately after enqueue on a mounted layer must
     /// cancel pending presentation confirmation so it never falsely reports playback.
     func testFlushImmediatelyAfterEnqueueSuppressesPresentationCallback() throws {
-        let presenter = AVSampleBufferDisplayLayerPresenter()
+        let presenter = simulatedVisiblePresenter()
         let hostLayer = CALayer()
         hostLayer.bounds = CGRect(x: 0, y: 0, width: 320, height: 180)
         presenter.displayLayer.frame = hostLayer.bounds

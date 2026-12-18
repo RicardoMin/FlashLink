@@ -3,6 +3,7 @@
 use sha2::{Digest, Sha256};
 use std::os::windows::process::CommandExt;
 use std::{
+    collections::BTreeMap,
     env, fs,
     io::{self, Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
@@ -10,23 +11,16 @@ use std::{
 };
 
 const MAGIC: &[u8; 16] = b"FLASHLINK-PACK-1";
-// bundle.py binds the two hashes into the host at compile time. Unpacked
-// developer builds retain support for the original upstream release.
+// Only bundle.py pins an embedded engine. A developer can supply an explicit path.
 const ZIP_HASH: &str = match option_env!("FLASHLINK_ENGINE_ZIP_SHA256") {
     Some(value) => value,
-    None => "233008e46f4c0e501a586cbfd6c4fd4a4c0d414a0b5fc7f13c070eb92ec3824b",
+    None => "",
 };
 const EXE_HASH: &str = match option_env!("FLASHLINK_ENGINE_EXE_SHA256") {
     Some(value) => value,
-    None => "a8ddf74e93297529ca5aa9c59234a7043b94587e8d11ea24c521fa69d6f59fd3",
+    None => "",
 };
-const PATCHED_ENGINE: bool = option_env!("FLASHLINK_ENGINE_EXE_SHA256").is_some();
-pub const ENGINE_MEMBER: &str = if PATCHED_ENGINE {
-    "Sunshine/FlashLinkStream.exe"
-} else {
-    // The --exe developer packaging mode pairs this host with the pinned upstream archive.
-    "Sunshine/sunshine.exe"
-};
+pub const ENGINE_MEMBER: &str = "Sunshine/FlashLinkStream.exe";
 
 pub struct Engine {
     pub path: PathBuf,
@@ -101,23 +95,81 @@ pub(crate) fn hash_file(path: &Path) -> io::Result<String> {
     Ok(format!("{:x}", hash.finalize()))
 }
 
-// The developer --exe package uses the DLL from the pinned upstream ZIP.
-const UPSTREAM_DLLS: &str =
-    r#"{"zlib1.dll":"11cd91171765cd65f1c3362e3df67e5f5a618a6b88c8cdec899b802eaf1c7b0d"}"#;
-
-fn verify_libraries(directory: &Path, manifest: &str) -> io::Result<()> {
-    let libraries: std::collections::BTreeMap<String, String> = serde_json::from_str(manifest)?;
-    for (name, digest) in libraries {
-        let path = directory.join(&name);
-        if hash_file(&path).is_ok_and(|actual| actual == digest) {
-            continue;
+fn verify_files(directory: &Path, files: &BTreeMap<String, String>) -> io::Result<()> {
+    for (name, digest) in files {
+        if name.contains(['\\', ':'])
+            || name.split('/').any(|part| matches!(part, "" | "." | ".."))
+            || !hash_file(&directory.join(name)).is_ok_and(|actual| actual == *digest)
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("内置串流引擎文件 {name} 缺失或校验失败。"),
+            ));
         }
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!("内置串流引擎依赖 {name} 缺失或校验失败。"),
-        ));
     }
     Ok(())
+}
+
+fn verify_libraries(directory: &Path, manifest: &str) -> io::Result<()> {
+    let libraries: BTreeMap<String, String> = serde_json::from_str(manifest)?;
+    // Both the engine and the service runner have executable directories.
+    // Even a statically linked build must reject leftover DLLs in either one.
+    for prefix in ["", "tools/"] {
+        let entries = match fs::read_dir(directory.join(prefix)) {
+            Err(e) if !prefix.is_empty() && e.kind() == io::ErrorKind::NotFound => continue,
+            result => result?,
+        };
+        for entry in entries {
+            let name = entry?.file_name();
+            if Path::new(&name)
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("dll"))
+            {
+                let relative = format!("{prefix}{}", name.to_string_lossy());
+                if !libraries
+                    .keys()
+                    .any(|key| key.eq_ignore_ascii_case(&relative))
+                {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("串流引擎目录存在未登记的依赖 {relative}。"),
+                    ));
+                }
+            }
+        }
+    }
+    verify_files(directory, &libraries)
+}
+
+fn verify_assets(directory: &Path, manifest: &str) -> io::Result<()> {
+    let assets: BTreeMap<String, String> = serde_json::from_str(manifest)?;
+    if !assets.contains_key("flashlink-engine.json")
+        || !assets.keys().any(|name| name.starts_with("assets/"))
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "内置串流引擎资源清单不完整。",
+        ));
+    }
+    verify_files(directory, &assets)
+}
+
+fn verify_engine_files(exe: &Path) -> io::Result<()> {
+    let directory = exe
+        .parent()
+        .ok_or_else(|| io::Error::other("引擎目录无效"))?;
+    verify_libraries(
+        directory,
+        option_env!("FLASHLINK_ENGINE_DLL_MANIFEST").ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidData, "缺少内置串流引擎依赖清单。")
+        })?,
+    )?;
+    verify_assets(
+        directory,
+        option_env!("FLASHLINK_ENGINE_ASSET_MANIFEST").ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidData, "缺少内置串流引擎资源清单。")
+        })?,
+    )
 }
 
 pub(crate) fn verify_bundled_engine(exe: &Path) -> io::Result<()> {
@@ -127,13 +179,18 @@ pub(crate) fn verify_bundled_engine(exe: &Path) -> io::Result<()> {
             "内置串流引擎版本不匹配。",
         ));
     }
-    let directory = exe
-        .parent()
-        .ok_or_else(|| io::Error::other("引擎目录无效"))?;
-    verify_libraries(
-        directory,
-        option_env!("FLASHLINK_ENGINE_DLL_MANIFEST").unwrap_or(UPSTREAM_DLLS),
-    )
+    verify_engine_files(exe)
+}
+
+fn verify_embedded_runtime(exe: &Path) -> io::Result<()> {
+    verify_bundled_engine(exe)?;
+    if option_env!("FLASHLINK_WAN_EXE_SHA256").is_some() {
+        wan_bridge(exe)?;
+    }
+    if option_env!("FLASHLINK_PLAYER_EXE_SHA256").is_some() {
+        win_player(exe)?;
+    }
+    Ok(())
 }
 
 pub fn wan_bridge(engine: &Path) -> io::Result<PathBuf> {
@@ -175,7 +232,9 @@ pub fn win_player(engine: &Path) -> io::Result<PathBuf> {
             return Err(io::Error::other("Windows 播放器组件校验失败"));
         }
     } else if !path.is_file() {
-        return Err(io::Error::other("缺少 Windows 播放器组件 flashlink-player.exe"));
+        return Err(io::Error::other(
+            "缺少 Windows 播放器组件 flashlink-player.exe",
+        ));
     }
     Ok(path)
 }
@@ -378,13 +437,16 @@ pub fn prepare_engine(explicit: Option<&Path>) -> io::Result<Engine> {
                 path.display()
             )));
         }
-        let isolated = PATCHED_ENGINE && hash_file(&path)? == EXE_HASH;
+        let isolated = !EXE_HASH.is_empty() && hash_file(&path)? == EXE_HASH;
+        if isolated {
+            verify_engine_files(&path)?;
+        }
         return Ok(Engine { path, isolated });
     }
     if let Some(path) = unpack_engine(&appdata()?)? {
         return Ok(Engine {
             path,
-            isolated: PATCHED_ENGINE,
+            isolated: true,
         });
     }
     let current = env::current_exe()?;
@@ -396,14 +458,11 @@ pub fn prepare_engine(explicit: Option<&Path>) -> io::Result<Engine> {
         .map_err(|e| io::Error::new(e.kind(), format!("请重新完整解压 FlashLink 便携包：{e}")))?;
     Ok(Engine {
         path,
-        isolated: PATCHED_ENGINE,
+        isolated: true,
     })
 }
 
-pub(crate) fn unpack_engine(base: &Path) -> io::Result<Option<PathBuf>> {
-    let Some(mut bundle) = Bundle::open(&env::current_exe()?)? else {
-        return Ok(None);
-    };
+fn lock_runtime(base: &Path) -> io::Result<(PathBuf, fs::File)> {
     let root = base.join("Engines");
     fs::create_dir_all(&root)?;
     let lock = fs::OpenOptions::new()
@@ -413,41 +472,18 @@ pub(crate) fn unpack_engine(base: &Path) -> io::Result<Option<PathBuf>> {
         .truncate(false)
         .open(root.join("unpack.lock"))?;
     lock.lock()?;
-    // Keep a stable path across upgrades (matching Application/FlashLink.exe) so existing
-    // Windows Firewall rules for the streaming engine survive updates instead of being
-    // invalidated by a new hash-named directory.
-    let installed = root.join("Current");
-    let exe = installed.join(ENGINE_MEMBER);
-    let marker = installed.join(".zip-sha256");
-    let notices = base.join("Application").join("OpenSourceNotices.txt");
-    bundle
-        .file
-        .seek(SeekFrom::Start(bundle.zip_offset + bundle.zip_len))?;
-    let mut text = Vec::with_capacity(bundle.notice_len as usize);
-    (&mut bundle.file)
-        .take(bundle.notice_len)
-        .read_to_end(&mut text)?;
-    fs::write(notices, text)?;
-    if exe.is_file()
-        && fs::read_to_string(&marker).is_ok_and(|saved| saved.trim() == ZIP_HASH)
-        && verify_bundled_engine(&exe).is_ok()
-        && (option_env!("FLASHLINK_WAN_EXE_SHA256").is_none() || wan_bridge(&exe).is_ok())
-        && (option_env!("FLASHLINK_PLAYER_EXE_SHA256").is_none() || win_player(&exe).is_ok())
-        && installed.join("Sunshine/assets/web/index.html").is_file()
-    {
-        return Ok(Some(exe));
-    }
-    let token = nonce()?;
-    let stage = root.join(format!("unpack-{token}"));
-    fs::create_dir(&stage)?;
-    let result = (|| {
-        bundle.file.seek(SeekFrom::Start(bundle.zip_offset))?;
+    Ok((root, lock))
+}
+
+impl Bundle {
+    fn extract(&mut self, stage: &Path, member: Option<&str>) -> io::Result<PathBuf> {
+        self.file.seek(SeekFrom::Start(self.zip_offset))?;
         let archive = stage.join("engine.zip");
         let mut out = fs::File::create_new(&archive)?;
-        let len = io::copy(&mut (&mut bundle.file).take(bundle.zip_len), &mut out)?;
+        let len = io::copy(&mut (&mut self.file).take(self.zip_len), &mut out)?;
         out.flush()?;
         drop(out);
-        if len != bundle.zip_len || hash_file(&archive)? != ZIP_HASH {
+        if len != self.zip_len || hash_file(&archive)? != ZIP_HASH {
             return Err(io::Error::other(
                 "FlashLink 串流引擎校验失败，请重新下载 FlashLink。",
             ));
@@ -457,20 +493,116 @@ pub(crate) fn unpack_engine(base: &Path) -> io::Result<Option<PathBuf>> {
         let tar = PathBuf::from(env::var_os("SystemRoot").unwrap_or_else(|| r"C:\Windows".into()))
             .join(r"System32\tar.exe");
         let status = Command::new(tar)
-            .current_dir(&stage)
+            .current_dir(stage)
             .args(["-xf", "engine.zip", "-C", "runtime"])
+            .args(member)
             .creation_flags(0x08000000)
             .status()?;
         if !status.success() {
             return Err(io::Error::other("无法解压或验证 FlashLink 串流引擎。"));
         }
-        verify_bundled_engine(&unpack.join(ENGINE_MEMBER))?;
-        if option_env!("FLASHLINK_WAN_EXE_SHA256").is_some() {
-            wan_bridge(&unpack.join(ENGINE_MEMBER))?;
+        Ok(unpack)
+    }
+
+    // The Windows client tools are statically linked. A missing bridge must
+    // neither invalidate the cached player nor be extracted during LAN repair.
+    fn client_tool(&mut self, base: &Path, member: &str, hash: &str) -> io::Result<PathBuf> {
+        let (root, _lock) = lock_runtime(base)?;
+        let installed = root.join("Current").join(member);
+        if hash_file(&installed).is_ok_and(|actual| actual == hash) {
+            return Ok(installed);
         }
-        if option_env!("FLASHLINK_PLAYER_EXE_SHA256").is_some() {
-            win_player(&unpack.join(ENGINE_MEMBER))?;
+        let stage = root.join(format!("unpack-{}", nonce()?));
+        fs::create_dir(&stage)?;
+        let result = (|| {
+            let file = self.extract(&stage, Some(member))?.join(member);
+            if hash_file(&file)? != hash {
+                return Err(io::Error::other(format!("内置组件 {member} 校验失败")));
+            }
+            fs::create_dir_all(installed.parent().unwrap())?;
+            fs::rename(file, &installed)?;
+            Ok(installed)
+        })();
+        let _ = fs::remove_dir_all(stage);
+        result
+    }
+}
+
+const PLAYER_MEMBER: &str = "Sunshine/flashlink-player.exe";
+const BRIDGE_MEMBER: &str = "Sunshine/wan_bridge.exe";
+
+pub fn prepare_player(explicit: Option<&Path>) -> io::Result<PathBuf> {
+    prepare_tool(
+        explicit,
+        PLAYER_MEMBER,
+        option_env!("FLASHLINK_PLAYER_EXE_SHA256"),
+        win_player,
+    )
+}
+
+pub fn prepare_bridge(explicit: Option<&Path>) -> io::Result<PathBuf> {
+    prepare_tool(
+        explicit,
+        BRIDGE_MEMBER,
+        option_env!("FLASHLINK_WAN_EXE_SHA256"),
+        wan_bridge,
+    )
+}
+
+fn prepare_tool(
+    explicit: Option<&Path>,
+    member: &str,
+    digest: Option<&str>,
+    locate: fn(&Path) -> io::Result<PathBuf>,
+) -> io::Result<PathBuf> {
+    if let Some(path) = explicit {
+        return locate(&std::path::absolute(path)?);
+    }
+    let current = env::current_exe()?;
+    if let Some(hash) = digest {
+        if let Some(mut bundle) = Bundle::open(&current)? {
+            return bundle.client_tool(&appdata()?, member, hash);
         }
+    }
+    let directory = current
+        .parent()
+        .ok_or_else(|| io::Error::other("无法定位主机目录"))?;
+    locate(&directory.join(ENGINE_MEMBER))
+}
+
+pub(crate) fn unpack_engine(base: &Path) -> io::Result<Option<PathBuf>> {
+    let Some(mut bundle) = Bundle::open(&env::current_exe()?)? else {
+        return Ok(None);
+    };
+    let (root, _lock) = lock_runtime(base)?;
+    // Keep a stable path across upgrades (matching Application/FlashLink.exe) so existing
+    // Windows Firewall rules for the streaming engine survive updates instead of being
+    // invalidated by a new hash-named directory.
+    let installed = root.join("Current");
+    let exe = installed.join(ENGINE_MEMBER);
+    let marker = installed.join(".zip-sha256");
+    let application = base.join("Application");
+    fs::create_dir_all(&application)?;
+    let notices = application.join("OpenSourceNotices.txt");
+    bundle
+        .file
+        .seek(SeekFrom::Start(bundle.zip_offset + bundle.zip_len))?;
+    let mut text = Vec::with_capacity(bundle.notice_len as usize);
+    (&mut bundle.file)
+        .take(bundle.notice_len)
+        .read_to_end(&mut text)?;
+    fs::write(notices, text)?;
+    if fs::read_to_string(&marker).is_ok_and(|saved| saved.trim() == ZIP_HASH)
+        && verify_embedded_runtime(&exe).is_ok()
+    {
+        return Ok(Some(exe));
+    }
+    let token = nonce()?;
+    let stage = root.join(format!("unpack-{token}"));
+    fs::create_dir(&stage)?;
+    let result = (|| {
+        let unpack = bundle.extract(&stage, None)?;
+        verify_embedded_runtime(&unpack.join(ENGINE_MEMBER))?;
         fs::write(unpack.join(".zip-sha256"), ZIP_HASH)?;
         if installed.try_exists()? {
             let previous = root.join(format!("previous-runtime-{token}"));
@@ -497,6 +629,86 @@ pub(crate) fn unpack_engine(base: &Path) -> io::Result<Option<PathBuf>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn single_file_lan_reuses_only_the_verified_player_without_a_bridge() {
+        let base = env::temp_dir().join(format!("flashlink-lan-{}", nonce().unwrap()));
+        let current = base.join("Engines/Current");
+        let player = current.join(PLAYER_MEMBER);
+        fs::create_dir_all(player.parent().unwrap()).unwrap();
+        fs::write(&player, b"cached player").unwrap();
+        let digest = hash_file(&player).unwrap();
+        // An unusable overlay makes any accidental full unpack fail.
+        let overlay = base.join("package.exe");
+        fs::write(&overlay, b"invalid").unwrap();
+        let mut bundle = Bundle {
+            file: fs::File::open(overlay).unwrap(),
+            zip_offset: 0,
+            zip_len: 7,
+            notice_len: 0,
+        };
+        assert_eq!(
+            bundle.client_tool(&base, PLAYER_MEMBER, &digest).unwrap(),
+            player
+        );
+        assert!(!current.join(BRIDGE_MEMBER).exists());
+        assert!(bundle.client_tool(&base, BRIDGE_MEMBER, "missing").is_err());
+        fs::write(&player, b"modified").unwrap();
+        assert!(bundle.client_tool(&base, PLAYER_MEMBER, &digest).is_err());
+        drop(bundle);
+        fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn runtime_accepts_only_intact_assets_without_a_web_console() {
+        let dir = env::temp_dir().join(format!("flashlink-assets-{}", nonce().unwrap()));
+        fs::create_dir_all(dir.join("assets/shaders/directx/include")).unwrap();
+        let names = [
+            "flashlink-engine.json",
+            "assets/apps.json",
+            "assets/desktop.png",
+            "assets/shaders/directx/include/common.hlsl",
+        ];
+        let mut files = BTreeMap::new();
+        for name in names {
+            let path = dir.join(name);
+            fs::write(&path, name).unwrap();
+            files.insert(name.to_owned(), hash_file(&path).unwrap());
+        }
+        let manifest = serde_json::to_string(&files).unwrap();
+        verify_assets(&dir, &manifest).unwrap();
+        assert!(verify_assets(&dir, "{}").is_err());
+        files.remove("flashlink-engine.json");
+        assert!(verify_assets(&dir, &serde_json::to_string(&files).unwrap()).is_err());
+
+        for name in names {
+            let path = dir.join(name);
+            fs::write(&path, "modified").unwrap();
+            assert!(verify_assets(&dir, &manifest).is_err());
+            fs::remove_file(&path).unwrap();
+            assert!(verify_assets(&dir, &manifest).is_err());
+            fs::write(path, name).unwrap();
+        }
+        verify_assets(&dir, &manifest).unwrap();
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn static_runtime_rejects_unlisted_dlls_but_allows_portable_upgrade_files() {
+        let dir = env::temp_dir().join(format!("flashlink-runtime-{}", nonce().unwrap()));
+        fs::create_dir_all(dir.join("assets/web")).unwrap();
+        fs::write(dir.join("sunshine.exe"), b"portable launcher").unwrap();
+        verify_libraries(&dir, "{}").unwrap();
+        fs::create_dir(dir.join("tools")).unwrap();
+        for name in ["zlib1.dll", "tools/unexpected.DlL"] {
+            let path = dir.join(name);
+            fs::write(&path, "leftover").unwrap();
+            assert!(verify_libraries(&dir, "{}").is_err());
+            fs::remove_file(path).unwrap();
+        }
+        verify_libraries(&dir, "{}").unwrap();
+        fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn runtime_checks_every_packaged_library_on_reuse() {

@@ -317,6 +317,8 @@ public protocol AppleAudioRendering: AnyObject, Sendable {
 ///   with `engineGeneration` guarding against stale queued notifications.
 public final class AVAudioEngineAudioRenderer: AppleAudioRendering, @unchecked Sendable {
     private let audioControlQueue = DispatchQueue(label: "com.flashlink.apple-player.audio-control", qos: .userInitiated)
+    private let controlQueueKey = DispatchSpecificKey<Void>()
+    private var playbackRequested = false  // Only accessed on audioControlQueue.
     private let stateLock = NSLock()
     private let notificationCenter: NotificationCenter
     private let opusDecoder = OpusAudioDecoder()
@@ -356,10 +358,16 @@ public final class AVAudioEngineAudioRenderer: AppleAudioRendering, @unchecked S
         self.enableHardwareOutput = enableHardwareOutput
         self.notificationCenter = notificationCenter
         self.bindEngineObserverWithoutHardwareStart = bindEngineObserverWithoutHardwareStart
+        audioControlQueue.setSpecific(key: controlQueueKey, value: ())
     }
 
     deinit {
-        cleanup()
+        // A queued route-change handler may release the last strong reference here.
+        if DispatchQueue.getSpecific(key: controlQueueKey) != nil {
+            teardownOnControlQueue()
+        } else {
+            cleanup()
+        }
     }
 
     public func initialize(config: OpusAudioConfig) -> Bool {
@@ -404,10 +412,10 @@ public final class AVAudioEngineAudioRenderer: AppleAudioRendering, @unchecked S
     public func start() {
         audioControlQueue.sync {
             stateLock.lock()
-            let hasConfig = config != nil
-            interrupted = false
+            playbackRequested = config != nil
+            let canStart = playbackRequested && !interrupted
             stateLock.unlock()
-            guard hasConfig else { return }
+            guard canStart else { return }
 
             if enableHardwareOutput {
                 startEngineOnControlQueue()
@@ -421,6 +429,7 @@ public final class AVAudioEngineAudioRenderer: AppleAudioRendering, @unchecked S
 
     public func stop() {
         audioControlQueue.sync {
+            playbackRequested = false
             if let engine, engine.isRunning {
                 engine.pause()
             }
@@ -442,7 +451,7 @@ public final class AVAudioEngineAudioRenderer: AppleAudioRendering, @unchecked S
         let buffer = ringBuffer
         let isMutedNow = muted
         let gainNow = isMutedNow ? 0.0 : gain
-        let isActive = config != nil && !interrupted
+        let isActive = running && !interrupted
         stateLock.unlock()
 
         guard isActive, let buffer else { return }
@@ -569,14 +578,14 @@ public final class AVAudioEngineAudioRenderer: AppleAudioRendering, @unchecked S
 
     private func handleSystemInterruptionEndedOnControlQueue(shouldResume: Bool) {
         stateLock.lock()
-        guard let currentConfig = config, let buffer = ringBuffer else {
+        guard interrupted, let currentConfig = config, let buffer = ringBuffer else {
             stateLock.unlock()
             return
         }
         interrupted = false
         stateLock.unlock()
 
-        guard shouldResume else { return }
+        guard playbackRequested && shouldResume else { return }
         buffer.clear(consumerStopped: true)
 
         if enableHardwareOutput {
@@ -610,7 +619,7 @@ public final class AVAudioEngineAudioRenderer: AppleAudioRendering, @unchecked S
         if enableHardwareOutput || bindEngineObserverWithoutHardwareStart {
             stopAndDetachEngineOnControlQueue()
             buffer.clear(consumerStopped: true)
-            if enableHardwareOutput {
+            if enableHardwareOutput && wasRunning {
                 configureAudioSessionIfNeeded(sampleRate: currentConfig.sampleRate)
             }
             if buildAndBindEngineOnControlQueue(config: currentConfig, buffer: buffer) {
@@ -662,9 +671,8 @@ public final class AVAudioEngineAudioRenderer: AppleAudioRendering, @unchecked S
             forName: .AVAudioEngineConfigurationChange,
             object: newEngine,
             queue: nil
-        ) { [weak self] _ in
-            guard let self else { return }
-            self.audioControlQueue.async { [weak self] in
+        ) { [weak self, audioControlQueue] _ in
+            audioControlQueue.async { [weak self] in
                 self?.rebuildEngineAfterRouteChangeOnControlQueue(expectedEngineGeneration: observedGeneration)
             }
         }
@@ -724,6 +732,7 @@ public final class AVAudioEngineAudioRenderer: AppleAudioRendering, @unchecked S
     }
 
     private func teardownOnControlQueue() {
+        playbackRequested = false
         sessionGeneration &+= 1
         for observer in sessionObservers {
             notificationCenter.removeObserver(observer)
@@ -764,14 +773,13 @@ public final class AVAudioEngineAudioRenderer: AppleAudioRendering, @unchecked S
             forName: AVAudioSession.interruptionNotification,
             object: AVAudioSession.sharedInstance(),
             queue: nil
-        ) { [weak self] notification in
-            guard let self,
-                  let rawType = notification.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt,
+        ) { [weak self, audioControlQueue] notification in
+            guard let rawType = notification.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt,
                   let type = AVAudioSession.InterruptionType(rawValue: rawType) else {
                 return
             }
             let rawOpt = notification.userInfo?[AVAudioSessionInterruptionOptionKey] as? UInt ?? 0
-            self.audioControlQueue.async { [weak self] in
+            audioControlQueue.async { [weak self] in
                 guard let self, self.sessionGeneration == sessionGen else { return }
                 switch type {
                 case .began:
@@ -779,7 +787,7 @@ public final class AVAudioEngineAudioRenderer: AppleAudioRendering, @unchecked S
                 case .ended:
                     let options = AVAudioSession.InterruptionOptions(rawValue: rawOpt)
                     self.handleSystemInterruptionEndedOnControlQueue(
-                        shouldResume: options.contains(.shouldResume) || rawOpt == 0
+                        shouldResume: options.contains(.shouldResume)
                     )
                 @unknown default:
                     break
@@ -792,15 +800,14 @@ public final class AVAudioEngineAudioRenderer: AppleAudioRendering, @unchecked S
             forName: AVAudioSession.routeChangeNotification,
             object: AVAudioSession.sharedInstance(),
             queue: nil
-        ) { [weak self] notification in
-            guard let self,
-                  let rawReason = notification.userInfo?[AVAudioSessionRouteChangeReasonKey] as? UInt,
+        ) { [weak self, audioControlQueue] notification in
+            guard let rawReason = notification.userInfo?[AVAudioSessionRouteChangeReasonKey] as? UInt,
                   let reason = AVAudioSession.RouteChangeReason(rawValue: rawReason) else {
                 return
             }
             switch reason {
             case .newDeviceAvailable, .oldDeviceUnavailable, .categoryChange, .override, .routeConfigurationChange:
-                self.audioControlQueue.async { [weak self] in
+                audioControlQueue.async { [weak self] in
                     guard let self, self.sessionGeneration == sessionGen else { return }
                     self.rebuildEngineAfterRouteChangeOnControlQueue(expectedEngineGeneration: nil)
                 }

@@ -1197,12 +1197,12 @@ impl Session {
                 stream_sizes,
             } => {
                 self.client.dispatch_for_display(
-                    crate::client::ClientAction::ConnectLan {
+                    crate::client::ClientAction::Connect(crate::client::Target::Lan {
                         id,
                         name,
                         address,
                         port,
-                    },
+                    }),
                     stream_sizes,
                 );
             }
@@ -1212,19 +1212,22 @@ impl Session {
                 stream_sizes,
             } => {
                 self.client.dispatch_for_display(
-                    crate::client::ClientAction::ConnectManual { address, port },
+                    crate::client::ClientAction::Connect(crate::client::Target::Manual {
+                        address,
+                        port,
+                    }),
                     stream_sizes,
                 );
             }
             ClientMsg::ClientConnectPaired { id, stream_sizes } => {
                 self.client.dispatch_for_display(
-                    crate::client::ClientAction::ConnectPaired { id },
+                    crate::client::ClientAction::Connect(crate::client::Target::Paired { id }),
                     stream_sizes,
                 );
             }
             ClientMsg::ClientPairWanCode { code, stream_sizes } => {
                 self.client.dispatch_for_display(
-                    crate::client::ClientAction::PairWanCode { code },
+                    crate::client::ClientAction::PairWanCode(crate::client::OneTimeCode::new(code)),
                     stream_sizes,
                 );
             }
@@ -1766,6 +1769,48 @@ mod tests {
         assert!(session.worker.is_none());
         assert!(!session.state.snapshot().host_enabled);
         assert!(!load_host_enabled(&dir));
+        session.finish().unwrap();
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn controller_only_dispatches_paired_connections_without_a_host_worker() {
+        use crate::client::{ClientSessionPhase, FailureCategory};
+        let root = temp_dir("paired-controller");
+        let dir = root.join("DemoHost");
+        save_host_enabled(&dir, false).unwrap();
+        // An unreadable pin should stop before any network or player access.
+        let client_dir = root.join("Client");
+        fs::create_dir_all(&client_dir).unwrap();
+        fs::write(
+            client_dir.join("paired-hosts.json"),
+            r#"{"hosts":[{"id":"peer","name":"Remote PC","uuid":"device","address":"192.168.1.20","port":47989,"cert_pem":"invalid"}]}"#,
+        ).unwrap();
+        let options = Options {
+            state_dir: Some(dir.clone()),
+            ..Options::default()
+        };
+        let mut session = Session::start_host(options, State::for_profile(&dir), |_, _| {
+            panic!("unexpected host worker")
+        });
+        session.handle(ClientMsg::ClientConnectPaired {
+            id: "peer".into(),
+            stream_sizes: None,
+        });
+        loop {
+            session
+                .client_rx
+                .recv_timeout(Duration::from_secs(3))
+                .unwrap();
+            let state = session.client.snapshot().session;
+            if state.phase == ClientSessionPhase::Failed {
+                assert_eq!(state.host_name.as_deref(), Some("Remote PC"));
+                assert_eq!(state.failure_category, FailureCategory::AuthRevoked);
+                assert!(state.can_retry);
+                break;
+            }
+        }
+        assert!(session.worker.is_none());
         session.finish().unwrap();
         fs::remove_dir_all(root).unwrap();
     }
