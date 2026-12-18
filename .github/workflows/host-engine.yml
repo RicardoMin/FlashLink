@@ -67,6 +67,14 @@ jobs:
           touch engines/host/src/rtsp.cpp
           cmake --build target/host-baseline --target sunshine --parallel 4
           test target/host-baseline/sunshine.exe -nt engines/host/src/rtsp.cpp
+      - name: Measure host executable bytes after stripping
+        shell: msys2 {0}
+        run: |
+          cd target/host-baseline
+          strip -o host.stripped sunshine.exe
+          wc -c host.stripped
+          strip -o service.stripped tools/sunshinesvc.exe
+          wc -c service.stripped
       - name: Check source tree
         shell: bash
         run: test -z "$(git status --porcelain --untracked-files=all -- engines/host)"
@@ -89,5 +97,10 @@ jobs:
           touch engines/host/src/rtsp.cpp
           cmake --build target/host-baseline --target sunshine --parallel 4
           test target/host-baseline/sunshine -nt engines/host/src/rtsp.cpp
+      - name: Measure host executable bytes after stripping
+        run: |
+          cd target/host-baseline
+          strip -S -x -o host.stripped sunshine
+          wc -c host.stripped
       - name: Check source tree
         run: test -z "$(git status --porcelain --untracked-files=all -- engines/host)"
