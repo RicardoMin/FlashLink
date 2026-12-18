@@ -116,6 +116,7 @@ jobs:
       - name: Install native build dependencies
         run: brew install cmake ninja pkgconf openssl@3 opus nlohmann-json
       - name: Build and verify the managed macOS engine
+        id: engine
         run: |
           bash crates/host-macos/build-engine.sh
           python3 crates/host-macos/engine_manifest.py verify target/host-macos/engine
@@ -125,6 +126,7 @@ jobs:
           cargo build --locked -p flashlink-host-macos
           python3 crates/host-macos/test_engine.py target/debug/flashlink-host-macos target/host-macos/engine
       - name: Measure command startup, CPU time and peak memory
+        if: ${{ !cancelled() && steps.engine.outcome == 'success' }}
         run: python3 engines/host/tests/flashlink/bench_macos.py --candidate target/host-macos/engine/FlashLinkStream --runs 30
       - name: Rebuild after a host source edit
         run: |
@@ -132,6 +134,7 @@ jobs:
           cmake --build target/host-macos/cmake-build --target sunshine --parallel 4
           test target/host-macos/cmake-build/sunshine -nt engines/host/src/rtsp.cpp
       - name: Test native settings, in-memory video frames and loopback management
+        if: ${{ !cancelled() && steps.engine.outcome == 'success' }}
         run: |
           build=target/host-macos/cmake-build
           cmake -S engines/host -B "$build" -DFLASHLINK_ENGINE_BUILD_ID=local -DFLASHLINK_MANAGEMENT_TEST=ON

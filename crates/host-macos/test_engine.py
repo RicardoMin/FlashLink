@@ -24,7 +24,9 @@ def exercise(host, stage, root):
     env = dict(os.environ, HOME=str(home), FLASHLINK_ENGINE_STATE_DIR=str(state),
                FLASHLINK_SUNSHINE_BIN="/opt/homebrew/bin/sunshine")
     # A real executable in the launch directory must never win discovery.
-    shutil.copy2("/usr/bin/false", root / "FlashLinkStream")
+    decoy = root / "FlashLinkStream"
+    decoy.write_text("#!/bin/sh\nexit 1\n", encoding="ascii")
+    decoy.chmod(0o755)
 
     def run(*args, ok=True):
         proc = subprocess.run(args, cwd=root, env=env, text=True, stdin=subprocess.DEVNULL,
@@ -57,6 +59,7 @@ def exercise(host, stage, root):
     check((state / "sunshine.conf").is_file(), "Native state override was ignored")
     check(not (home / ".config/sunshine").exists(), "Touched an unmanaged Sunshine profile")
     run(image, "--test-local-management", ok=False)
+    run(image, "--test-native", ok=False)
     # Deliberately corrupt only the temporary copy, never the build output.
     with image.open("ab") as binary:
         binary.write(b"stale")
