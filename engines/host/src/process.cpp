@@ -29,7 +29,6 @@
 #include "logging.h"
 #include "platform/common.h"
 #include "process.h"
-#include "system_tray.h"
 #include "utility.h"
 
 #ifdef _WIN32
@@ -356,13 +355,8 @@ namespace proc {
 
     bool has_run = _app_id > 0;
 
-    // Only show the Stopped notification if we actually have an app to stop
-    // Since terminate() is always run when a new app has started
+    // Only revert the display when a running application actually stopped.
     if (proc::proc.get_last_run_app_name().length() > 0 && has_run) {
-#if defined SUNSHINE_TRAY && SUNSHINE_TRAY >= 1
-      system_tray::update_tray_stopped(proc::proc.get_last_run_app_name());
-#endif
-
       display_device::revert_configuration();
     }
 
@@ -552,11 +546,6 @@ namespace proc {
         return DEFAULT_APP_IMAGE_PATH;
       }
       return full_image_path.string();
-    }
-
-    if (app_image_path == "./assets/steam.png") {
-      // handle old default steam image definition
-      return SUNSHINE_ASSETS_DIR "/steam.png";
     }
 
     // check if specified image exists

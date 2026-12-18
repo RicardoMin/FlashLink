@@ -15,10 +15,9 @@ case "$(uname -s)" in
     Darwin)
         prefix=$(brew --prefix)
         ssl=$(brew --prefix openssl@3)
-        curl=$(brew --prefix curl)
-        export PKG_CONFIG_PATH="$curl/lib/pkgconfig:$ssl/lib/pkgconfig:${PKG_CONFIG_PATH:-}"
+        export PKG_CONFIG_PATH="$ssl/lib/pkgconfig:${PKG_CONFIG_PATH:-}"
         args+=("-DCMAKE_OSX_DEPLOYMENT_TARGET=14.2"
-               "-DCMAKE_PREFIX_PATH=$prefix;$ssl;$curl"
+               "-DCMAKE_PREFIX_PATH=$prefix;$ssl"
                "-DOPENSSL_ROOT_DIR=$ssl" "-DOpus_ROOT_DIR=$(brew --prefix opus)"
                "-DCMAKE_INSTALL_PREFIX=$build")
         ;;

@@ -29,33 +29,20 @@ add_subdirectory("${HOST_DEPS}/libdisplaydevice" libdisplaydevice)
 include("${CMAKE_MODULE_PATH}/dependencies/nv_codec_headers.cmake")
 find_package(PkgConfig REQUIRED)
 find_package(Threads REQUIRED)
-pkg_check_modules(CURL REQUIRED libcurl)
-
-# miniupnp
-pkg_check_modules(MINIUPNP miniupnpc REQUIRED)
-include_directories(SYSTEM ${MINIUPNP_INCLUDE_DIRS})
-
 # ffmpeg pre-compiled binaries
 include("${CMAKE_MODULE_PATH}/dependencies/ffmpeg.cmake")
 
 # Opus
 # Homebrew provides opus as a dynamic library only, so disable static linking for Homebrew builds
-if(SUNSHINE_BUILD_HOMEBREW)
+if(APPLE)
     set(OPUS_USE_STATIC OFF CACHE BOOL "Static linking for libopus")
 else()
     set(OPUS_USE_STATIC ON CACHE BOOL "Static linking for libopus")
 endif()
 include("${CMAKE_MODULE_PATH}/dependencies/FindOpus.cmake")
 
-# platform specific dependencies
 if(WIN32)
-    include("${CMAKE_MODULE_PATH}/dependencies/windows.cmake")
-elseif(UNIX)
-    include("${CMAKE_MODULE_PATH}/dependencies/unix.cmake")
-
-    if(APPLE)
-        include("${CMAKE_MODULE_PATH}/dependencies/macos.cmake")
-    else()
-        include("${CMAKE_MODULE_PATH}/dependencies/linux.cmake")
-    endif()
+    include(dependencies/windows)
+else()
+    include(dependencies/macos)
 endif()

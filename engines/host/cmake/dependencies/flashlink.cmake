@@ -29,8 +29,6 @@ host_dependency(libvirtualhid LizardByte/libvirtualhid 53e1a949fc0784af716b782dd
 if(WIN32)
     host_dependency(ViGEmClient LizardByte/Virtual-Gamepad-Emulation-Client 8d71f6740ffff4671cdadbca255ce528e3cd3fef
         27907cba8c017de220b66e036ed04a39f5eacb9182846700047420aef2f5cd0e)
-    host_dependency(nvapi NVIDIA/nvapi cd6918f60b3c9a0476fdfe7e89bb32330602049d
-        867337168e3b7604df45766d038c379b65fdf21eb5503435a65586bbf126a176)
     # libvirtualhid compiles env.cpp directly from its nested gitlink (same SHA).
     file(COPY "${HOST_DEPS}/lizardbyte-common/src"
         DESTINATION "${HOST_DEPS}/libvirtualhid/third-party/lizardbyte-common")

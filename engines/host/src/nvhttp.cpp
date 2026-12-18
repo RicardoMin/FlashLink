@@ -34,7 +34,6 @@
 #include "platform/common.h"
 #include "process.h"
 #include "rtsp.h"
-#include "system_tray.h"
 #include "utility.h"
 #include "uuid.h"
 #include "video.h"
@@ -956,12 +955,12 @@ namespace nvhttp {
    * @brief Start a GameStream pairing session for a `getservercert` request.
    *
    * @tparam T HTTP server transport type.
-   * @param response HTTP response retained while Web UI PIN approval is pending.
+   * @param response HTTP response retained while host PIN approval is pending.
    * @param request HTTP request containing the client pairing parameters.
    * @param args Parsed request query parameters.
    * @param tree XML property tree used for immediate responses.
    * @param unique_id Client-provided pairing-session identifier.
-   * @return `true` when the response remains pending for Web UI PIN approval.
+   * @return `true` when the response remains pending for host PIN approval.
    */
   template<class T>
   bool start_pairing_session(
@@ -1003,9 +1002,6 @@ namespace nvhttp {
     }
 
     if (!pin_stdin) {
-#if defined SUNSHINE_TRAY && SUNSHINE_TRAY >= 1
-      system_tray::update_tray_require_pin();
-#endif
       return true;
     }
 

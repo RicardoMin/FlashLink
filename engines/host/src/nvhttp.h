@@ -151,7 +151,7 @@ namespace nvhttp {
         std::shared_ptr<typename SimpleWeb::ServerBase<SunshineHTTPS>::Response>>
         response;  ///< Pending HTTP or HTTPS response completed after PIN approval.
       std::string salt = {};  ///< Client-provided salt used to derive the pairing key.
-      std::string id = {};  ///< Unguessable identifier used by the Web UI to approve this session.
+      std::string id = {};  ///< Unguessable identifier used by the host to approve this session.
       std::string device_name = {};  ///< Untrusted device name reported by the pairing client.
       std::string address = {};  ///< Network address from which the pairing request originated.
       std::chrono::steady_clock::time_point expires_at = std::chrono::steady_clock::time_point::max();  ///< Deadline for completing this pairing session.

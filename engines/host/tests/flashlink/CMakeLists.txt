@@ -24,3 +24,7 @@ target_include_directories(client-wire PRIVATE "${client}/reedsolomon")
 target_sources(client-wire PRIVATE "${client}/reedsolomon/rs.c")
 set_tests_properties(host-wire PROPERTIES FIXTURES_SETUP encoded)
 set_tests_properties(client-wire PROPERTIES FIXTURES_REQUIRED encoded)
+
+add_test(NAME host-management
+    COMMAND "${CMAKE_COMMAND}" "-Dsource=${CMAKE_CURRENT_SOURCE_DIR}/../../src/confighttp.cpp"
+            -P "${CMAKE_CURRENT_SOURCE_DIR}/management.cmake")

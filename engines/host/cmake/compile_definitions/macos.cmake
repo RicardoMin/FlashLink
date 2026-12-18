@@ -2,13 +2,7 @@
 
 add_compile_definitions(SUNSHINE_PLATFORM="macos")
 
-if (SUNSHINE_BUILD_HOMEBREW)
-    set(SUNSHINE_ASSETS_DIR "${CMAKE_INSTALL_PREFIX}/${SUNSHINE_ASSETS_DIR}")
-else()
-    # Bundle layout for macOS app builds
-    set(SUNSHINE_ASSETS_DIR "${CMAKE_PROJECT_NAME}.app/Contents/Resources/assets")
-    set(SUNSHINE_ASSETS_DIR_DEF "../Resources/assets")
-endif()
+set(SUNSHINE_ASSETS_DIR "${CMAKE_INSTALL_PREFIX}/${SUNSHINE_ASSETS_DIR}")
 
 set(MACOS_LINK_DIRECTORIES
         /opt/homebrew/lib
@@ -56,7 +50,6 @@ set(PLATFORM_TARGET_FILES
         "${CMAKE_SOURCE_DIR}/src/platform/macos/misc.h"
         "${CMAKE_SOURCE_DIR}/src/platform/macos/nv12_zero_device.cpp"
         "${CMAKE_SOURCE_DIR}/src/platform/macos/nv12_zero_device.h"
-        "${CMAKE_SOURCE_DIR}/src/platform/macos/publish.cpp"
         "${HOST_DEPS}/TPCircularBuffer/TPCircularBuffer.c"
         "${HOST_DEPS}/TPCircularBuffer/TPCircularBuffer.h"
         ${APPLE_ENTITLEMENTS_FILE}

@@ -185,16 +185,6 @@ namespace net {
     }
   }
 
-  std::string get_bind_address_url_host() {
-    if (config::sunshine.bind_address.empty()) {
-      return "localhost";
-    }
-
-    boost::system::error_code ec;
-    const auto bind_address = ip::make_address(config::sunshine.bind_address, ec);
-    return ec ? config::sunshine.bind_address : addr_to_url_escaped_string(bind_address);
-  }
-
   int encryption_mode_for_address(boost::asio::ip::address address) {
     auto nettype = net::from_address(address.to_string());
     if (nettype == net::net_e::PC || nettype == net::net_e::LAN) {
@@ -252,33 +242,5 @@ namespace net {
     }
 
     return mapped_port;
-  }
-
-  /**
-   * @brief Returns a string for use as the instance name for mDNS.
-   * @param hostname The hostname to use for instance name generation.
-   * @return Hostname-based instance name or "Sunshine" if hostname is invalid.
-   */
-  std::string mdns_instance_name(const std::string_view &hostname) {
-    // Start with the unmodified hostname
-    std::string instancename {hostname.data(), hostname.size()};
-
-    // Truncate to 63 characters per RFC 6763 section 7.2.
-    if (instancename.size() > 63) {
-      instancename.resize(63);
-    }
-
-    for (auto i = 0; i < instancename.size(); i++) {
-      // Replace any spaces with dashes
-      if (instancename[i] == ' ') {
-        instancename[i] = '-';
-      } else if (!std::isalnum(instancename[i]) && instancename[i] != '-') {
-        // Stop at the first invalid character
-        instancename.resize(i);
-        break;
-      }
-    }
-
-    return !instancename.empty() ? instancename : "Sunshine";
   }
 }  // namespace net

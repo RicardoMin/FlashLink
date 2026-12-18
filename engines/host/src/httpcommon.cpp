@@ -14,7 +14,6 @@
 #include <boost/property_tree/json_parser.hpp>
 #include <boost/property_tree/ptree.hpp>
 #include <boost/property_tree/xml_parser.hpp>
-#include <curl/curl.h>
 #include <Simple-Web-Server/server_http.hpp>
 #include <Simple-Web-Server/server_https.hpp>
 
@@ -37,24 +36,13 @@ namespace http {
   namespace fs = std::filesystem;
   namespace pt = boost::property_tree;
 
-  int reload_user_creds(const std::string &file);
-  /**
-   * @brief Check whether the Web UI credentials file exists and is readable.
-   *
-   * @param file Path to the credentials file.
-   * @return True when the credentials file is present.
-   */
-  bool user_creds_exist(const std::string &file);
-
   std::string unique_id;  ///< Unique ID.
-  net::net_e origin_web_ui_allowed;  ///< Origin web ui allowed.
 
   /**
    * @brief Load persisted HTTP credentials and initialize shared request state.
    */
   int init() {
     bool clean_slate = config::sunshine.flags[config::flag::FRESH_STATE];
-    origin_web_ui_allowed = net::from_enum_string(config::nvhttp.origin_web_ui_allowed);
 
     if (clean_slate) {
       unique_id = uuid_util::uuid_t::generate().string();
@@ -66,12 +54,8 @@ namespace http {
     if ((!fs::exists(config::nvhttp.pkey) || !fs::exists(config::nvhttp.cert)) && create_creds(config::nvhttp.pkey, config::nvhttp.cert)) {
       return -1;
     }
-    if (!user_creds_exist(config::sunshine.credentials_file)) {
-      BOOST_LOG(info) << "Open the Web UI to set your new username and password and getting started";
-    } else if (reload_user_creds(config::sunshine.credentials_file)) {
-      return -1;
-    }
-    return 0;
+    // The Rust host creates the management credentials before starting this engine.
+    return reload_user_creds(config::sunshine.credentials_file);
   }
 
   /**
@@ -80,10 +64,9 @@ namespace http {
    * @param file Credentials file path.
    * @param username Username to save.
    * @param password Password to save.
-   * @param run_our_mouth Whether to log user-facing status messages.
    * @return 0 on success, non-zero on failure.
    */
-  int save_user_creds(const std::string &file, const std::string &username, const std::string &password, bool run_our_mouth) {
+  int save_user_creds(const std::string &file, const std::string &username, const std::string &password) {
     pt::ptree outputTree;
 
     if (fs::exists(file)) {
@@ -111,28 +94,7 @@ namespace http {
   }
 
   /**
-   * @brief Check whether the Web UI credentials file exists and is readable.
-   */
-  bool user_creds_exist(const std::string &file) {
-    if (!fs::exists(file)) {
-      return false;
-    }
-
-    pt::ptree inputTree;
-    try {
-      pt::read_json(file, inputTree);
-      return inputTree.find("username") != inputTree.not_found() &&
-             inputTree.find("password") != inputTree.not_found() &&
-             inputTree.find("salt") != inputTree.not_found();
-    } catch (std::exception &e) {
-      BOOST_LOG(error) << "validating user credentials: "sv << e.what();
-    }
-
-    return false;
-  }
-
-  /**
-   * @brief Reload the Web UI credentials from disk.
+   * @brief Reload the host management credentials from disk.
    */
   int reload_user_creds(const std::string &file) {
     pt::ptree inputTree;
@@ -200,70 +162,5 @@ namespace http {
     }
 
     return 0;
-  }
-
-  /**
-   * @brief Send a static file response for a Web UI request.
-   */
-  bool download_file(const std::string &url, const std::string &file, long ssl_version) {
-    CURL *curl = curl_easy_init();
-    if (!curl) {
-      BOOST_LOG(error) << "Couldn't create CURL instance";
-      return false;
-    }
-
-    if (std::string file_dir = file_handler::get_parent_directory(file); !file_handler::make_directory(file_dir)) {
-      BOOST_LOG(error) << "Couldn't create directory ["sv << file_dir << ']';
-      curl_easy_cleanup(curl);
-      return false;
-    }
-
-    FILE *fp = fopen(file.c_str(), "wb");
-    if (!fp) {
-      BOOST_LOG(error) << "Couldn't open ["sv << file << ']';
-      curl_easy_cleanup(curl);
-      return false;
-    }
-
-    curl_easy_setopt(curl, CURLOPT_SSLVERSION, ssl_version);
-    curl_easy_setopt(curl, CURLOPT_URL, url.c_str());
-    curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, fwrite);
-    curl_easy_setopt(curl, CURLOPT_WRITEDATA, fp);
-
-    CURLcode result = curl_easy_perform(curl);
-    if (result != CURLE_OK) {
-      BOOST_LOG(error) << "Couldn't download ["sv << url << ", code:" << result << ']';
-    }
-
-    curl_easy_cleanup(curl);
-    fclose(fp);
-    return result == CURLE_OK;
-  }
-
-  /**
-   * @brief Percent-encode URL data for use in HTTP query strings.
-   */
-  std::string url_escape(const std::string &url) {
-    char *string = curl_easy_escape(nullptr, url.c_str(), static_cast<int>(url.length()));
-    std::string result(string);
-    curl_free(string);
-    return result;
-  }
-
-  /**
-   * @brief Extract the host component from a URL string.
-   */
-  std::string url_get_host(const std::string &url) {
-    CURLU *curlu = curl_url();
-    curl_url_set(curlu, CURLUPART_URL, url.c_str(), static_cast<unsigned int>(url.length()));
-    char *host;
-    if (curl_url_get(curlu, CURLUPART_HOST, &host, 0) != CURLUE_OK) {
-      curl_url_cleanup(curlu);
-      return "";
-    }
-    std::string result(host);
-    curl_free(host);
-    curl_url_cleanup(curlu);
-    return result;
   }
 }  // namespace http

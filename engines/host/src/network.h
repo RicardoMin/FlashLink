@@ -127,13 +127,6 @@ namespace net {
   std::string get_bind_address(af_e af);
 
   /**
-   * @brief Get the configured bind address formatted as a URL host.
-   * @details IPv6 addresses are enclosed in brackets. An empty bind address is represented as `localhost`.
-   * @return URL host for links to services bound by Sunshine.
-   */
-  std::string get_bind_address_url_host();
-
-  /**
    * @brief Convert an address to a normalized form.
    * @details Normalization converts IPv4-mapped IPv6 addresses into IPv4 addresses.
    * @param address The address to normalize.
@@ -163,11 +156,4 @@ namespace net {
    * @return The WAN or LAN encryption mode, based on the provided address.
    */
   int encryption_mode_for_address(boost::asio::ip::address address);
-
-  /**
-   * @brief Returns a string for use as the instance name for mDNS.
-   * @param hostname The hostname to use for instance name generation.
-   * @return Hostname-based instance name or "Sunshine" if hostname is invalid.
-   */
-  std::string mdns_instance_name(const std::string_view &hostname);
 }  // namespace net
