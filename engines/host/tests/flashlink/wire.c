@@ -31,6 +31,32 @@ _Static_assert(offsetof(SS_CONTROLLER_TOUCH_PACKET, zero) + 1 == 11, "client res
     fprintf(stderr, "%s:%d: %s\n", __FILE__, __LINE__, #expr); exit(1); \
 } } while (0)
 
+static void check_packets(void) {
+    // Input length is big-endian, while the event and key code are little-endian.
+    const uint8_t key[] = {0, 0, 0, 10, 3, 0, 0, 0, 1, 0x41, 0x80, 2, 0, 0};
+    NV_KEYBOARD_PACKET keyboard;
+    memcpy(&keyboard, key, sizeof(keyboard));
+    CHECK(BE32(keyboard.header.size) == sizeof(key) - 4);
+    CHECK(LE32(keyboard.header.magic) == KEY_DOWN_EVENT_MAGIC);
+    CHECK(LE16((uint16_t)keyboard.keyCode) == 0x8041 && keyboard.modifiers == MODIFIER_CTRL);
+
+    // Network-order RTP, four extension bytes, then the little-endian video header.
+    const uint8_t video[] = {
+        0x90, 0, 0x12, 0x34, 1, 2, 3, 4, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0x34, 0x12, 0, 0x78, 0x56, 0x34, 0x12, 1, 0, 0x10, 0, 0x90, 0x21, 0, 2
+    };
+    RTP_PACKET rtp;
+    NV_VIDEO_PACKET packet;
+    _Static_assert(sizeof(video) == MAX_RTP_HEADER_SIZE + sizeof(packet), "extended video header");
+    memcpy(&rtp, video, sizeof(rtp));
+    memcpy(&packet, video + MAX_RTP_HEADER_SIZE, sizeof(packet));
+    CHECK((rtp.header & FLAG_EXTENSION) && BE16(rtp.sequenceNumber) == 0x1234);
+    CHECK(BE32(rtp.timestamp) == 0x01020304 && LE32(packet.streamPacketIndex) == 0x123400);
+    CHECK(LE32(packet.frameIndex) == 0x12345678 && packet.flags == FLAG_CONTAINS_PIC_DATA);
+    uint32_t fec = LE32(packet.fecInfo);
+    CHECK((fec >> 22) == 8 && ((fec >> 12) & 0x3ff) == 2 && ((fec >> 4) & 0xff) == 25);
+}
+
 static void check_rtsp(void) {
     char request[] = "SETUP streamid=video/0/0 RTSP/1.0\r\nCSeq: 7\r\nTransport: unicast\r\n\r\n";
     RTSP_MESSAGE msg;
@@ -101,6 +127,7 @@ static void check_fec(FILE *vectors, int data, int bytes) {
 
 int main(int argc, char **argv) {
     CHECK(argc == 2);
+    check_packets();
     check_rtsp();
     reed_solomon_init();
 #ifdef FLASHLINK_HOST_VECTOR
