@@ -1,5 +1,5 @@
 //! Client-side WAN bridge runner for paired streaming and one-time WAN pairing.
-use super::identity::{cert_fingerprint, ClientIdentity};
+use super::identity::ClientIdentity;
 use super::turn::PersonalTurnConfig;
 use crate::wan_http::{self, Coordinator};
 use crate::windows_job::KillOnClose;
@@ -388,9 +388,9 @@ pub fn open_pairing_session(
             e.to_string(),
         )
     })?;
-    if cert_fingerprint(&host_cert_der) != host_id {
+    if flashlink_client::pairing::verify_certificate(&host_id, &host_cert_der).is_err() {
         return Err(WanError::new(
-            WanErrorKind::SignalingUnavailable,
+            WanErrorKind::AuthRevoked,
             "信令返回的主机证书与指纹不一致。",
             "host cert fingerprint mismatch",
         ));
