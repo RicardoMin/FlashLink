@@ -24,6 +24,7 @@ final class InputMappingTests: XCTestCase {
         var events: [RecordedInput] = []
         var featureFlags: UInt32 = 0
         var touchReturnCode: Int32 = 0
+        var onSendMousePosition: (@Sendable () -> Void)?
 
         func snapshot() -> [RecordedInput] {
             lock.lock()
@@ -41,7 +42,9 @@ final class InputMappingTests: XCTestCase {
         func sendMousePosition(x: Int16, y: Int16, referenceWidth: Int16, referenceHeight: Int16) -> Int32 {
             lock.lock()
             events.append(.mousePos(x: x, y: y, refW: referenceWidth, refH: referenceHeight))
+            let hook = onSendMousePosition
             lock.unlock()
+            hook?()
             return 0
         }
 
@@ -129,7 +132,6 @@ final class InputMappingTests: XCTestCase {
     }
 
     func testCornersAndCenterMappingWithPillarboxLetterboxOffsetAndRotation() throws {
-        // 1. Landscape wide phone (2000x900) showing 16:9 (1920x1080) -> pillarbox [200..1800] x [0..900]
         let mapper = VideoCoordinateMapper(layout: VideoViewportLayout(
             containerSize: CGSize(width: 2000, height: 900),
             videoSize: CGSize(width: 1920, height: 1080),
@@ -139,11 +141,8 @@ final class InputMappingTests: XCTestCase {
         ))
 
         XCTAssertEqual(mapper.videoDisplayRect, CGRect(x: 200, y: 0, width: 1600, height: 900))
-
-        // Black bar left of video -> nil when unclamped.
         XCTAssertNil(mapper.mapPoint(CGPoint(x: 40 + 50, y: 10 + 450), clampToVideoBounds: false))
 
-        // Four corners + center (accounting for viewportOffset (40, 10)).
         let topLeft = try XCTUnwrap(mapper.mapPoint(CGPoint(x: 240, y: 10), clampToVideoBounds: false))
         XCTAssertEqual(topLeft.referenceX, 0)
         XCTAssertEqual(topLeft.referenceY, 0)
@@ -167,7 +166,6 @@ final class InputMappingTests: XCTestCase {
         XCTAssertEqual(center.normalizedY, 0.5, accuracy: 0.001)
         XCTAssertTrue(center.isInsideVideoRect)
 
-        // 2. Rotate to portrait iPad (1600x1200, no offset) -> letterbox [0..1600] x [150..1050]
         mapper.updateContainerSize(CGSize(width: 1600, height: 1200), viewportOffset: .zero)
         XCTAssertEqual(mapper.videoDisplayRect, CGRect(x: 0, y: 150, width: 1600, height: 900))
         XCTAssertNil(mapper.mapPoint(CGPoint(x: 800, y: 50), clampToVideoBounds: false))
@@ -180,7 +178,6 @@ final class InputMappingTests: XCTestCase {
         XCTAssertEqual(portraitBottomRight.referenceX, 1919)
         XCTAssertEqual(portraitBottomRight.referenceY, 1079)
 
-        // 3. Dynamic stream resolution change (1920x1080 -> 1280x720) updates reference plane immediately.
         mapper.updateVideoSize(CGSize(width: 1280, height: 720))
         let afterResize = try XCTUnwrap(mapper.mapPoint(CGPoint(x: 1600, y: 1050), clampToVideoBounds: false))
         XCTAssertEqual(afterResize.referenceWidth, 1280)
@@ -190,7 +187,6 @@ final class InputMappingTests: XCTestCase {
     }
 
     func testBottomLeftOriginModeForAppKitFlipsYAxisCorrectly() throws {
-        // macOS NSView 1280x720 with bottom-left origin: y=720 is visual top, y=0 is visual bottom.
         let mapper = VideoCoordinateMapper(layout: VideoViewportLayout(
             containerSize: CGSize(width: 1280, height: 720),
             videoSize: CGSize(width: 1920, height: 1080),
@@ -215,21 +211,17 @@ final class InputMappingTests: XCTestCase {
         let input = AppleInputController(coordinateMapper: mapper, forwarder: forwarder)
         input.setInputEnabled(true)
 
-        // Starting in top black bar is ignored.
         XCTAssertNil(input.handleTouchBegan(pointerId: 1, at: CGPoint(x: 800, y: 50)))
         XCTAssertTrue(forwarder.snapshot().isEmpty)
 
-        // Touch down at center -> absolute mouse move + left press.
         let down = input.handleTouchBegan(pointerId: 2, at: CGPoint(x: 800, y: 600))
         XCTAssertNotNil(down)
 
-        // Drag into bottom black bar -> clamps to bottom edge (y = 1079) without breaking drag.
         let dragged = input.handleTouchMoved(pointerId: 2, to: CGPoint(x: 1600, y: 1180))
         XCTAssertEqual(dragged?.referenceX, 1919)
         XCTAssertEqual(dragged?.referenceY, 1079)
         XCTAssertEqual(dragged?.isInsideVideoRect, false)
 
-        // Lift finger -> releases left button.
         _ = input.handleTouchEnded(pointerId: 2, at: CGPoint(x: 1600, y: 1180))
 
         XCTAssertEqual(forwarder.snapshot(), [
@@ -240,6 +232,113 @@ final class InputMappingTests: XCTestCase {
             .mouseButton(pressed: false, button: .left),
         ])
         XCTAssertFalse(input.hasHeldInputs)
+    }
+
+    /// Regression test for P2-2: clicking inside letterbox black bars with a mouse must emit zero
+    /// events, while starting inside the video and dragging into the black bar still releases cleanly.
+    func testMouseClickInLetterboxBlackBarIsIgnoredWhileDragOutStillReleases() {
+        let forwarder = MockInputForwarder()
+        let mapper = VideoCoordinateMapper(layout: VideoViewportLayout(
+            containerSize: CGSize(width: 1600, height: 1200),
+            videoSize: CGSize(width: 1920, height: 1080)
+        ))
+        let input = AppleInputController(coordinateMapper: mapper, forwarder: forwarder)
+        input.setInputEnabled(true)
+
+        // Press and release in top black bar (800, 50) -> completely ignored.
+        input.handleMouseButton(.left, pressed: true, at: CGPoint(x: 800, y: 50))
+        input.handleMouseButton(.left, pressed: false, at: CGPoint(x: 800, y: 50))
+        XCTAssertTrue(forwarder.snapshot().isEmpty)
+        XCTAssertFalse(input.hasHeldInputs)
+
+        // Press inside video center (800, 600), drag out to top black bar (800, 50), and release -> clamps to (960, 0) & releases.
+        input.handleMouseButton(.left, pressed: true, at: CGPoint(x: 800, y: 600))
+        input.handleMouseButton(.left, pressed: false, at: CGPoint(x: 800, y: 50))
+        XCTAssertEqual(forwarder.snapshot(), [
+            .mousePos(x: 960, y: 540, refW: 1920, refH: 1080),
+            .mouseButton(pressed: true, button: .left),
+            .mousePos(x: 960, y: 0, refW: 1920, refH: 1080),
+            .mouseButton(pressed: false, button: .left),
+        ])
+        XCTAssertFalse(input.hasHeldInputs)
+    }
+
+    /// Regression test for P1-2 (concurrent thread): stopping input from another thread while a touch
+    /// dispatch is mid-flight must NEVER interleave release before press; the final event must be release.
+    func testConcurrentStopDuringTouchSendAlwaysReleasesAfterPress() {
+        let forwarder = MockInputForwarder()
+        let mapper = VideoCoordinateMapper(layout: VideoViewportLayout(
+            containerSize: CGSize(width: 1920, height: 1080),
+            videoSize: CGSize(width: 1920, height: 1080)
+        ))
+        let input = AppleInputController(coordinateMapper: mapper, forwarder: forwarder)
+        input.setInputEnabled(true)
+
+        let enteredMove = DispatchSemaphore(value: 0)
+        let allowMoveReturn = DispatchSemaphore(value: 0)
+        forwarder.onSendMousePosition = {
+            enteredMove.signal()
+            allowMoveReturn.wait()
+        }
+
+        let touchDone = DispatchSemaphore(value: 0)
+        DispatchQueue.global().async {
+            _ = input.handleTouchBegan(pointerId: 1, at: CGPoint(x: 960, y: 540))
+            touchDone.signal()
+        }
+
+        XCTAssertEqual(enteredMove.wait(timeout: .now() + 2), .success)
+
+        // Concurrently request stop from a network-like thread while touch dispatch is suspended.
+        let stopDone = DispatchSemaphore(value: 0)
+        DispatchQueue.global().async {
+            input.setInputEnabled(false)
+            stopDone.signal()
+        }
+
+        // Brief delay to ensure stop thread is contending on the serialized input path.
+        usleep(20_000)
+        allowMoveReturn.signal()
+
+        XCTAssertEqual(touchDone.wait(timeout: .now() + 2), .success)
+        XCTAssertEqual(stopDone.wait(timeout: .now() + 2), .success)
+
+        XCTAssertFalse(input.isInputEnabled)
+        XCTAssertFalse(input.hasHeldInputs)
+        XCTAssertEqual(forwarder.snapshot(), [
+            .mousePos(x: 960, y: 540, refW: 1920, refH: 1080),
+            .mouseButton(pressed: true, button: .left),
+            .mouseButton(pressed: false, button: .left),
+        ])
+    }
+
+    /// Regression test for P1-2 (same-thread re-entrant): disabling input synchronously inside a
+    /// forwarder callback must not deadlock and must abort any subsequent press while releasing held keys.
+    func testReentrantStopInsideForwarderNeverLeavesStuckButton() {
+        let forwarder = MockInputForwarder()
+        let mapper = VideoCoordinateMapper(layout: VideoViewportLayout(
+            containerSize: CGSize(width: 1920, height: 1080),
+            videoSize: CGSize(width: 1920, height: 1080)
+        ))
+        let input = AppleInputController(coordinateMapper: mapper, forwarder: forwarder)
+        input.setInputEnabled(true)
+
+        // Hold a key first, then trigger re-entrant disable inside sendMousePosition.
+        input.handleKey(keyCode: 0x41, pressed: true)
+        forwarder.clear()
+
+        forwarder.onSendMousePosition = {
+            input.setInputEnabled(false)
+        }
+
+        _ = input.handleTouchBegan(pointerId: 1, at: CGPoint(x: 960, y: 540))
+
+        XCTAssertFalse(input.isInputEnabled)
+        XCTAssertFalse(input.hasHeldInputs)
+        XCTAssertEqual(forwarder.snapshot(), [
+            .mousePos(x: 960, y: 540, refW: 1920, refH: 1080),
+            .key(code: 0x41, pressed: false, mods: []),
+        ])
     }
 
     func testNativeTouchFallsBackToDirectMouseWhenHostReturnsUnsupported() {
@@ -278,7 +377,6 @@ final class InputMappingTests: XCTestCase {
         input.touchInputMode = .nativeMultiTouchWithFallback
         input.setInputEnabled(true)
 
-        // Hold mouse buttons, keys, native touch, one active gamepad, and one already-neutral gamepad.
         input.handleMouseButton(.left, pressed: true)
         input.handleMouseButton(.right, pressed: true)
         input.handleKey(keyCode: 0x41, pressed: true, modifiers: [.shift])
@@ -298,7 +396,6 @@ final class InputMappingTests: XCTestCase {
         XCTAssertTrue(input.hasHeldInputs)
         forwarder.clear()
 
-        // Simulate focus loss: must release all held inputs and ignore the already-neutral gamepad 1.
         input.releaseAllInputs()
 
         XCTAssertFalse(input.hasHeldInputs)
@@ -311,7 +408,6 @@ final class InputMappingTests: XCTestCase {
             .gamepad(controller: 0, mask: 0x3, state: .neutral),
         ])
 
-        // Second releaseAllInputs call must be a complete no-op.
         forwarder.clear()
         input.releaseAllInputs()
         XCTAssertTrue(forwarder.snapshot().isEmpty)
@@ -372,7 +468,6 @@ final class InputMappingTests: XCTestCase {
         XCTAssertFalse(player.inputController.hasHeldInputs)
         XCTAssertEqual(forwarder.snapshot(), [.key(code: 0x20, pressed: false, mods: [])])
 
-        // Post-stop input must be dropped.
         forwarder.clear()
         player.inputController.handleKey(keyCode: 0x20, pressed: true)
         XCTAssertTrue(forwarder.snapshot().isEmpty)

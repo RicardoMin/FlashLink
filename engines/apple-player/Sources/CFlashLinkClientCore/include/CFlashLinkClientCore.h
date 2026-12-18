@@ -139,6 +139,7 @@ typedef struct FLOpusConfig {
 } FLOpusConfig;
 
 typedef struct FLOpusDecoderOpaque* FLOpusDecoderRef;
+typedef struct FLAudioRingBufferOpaque* FLAudioRingBufferRef;
 
 typedef void (*FLContextRetainFn)(void* context);
 typedef void (*FLContextReleaseFn)(void* context);
@@ -207,6 +208,30 @@ int32_t fl_opus_decoder_decode_float(FLOpusDecoderRef decoder,
                                      int32_t max_frame_size,
                                      bool decode_fec);
 void fl_opus_decoder_destroy(FLOpusDecoderRef decoder);
+
+// Lock-free wait-free SPSC Float32 PCM ring buffer for real-time AVAudioSourceNode rendering.
+FLAudioRingBufferRef fl_audio_ring_create(uint32_t sample_rate,
+                                          uint32_t channel_count,
+                                          uint32_t capacity_ms,
+                                          uint32_t max_latency_ms);
+void fl_audio_ring_destroy(FLAudioRingBufferRef ring);
+void fl_audio_ring_clear(FLAudioRingBufferRef ring, bool consumer_stopped);
+uint32_t fl_audio_ring_queued_frames(FLAudioRingBufferRef ring);
+uint64_t fl_audio_ring_underrun_interruptions(FLAudioRingBufferRef ring);
+uint64_t fl_audio_ring_overflow_drops(FLAudioRingBufferRef ring);
+bool fl_audio_ring_write_interleaved(FLAudioRingBufferRef ring,
+                                     const float* samples,
+                                     uint32_t frame_count,
+                                     float gain,
+                                     void (*mid_write_hook)(void* hook_ctx),
+                                     void* hook_ctx);
+void fl_audio_ring_read_interleaved(FLAudioRingBufferRef ring,
+                                    float* dst,
+                                    uint32_t frame_count);
+void fl_audio_ring_read_planar(FLAudioRingBufferRef ring,
+                               float* const* channel_ptrs,
+                               uint32_t output_channel_count,
+                               uint32_t frame_count);
 
 // Remote input forwarding (Limelight.h)
 int32_t fl_core_send_mouse_position(int16_t x, int16_t y, int16_t reference_width, int16_t reference_height);

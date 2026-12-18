@@ -85,6 +85,8 @@ public struct AudioDiagnosticsSnapshot: Sendable, Equatable {
     public let isMuted: Bool
     public let volume: Float
     public let isRunning: Bool
+    public let activeObserverCount: Int
+    public let hasActiveEngine: Bool
 
     public static let idle = AudioDiagnosticsSnapshot(
         sampleRate: 0,
@@ -97,251 +99,118 @@ public struct AudioDiagnosticsSnapshot: Sendable, Equatable {
         routeChanges: 0,
         isMuted: false,
         volume: 1.0,
-        isRunning: false
+        isRunning: false,
+        activeObserverCount: 0,
+        hasActiveEngine: false
     )
 }
 
-/// Low-latency interleaved Float32 PCM ring buffer with latency capping (~60 ms)
-/// and contiguous underrun tracking.
+/// Wait-free, lock-free SPSC Float32 PCM ring buffer backed by C11 atomics (`FLAudioRingBufferRef`).
+///
+/// The CoreAudio real-time render block (`AVAudioSourceNode`) calls `read(into:frameCount:)`
+/// with zero mutex locks and zero heap allocations, so it never stalls on the decode thread.
 public final class AudioPCMBuffer: @unchecked Sendable {
-    private let lock = NSLock()
+    private let ring: FLAudioRingBufferRef
     private let channelCount: Int
-    private let capacityFrames: Int
-    private let maxQueuedFrames: Int
-    private var storage: [Float]
-    private var readFrameIndex = 0
-    private var writeFrameIndex = 0
-    private var bufferedFrames = 0
-    private var inUnderrun = false
-
-    private var _underrunInterruptions: UInt64 = 0
-    private var _overflowDrops: UInt64 = 0
-
-    public var underrunInterruptions: UInt64 {
-        lock.lock()
-        defer { lock.unlock() }
-        return _underrunInterruptions
-    }
-
-    public var overflowDrops: UInt64 {
-        lock.lock()
-        defer { lock.unlock() }
-        return _overflowDrops
-    }
 
     public init(sampleRate: Int, channelCount: Int, capacityMs: Int = 120, maxLatencyMs: Int = 60) {
-        self.channelCount = max(1, channelCount)
-        self.capacityFrames = max(480, (sampleRate * capacityMs) / 1000)
-        self.maxQueuedFrames = max(240, min(self.capacityFrames, (sampleRate * maxLatencyMs) / 1000))
-        self.storage = [Float](repeating: 0, count: self.capacityFrames * self.channelCount)
+        let clampedCh = max(1, min(Int(FL_AUDIO_MAX_CHANNELS), channelCount))
+        self.channelCount = clampedCh
+        self.ring = fl_audio_ring_create(
+            UInt32(max(8000, sampleRate)),
+            UInt32(clampedCh),
+            UInt32(max(20, capacityMs)),
+            UInt32(max(10, maxLatencyMs))
+        )!
+    }
+
+    deinit {
+        fl_audio_ring_destroy(ring)
     }
 
     public var queuedFrames: Int {
-        lock.lock()
-        defer { lock.unlock() }
-        return bufferedFrames
+        Int(fl_audio_ring_queued_frames(ring))
     }
 
-    public func clear() {
-        lock.lock()
-        readFrameIndex = 0
-        writeFrameIndex = 0
-        bufferedFrames = 0
-        inUnderrun = false
-        lock.unlock()
+    public var underrunInterruptions: UInt64 {
+        fl_audio_ring_underrun_interruptions(ring)
     }
 
-    /// Writes interleaved Float32 samples into the ring buffer, applying gain/mute.
-    /// If queued latency exceeds `maxQueuedFrames`, drops the incoming excess to keep audio
-    /// locked to live video (aligned with `tools/win-player/audio_wasapi.cpp`).
+    public var overflowDrops: UInt64 {
+        fl_audio_ring_overflow_drops(ring)
+    }
+
+    public func clear(consumerStopped: Bool = true) {
+        fl_audio_ring_clear(ring, consumerStopped)
+    }
+
+    /// Writes interleaved Float32 samples into the SPSC ring buffer, applying gain/mute.
+    /// Drops excess packets beyond `maxLatencyMs` so audio stays locked to live video.
     @discardableResult
     public func writeInterleaved(
         _ samples: UnsafeBufferPointer<Float>,
         frameCount: Int,
-        gain: Float
+        gain: Float,
+        midWriteHook: (@convention(c) (UnsafeMutableRawPointer?) -> Void)? = nil,
+        hookContext: UnsafeMutableRawPointer? = nil
     ) -> Bool {
-        guard frameCount > 0, samples.count >= frameCount * channelCount else { return false }
-
-        lock.lock()
-        defer { lock.unlock() }
-
-        if bufferedFrames + frameCount > maxQueuedFrames || bufferedFrames + frameCount > capacityFrames {
-            _overflowDrops &+= 1
+        guard frameCount > 0, samples.count >= frameCount * channelCount, let base = samples.baseAddress else {
             return false
         }
-
-        let muted = gain <= 0.0001
-        let unity = gain >= 0.999
-
-        let firstFrames = min(frameCount, capacityFrames - writeFrameIndex)
-        let secondFrames = frameCount - firstFrames
-
-        copyFramesLocked(
-            srcBase: samples.baseAddress!,
-            srcFrameOffset: 0,
-            dstFrameOffset: writeFrameIndex,
-            frameCount: firstFrames,
-            muted: muted,
-            unity: unity,
-            gain: gain
+        return fl_audio_ring_write_interleaved(
+            ring,
+            base,
+            UInt32(frameCount),
+            gain,
+            midWriteHook,
+            hookContext
         )
-        if secondFrames > 0 {
-            copyFramesLocked(
-                srcBase: samples.baseAddress!,
-                srcFrameOffset: firstFrames,
-                dstFrameOffset: 0,
-                frameCount: secondFrames,
-                muted: muted,
-                unity: unity,
-                gain: gain
-            )
-        }
-
-        writeFrameIndex = (writeFrameIndex + frameCount) % capacityFrames
-        bufferedFrames += frameCount
-        return true
     }
 
-    /// Pulls `frameCount` frames into a non-interleaved or interleaved CoreAudio `AudioBufferList`.
-    /// Zero-fills remaining samples on underrun without blocking or allocating.
+    /// Real-time-safe (lock-free, allocation-free) pull into a CoreAudio `AudioBufferList`.
     public func read(into bufferList: UnsafeMutablePointer<AudioBufferList>, frameCount: Int) {
         let abl = UnsafeMutableAudioBufferListPointer(bufferList)
         guard !abl.isEmpty, frameCount > 0 else { return }
 
-        lock.lock()
-        defer { lock.unlock() }
-
-        let available = min(frameCount, bufferedFrames)
-        if available < frameCount {
-            if !inUnderrun && bufferedFrames == 0 {
-                _underrunInterruptions &+= 1
-                inUnderrun = true
-            }
-        } else {
-            inUnderrun = false
-        }
-
-        let isInterleaved = abl.count == 1 && channelCount > 1
-
-        if isInterleaved {
-            guard let rawDst = abl[0].mData else { return }
-            let dst = rawDst.assumingMemoryBound(to: Float.self)
-            var remaining = available
-            var dstFrame = 0
-            while remaining > 0 {
-                let chunk = min(remaining, capacityFrames - readFrameIndex)
-                let srcOffset = readFrameIndex * channelCount
-                let dstOffset = dstFrame * channelCount
-                let sampleCount = chunk * channelCount
-                storage.withUnsafeBufferPointer { srcBuf in
-                    dst.advanced(by: dstOffset).update(from: srcBuf.baseAddress!.advanced(by: srcOffset), count: sampleCount)
-                }
-                readFrameIndex = (readFrameIndex + chunk) % capacityFrames
-                bufferedFrames -= chunk
-                dstFrame += chunk
-                remaining -= chunk
-            }
-            if available < frameCount {
-                let silenceSamples = (frameCount - available) * channelCount
-                dst.advanced(by: available * channelCount).initialize(repeating: 0, count: silenceSamples)
-            }
+        if abl.count == 1 && channelCount > 1 {
+            guard let raw = abl[0].mData else { return }
+            fl_audio_ring_read_interleaved(ring, raw.assumingMemoryBound(to: Float.self), UInt32(frameCount))
             return
         }
 
         // Non-interleaved (standard AVAudioEngine Float32 format: one buffer per channel).
-        let outputChannels = min(abl.count, channelCount)
-        for ch in 0..<abl.count {
-            if let raw = abl[ch].mData {
-                raw.assumingMemoryBound(to: Float.self).initialize(repeating: 0, count: frameCount)
-            }
-        }
+        // Stack-allocated pointer tuple avoids heap allocation on the real-time audio thread.
+        var ptrs: (
+            UnsafeMutablePointer<Float>?,
+            UnsafeMutablePointer<Float>?,
+            UnsafeMutablePointer<Float>?,
+            UnsafeMutablePointer<Float>?,
+            UnsafeMutablePointer<Float>?,
+            UnsafeMutablePointer<Float>?,
+            UnsafeMutablePointer<Float>?,
+            UnsafeMutablePointer<Float>?
+        ) = (nil, nil, nil, nil, nil, nil, nil, nil)
 
-        guard available > 0 else { return }
-
-        var remaining = available
-        var dstFrame = 0
-        storage.withUnsafeBufferPointer { srcBuf in
-            guard let srcBase = srcBuf.baseAddress else { return }
-            while remaining > 0 {
-                let chunk = min(remaining, capacityFrames - readFrameIndex)
-                for f in 0..<chunk {
-                    let srcFrameBase = (readFrameIndex + f) * channelCount
-                    let outIdx = dstFrame + f
-                    for ch in 0..<outputChannels {
-                        if let raw = abl[ch].mData {
-                            raw.assumingMemoryBound(to: Float.self)[outIdx] = srcBase[srcFrameBase + ch]
-                        }
-                    }
-                }
-                readFrameIndex = (readFrameIndex + chunk) % capacityFrames
-                bufferedFrames -= chunk
-                dstFrame += chunk
-                remaining -= chunk
+        let outCount = min(abl.count, Int(FL_AUDIO_MAX_CHANNELS))
+        withUnsafeMutableBytes(of: &ptrs) { rawBuf in
+            let typed = rawBuf.bindMemory(to: UnsafeMutablePointer<Float>?.self)
+            for idx in 0..<outCount {
+                typed[idx] = abl[idx].mData?.assumingMemoryBound(to: Float.self)
             }
+            fl_audio_ring_read_planar(ring, typed.baseAddress, UInt32(outCount), UInt32(frameCount))
         }
     }
 
-    /// Reads interleaved Float32 samples into a plain Swift array (used for deterministic testing).
+    /// Reads interleaved Float32 samples into a plain Swift array using the exact same SPSC read path.
     public func readInterleaved(frameCount: Int) -> [Float] {
         var out = [Float](repeating: 0, count: max(0, frameCount) * channelCount)
         guard frameCount > 0 else { return out }
-        lock.lock()
-        defer { lock.unlock() }
-
-        let available = min(frameCount, bufferedFrames)
-        if available < frameCount {
-            if !inUnderrun && bufferedFrames == 0 {
-                _underrunInterruptions &+= 1
-                inUnderrun = true
+        out.withUnsafeMutableBufferPointer { dst in
+            if let base = dst.baseAddress {
+                fl_audio_ring_read_interleaved(ring, base, UInt32(frameCount))
             }
-        } else {
-            inUnderrun = false
-        }
-
-        var remaining = available
-        var dstFrame = 0
-        while remaining > 0 {
-            let chunk = min(remaining, capacityFrames - readFrameIndex)
-            let srcOffset = readFrameIndex * channelCount
-            let dstOffset = dstFrame * channelCount
-            let count = chunk * channelCount
-            out.withUnsafeMutableBufferPointer { dst in
-                storage.withUnsafeBufferPointer { src in
-                    dst.baseAddress!.advanced(by: dstOffset).update(from: src.baseAddress!.advanced(by: srcOffset), count: count)
-                }
-            }
-            readFrameIndex = (readFrameIndex + chunk) % capacityFrames
-            bufferedFrames -= chunk
-            dstFrame += chunk
-            remaining -= chunk
         }
         return out
-    }
-
-    private func copyFramesLocked(
-        srcBase: UnsafePointer<Float>,
-        srcFrameOffset: Int,
-        dstFrameOffset: Int,
-        frameCount: Int,
-        muted: Bool,
-        unity: Bool,
-        gain: Float
-    ) {
-        let count = frameCount * channelCount
-        let srcOffset = srcFrameOffset * channelCount
-        let dstOffset = dstFrameOffset * channelCount
-        storage.withUnsafeMutableBufferPointer { dstBuf in
-            guard let dstBase = dstBuf.baseAddress else { return }
-            if muted {
-                dstBase.advanced(by: dstOffset).initialize(repeating: 0, count: count)
-            } else if unity {
-                dstBase.advanced(by: dstOffset).update(from: srcBase.advanced(by: srcOffset), count: count)
-            } else {
-                for idx in 0..<count {
-                    dstBase[dstOffset + idx] = srcBase[srcOffset + idx] * gain
-                }
-            }
-        }
     }
 }
 
@@ -370,14 +239,11 @@ public final class OpusAudioDecoder: @unchecked Sendable {
         }
         decoder = created
         self.config = config
-        // Allow up to 120ms max Opus frame size (5760 samples @ 48 kHz).
         let maxFrames = max(5760, config.samplesPerFrame * 4)
         pcmScratch = [Float](repeating: 0, count: maxFrames * config.channelCount)
         return true
     }
 
-    /// Decodes one Opus packet (or runs PLC if `packet` is empty) and invokes `consumer` with
-    /// the decoded interleaved Float32 buffer and per-channel frame count.
     @discardableResult
     public func decode(
         packet: Data?,
@@ -398,7 +264,6 @@ public final class OpusAudioDecoder: @unchecked Sendable {
                     return fl_opus_decoder_decode_float(decoder, srcPtr, Int32(packet.count), dstPtr, maxFrames, false)
                 }
             } else {
-                // Packet loss concealment (PLC)
                 return fl_opus_decoder_decode_float(decoder, nil, 0, dstPtr, Int32(config.samplesPerFrame), false)
             }
         }
@@ -443,34 +308,54 @@ public protocol AppleAudioRendering: AnyObject, Sendable {
 
 /// Production Apple native audio renderer backed by `libopus` + `AVAudioEngine` (`AVAudioSourceNode`).
 ///
-/// Handles stereo & multistream Opus decode, software mute/gain, headphone/route changes, and
-/// iOS `AVAudioSession` interruption recovery without leaking observers or leaving duplicate playback.
+/// Concurrency & lifecycle guarantees:
+/// - Real-time `AVAudioSourceNode` render callbacks pull from a lock-free SPSC `AudioPCMBuffer`.
+/// - All `AVAudioEngine` lifecycle mutations (build, rebuild, start, stop, detach, observer binding)
+///   are serialized on `audioControlQueue` — NEVER destroyed synchronously inside
+///   `AVAudioEngineConfigurationChange` notification callbacks.
+/// - `engineConfigObserver` is unbound and rebound to each newly created `AVAudioEngine` instance,
+///   with `engineGeneration` guarding against stale queued notifications.
 public final class AVAudioEngineAudioRenderer: AppleAudioRendering, @unchecked Sendable {
-    private let lock = NSLock()
+    private let audioControlQueue = DispatchQueue(label: "com.flashlink.apple-player.audio-control", qos: .userInitiated)
+    private let stateLock = NSLock()
+    private let notificationCenter: NotificationCenter
     private let opusDecoder = OpusAudioDecoder()
+
+    // Protected by stateLock for fast reads from decode thread and diagnostics.
     private var ringBuffer: AudioPCMBuffer?
     private var config: OpusAudioConfig?
-
-    private var engine: AVAudioEngine?
-    private var sourceNode: AVAudioSourceNode?
-    private var observers: [NSObjectProtocol] = []
-
     private var muted = false
     private var gain: Float = 1.0
     private var running = false
     private var interrupted = false
-
     private var decodedPackets: UInt64 = 0
     private var decodeErrors: UInt64 = 0
     private var systemInterruptions: UInt64 = 0
     private var routeChanges: UInt64 = 0
 
-    /// When false, decodes Opus into the PCM ring buffer without starting hardware `AVAudioEngine`
-    /// (useful in headless CI runners or unit tests without an audio output device).
+    // Owned exclusively by `audioControlQueue`.
+    private var engine: AVAudioEngine?
+    private var sourceNode: AVAudioSourceNode?
+    private var engineGeneration: UInt64 = 0
+    private var sessionGeneration: UInt64 = 0
+    private var sessionObservers: [NSObjectProtocol] = []
+    private var engineConfigObserver: NSObjectProtocol?
+
+    // When false, decodes Opus into the PCM ring buffer without starting hardware output.
     public let enableHardwareOutput: Bool
 
-    public init(enableHardwareOutput: Bool = true) {
+    /// Optional test hook: creates and binds an `AVAudioEngine` observer even when hardware output
+    /// is disabled so notification rebinding across consecutive rebuilds can be tested on headless CI.
+    public let bindEngineObserverWithoutHardwareStart: Bool
+
+    public init(
+        enableHardwareOutput: Bool = true,
+        notificationCenter: NotificationCenter = .default,
+        bindEngineObserverWithoutHardwareStart: Bool = false
+    ) {
         self.enableHardwareOutput = enableHardwareOutput
+        self.notificationCenter = notificationCenter
+        self.bindEngineObserverWithoutHardwareStart = bindEngineObserverWithoutHardwareStart
     }
 
     deinit {
@@ -478,69 +363,87 @@ public final class AVAudioEngineAudioRenderer: AppleAudioRendering, @unchecked S
     }
 
     public func initialize(config: OpusAudioConfig) -> Bool {
-        lock.lock()
-        defer { lock.unlock() }
+        audioControlQueue.sync {
+            teardownOnControlQueue()
 
-        teardownLocked()
+            guard config.sampleRate > 0,
+                  config.channelCount > 0,
+                  config.channelCount <= Int(FL_AUDIO_MAX_CHANNELS) else {
+                return false
+            }
+            guard opusDecoder.initialize(config: config) else {
+                return false
+            }
 
-        guard config.sampleRate > 0, config.channelCount > 0, config.channelCount <= Int(FL_AUDIO_MAX_CHANNELS) else {
-            return false
+            let newRing = AudioPCMBuffer(sampleRate: config.sampleRate, channelCount: config.channelCount)
+            sessionGeneration &+= 1
+            let currentSessionGen = sessionGeneration
+
+            stateLock.lock()
+            self.config = config
+            self.ringBuffer = newRing
+            self.decodedPackets = 0
+            self.decodeErrors = 0
+            self.systemInterruptions = 0
+            self.routeChanges = 0
+            self.interrupted = false
+            self.running = false
+            stateLock.unlock()
+
+            if enableHardwareOutput {
+                configureAudioSessionIfNeeded(sampleRate: config.sampleRate)
+                installSessionObserversOnControlQueue(sessionGen: currentSessionGen)
+                _ = buildAndBindEngineOnControlQueue(config: config, buffer: newRing)
+            } else if bindEngineObserverWithoutHardwareStart {
+                _ = buildAndBindEngineOnControlQueue(config: config, buffer: newRing)
+            }
+            return true
         }
-        guard opusDecoder.initialize(config: config) else {
-            return false
-        }
-
-        self.config = config
-        self.ringBuffer = AudioPCMBuffer(sampleRate: config.sampleRate, channelCount: config.channelCount)
-        self.decodedPackets = 0
-        self.decodeErrors = 0
-        self.systemInterruptions = 0
-        self.routeChanges = 0
-        self.interrupted = false
-
-        if enableHardwareOutput {
-            configureAudioSessionIfNeeded()
-            _ = buildEngineLocked(config: config)
-            installObserversLocked()
-        }
-        return true
     }
 
     public func start() {
-        lock.lock()
-        defer { lock.unlock() }
-        guard config != nil else { return }
-        interrupted = false
-        if enableHardwareOutput {
-            startEngineLocked()
-        } else {
-            running = true
+        audioControlQueue.sync {
+            stateLock.lock()
+            let hasConfig = config != nil
+            interrupted = false
+            stateLock.unlock()
+            guard hasConfig else { return }
+
+            if enableHardwareOutput {
+                startEngineOnControlQueue()
+            } else {
+                stateLock.lock()
+                running = true
+                stateLock.unlock()
+            }
         }
     }
 
     public func stop() {
-        lock.lock()
-        defer { lock.unlock() }
-        if let engine, engine.isRunning {
-            engine.pause()
+        audioControlQueue.sync {
+            if let engine, engine.isRunning {
+                engine.pause()
+            }
+            stateLock.lock()
+            ringBuffer?.clear(consumerStopped: true)
+            running = false
+            stateLock.unlock()
         }
-        ringBuffer?.clear()
-        running = false
     }
 
     public func cleanup() {
-        lock.lock()
-        defer { lock.unlock() }
-        teardownLocked()
+        audioControlQueue.sync {
+            teardownOnControlQueue()
+        }
     }
 
     public func decodeAndPlay(packet: Data?) {
-        lock.lock()
+        stateLock.lock()
         let buffer = ringBuffer
         let isMutedNow = muted
         let gainNow = isMutedNow ? 0.0 : gain
         let isActive = config != nil && !interrupted
-        lock.unlock()
+        stateLock.unlock()
 
         guard isActive, let buffer else { return }
 
@@ -548,43 +451,46 @@ public final class AVAudioEngineAudioRenderer: AppleAudioRendering, @unchecked S
             _ = buffer.writeInterleaved(samples, frameCount: frameCount, gain: gainNow)
         }
 
-        lock.lock()
+        stateLock.lock()
         if frames > 0 {
             decodedPackets &+= 1
         } else {
             decodeErrors &+= 1
         }
-        lock.unlock()
+        stateLock.unlock()
     }
 
     public func setMuted(_ muted: Bool) {
-        lock.lock()
+        stateLock.lock()
         self.muted = muted
-        lock.unlock()
+        stateLock.unlock()
     }
 
     public var isMuted: Bool {
-        lock.lock()
-        defer { lock.unlock() }
+        stateLock.lock()
+        defer { stateLock.unlock() }
         return muted
     }
 
     public func setVolume(_ volume: Float) {
         let clamped = max(0.0, min(1.0, volume))
-        lock.lock()
+        stateLock.lock()
         self.gain = clamped
-        lock.unlock()
+        stateLock.unlock()
     }
 
     public var volume: Float {
-        lock.lock()
-        defer { lock.unlock() }
+        stateLock.lock()
+        defer { stateLock.unlock() }
         return gain
     }
 
     public var diagnostics: AudioDiagnosticsSnapshot {
-        lock.lock()
-        defer { lock.unlock() }
+        let (observerCount, hasEngine): (Int, Bool) = audioControlQueue.sync {
+            (sessionObservers.count + (engineConfigObserver != nil ? 1 : 0), engine != nil)
+        }
+        stateLock.lock()
+        defer { stateLock.unlock() }
         return AudioDiagnosticsSnapshot(
             sampleRate: config?.sampleRate ?? 0,
             channelCount: config?.channelCount ?? 0,
@@ -596,71 +502,132 @@ public final class AVAudioEngineAudioRenderer: AppleAudioRendering, @unchecked S
             routeChanges: routeChanges,
             isMuted: muted,
             volume: gain,
-            isRunning: running
+            isRunning: running,
+            activeObserverCount: observerCount,
+            hasActiveEngine: hasEngine
         )
     }
 
-    // MARK: - Interruption & route change recovery (public hooks for lifecycle integration and testing)
+    // MARK: - Interruption & route change recovery
 
     public func handleSystemInterruptionBegan() {
-        lock.lock()
-        defer { lock.unlock() }
-        guard config != nil else { return }
-        systemInterruptions &+= 1
-        interrupted = true
-        if let engine, engine.isRunning {
-            engine.pause()
+        audioControlQueue.sync {
+            handleSystemInterruptionBeganOnControlQueue()
         }
-        ringBuffer?.clear()
-        running = false
     }
 
     public func handleSystemInterruptionEnded(shouldResume: Bool = true) {
-        lock.lock()
-        defer { lock.unlock() }
-        guard let config else { return }
-        interrupted = false
-        guard shouldResume else { return }
-        ringBuffer?.clear()
-        if enableHardwareOutput {
-            configureAudioSessionIfNeeded()
-            if engine == nil {
-                _ = buildEngineLocked(config: config)
-            }
-            startEngineLocked()
-        } else {
-            running = true
+        audioControlQueue.sync {
+            handleSystemInterruptionEndedOnControlQueue(shouldResume: shouldResume)
         }
     }
 
     public func handleAudioRouteChanged() {
-        lock.lock()
-        defer { lock.unlock() }
-        guard let config else { return }
-        routeChanges &+= 1
-        ringBuffer?.clear()
-        guard enableHardwareOutput else { return }
-
-        let shouldRestart = running && !interrupted
-        stopAndDetachEngineLocked()
-        configureAudioSessionIfNeeded()
-        if buildEngineLocked(config: config), shouldRestart {
-            startEngineLocked()
+        audioControlQueue.sync {
+            rebuildEngineAfterRouteChangeOnControlQueue(expectedEngineGeneration: nil)
         }
     }
 
-    /// Exposes the underlying PCM buffer for deterministic testing in headless environments.
+    // MARK: - Testing helpers
+
     public func pullDecodedInterleavedPCMForTesting(frameCount: Int) -> [Float] {
-        lock.lock()
+        stateLock.lock()
         let buffer = ringBuffer
-        lock.unlock()
+        stateLock.unlock()
         return buffer?.readInterleaved(frameCount: frameCount) ?? []
     }
 
-    // MARK: - Private helpers
+    /// Returns the currently observed `AVAudioEngine` instance for notification-rebinding tests.
+    public func currentObservedEngineForTesting() -> AVAudioEngine? {
+        audioControlQueue.sync { engine }
+    }
 
-    private func buildEngineLocked(config: OpusAudioConfig) -> Bool {
-        guard let buffer = ringBuffer else { return false }
+    /// Waits for all asynchronously queued audio control work (e.g. notification-triggered rebuilds) to drain.
+    public func drainAudioControlQueueForTesting() {
+        audioControlQueue.sync {}
+    }
+
+    // MARK: - Control queue implementation
+
+    private func handleSystemInterruptionBeganOnControlQueue() {
+        stateLock.lock()
+        guard config != nil else {
+            stateLock.unlock()
+            return
+        }
+        systemInterruptions &+= 1
+        interrupted = true
+        running = false
+        let buffer = ringBuffer
+        stateLock.unlock()
+
+        if let engine, engine.isRunning {
+            engine.pause()
+        }
+        buffer?.clear(consumerStopped: true)
+    }
+
+    private func handleSystemInterruptionEndedOnControlQueue(shouldResume: Bool) {
+        stateLock.lock()
+        guard let currentConfig = config, let buffer = ringBuffer else {
+            stateLock.unlock()
+            return
+        }
+        interrupted = false
+        stateLock.unlock()
+
+        guard shouldResume else { return }
+        buffer.clear(consumerStopped: true)
+
+        if enableHardwareOutput {
+            configureAudioSessionIfNeeded(sampleRate: currentConfig.sampleRate)
+            if engine == nil {
+                _ = buildAndBindEngineOnControlQueue(config: currentConfig, buffer: buffer)
+            }
+            startEngineOnControlQueue()
+        } else {
+            stateLock.lock()
+            running = true
+            stateLock.unlock()
+        }
+    }
+
+    private func rebuildEngineAfterRouteChangeOnControlQueue(expectedEngineGeneration: UInt64?) {
+        if let expectedEngineGeneration, expectedEngineGeneration != engineGeneration {
+            // Stale notification from an older or torn-down engine; ignore safely.
+            return
+        }
+
+        stateLock.lock()
+        guard let currentConfig = config, let buffer = ringBuffer else {
+            stateLock.unlock()
+            return
+        }
+        let wasRunning = running && !interrupted
+        routeChanges &+= 1
+        stateLock.unlock()
+
+        if enableHardwareOutput || bindEngineObserverWithoutHardwareStart {
+            stopAndDetachEngineOnControlQueue()
+            buffer.clear(consumerStopped: true)
+            if enableHardwareOutput {
+                configureAudioSessionIfNeeded(sampleRate: currentConfig.sampleRate)
+            }
+            if buildAndBindEngineOnControlQueue(config: currentConfig, buffer: buffer) {
+                if enableHardwareOutput && wasRunning {
+                    startEngineOnControlQueue()
+                } else if !enableHardwareOutput && wasRunning {
+                    stateLock.lock()
+                    running = true
+                    stateLock.unlock()
+                }
+            }
+        } else {
+            buffer.clear(consumerStopped: false)
+        }
+    }
+
+    private func buildAndBindEngineOnControlQueue(config: OpusAudioConfig, buffer: AudioPCMBuffer) -> Bool {
         guard let format = AVAudioFormat(
             standardFormatWithSampleRate: Double(config.sampleRate),
             channels: AVAudioChannelCount(config.channelCount)
@@ -668,42 +635,81 @@ public final class AVAudioEngineAudioRenderer: AppleAudioRendering, @unchecked S
             return false
         }
 
+        unbindEngineObserverOnControlQueue()
+
         let newEngine = AVAudioEngine()
         let node = AVAudioSourceNode(format: format) { _, _, frameCount, audioBufferList -> OSStatus in
+            // Lock-free SPSC read: never acquires any mutex or allocates memory.
             buffer.read(into: audioBufferList, frameCount: Int(frameCount))
             return noErr
         }
 
         newEngine.attach(node)
         newEngine.connect(node, to: newEngine.mainMixerNode, format: format)
-        newEngine.prepare()
+        if enableHardwareOutput {
+            newEngine.prepare()
+        }
 
+        engineGeneration &+= 1
+        let observedGeneration = engineGeneration
         self.engine = newEngine
         self.sourceNode = node
+
+        // Bind configuration-change observer to THIS new AVAudioEngine instance.
+        // The callback ONLY dispatches asynchronously onto `audioControlQueue` and NEVER
+        // stops, detaches, or releases the engine synchronously inside the notification.
+        engineConfigObserver = notificationCenter.addObserver(
+            forName: .AVAudioEngineConfigurationChange,
+            object: newEngine,
+            queue: nil
+        ) { [weak self] _ in
+            guard let self else { return }
+            self.audioControlQueue.async { [weak self] in
+                self?.rebuildEngineAfterRouteChangeOnControlQueue(expectedEngineGeneration: observedGeneration)
+            }
+        }
         return true
     }
 
-    private func startEngineLocked() {
+    private func startEngineOnControlQueue() {
         guard let engine else {
-            // Headless machine without audio device: keep video streaming alive.
+            stateLock.lock()
             running = false
+            stateLock.unlock()
             return
         }
         if engine.isRunning {
+            stateLock.lock()
             running = true
+            stateLock.unlock()
             return
         }
         do {
             try engine.start()
+            stateLock.lock()
             running = true
+            stateLock.unlock()
         } catch {
+            stateLock.lock()
             running = false
+            stateLock.unlock()
         }
     }
 
-    private func stopAndDetachEngineLocked() {
+    private func unbindEngineObserverOnControlQueue() {
+        if let obs = engineConfigObserver {
+            notificationCenter.removeObserver(obs)
+            engineConfigObserver = nil
+        }
+    }
+
+    private func stopAndDetachEngineOnControlQueue() {
+        unbindEngineObserverOnControlQueue()
+        engineGeneration &+= 1
         if let engine {
-            engine.stop()
+            if engine.isRunning {
+                engine.stop()
+            }
             if let sourceNode {
                 engine.detach(sourceNode)
             }
@@ -711,41 +717,50 @@ public final class AVAudioEngineAudioRenderer: AppleAudioRendering, @unchecked S
         }
         sourceNode = nil
         engine = nil
+
+        stateLock.lock()
         running = false
+        stateLock.unlock()
     }
 
-    private func teardownLocked() {
-        for observer in observers {
-            NotificationCenter.default.removeObserver(observer)
+    private func teardownOnControlQueue() {
+        sessionGeneration &+= 1
+        for observer in sessionObservers {
+            notificationCenter.removeObserver(observer)
         }
-        observers.removeAll()
-        stopAndDetachEngineLocked()
-        ringBuffer?.clear()
+        sessionObservers.removeAll()
+        stopAndDetachEngineOnControlQueue()
+
+        stateLock.lock()
+        ringBuffer?.clear(consumerStopped: true)
         ringBuffer = nil
-        opusDecoder.cleanup()
         config = nil
         interrupted = false
+        running = false
+        stateLock.unlock()
+
+        opusDecoder.cleanup()
     }
 
-    private func configureAudioSessionIfNeeded() {
+    private func configureAudioSessionIfNeeded(sampleRate: Int) {
         #if os(iOS)
         let session = AVAudioSession.sharedInstance()
         do {
             try session.setCategory(.playback, mode: .default, options: [.mixWithOthers])
-            try session.setPreferredSampleRate(Double(config?.sampleRate ?? 48_000))
+            try session.setPreferredSampleRate(Double(sampleRate))
             try session.setPreferredIOBufferDuration(0.005)
             try session.setActive(true)
         } catch {
             // Non-fatal: continue even if audio session activation is deferred by the system.
         }
+        #else
+        _ = sampleRate
         #endif
     }
 
-    private func installObserversLocked() {
-        let center = NotificationCenter.default
-
+    private func installSessionObserversOnControlQueue(sessionGen: UInt64) {
         #if os(iOS)
-        let interruptObs = center.addObserver(
+        let interruptObs = notificationCenter.addObserver(
             forName: AVAudioSession.interruptionNotification,
             object: AVAudioSession.sharedInstance(),
             queue: nil
@@ -755,20 +770,25 @@ public final class AVAudioEngineAudioRenderer: AppleAudioRendering, @unchecked S
                   let type = AVAudioSession.InterruptionType(rawValue: rawType) else {
                 return
             }
-            switch type {
-            case .began:
-                self.handleSystemInterruptionBegan()
-            case .ended:
-                let rawOpt = notification.userInfo?[AVAudioSessionInterruptionOptionKey] as? UInt ?? 0
-                let options = AVAudioSession.InterruptionOptions(rawValue: rawOpt)
-                self.handleSystemInterruptionEnded(shouldResume: options.contains(.shouldResume) || rawOpt == 0)
-            @unknown default:
-                break
+            let rawOpt = notification.userInfo?[AVAudioSessionInterruptionOptionKey] as? UInt ?? 0
+            self.audioControlQueue.async { [weak self] in
+                guard let self, self.sessionGeneration == sessionGen else { return }
+                switch type {
+                case .began:
+                    self.handleSystemInterruptionBeganOnControlQueue()
+                case .ended:
+                    let options = AVAudioSession.InterruptionOptions(rawValue: rawOpt)
+                    self.handleSystemInterruptionEndedOnControlQueue(
+                        shouldResume: options.contains(.shouldResume) || rawOpt == 0
+                    )
+                @unknown default:
+                    break
+                }
             }
         }
-        observers.append(interruptObs)
+        sessionObservers.append(interruptObs)
 
-        let routeObs = center.addObserver(
+        let routeObs = notificationCenter.addObserver(
             forName: AVAudioSession.routeChangeNotification,
             object: AVAudioSession.sharedInstance(),
             queue: nil
@@ -780,23 +800,17 @@ public final class AVAudioEngineAudioRenderer: AppleAudioRendering, @unchecked S
             }
             switch reason {
             case .newDeviceAvailable, .oldDeviceUnavailable, .categoryChange, .override, .routeConfigurationChange:
-                self.handleAudioRouteChanged()
+                self.audioControlQueue.async { [weak self] in
+                    guard let self, self.sessionGeneration == sessionGen else { return }
+                    self.rebuildEngineAfterRouteChangeOnControlQueue(expectedEngineGeneration: nil)
+                }
             default:
                 break
             }
         }
-        observers.append(routeObs)
+        sessionObservers.append(routeObs)
+        #else
+        _ = sessionGen
         #endif
-
-        if let engine {
-            let configObs = center.addObserver(
-                forName: .AVAudioEngineConfigurationChange,
-                object: engine,
-                queue: nil
-            ) { [weak self] _ in
-                self?.handleAudioRouteChanged()
-            }
-            observers.append(configObs)
-        }
     }
 }

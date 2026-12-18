@@ -9,6 +9,7 @@
 #include <math.h>
 #include <pthread.h>
 #include <stdarg.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -524,6 +525,249 @@ int32_t fl_opus_decoder_decode_float(FLOpusDecoderRef decoder,
 void fl_opus_decoder_destroy(FLOpusDecoderRef decoder) {
     if (decoder) {
         opus_multistream_decoder_destroy((OpusMSDecoder*)decoder);
+    }
+}
+
+// MARK: - Lock-free SPSC Float32 PCM ring buffer
+
+struct FLAudioRingBufferOpaque {
+    float* storage;
+    uint32_t capacity_frames;
+    uint32_t max_queued_frames;
+    uint32_t channel_count;
+    _Atomic uint64_t write_pos;
+    _Atomic uint64_t read_pos;
+    _Atomic uint64_t reset_epoch;
+    uint64_t consumer_seen_epoch;
+    bool consumer_in_underrun;
+    _Atomic uint64_t underrun_interruptions;
+    _Atomic uint64_t overflow_drops;
+};
+
+FLAudioRingBufferRef fl_audio_ring_create(uint32_t sample_rate,
+                                          uint32_t channel_count,
+                                          uint32_t capacity_ms,
+                                          uint32_t max_latency_ms) {
+    if (channel_count == 0 || channel_count > FL_AUDIO_MAX_CHANNELS) {
+        return NULL;
+    }
+    uint32_t cap_frames = (uint32_t)(((uint64_t)sample_rate * (uint64_t)capacity_ms) / 1000ULL);
+    if (cap_frames < 480) cap_frames = 480;
+    uint32_t max_q = (uint32_t)(((uint64_t)sample_rate * (uint64_t)max_latency_ms) / 1000ULL);
+    if (max_q < 240) max_q = 240;
+    if (max_q > cap_frames) max_q = cap_frames;
+
+    struct FLAudioRingBufferOpaque* ring = (struct FLAudioRingBufferOpaque*)calloc(1, sizeof(*ring));
+    if (!ring) {
+        return NULL;
+    }
+    ring->storage = (float*)calloc((size_t)cap_frames * (size_t)channel_count, sizeof(float));
+    if (!ring->storage) {
+        free(ring);
+        return NULL;
+    }
+    ring->capacity_frames = cap_frames;
+    ring->max_queued_frames = max_q;
+    ring->channel_count = channel_count;
+    atomic_init(&ring->write_pos, 0);
+    atomic_init(&ring->read_pos, 0);
+    atomic_init(&ring->reset_epoch, 0);
+    ring->consumer_seen_epoch = 0;
+    ring->consumer_in_underrun = false;
+    atomic_init(&ring->underrun_interruptions, 0);
+    atomic_init(&ring->overflow_drops, 0);
+    return ring;
+}
+
+void fl_audio_ring_destroy(FLAudioRingBufferRef ring) {
+    if (!ring) return;
+    free(ring->storage);
+    free(ring);
+}
+
+void fl_audio_ring_clear(FLAudioRingBufferRef ring, bool consumer_stopped) {
+    if (!ring) return;
+    if (consumer_stopped) {
+        uint64_t w = atomic_load_explicit(&ring->write_pos, memory_order_acquire);
+        atomic_store_explicit(&ring->read_pos, w, memory_order_release);
+        ring->consumer_in_underrun = false;
+        uint64_t epoch = atomic_load_explicit(&ring->reset_epoch, memory_order_relaxed);
+        ring->consumer_seen_epoch = epoch;
+    } else {
+        atomic_fetch_add_explicit(&ring->reset_epoch, 1, memory_order_release);
+    }
+}
+
+uint32_t fl_audio_ring_queued_frames(FLAudioRingBufferRef ring) {
+    if (!ring) return 0;
+    uint64_t r = atomic_load_explicit(&ring->read_pos, memory_order_acquire);
+    uint64_t w = atomic_load_explicit(&ring->write_pos, memory_order_acquire);
+    return (w >= r) ? (uint32_t)(w - r) : 0;
+}
+
+uint64_t fl_audio_ring_underrun_interruptions(FLAudioRingBufferRef ring) {
+    if (!ring) return 0;
+    return atomic_load_explicit(&ring->underrun_interruptions, memory_order_relaxed);
+}
+
+uint64_t fl_audio_ring_overflow_drops(FLAudioRingBufferRef ring) {
+    if (!ring) return 0;
+    return atomic_load_explicit(&ring->overflow_drops, memory_order_relaxed);
+}
+
+static void copy_gain_samples(float* dst, const float* src, size_t count, float gain) {
+    if (gain <= 0.0001f) {
+        memset(dst, 0, count * sizeof(float));
+    } else if (gain >= 0.999f) {
+        memcpy(dst, src, count * sizeof(float));
+    } else {
+        for (size_t i = 0; i < count; ++i) {
+            dst[i] = src[i] * gain;
+        }
+    }
+}
+
+bool fl_audio_ring_write_interleaved(FLAudioRingBufferRef ring,
+                                     const float* samples,
+                                     uint32_t frame_count,
+                                     float gain,
+                                     void (*mid_write_hook)(void* hook_ctx),
+                                     void* hook_ctx) {
+    if (!ring || !samples || frame_count == 0) {
+        return false;
+    }
+
+    uint64_t r = atomic_load_explicit(&ring->read_pos, memory_order_acquire);
+    uint64_t w = atomic_load_explicit(&ring->write_pos, memory_order_relaxed);
+    uint64_t queued = (w >= r) ? (w - r) : 0;
+
+    if (queued + (uint64_t)frame_count > (uint64_t)ring->max_queued_frames ||
+        queued + (uint64_t)frame_count > (uint64_t)ring->capacity_frames) {
+        atomic_fetch_add_explicit(&ring->overflow_drops, 1, memory_order_relaxed);
+        return false;
+    }
+
+    uint32_t write_idx = (uint32_t)(w % (uint64_t)ring->capacity_frames);
+    uint32_t first_frames = frame_count;
+    if (first_frames > ring->capacity_frames - write_idx) {
+        first_frames = ring->capacity_frames - write_idx;
+    }
+    uint32_t second_frames = frame_count - first_frames;
+    uint32_t ch = ring->channel_count;
+
+    copy_gain_samples(
+        ring->storage + ((size_t)write_idx * ch),
+        samples,
+        (size_t)first_frames * ch,
+        gain
+    );
+    if (second_frames > 0) {
+        copy_gain_samples(
+            ring->storage,
+            samples + ((size_t)first_frames * ch),
+            (size_t)second_frames * ch,
+            gain
+        );
+    }
+
+    if (mid_write_hook) {
+        mid_write_hook(hook_ctx);
+    }
+
+    atomic_store_explicit(&ring->write_pos, w + (uint64_t)frame_count, memory_order_release);
+    return true;
+}
+
+static uint32_t ring_consumer_begin_read(struct FLAudioRingBufferOpaque* ring,
+                                         uint32_t requested_frames,
+                                         uint64_t* out_read_pos) {
+    uint64_t req_epoch = atomic_load_explicit(&ring->reset_epoch, memory_order_acquire);
+    if (req_epoch != ring->consumer_seen_epoch) {
+        uint64_t w_now = atomic_load_explicit(&ring->write_pos, memory_order_acquire);
+        atomic_store_explicit(&ring->read_pos, w_now, memory_order_release);
+        ring->consumer_seen_epoch = req_epoch;
+        ring->consumer_in_underrun = false;
+    }
+
+    uint64_t r = atomic_load_explicit(&ring->read_pos, memory_order_relaxed);
+    uint64_t w = atomic_load_explicit(&ring->write_pos, memory_order_acquire);
+    uint64_t avail_u64 = (w >= r) ? (w - r) : 0;
+    uint32_t avail = (avail_u64 < (uint64_t)requested_frames) ? (uint32_t)avail_u64 : requested_frames;
+
+    if (avail < requested_frames) {
+        if (!ring->consumer_in_underrun) {
+            atomic_fetch_add_explicit(&ring->underrun_interruptions, 1, memory_order_relaxed);
+            ring->consumer_in_underrun = true;
+        }
+    } else {
+        ring->consumer_in_underrun = false;
+    }
+
+    *out_read_pos = r;
+    return avail;
+}
+
+void fl_audio_ring_read_interleaved(FLAudioRingBufferRef ring,
+                                    float* dst,
+                                    uint32_t frame_count) {
+    if (!ring || !dst || frame_count == 0) return;
+
+    uint64_t r = 0;
+    uint32_t avail = ring_consumer_begin_read(ring, frame_count, &r);
+    uint32_t ch = ring->channel_count;
+
+    if (avail > 0) {
+        uint32_t read_idx = (uint32_t)(r % (uint64_t)ring->capacity_frames);
+        uint32_t first = avail;
+        if (first > ring->capacity_frames - read_idx) {
+            first = ring->capacity_frames - read_idx;
+        }
+        uint32_t second = avail - first;
+
+        memcpy(dst, ring->storage + ((size_t)read_idx * ch), (size_t)first * ch * sizeof(float));
+        if (second > 0) {
+            memcpy(dst + ((size_t)first * ch), ring->storage, (size_t)second * ch * sizeof(float));
+        }
+        atomic_store_explicit(&ring->read_pos, r + (uint64_t)avail, memory_order_release);
+    }
+
+    if (avail < frame_count) {
+        memset(dst + ((size_t)avail * ch), 0, (size_t)(frame_count - avail) * ch * sizeof(float));
+    }
+}
+
+void fl_audio_ring_read_planar(FLAudioRingBufferRef ring,
+                               float* const* channel_ptrs,
+                               uint32_t output_channel_count,
+                               uint32_t frame_count) {
+    if (!ring || !channel_ptrs || output_channel_count == 0 || frame_count == 0) return;
+
+    uint64_t r = 0;
+    uint32_t avail = ring_consumer_begin_read(ring, frame_count, &r);
+    uint32_t ch = ring->channel_count;
+    uint32_t active_ch = (output_channel_count < ch) ? output_channel_count : ch;
+
+    for (uint32_t c = 0; c < output_channel_count; ++c) {
+        if (channel_ptrs[c]) {
+            memset(channel_ptrs[c], 0, (size_t)frame_count * sizeof(float));
+        }
+    }
+
+    if (avail > 0) {
+        uint32_t read_idx = (uint32_t)(r % (uint64_t)ring->capacity_frames);
+        for (uint32_t f = 0; f < avail; ++f) {
+            uint32_t slot = read_idx + f;
+            if (slot >= ring->capacity_frames) {
+                slot -= ring->capacity_frames;
+            }
+            const float* frame_src = ring->storage + ((size_t)slot * ch);
+            for (uint32_t c = 0; c < active_ch; ++c) {
+                if (channel_ptrs[c]) {
+                    channel_ptrs[c][f] = frame_src[c];
+                }
+            }
+        }
+        atomic_store_explicit(&ring->read_pos, r + (uint64_t)avail, memory_order_release);
     }
 }
 

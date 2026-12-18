@@ -435,6 +435,7 @@ final class AppleStreamPlayerLifecycleTests: XCTestCase {
         let player = AppleStreamPlayer(backend: backend, decoder: decoder, presenter: presenter, sessionGate: gate)
 
         let connectedA = expectation(description: "connected A")
+        let stoppedA = expectation(description: "stopped A")
         let connectedB = expectation(description: "connected B")
         let tracking = LockedValue<(enabled: Bool, events: [PlayerEvent])>((false, []))
 
@@ -445,9 +446,14 @@ final class AppleStreamPlayerLifecycleTests: XCTestCase {
                 }
             }
 
-            if case let .connectionStarted(attempt, _, _) = event {
+            switch event {
+            case let .connectionStarted(attempt, _, _):
                 if attempt == 10 { connectedA.fulfill() }
                 if attempt == 20 { connectedB.fulfill() }
+            case let .stopped(attempt, _, _, _):
+                if attempt == 10 { stoppedA.fulfill() }
+            default:
+                break
             }
         }
 
@@ -460,6 +466,8 @@ final class AppleStreamPlayerLifecycleTests: XCTestCase {
         backend.lock.unlock()
 
         player.stopAndWait()
+        // Wait for A's asynchronously dispatched `.stopped(10)` event before opening B's capture window.
+        wait(for: [stoppedA], timeout: 2.0)
 
         tracking.withLock { $0.enabled = true }
 
