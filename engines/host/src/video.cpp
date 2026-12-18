@@ -36,6 +36,7 @@ extern "C" {
 #include "logging.h"
 #include "nvenc/nvenc_encoder.h"
 #include "platform/common.h"
+#include "platform/live_video.h"
 #include "sync.h"
 #include "video.h"
 
@@ -713,6 +714,9 @@ namespace video {
   /// One captured frame is shared by these encoders. Restore ordinary composition while a second viewer is present.
   template<class Contexts, class CursorFor>
   bool capture_cursor_visible(Contexts &contexts, const platf::display_t &display, CursorFor cursor_for) {
+    if constexpr (!platf::live_video.cursor) {
+      return true;
+    }
     const bool shared = contexts.size() > 1;
     bool visible = false;
     for (auto &ctx : contexts) {
@@ -741,12 +745,18 @@ namespace video {
         size_results(session_mail->event<resolution_result_t>(mail::resolution_result)) {}
 
     void reject_resize() {
+      if constexpr (!platf::live_video.resolution) {
+        return;
+      }
       if (auto request = size_requests->try_pop()) {
         size_results->raise(resolution_result_t {request->id, bitrate_status_e::unsupported, 0});
       }
     }
 
     void poll(encode_session_t &session, config_t &config, std::atomic<int> *capture_rate = nullptr) {
+      if constexpr (!platf::live_video.bitrate && !platf::live_video.framerate) {
+        return;
+      }
       if (auto request = requests->try_pop()) {
         results->raise(apply_live_bitrate(session, config, *request));
       }
