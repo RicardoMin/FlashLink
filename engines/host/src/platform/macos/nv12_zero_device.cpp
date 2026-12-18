@@ -41,9 +41,10 @@ namespace platf {
   }
 
   int nv12_zero_device::convert(platf::img_t &img) {
-    auto pixel = static_cast<av_img_t &>(img).pixel_buffer();
+    auto &image = static_cast<av_img_t &>(img);
+    auto pixel = image.pixel_buffer();
     if (!pixel || img.data || !av_frame || img.width != av_frame->width || img.height != av_frame->height ||
-        CVPixelBufferGetPixelFormatType(pixel) != surface.pixel_format()) {
+        image.pixel_format() != surface.pixel_format()) {
       return -1;
     }
 

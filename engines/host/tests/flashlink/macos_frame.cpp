@@ -47,20 +47,20 @@ namespace {
     std::vector<std::uint8_t> bytes;
     int releases = 0;
 
-    sample_t make(std::size_t width, std::size_t height, std::size_t stride, std::uint8_t marker) {
+    sample_t make(std::size_t width, std::size_t height, std::size_t stride, std::uint8_t marker, OSType format = kCVPixelFormatType_32BGRA) {
       bytes.assign(height * stride, marker);
       CVPixelBufferRef pixel = nullptr;
       auto released = [](void *context, const void *) {
         ++static_cast<bgra_storage *>(context)->releases;
       };
-      FRAME_CHECK(CVPixelBufferCreateWithBytes(kCFAllocatorDefault, width, height, kCVPixelFormatType_32BGRA,
+      FRAME_CHECK(CVPixelBufferCreateWithBytes(kCFAllocatorDefault, width, height, format,
                                               bytes.data(), stride, released, this, nullptr, &pixel) == kCVReturnSuccess);
       return make_sample(pixel);
     }
   };
 
   void check_bgra() {
-    bgra_storage a, b;
+    bgra_storage a, b, unsupported;
     {
       platf::av_img_t image;
       auto first = a.make(50, 32, 256, 19);
@@ -72,6 +72,8 @@ namespace {
       FRAME_CHECK(image.width == 50 && image.height == 32 && image.row_pitch == 256 && image.pixel_pitch == 4);
 
       FRAME_CHECK(!image.assign(nullptr));
+      FRAME_CHECK(!image.assign(unsupported.make(64, 32, 256, 0, kCVPixelFormatType_32ARGB).get()));
+      FRAME_CHECK(image.pixel_format() == kCVPixelFormatType_32BGRA);
       FRAME_CHECK(image.data == a.bytes.data() && image.width == 50 && a.releases == 0);
       FRAME_CHECK(image.assign(second.get()));
       second.reset();
@@ -96,7 +98,8 @@ namespace {
     first.reset();
     auto pixel = image.pixel_buffer();
     FRAME_CHECK(image.pixel_pitch == pitch && image.width == 128 && image.height == 64);
-    FRAME_CHECK(!image.data && !image.row_pitch && CVPixelBufferGetPixelFormatType(pixel) == format);
+    FRAME_CHECK(!image.data && !image.row_pitch && image.pixel_format() == format);
+    FRAME_CHECK(CVPixelBufferGetPixelFormatType(pixel) == format);
     FRAME_CHECK(CVPixelBufferGetPlaneCount(pixel) == 2);
     FRAME_CHECK(CMSampleBufferInvalidate(invalid.get()) == 0);
     FRAME_CHECK(!image.assign(invalid.get()) && image.pixel_buffer() == pixel);

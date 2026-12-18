@@ -5,7 +5,6 @@
 #pragma once
 
 #include <cstdint>
-#include <limits>
 
 #include <CoreMedia/CoreMedia.h>
 #include <CoreVideo/CoreVideo.h>
@@ -25,8 +24,12 @@ namespace platf {
       return pixel_;
     }
 
-    // Called from AVCaptureVideoDataOutput's didOutput callback for delivered
-    // video frames. Only the image is used downstream, never sample metadata.
+    [[nodiscard]] OSType pixel_format() const noexcept {
+      return format_;
+    }
+
+    // Called from AVCaptureVideoDataOutput's didOutput callback. The sample
+    // format describes the pixel buffer's actual dimensions and FourCC.
     [[nodiscard]] bool assign(CMSampleBufferRef sample) noexcept {
       // The accessor returns null on error, including invalidated samples.
       // A separate validity query cannot protect against concurrent invalidation.
@@ -38,10 +41,15 @@ namespace platf {
         return true;
       }
 
-      const auto w = CVPixelBufferGetWidth(pixel);
-      const auto h = CVPixelBufferGetHeight(pixel);
-      constexpr auto limit = std::numeric_limits<std::int32_t>::max();
-      if (!w || !h || w > limit || h > limit) {
+      // Read the immutable video description once. Avoid querying Core Video
+      // again for every viewer of this same image.
+      auto description = CMSampleBufferGetFormatDescription(sample);
+      if (!description) {
+        return false;
+      }
+      const auto size = CMVideoFormatDescriptionGetDimensions(description);
+      const auto format = CMFormatDescriptionGetMediaSubType(description);
+      if (size.width <= 0 || size.height <= 0) {
         return false;
       }
 
@@ -50,7 +58,7 @@ namespace platf {
       void *base = nullptr;
       std::size_t stride = 0;
       int pitch;
-      switch (CVPixelBufferGetPixelFormatType(pixel)) {
+      switch (format) {
         case kCVPixelFormatType_32BGRA:
           pitch = 4;
           if (CVPixelBufferLockBaseAddress(pixel, kCVPixelBufferLock_ReadOnly) != kCVReturnSuccess) {
@@ -58,7 +66,7 @@ namespace platf {
           }
           base = CVPixelBufferGetBaseAddress(pixel);
           stride = CVPixelBufferGetBytesPerRow(pixel);
-          if (!base || stride < w * pitch || stride > limit) {
+          if (!base || stride < static_cast<std::size_t>(size.width) * pitch || stride > INT32_MAX) {
             CVPixelBufferUnlockBaseAddress(pixel, kCVPixelBufferLock_ReadOnly);
             return false;
           }
@@ -76,9 +84,10 @@ namespace platf {
       CVPixelBufferRetain(pixel);
       release();
       pixel_ = pixel;
+      format_ = format;
       data = static_cast<std::uint8_t *>(base);
-      width = static_cast<std::int32_t>(w);
-      height = static_cast<std::int32_t>(h);
+      width = size.width;
+      height = size.height;
       row_pitch = static_cast<std::int32_t>(stride);
       pixel_pitch = pitch;
       return true;
@@ -95,5 +104,6 @@ namespace platf {
     }
 
     CVPixelBufferRef pixel_ {};
+    OSType format_ {};
   };
 }  // namespace platf
