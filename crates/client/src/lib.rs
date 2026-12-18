@@ -3,6 +3,7 @@
 pub mod discovery;
 pub mod pairing;
 pub mod session;
+pub mod transport;
 
 use std::net::IpAddr;
 use std::sync::Mutex;
