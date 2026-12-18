@@ -244,18 +244,10 @@ fn host_config(h: &Path, port: u16) -> HostBridgeConfig {
 }
 
 fn client_config(c: &Path) -> ClientBridgeConfig {
-    let free = (29500..30500)
-        .find(|&base| {
-            TcpRoute::ALL
-                .iter()
-                .all(|r| std::net::TcpListener::bind((IP, r.port(base))).is_ok())
-                && UdpRoute::ALL
-                    .iter()
-                    .all(|r| StdUdp::bind((IP, r.port(base))).is_ok())
-        })
-        .unwrap();
     ClientBridgeConfig {
-        base_port: free,
+        // Rejected sessions must never open a local player port. In particular,
+        // don't let negative tests probe the positive test's ports in parallel.
+        base_port: 31000,
         bind_addr: c.local_addr().unwrap(),
         remote_addr: c.peer,
         expected_host_fingerprint: host().signing.id().into(),
@@ -355,8 +347,18 @@ async fn nominated_sockets_carry_tcp_and_bounded_udp_until_revocation() {
     } else {
         IP
     };
-    let viewer_cfg = client_config(&c);
-    let local_base = viewer_cfg.base_port;
+    let mut viewer_cfg = client_config(&c);
+    let local_base = (29500..30500)
+        .find(|&base| {
+            TcpRoute::ALL
+                .iter()
+                .all(|r| std::net::TcpListener::bind((IP, r.port(base))).is_ok())
+                && UdpRoute::ALL
+                    .iter()
+                    .all(|r| StdUdp::bind((IP, r.port(base))).is_ok())
+        })
+        .unwrap();
+    viewer_cfg.base_port = local_base;
     let room = || session(&h, &c, base, "test");
     let server = HostBridge::start_ice(&host().tunnel(), cfg, h.clone(), room(), authorized)
         .await
