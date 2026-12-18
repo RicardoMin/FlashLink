@@ -99,9 +99,13 @@ def verify_downloads(directory, stage, msi_layout):
         if not launcher.startswith(b"MZ") or digest(launcher) == engine:
             raise ValueError("Invalid portable compatibility launcher")
         compare("Portable runtime", archive_files(archive, portable=True), {**files, LEGACY: digest(launcher)})
-        provenance = "licenses/host/windows-runtime.json"
-        if archive.read(provenance).decode("utf-8") not in notices.decode("utf-8-sig"):
+        provenance = archive.read("licenses/host/windows-runtime.json").decode("utf-8")
+        if provenance not in notices.decode("utf-8-sig"):
             raise ValueError("Runtime source notice missing from single-file download")
+        inventory = json.loads(provenance)
+        compare("Runtime inventory", {k: v["sha256"] for k, v in inventory[PREFIX].items()}, files)
+        compare("Launcher inventory", {k: v["sha256"] for k, v in inventory["portable_only"].items()},
+                {LEGACY: digest(launcher)})
     print(f"Verified {len(files)} runtime files, {len(shaders)} shaders, {len(embedded)} embedded ZIP bytes.")
     return files, digest(embedded), digest(notices)
 
@@ -113,7 +117,7 @@ def launch(root, phase, expected, zip_hash, notice_hash):
     current = root / "Engines/Current"
     marker = current / ".zip-sha256"
     notices = app / "OpenSourceNotices.txt"
-    notices.write_bytes(b"")
+    notices.unlink(missing_ok=True)
     # The Flutter handshake is covered separately. Exercise prepare_engine() without
     # --sunshine. Profile::prepare rejects '#' before it can start a streaming host.
     profile = root / "测试 #profile"
@@ -126,15 +130,17 @@ def launch(root, phase, expected, zip_hash, notice_hash):
     startup.dwFlags |= subprocess.STARTF_USESHOWWINDOW
     startup.wShowWindow = subprocess.SW_HIDE
     start = time.perf_counter()
+    # Read-only helpers can briefly outlive the launcher and keep its cwd open.
+    # Use a stable cwd outside the temporary profile so cleanup cannot race them.
     with subprocess.Popen([app / "FlashLink.exe", "--tray", "--state-dir", profile],
-                          cwd=root, env=env, startupinfo=startup) as process:
+                          cwd=ROOT, env=env, startupinfo=startup) as process:
         try:
             while True:
                 if process.poll() is not None or time.perf_counter() - start > 45:
                     raise RuntimeError(f"{phase}: launcher exited or cache preparation timed out")
                 # The launcher rewrites the notices while holding unpack.lock on
                 # every run, including reuse when the marker already exists.
-                if notices.stat().st_size:
+                if notices.is_file() and notices.stat().st_size:
                     try:
                         with (root / "Engines/unpack.lock").open("r+b") as lock:
                             msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
@@ -149,8 +155,9 @@ def launch(root, phase, expected, zip_hash, notice_hash):
             process.wait(timeout=10)
     if marker.read_text().strip() != zip_hash or digest(notices.read_bytes()) != notice_hash:
         raise ValueError(f"{phase}: invalid runtime marker or notices")
-    compare(phase, disk_files(current), {**{PREFIX + name: value for name, value in expected.items()},
-                                       ".zip-sha256": digest(marker.read_bytes())})
+    cached = disk_files(current)
+    del cached[".zip-sha256"]
+    compare(phase, cached, {PREFIX + name: value for name, value in expected.items()})
     if (profile / "flashlink-demo.conf").exists():
         raise RuntimeError(f"{phase}: unexpectedly provisioned a streaming profile")
     print(f"{phase}: launcher to verified cache release {elapsed:.1f} ms (10 ms polling)")
@@ -183,6 +190,8 @@ def exercise_cache(directory, files, zip_hash, notice_hash):
         run("same-size shader corruption")
         (runtime / "assets/desktop.png").unlink()
         run("missing desktop image")
+        (runtime / "tools/unexpected.DLL").write_bytes(b"obsolete")
+        run("unregistered service DLL")
 
         # Seed the actual v1.3.0 cache when the pinned release is still in the tree.
         # A later release must still exercise replacement of a stale cache.
