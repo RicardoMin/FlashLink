@@ -6,7 +6,6 @@ import java.nio.ByteOrder;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
-import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import org.jcodec.codecs.h264.H264Utils;
@@ -157,14 +156,7 @@ public class MediaCodecDecoderRenderer extends VideoDecoderRenderer implements C
 
     private PreferenceConfiguration prefs;
 
-    // A buffered frame keeps its own dimensions across INFO_OUTPUT_FORMAT_CHANGED.
-    private static final class OutputFrame {
-        final int index, size;
-        OutputFrame(int index, int size) { this.index = index; this.size = size; }
-    }
-
-    private final LinkedBlockingQueue<OutputFrame> outputBufferQueue = new LinkedBlockingQueue<>();
-    private static final int OUTPUT_BUFFER_QUEUE_LIMIT = 2;
+    private final OutputFrameQueue outputBufferQueue = new OutputFrameQueue();
     private long lastRenderedFrameTimeNanos;
     private HandlerThread choreographerHandlerThread;
     private Handler choreographerHandler;
@@ -1049,9 +1041,9 @@ public class MediaCodecDecoderRenderer extends VideoDecoderRenderer implements C
             // NB: Since the queue limit is 2, we won't starve the decoder of output buffers
             // by holding onto them for too long. This also ensures we will have that 1 extra
             // frame of buffer to smooth over network/rendering jitter.
-            OutputFrame frame = outputBufferQueue.poll();
-            if (frame != null) {
-                int nextOutputBuffer = frame.index;
+            long frame = outputBufferQueue.poll();
+            if (frame != OutputFrameQueue.EMPTY) {
+                int nextOutputBuffer = OutputFrameQueue.index(frame);
                 try {
                     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
                         videoDecoder.releaseOutputBuffer(nextOutputBuffer, frameTimeNanos);
@@ -1061,7 +1053,7 @@ public class MediaCodecDecoderRenderer extends VideoDecoderRenderer implements C
                     }
 
                     lastRenderedFrameTimeNanos = frameTimeNanos;
-                    frameSubmitted(frame.size);
+                    frameSubmitted(OutputFrameQueue.size(frame));
                 } catch (IllegalStateException ignored) {
                     try {
                         // Try to avoid leaking the output buffer by releasing it without rendering
@@ -1186,21 +1178,10 @@ public class MediaCodecDecoderRenderer extends VideoDecoderRenderer implements C
                                 if (outIndex == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) updateOutputSize();
                             }
                             else {
-                                // For balanced frame pacing case, the Choreographer callback will handle rendering.
-                                // We just put all frames into the output buffer queue and let it handle things.
-
-                                // Discard the oldest buffer if we've exceeded our limit.
-                                //
-                                // NB: We have to do this on the producer side because the consumer may not
-                                // run for a while (if there is a huge mismatch between stream FPS and display
-                                // refresh rate).
-                                if (outputBufferQueue.size() == OUTPUT_BUFFER_QUEUE_LIMIT) {
-                                    OutputFrame oldest = outputBufferQueue.poll();
-                                    if (oldest != null) videoDecoder.releaseOutputBuffer(oldest.index, false);
-                                }
-
-                                // Add this buffer
-                                outputBufferQueue.add(new OutputFrame(lastIndex, decoderOutputSize));
+                                // The Choreographer may stall. Drop the oldest frame only if both
+                                // slots are still occupied when we enqueue this one.
+                                int evicted = outputBufferQueue.offer(lastIndex, decoderOutputSize);
+                                if (evicted >= 0) videoDecoder.releaseOutputBuffer(evicted, false);
                             }
 
                             // Add delta time to the totals (excluding probable outliers)
