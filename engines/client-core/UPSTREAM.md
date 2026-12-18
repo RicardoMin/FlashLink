@@ -1,6 +1,6 @@
 # FlashLink Engine shared client core
 
-Android and the Windows player compile the sources in this directory. Make protocol
+The Android, Windows and Apple players compile this directory. Make protocol
 changes here and rebuild both consumers, including their native bindings. The
 public callback structure is shared at build time and is not a stable binary ABI.
 
@@ -42,6 +42,6 @@ after validating the whole batch. The on-wire layout is unchanged.
 
 Review upstream fixes against the pinned revisions above. Keep imports separate
 from local protocol changes, update this record and the packaged notices, and
-test both clients before updating a release. The corresponding source and build
+test all three clients before updating a release. The corresponding source and build
 scripts are in the matching [FlashLink repository](https://github.com/RicardoMin/FlashLink)
 revision under engines/client-core, apps/android and tools/win-player.

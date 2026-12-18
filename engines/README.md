@@ -6,10 +6,12 @@
 
 | 组件 | 产品构建入口 | 接入与回归 |
 | --- | --- | --- |
-| [客户端公共核心](client-core/README.md) · [#135](https://github.com/RicardoMin/FlashLink/pull/135) | [Android NDK](client-core/Android.mk) 和 [Windows 播放器](../tools/win-player/CMakeLists.txt) | 共用建流、控制回执、收包、纠错与重排。改公共头文件后重编两端 |
+| [客户端公共核心](client-core/README.md) · [#135](https://github.com/RicardoMin/FlashLink/pull/135) | [Android NDK](client-core/Android.mk)、[Windows 播放器](../tools/win-player/CMakeLists.txt) 和 [Apple 播放器](apple-player/README.md) | 共用建流、控制回执、收包、纠错与重排。改公共头文件后重编各端 |
 | [Android 播放器](android-player/README.md) · [#153](https://github.com/RicardoMin/FlashLink/pull/153) | [APK 构建入口](../apps/android/build.py) | Java、JNI、硬解、音频与输入在同一应用模块。包名、签名与用户配置留在产品层 |
 | [主机引擎](host/README.md) · [#155](https://github.com/RicardoMin/FlashLink/pull/155) | [Windows](../crates/host-windows/build-engine.sh) · [#158](https://github.com/RicardoMin/FlashLink/pull/158) 和 [macOS](../crates/host-macos/build-engine.sh) · [#161](https://github.com/RicardoMin/FlashLink/pull/161) | 共用媒体代码，平台特有的显示、采集、编码与服务各自验证。会话和设备授权仍由 Rust 管理 |
 | [Windows 运行包](../crates/host-windows/runtime_assets.py) · [#165](https://github.com/RicardoMin/FlashLink/pull/165) | [整包构建](../crates/host-windows/bundle.py) | 单文件、便携版与服务共享受控输入。保留旧路径和升级兼容入口。机器级服务可用时无需读取本地安装包，单文件版在需要安装时能恢复损坏的 MSI |
+
+[Apple 播放器 #151](https://github.com/RicardoMin/FlashLink/pull/151) 也接入了公共核心。Apple 构建在 macOS 上运行相同的队列和音频测试，iOS 设备与模拟器验证编译。平台能力继续由 [#147](https://github.com/RicardoMin/FlashLink/issues/147) 跟踪。
 
 主机目录内保留特定版本的协议头、RTSP 组件和纠错库，范围见[主机来源记录](host/UPSTREAM.md)。主机和客户端使用的纠错库接口有差异，互通测试通过交换校验分片验证。更新上游时，按三个目录的 `UPSTREAM.md` 核对固定版本、版权与本地差异，将引入和行为变化分开提交。
 
