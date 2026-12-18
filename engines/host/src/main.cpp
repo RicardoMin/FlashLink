@@ -299,7 +299,7 @@ int main(int argc, char *argv[]) {
   // logging can begin at this point
   // if anything is logged prior to this point, it will appear in stdout, but not in the log viewer in the UI
   // the version should be printed to the log before anything else
-  BOOST_LOG(info) << "FlashLink Stream Engine (Sunshine " << PROJECT_VERSION << ") commit: " << PROJECT_VERSION_COMMIT;
+  BOOST_LOG(info) << "FlashLink Stream Engine " << PROJECT_VERSION << " FlashLink-Build-ID=" FLASHLINK_BUILD_ID;
 
   // Log publisher metadata
   log_publisher_data();
@@ -307,6 +307,23 @@ int main(int argc, char *argv[]) {
   // Log modified_config_settings
   config::log_config_settings(config::modified_config_settings, false);
   config::modified_config_settings.clear();
+
+#ifdef FLASHLINK_MANAGEMENT_TEST
+  // CI exercises the real TLS and pairing routes without capture, input or a system service.
+  if (config::sunshine.cmd.name == "test-local-management"sv) {
+    if (config::sunshine.bind_address != "127.0.0.1" ||
+        confighttp::current_engine_account() != confighttp::engine_account::user || http::init()) {
+      return 1;
+    }
+    auto shutdown = mail::man->event<bool>(mail::shutdown);
+    std::jthread server {nvhttp::start};
+    std::jthread management {confighttp::start};
+    std::string line;
+    std::getline(std::cin, line);
+    shutdown->raise(true);
+    return 0;
+  }
+#endif
 
   if (!config::sunshine.cmd.name.empty()) {
     auto fn = cmd_to_func.find(config::sunshine.cmd.name);

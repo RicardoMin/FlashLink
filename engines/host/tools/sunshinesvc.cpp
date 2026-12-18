@@ -4,6 +4,7 @@
  */
 #define WIN32_LEAN_AND_MEAN
 #include <charconv>
+#include <cstdio>
 #include <atomic>
 #include <string>
 #include <string_view>
@@ -303,7 +304,11 @@ VOID WINAPI ServiceMain(DWORD dwArgc, LPTSTR *lpszArgv) {
   SetServiceStatus(service_status_handle, &service_status);
 }
 
-int main() {
+int main(int argc, char **argv) {
+  if (argc == 2 && std::string_view {argv[1]} == "--version") {
+    std::puts("FlashLink Stream Service FlashLink-Build-ID=" FLASHLINK_BUILD_ID);
+    return 0;
+  }
   static const SERVICE_TABLE_ENTRY service_table[] = {
     {(LPSTR) SERVICE_NAME, ServiceMain},
     {nullptr, nullptr}
