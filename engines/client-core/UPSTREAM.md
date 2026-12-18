@@ -36,6 +36,10 @@ the player can distinguish transport loss from a failed authentication tag.
 The video receive loop uses a single ten-second budget for the first complete
 key frame, including periods of silence after an incomplete frame.
 
+FlashLink indexes video shards within a reordered FEC block and links
+complete in-order blocks directly. Reconstructed data is committed only
+after validating the whole batch. The on-wire layout is unchanged.
+
 Review upstream fixes against the pinned revisions above. Keep imports separate
 from local protocol changes, update this record and the packaged notices, and
 test both clients before updating a release. The corresponding source and build
