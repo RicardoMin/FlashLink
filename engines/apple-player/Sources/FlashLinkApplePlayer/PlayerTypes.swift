@@ -264,6 +264,8 @@ public enum PlayerEvent: Sendable, Equatable {
     /// Business-layer "first frame" milestone: emitted only after a frame is confirmed presented on a mounted display layer.
     case firstFramePresented(attemptId: UInt64, width: Int, height: Int, elapsedMs: Double, timestampNs: UInt64)
     case videoSizeChanged(attemptId: UInt64, width: Int, height: Int, timestampNs: UInt64)
+    case backgroundSuspended(attemptId: UInt64, timestampNs: UInt64)
+    case foregroundResumed(attemptId: UInt64, requestedIDR: Bool, timestampNs: UInt64)
     case failed(attemptId: UInt64, failure: PlayerFailure, timestampNs: UInt64)
     case stopped(attemptId: UInt64, reason: PlayerStopReason, timeline: PlayerTimelineSnapshot, timestampNs: UInt64)
     case diagnosticLog(attemptId: UInt64, message: String, timestampNs: UInt64)
@@ -276,11 +278,39 @@ public enum PlayerEvent: Sendable, Equatable {
              let .firstFrameEnqueued(id, _, _, _, _),
              let .firstFramePresented(id, _, _, _, _),
              let .videoSizeChanged(id, _, _, _),
+             let .backgroundSuspended(id, _),
+             let .foregroundResumed(id, _, _),
              let .failed(id, _, _),
              let .stopped(id, _, _, _),
              let .diagnosticLog(id, _, _):
             return id
         }
+    }
+}
+
+/// Snapshot of live resources owned by `AppleStreamPlayer` for verifying clean release
+/// across repeated connect/disconnect and interruption cycles (Issue #147 PR 3).
+public struct PlayerResourceDiagnostics: Sendable, Equatable {
+    public let lifecycleState: PlayerLifecycleState
+    public let sessionGateAttemptId: UInt64?
+    public let hasActiveVideoDecoderSession: Bool
+    public let hasActiveAudioEngine: Bool
+    public let activeAudioObserverCount: Int
+    public let hasHeldInputs: Bool
+    public let isInputEnabled: Bool
+    public let isBackgroundSuspended: Bool
+    public let completedSessionsCount: UInt64
+
+    /// True when the player is idle and all media, observer, gate, and input resources are cleanly released.
+    public var isCleanlyReleased: Bool {
+        lifecycleState == .idle &&
+        sessionGateAttemptId == nil &&
+        !hasActiveVideoDecoderSession &&
+        !hasActiveAudioEngine &&
+        activeAudioObserverCount == 0 &&
+        !hasHeldInputs &&
+        !isInputEnabled &&
+        !isBackgroundSuspended
     }
 }
 

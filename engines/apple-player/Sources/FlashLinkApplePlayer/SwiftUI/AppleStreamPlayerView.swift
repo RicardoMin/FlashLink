@@ -341,6 +341,14 @@ public final class AppleStreamPlayerTestModel: ObservableObject {
         player.handleFocusLost()
     }
 
+    public func handleDidEnterBackground() {
+        player.handleDidEnterBackground()
+    }
+
+    public func handleWillEnterForeground() {
+        player.handleWillEnterForeground()
+    }
+
     public func recordMappedInput(_ mapped: MappedVideoPoint) {
         lastInputSummary = String(
             format: "norm=(%.3f,%.3f) ref=(%d,%d/%dx%d) in=%@",
@@ -438,6 +446,10 @@ public final class AppleStreamPlayerTestModel: ObservableObject {
             statusText = "播放中"
         case let .videoSizeChanged(_, width, height, _):
             videoDimensionsText = "\(width)x\(height)"
+        case .backgroundSuspended:
+            statusText = "后台已挂起"
+        case .foregroundResumed:
+            statusText = "前台恢复，等待关键帧..."
         case let .failed(_, failure, _):
             let kindLabel: String
             switch failure.category {
@@ -563,7 +575,14 @@ public struct AppleStreamPlayerTestView: View {
         }
         .padding()
         .modifier(ScenePhaseChangeObserver(scenePhase: scenePhase) { newPhase in
-            if newPhase != .active {
+            switch newPhase {
+            case .background:
+                model.handleDidEnterBackground()
+            case .inactive:
+                model.handleFocusLost()
+            case .active:
+                model.handleWillEnterForeground()
+            @unknown default:
                 model.handleFocusLost()
             }
         })

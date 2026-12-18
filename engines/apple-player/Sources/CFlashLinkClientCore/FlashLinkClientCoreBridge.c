@@ -45,6 +45,7 @@ typedef struct FLBridgeState {
 
 static pthread_mutex_t g_bridge_mutex = PTHREAD_MUTEX_INITIALIZER;
 static FLBridgeState g_bridge_state = {0};
+static _Atomic int32_t g_in_flight_callbacks = 0;
 
 // Scratch buffer used exclusively by the single video submit callback thread.
 static pthread_mutex_t g_decode_buf_mutex = PTHREAD_MUTEX_INITIALIZER;
@@ -89,6 +90,7 @@ static bool snapshot_bridge(uint64_t* out_token, FLCoreCallbacks* out_callbacks)
         if (out_callbacks->context && out_callbacks->retain_context) {
             out_callbacks->retain_context(out_callbacks->context);
         }
+        atomic_fetch_add_explicit(&g_in_flight_callbacks, 1, memory_order_relaxed);
     }
     pthread_mutex_unlock(&g_bridge_mutex);
     return active;
@@ -96,6 +98,7 @@ static bool snapshot_bridge(uint64_t* out_token, FLCoreCallbacks* out_callbacks)
 
 static void release_bridge_snapshot(const FLCoreCallbacks* cb) {
     release_context_if_present(cb);
+    atomic_fetch_sub_explicit(&g_in_flight_callbacks, 1, memory_order_relaxed);
 }
 
 // MARK: - Connection listener bridge callbacks
@@ -475,6 +478,17 @@ const char* fl_core_get_stage_name(int32_t stage) {
 
 bool fl_core_abi_self_check(void) {
     return LiGetStageName(STAGE_RTSP_HANDSHAKE) != NULL && opus_get_version_string() != NULL;
+}
+
+bool fl_core_has_active_callback_slot(void) {
+    pthread_mutex_lock(&g_bridge_mutex);
+    bool active = g_bridge_state.active;
+    pthread_mutex_unlock(&g_bridge_mutex);
+    return active;
+}
+
+int32_t fl_core_in_flight_callback_count(void) {
+    return atomic_load_explicit(&g_in_flight_callbacks, memory_order_relaxed);
 }
 
 // MARK: - Opus multistream decoder wrapper

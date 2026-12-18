@@ -64,6 +64,7 @@ private final class PlayerSessionCoordinator: @unchecked Sendable {
         var failedEventEmitted = false
         var lastStageFailure: PlayerFailure?
         var startReturned = false
+        var isBackgroundSuspended = false
         let completionGroup = DispatchGroup()
 
         init(token: UInt64, params: AppleStreamLaunchParameters, startedAtNs: UInt64) {
@@ -88,6 +89,7 @@ private final class PlayerSessionCoordinator: @unchecked Sendable {
     let eventQueue = DispatchQueue(label: "com.flashlink.apple-player.events", qos: .userInitiated)
 
     var nextToken: UInt64 = 1
+    var completedSessionsCount: UInt64 = 0
     var activeSession: ActiveSession?
     var eventHandler: (@Sendable (PlayerEvent) -> Void)?
 
@@ -193,6 +195,118 @@ private final class PlayerSessionCoordinator: @unchecked Sendable {
         group?.wait()
     }
 
+    func handleDidEnterBackground() {
+        inputController.setInputEnabled(false)
+
+        var suspendedTarget: (token: UInt64, attemptId: UInt64)?
+        stateLock.lock()
+        if let session = activeSession,
+           (session.phase == .starting || session.phase == .established),
+           !session.stopRequested,
+           !session.isBackgroundSuspended {
+            session.isBackgroundSuspended = true
+            session.acceptingInput = false
+            suspendedTarget = (session.token, session.params.attemptId)
+        }
+        stateLock.unlock()
+
+        if let target = suspendedTarget {
+            presenter.suspendForBackground(sessionToken: target.token)
+            decoder.suspendForBackground()
+            audioRenderer.suspendForBackground()
+            emit(.backgroundSuspended(attemptId: target.attemptId, timestampNs: clock.nowNanoseconds()))
+        }
+    }
+
+    func handleWillEnterForeground() {
+        var resumeTarget: (token: UInt64, attemptId: UInt64, isEstablished: Bool)?
+        stateLock.lock()
+        if let session = activeSession,
+           (session.phase == .starting || session.phase == .established),
+           !session.stopRequested,
+           session.isBackgroundSuspended {
+            session.isBackgroundSuspended = false
+            let established = (session.phase == .established)
+            session.acceptingInput = established
+            resumeTarget = (session.token, session.params.attemptId, established)
+        }
+        stateLock.unlock()
+
+        guard let target = resumeTarget else { return }
+
+        presenter.resumeFromBackground(sessionToken: target.token)
+        decoder.resumeFromBackground()
+        audioRenderer.resumeFromBackground()
+        if target.isEstablished {
+            backend.requestIdrFrame()
+        }
+
+        // Re-verify the session was not stopped or re-backgrounded concurrently while resuming media subsystems.
+        stateLock.lock()
+        let stillActive = (activeSession?.token == target.token &&
+                           (activeSession?.phase == .starting || activeSession?.phase == .established) &&
+                           activeSession?.stopRequested == false &&
+                           activeSession?.isBackgroundSuspended == false)
+        let shouldEnableInput = stillActive && (activeSession?.phase == .established)
+        if !shouldEnableInput, let current = activeSession, current.token == target.token {
+            current.acceptingInput = false
+        }
+        stateLock.unlock()
+
+        if shouldEnableInput {
+            inputController.setInputEnabled(true)
+        }
+        if stillActive {
+            emit(.foregroundResumed(
+                attemptId: target.attemptId,
+                requestedIDR: target.isEstablished,
+                timestampNs: clock.nowNanoseconds()
+            ))
+        }
+    }
+
+    var resourceDiagnostics: PlayerResourceDiagnostics {
+        let audioDiag = audioRenderer.diagnostics
+        let hasDecoderSession = decoder.hasActiveSession
+        let heldInputs = inputController.hasHeldInputs
+        let inputEnabled = inputController.isInputEnabled
+        let gateAttempt = sessionGate.currentAttemptId
+
+        stateLock.lock()
+        let state: PlayerLifecycleState
+        if let session = activeSession {
+            switch session.phase {
+            case .starting:
+                state = .starting(attemptId: session.params.attemptId)
+            case .established:
+                state = session.timeline.firstFramePresentedAtNs != nil
+                    ? .playing(attemptId: session.params.attemptId)
+                    : .waitingFirstFrame(attemptId: session.params.attemptId)
+            case .stopping:
+                state = .stopping(attemptId: session.params.attemptId)
+            case .finished:
+                state = .idle
+            }
+        } else {
+            state = .idle
+        }
+        let bgSuspended = activeSession?.isBackgroundSuspended ?? false
+        let completed = completedSessionsCount
+        stateLock.unlock()
+
+        return PlayerResourceDiagnostics(
+            lifecycleState: state,
+            sessionGateAttemptId: gateAttempt,
+            hasActiveVideoDecoderSession: hasDecoderSession,
+            hasActiveAudioEngine: audioDiag.hasActiveEngine,
+            activeAudioObserverCount: audioDiag.activeObserverCount,
+            hasHeldInputs: heldInputs,
+            isInputEnabled: inputEnabled,
+            isBackgroundSuspended: bgSuspended,
+            completedSessionsCount: completed
+        )
+    }
+
     // MARK: - Connection worker
 
     private func runStartConnection(session: ActiveSession, callbacks: StreamingCoreCallbacks) {
@@ -206,6 +320,8 @@ private final class PlayerSessionCoordinator: @unchecked Sendable {
         var shouldFinalizeStartupExit = false
         var finalizeReason: PlayerStopReason = .userClosed
         var failureToEmit: PlayerFailure?
+
+        var shouldEnableInputAfterStart = false
 
         stateLock.lock()
         session.startReturned = true
@@ -223,8 +339,10 @@ private final class PlayerSessionCoordinator: @unchecked Sendable {
                 }
             } else if session.phase == .starting {
                 session.phase = .established
-                session.acceptingInput = true
-                inputController.setInputEnabled(true)
+                if !session.isBackgroundSuspended {
+                    session.acceptingInput = true
+                    shouldEnableInputAfterStart = true
+                }
             }
         } else {
             // LiStartConnection failed or was interrupted; Limelight guarantees we must NOT
@@ -248,6 +366,10 @@ private final class PlayerSessionCoordinator: @unchecked Sendable {
             }
         }
         stateLock.unlock()
+
+        if shouldEnableInputAfterStart {
+            inputController.setInputEnabled(true)
+        }
 
         if let failureToEmit {
             emit(.failed(attemptId: session.params.attemptId, failure: failureToEmit, timestampNs: clock.nowNanoseconds()))
@@ -381,6 +503,8 @@ private final class PlayerSessionCoordinator: @unchecked Sendable {
         if session.phase != .finished {
             session.phase = .finished
             session.acceptingInput = false
+            session.isBackgroundSuspended = false
+            completedSessionsCount &+= 1
             snapshot = session.timeline.snapshot()
             if activeSession === session {
                 activeSession = nil
@@ -448,8 +572,10 @@ private final class PlayerSessionCoordinator: @unchecked Sendable {
                 if let current = self.activeSession, current.token == cbToken, !current.stopRequested {
                     if current.phase == .starting {
                         current.phase = .established
-                        current.acceptingInput = true
-                        enabledInput = true
+                        if !current.isBackgroundSuspended {
+                            current.acceptingInput = true
+                            enabledInput = true
+                        }
                     }
                     elapsedMs = current.timeline.markConnectionEstablished(at: now)
                 }
@@ -551,6 +677,9 @@ private final class PlayerSessionCoordinator: @unchecked Sendable {
                     initialHeight: Int(height),
                     callbacks: decoderCallbacks
                 )
+                if ok && self.isSessionBackgroundSuspended(cbToken) {
+                    self.decoder.suspendForBackground()
+                }
                 return ok ? 0 : -1
             },
             onVideoStart: { _ in },
@@ -577,11 +706,17 @@ private final class PlayerSessionCoordinator: @unchecked Sendable {
             },
             onAudioInit: { [weak self] cbToken, _, opusConfig in
                 guard let self, self.isTokenCurrentAndActive(cbToken) else { return -1 }
-                return self.audioRenderer.initialize(config: opusConfig) ? 0 : -1
+                let ok = self.audioRenderer.initialize(config: opusConfig)
+                if ok && self.isSessionBackgroundSuspended(cbToken) {
+                    self.audioRenderer.suspendForBackground()
+                }
+                return ok ? 0 : -1
             },
             onAudioStart: { [weak self] cbToken in
                 guard let self, self.isTokenCurrentAndActive(cbToken) else { return }
-                self.audioRenderer.start()
+                if !self.isSessionBackgroundSuspended(cbToken) {
+                    self.audioRenderer.start()
+                }
             },
             onAudioStop: { [weak self] cbToken in
                 guard let self, self.isTokenCurrentAndActive(cbToken) else { return }
@@ -700,6 +835,13 @@ private final class PlayerSessionCoordinator: @unchecked Sendable {
         return current.token == token && !current.stopRequested && current.phase != .finished
     }
 
+    private func isSessionBackgroundSuspended(_ token: UInt64) -> Bool {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        guard let current = activeSession, current.token == token else { return false }
+        return current.isBackgroundSuspended
+    }
+
     private func recordStageFailureIfActive(cbToken: UInt64, failure: PlayerFailure) {
         stateLock.lock()
         if let current = activeSession, current.token == cbToken, !current.stopRequested {
@@ -785,9 +927,25 @@ public final class AppleStreamPlayer: @unchecked Sendable {
     }
 
     /// Releases any held keys, mouse buttons, touches, or non-neutral gamepad states when
-    /// the host view loses focus or the app transitions to background.
+    /// the host view loses focus or becomes inactive.
     public func handleFocusLost() {
         coordinator.inputController.releaseAllInputs(disableAfterRelease: false)
+    }
+
+    /// Suspends input, video decoding/presentation, and audio playback when the app enters background,
+    /// clearing on-screen imagery so returning to foreground never flashes stale frames.
+    public func handleDidEnterBackground() {
+        coordinator.handleDidEnterBackground()
+    }
+
+    /// Resumes media pipelines, requests a fresh IDR keyframe, and re-enables input when returning
+    /// to foreground — unless the session terminated while in background.
+    public func handleWillEnterForeground() {
+        coordinator.handleWillEnterForeground()
+    }
+
+    public var resourceDiagnostics: PlayerResourceDiagnostics {
+        coordinator.resourceDiagnostics
     }
 
     public func setEventHandler(_ handler: (@Sendable (PlayerEvent) -> Void)?) {
