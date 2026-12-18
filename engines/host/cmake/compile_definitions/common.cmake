@@ -68,7 +68,7 @@ elseif(UNIX)
 endif()
 
 # libvirtualhid
-add_subdirectory("${CMAKE_SOURCE_DIR}/third-party/libvirtualhid")
+add_subdirectory("${HOST_DEPS}/libvirtualhid" libvirtualhid)
 list(APPEND SUNSHINE_EXTERNAL_LIBRARIES libvirtualhid::libvirtualhid)
 list(APPEND PLATFORM_TARGET_FILES
         "${CMAKE_SOURCE_DIR}/src/platform/virtualhid_input.h"
@@ -106,6 +106,7 @@ if(WIN32)
     # add_nvenc_sdk_implementation: args = `target_name`, `sdk_version`, `sdk_include_dir`
     function(add_nvenc_sdk_implementation target_name sdk_version sdk_include_dir)
         add_library(${target_name} OBJECT ${NVENC_IMPLEMENTATION_SOURCES})
+        target_link_libraries(${target_name} PRIVATE ${Boost_LIBRARIES})
         target_include_directories(${target_name} BEFORE PRIVATE "${sdk_include_dir}")
         target_compile_definitions(${target_name} PRIVATE
                 NVENC_FACTORY_SUFFIX=${sdk_version}
@@ -210,6 +211,8 @@ include_directories(
         BEFORE
         SYSTEM
         "${CMAKE_SOURCE_DIR}/third-party"
+        "${HOST_DEPS}"
+        "${CMAKE_BINARY_DIR}"
         "${CMAKE_SOURCE_DIR}/third-party/moonlight-common-c/enet/include"
         "${CMAKE_SOURCE_DIR}/third-party/moonlight-common-c/nanors"
         "${CMAKE_SOURCE_DIR}/third-party/moonlight-common-c/nanors/deps/obl"
