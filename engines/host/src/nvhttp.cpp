@@ -334,23 +334,26 @@ namespace nvhttp {
   }
 
   /**
-   * @brief Check whether a certificate exactly matches an enabled paired-client record.
+   * @brief Look up a unique, enabled client using the same canonical PEM for TLS, launch and RTSP.
    *
-   * @param certificate Parsed client certificate to compare by canonical X.509 identity.
-   * @return `true` only when exactly one matching paired-client record is enabled.
-   * @note The caller must hold `client_auth_mutex()`.
+   * load_state() and add_authorized_client() normalize valid certificates at insertion.
+   * Disabled duplicates still make an identity ambiguous. Hold client_auth_mutex()
+   * through the last use of the result.
    */
-  bool is_client_enabled(const X509 *certificate) {
-    bool matched = false;
-    for (const auto &named_cert : client_root.named_devices) {
-      if (auto stored_certificate = crypto::x509(named_cert.cert); !stored_certificate || X509_cmp(stored_certificate.get(), certificate) != 0) {
+  static const named_cert_t *find_authorized_client(std::string_view canonical_cert) {
+    if (canonical_cert.empty()) {
+      return nullptr;
+    }
+
+    const named_cert_t *matched = nullptr;
+    for (const auto &device : client_root.named_devices) {
+      if (device.cert != canonical_cert) {
         continue;
       }
-
-      if (matched || !named_cert.enabled) {
-        return false;
+      if (matched || !device.enabled) {
+        return nullptr;
       }
-      matched = true;
+      matched = &device;
     }
     return matched;
   }
@@ -362,11 +365,11 @@ namespace nvhttp {
    * @return `nullptr` when authorized, otherwise a non-sensitive error string.
    * @note The caller must hold `client_auth_mutex()`.
    */
-  const char *verify_client_certificate(X509 *certificate) {
-    if (const auto verification_error = cert_chain.verify(certificate); verification_error) {
+  const char *verify_client_certificate(crypto::x509_t &certificate) {
+    if (const auto verification_error = cert_chain.verify(certificate.get()); verification_error) {
       return verification_error;
     }
-    return is_client_enabled(certificate) ? nullptr : "Client certificate identity is not enabled";
+    return find_authorized_client(crypto::pem(certificate)) ? nullptr : "Client certificate identity is not enabled";
   }
 
   /**
@@ -526,10 +529,11 @@ namespace nvhttp {
     launch_session->client_cert = crypto::pem(certificate);
     {
       std::lock_guard lock {client_auth_mutex()};
-      if (!is_client_enabled(certificate.get())) {
+      const auto client = find_authorized_client(launch_session->client_cert);
+      if (!client) {
         return nullptr;
       }
-      launch_session->client_name = std::ranges::find(client_root.named_devices, launch_session->client_cert, &named_cert_t::cert)->name;
+      launch_session->client_name = client->name;
     }
 
     // Generate the unique identifiers for this connection that we will send later during RTSP handshake
@@ -1626,15 +1630,6 @@ namespace nvhttp {
     conf_intern.servercert = cert;
   }
 
-  /**
-   * @brief Check whether a paired client certificate is allowed to connect and retrieve its friendly name.
-   *
-   * @param cert_pem PEM-encoded client certificate to look up.
-   * @return Pair of (bool enabled, string name) where "enabled" is True when the client certificate belongs to an
-             enabled device and "name" is the friendly client name set during pairing.
-   */
-  std::pair<bool, std::string> get_client_status(const std::string_view cert_pem);
-
   void start() {
     platf::set_thread_name("nvhttp");
     auto shutdown_event = mail::man->event<bool>(mail::shutdown);
@@ -1685,18 +1680,10 @@ namespace nvhttp {
       });
 
       std::lock_guard lock {client_auth_mutex()};
-      auto err_str = verify_client_certificate(x509.get());
+      auto err_str = verify_client_certificate(x509);
       if (err_str) {
         BOOST_LOG(warning) << "SSL Verification error :: "sv << err_str;
 
-        return verified;
-      }
-
-      // Check if this client is enabled
-      auto pem = crypto::pem(x509);
-      auto [enabled, client_name] = get_client_status(pem);
-      if (!enabled) {
-        BOOST_LOG(info) << "Client is disabled -- denied"sv;
         return verified;
       }
 
@@ -1787,10 +1774,7 @@ namespace nvhttp {
 
   bool client_may_stream(std::string_view canonical_cert) {
     std::lock_guard lock {client_auth_mutex()};
-    const auto &devices = client_root.named_devices;
-    const auto client = std::ranges::find(devices, canonical_cert, &named_cert_t::cert);
-    return client != devices.end() && client->enabled &&
-           std::ranges::find(std::next(client), devices.end(), canonical_cert, &named_cert_t::cert) == devices.end();
+    return find_authorized_client(canonical_cert) != nullptr;
   }
 
   bool unpair_client(const std::string_view uuid) {
@@ -1836,19 +1820,6 @@ namespace nvhttp {
     return {};
   }
 
-  /**
-   * @brief Check whether a paired client certificate is allowed to connect and return its friendly name.
-   */
-  std::pair<bool, std::string> get_client_status(const std::string_view cert_pem) {
-    const client_t &client = client_root;
-    for (const auto &named_cert : client.named_devices) {
-      if (named_cert.cert == cert_pem) {
-        return {named_cert.enabled, named_cert.name};
-      }
-    }
-    return {true, {}};
-  }
-
 #ifdef SUNSHINE_TESTS
   namespace test_support {
     void pair_http(
@@ -1879,7 +1850,7 @@ namespace nvhttp {
       }
 
       std::lock_guard lock {client_auth_mutex()};
-      return verify_client_certificate(certificate.get()) == nullptr;
+      return verify_client_certificate(certificate) == nullptr;
     }
 
     bool complete_pairing(const std::string_view pairing_id, const bool success) {
