@@ -58,11 +58,16 @@ namespace nvhttp {
     static std::mutex mutex;
     return mutex;
   }
+}  // namespace nvhttp
+
+namespace SimpleWeb {
+  using nvhttp::SunshineHTTPS;
 
   /**
    * @brief HTTPS server backend that adds Sunshine's client-certificate verification.
    */
-  class SunshineHTTPSServer: public SimpleWeb::ServerBase<SunshineHTTPS> {
+  template<>
+  class Server<SunshineHTTPS>: public ServerBase<SunshineHTTPS> {
   public:
     /**
      * @brief Initialize the HTTPS server with Sunshine's certificate and key files.
@@ -70,14 +75,20 @@ namespace nvhttp {
      * @param certification_file Path to the server certificate file.
      * @param private_key_file Path to the matching private key file.
      */
-    SunshineHTTPSServer(const std::string &certification_file, const std::string &private_key_file):
+    Server(const std::string &certification_file, const std::string &private_key_file):
         ServerBase<SunshineHTTPS>::ServerBase(443),
         context(boost::asio::ssl::context::tls_server) {
       // Disabling TLS 1.0 and 1.1 (see RFC 8996)
       context.set_options(boost::asio::ssl::context::no_tlsv1);
       context.set_options(boost::asio::ssl::context::no_tlsv1_1);
-      context.use_certificate_chain_file(certification_file);
-      context.use_private_key_file(private_key_file, boost::asio::ssl::context::pem);
+      context.use_certificate_chain(boost::asio::buffer(file_handler::read_file(certification_file.c_str())));
+      context.use_private_key(boost::asio::buffer(file_handler::read_file(private_key_file.c_str())), boost::asio::ssl::context::pem);
+    }
+
+    // Each Request grants its matching Server specialization access to its TLS connection.
+    static crypto::x509_t peer_certificate(const Request &request) {
+      const auto connection = request.connection.lock();
+      return crypto::x509_t {connection ? SSL_get_peer_certificate(connection->socket->native_handle()) : nullptr};
     }
 
     std::function<int(SSL *)> verify;  ///< Callback that validates a client's TLS certificate after handshake.
@@ -147,10 +158,13 @@ namespace nvhttp {
     }
   };
 
+}  // namespace SimpleWeb
+
+namespace nvhttp {
   /**
    * @brief HTTPS server type used for GameStream endpoints requiring TLS.
    */
-  using https_server_t = SunshineHTTPSServer;
+  using https_server_t = SimpleWeb::Server<SunshineHTTPS>;
   /**
    * @brief Plain HTTP server type used for GameStream endpoints without TLS.
    */
@@ -196,10 +210,6 @@ namespace nvhttp {
 
   client_t client_root;  ///< In-memory representation of the paired-client database.
   std::atomic<uint32_t> session_id_counter;  ///< Monotonic counter used to allocate GameStream session IDs.
-
-  // Set by TLS verify callback, read by launch/resume handler (single-threaded HTTPS server)
-  std::string last_verified_client_cert;  ///< Last client certificate accepted by the TLS verify callback.  // NOSONAR(cpp:S5421): intentionally mutable global
-  std::string last_verified_client_name;  ///< Friendly name of last client certificate accepted by the TLS verify callback. // NOSONAR(cpp:S5421): intentionally mutable global
 
   /**
    * @brief Case-insensitive map used for HTTP headers and query parameters.
@@ -256,9 +266,9 @@ namespace nvhttp {
   void save_state() {
     pt::ptree root;
 
-    if (fs::exists(config::nvhttp.file_state)) {
+    if (fs::exists(file_handler::utf8_path(config::nvhttp.file_state))) {
       try {
-        pt::read_json(config::nvhttp.file_state, root);
+        file_handler::read_json(config::nvhttp.file_state, root);
       } catch (std::exception &e) {
         BOOST_LOG(error) << "Couldn't read "sv << config::nvhttp.file_state << ": "sv << e.what();
         return;
@@ -283,7 +293,7 @@ namespace nvhttp {
     root.add_child("root.named_devices"s, named_cert_nodes);
 
     try {
-      pt::write_json(config::nvhttp.file_state, root);
+      file_handler::write_json(config::nvhttp.file_state, root);
     } catch (std::exception &e) {
       BOOST_LOG(error) << "Couldn't write "sv << config::nvhttp.file_state << ": "sv << e.what();
       return;
@@ -363,7 +373,7 @@ namespace nvhttp {
    * @brief Load state from its backing store.
    */
   void load_state() {
-    if (!fs::exists(config::nvhttp.file_state)) {
+    if (!fs::exists(file_handler::utf8_path(config::nvhttp.file_state))) {
       BOOST_LOG(info) << "File "sv << config::nvhttp.file_state << " doesn't exist"sv;
       http::unique_id = uuid_util::uuid_t::generate().string();
       return;
@@ -371,7 +381,7 @@ namespace nvhttp {
 
     pt::ptree tree;
     try {
-      pt::read_json(config::nvhttp.file_state, tree);
+      file_handler::read_json(config::nvhttp.file_state, tree);
     } catch (std::exception &e) {
       BOOST_LOG(error) << "Couldn't read "sv << config::nvhttp.file_state << ": "sv << e.what();
 
@@ -465,7 +475,7 @@ namespace nvhttp {
    * @param args Arguments forwarded to the callable or parser.
    * @return Constructed launch session object.
    */
-  std::shared_ptr<rtsp_stream::launch_session_t> make_launch_session(bool host_audio, const args_t &args) {
+  std::shared_ptr<rtsp_stream::launch_session_t> make_launch_session(bool host_audio, const args_t &args, const req_https_t &request) {
     auto launch_session = std::make_shared<rtsp_stream::launch_session_t>();
 
     launch_session->id = ++session_id_counter;
@@ -509,8 +519,18 @@ namespace nvhttp {
       launch_session->rtsp_iv_counter = 0;
     }
     launch_session->rtsp_url_scheme = launch_session->rtsp_cipher ? "rtspenc://"s : "rtsp://"s;
-    launch_session->client_cert = last_verified_client_cert;
-    launch_session->client_name = last_verified_client_name;
+    auto certificate = https_server_t::peer_certificate(*request);
+    if (!certificate) {
+      return nullptr;
+    }
+    launch_session->client_cert = crypto::pem(certificate);
+    {
+      std::lock_guard lock {client_auth_mutex()};
+      if (!is_client_enabled(certificate.get())) {
+        return nullptr;
+      }
+      launch_session->client_name = std::ranges::find(client_root.named_devices, launch_session->client_cert, &named_cert_t::cert)->name;
+    }
 
     // Generate the unique identifiers for this connection that we will send later during RTSP handshake
     unsigned char raw_payload[8];
@@ -1046,6 +1066,14 @@ namespace nvhttp {
       response->close_connection_after_response = true;
     });
 
+    // New devices must pair locally, including when the stream ports were manually forwarded.
+    const auto peer = net::addr_to_normalized_string(request->remote_endpoint().address());
+    if (peer == "127.0.0.2" || net::from_address(peer) == net::net_e::WAN) {
+      tree.put("root.<xmlattr>.status_code", 403);
+      tree.put("root.<xmlattr>.status_message", "Pair on the local network first");
+      return;
+    }
+
     auto args = request->parse_query_string();
     if (args.find("uniqueid"s) == std::end(args)) {
       tree.put("root.<xmlattr>.status_code", 400);
@@ -1371,7 +1399,12 @@ namespace nvhttp {
     }
 
     host_audio = util::from_view(get_arg(args, "localAudioPlayMode"));
-    auto launch_session = make_launch_session(host_audio, args);
+    auto launch_session = make_launch_session(host_audio, args, request);
+    if (!launch_session) {
+      tree.put("root.<xmlattr>.status_code", 403);
+      tree.put("root.<xmlattr>.status_message", "Paired client is not enabled");
+      return;
+    }
 
     if (rtsp_stream::session_count() == 0) {
       // The display should be restored in case something fails as there are no other sessions.
@@ -1486,7 +1519,12 @@ namespace nvhttp {
     if (no_active_sessions && args.find("localAudioPlayMode"s) != std::end(args)) {
       host_audio = util::from_view(get_arg(args, "localAudioPlayMode"));
     }
-    const auto launch_session = make_launch_session(host_audio, args);
+    const auto launch_session = make_launch_session(host_audio, args, request);
+    if (!launch_session) {
+      tree.put("root.<xmlattr>.status_code", 403);
+      tree.put("root.<xmlattr>.status_message", "Paired client is not enabled");
+      return;
+    }
 
     if (no_active_sessions) {
       // We want to prepare display only if there are no active sessions at
@@ -1662,8 +1700,6 @@ namespace nvhttp {
         return verified;
       }
 
-      last_verified_client_cert = pem;
-      last_verified_client_name = client_name;
       verified = 1;
 
       return verified;
@@ -1749,21 +1785,29 @@ namespace nvhttp {
     save_state();
   }
 
+  bool client_may_stream(std::string_view canonical_cert) {
+    std::lock_guard lock {client_auth_mutex()};
+    const auto &devices = client_root.named_devices;
+    const auto client = std::ranges::find(devices, canonical_cert, &named_cert_t::cert);
+    return client != devices.end() && client->enabled &&
+           std::ranges::find(std::next(client), devices.end(), canonical_cert, &named_cert_t::cert) == devices.end();
+  }
+
   bool unpair_client(const std::string_view uuid) {
     std::lock_guard lock {client_auth_mutex()};
-    bool removed = false;
-    for (auto it = client_root.named_devices.begin(); it != client_root.named_devices.end();) {
-      if ((*it).uuid == uuid) {
-        it = client_root.named_devices.erase(it);
-        removed = true;
-      } else {
-        ++it;
-      }
+    auto &devices = client_root.named_devices;
+    auto client = std::ranges::find(devices, uuid, &named_cert_t::uuid);
+    if (client == devices.end()) {
+      return false;
     }
 
+    // All records with this certificate represent the same private key.
+    // Removing just one could make an ambiguous identity eligible again.
+    const auto cert = client->cert;
+    std::erase_if(devices, [&](const auto &entry) { return entry.cert == cert; });
     rebuild_client_cert_chain();
     save_state();
-    return removed;
+    return true;
   }
 
   bool set_client_enabled(const std::string_view uuid, bool enabled) {
