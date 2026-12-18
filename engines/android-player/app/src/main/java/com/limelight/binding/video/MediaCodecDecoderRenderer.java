@@ -14,6 +14,8 @@ import org.jcodec.codecs.h264.io.model.SeqParameterSet;
 import org.jcodec.codecs.h264.io.model.VUIParameters;
 
 import com.limelight.BuildConfig;
+import com.limelight.FlashLinkDecoderBounds;
+import com.limelight.FlashLinkFrameRate;
 import com.limelight.LimeLog;
 import com.limelight.R;
 import com.limelight.nvstream.av.video.VideoDecoderRenderer;
@@ -68,6 +70,7 @@ public class MediaCodecDecoderRenderer extends VideoDecoderRenderer implements C
     private boolean refFrameInvalidationAvc, refFrameInvalidationHevc, refFrameInvalidationAv1;
     private byte optimalSlicesPerFrame;
     private boolean refFrameInvalidationActive;
+    private final FlashLinkFrameRate frameRate;
     private int initialWidth, initialHeight;
     private int videoFormat;
     private SurfaceHolder renderTarget;
@@ -98,6 +101,36 @@ public class MediaCodecDecoderRenderer extends VideoDecoderRenderer implements C
 
     private MediaFormat inputFormat;
     private MediaFormat outputFormat;
+    private volatile int presentedSize;
+    private int decoderOutputSize;
+    private final AtomicInteger confirmOutputAt = new AtomicInteger();
+    private volatile boolean resizing;
+    private volatile boolean sizeChanged;
+    private int oversizedPictures;
+
+    public void confirmNextOutputAt(int size) { confirmOutputAt.set(size); }
+    public void setResizing(boolean pending) { resizing = pending; }
+    private volatile int adaptiveWidth, adaptiveHeight;
+    private volatile MediaCodecInfo.VideoCapabilities sizeCaps;
+
+    public boolean supportsLiveSize(int width, int height, int fps) {
+        MediaCodecInfo.VideoCapabilities caps = sizeCaps;
+        return caps != null && width <= adaptiveWidth && height <= adaptiveHeight
+                && caps.areSizeAndRateSupported(width, height, fps);
+    }
+
+    private FlashLinkDecoderBounds chooseAdaptiveBounds(MediaCodecInfo info, String mime) {
+        sizeCaps = null;
+        if (!adaptivePlayback || !fusedIdrFrame) {
+            return new FlashLinkDecoderBounds(initialWidth, initialHeight, 0, null);
+        }
+        sizeCaps = info.getCapabilitiesForType(mime).getVideoCapabilities();
+        android.app.ActivityManager manager = (android.app.ActivityManager)
+                activity.getSystemService(android.content.Context.ACTIVITY_SERVICE);
+        int maxLongEdge = manager.isLowRamDevice() ? 1920 : 4096;
+        return new FlashLinkDecoderBounds(initialWidth, initialHeight, maxLongEdge,
+                sizeCaps::isSizeSupported);
+    }
     private MediaFormat configuredFormat;
 
     private boolean needsBaselineSpsHack;
@@ -113,10 +146,24 @@ public class MediaCodecDecoderRenderer extends VideoDecoderRenderer implements C
 
     private long lastTimestampUs;
     private int lastFrameNumber;
-    private int refreshRate;
+    private volatile int refreshRate;
+    private volatile boolean dropLateCappedFrames;
+
+    public void updateStreamFrameRate(int fps, float displayHz) {
+        // doFrame() runs on the Choreographer thread, separately from the codec output thread.
+        refreshRate = fps;
+        dropLateCappedFrames = fps >= Math.round(displayHz);
+    }
+
     private PreferenceConfiguration prefs;
 
-    private LinkedBlockingQueue<Integer> outputBufferQueue = new LinkedBlockingQueue<>();
+    // A buffered frame keeps its own dimensions across INFO_OUTPUT_FORMAT_CHANGED.
+    private static final class OutputFrame {
+        final int index, size;
+        OutputFrame(int index, int size) { this.index = index; this.size = size; }
+    }
+
+    private final LinkedBlockingQueue<OutputFrame> outputBufferQueue = new LinkedBlockingQueue<>();
     private static final int OUTPUT_BUFFER_QUEUE_LIMIT = 2;
     private long lastRenderedFrameTimeNanos;
     private HandlerThread choreographerHandlerThread;
@@ -294,7 +341,7 @@ public class MediaCodecDecoderRenderer extends VideoDecoderRenderer implements C
         this.renderTarget = renderTarget;
     }
 
-    public MediaCodecDecoderRenderer(Activity activity, PreferenceConfiguration prefs,
+    public MediaCodecDecoderRenderer(Activity activity, PreferenceConfiguration prefs, FlashLinkFrameRate frameRate,
                                      CrashListener crashListener, int consecutiveCrashCount,
                                      boolean meteredData, boolean requestedHdr,
                                      String glRenderer, PerfOverlayListener perfListener) {
@@ -303,6 +350,7 @@ public class MediaCodecDecoderRenderer extends VideoDecoderRenderer implements C
         this.context = activity;
         this.activity = activity;
         this.prefs = prefs;
+        this.frameRate = frameRate;
         this.crashListener = crashListener;
         this.consecutiveCrashCount = consecutiveCrashCount;
         this.glRenderer = glRenderer;
@@ -474,8 +522,13 @@ public class MediaCodecDecoderRenderer extends VideoDecoderRenderer implements C
         // Adaptive playback can also be enabled by the whitelist on pre-KitKat devices
         // so we don't fill these pre-KitKat
         if (adaptivePlayback && Build.VERSION.SDK_INT >= Build.VERSION_CODES.KITKAT) {
-            videoFormat.setInteger(MediaFormat.KEY_MAX_WIDTH, initialWidth);
-            videoFormat.setInteger(MediaFormat.KEY_MAX_HEIGHT, initialHeight);
+            videoFormat.setInteger(MediaFormat.KEY_MAX_WIDTH, adaptiveWidth);
+            videoFormat.setInteger(MediaFormat.KEY_MAX_HEIGHT, adaptiveHeight);
+            if (adaptiveWidth > initialWidth || adaptiveHeight > initialHeight) {
+                // Size the compressed access-unit buffer for the largest adaptive IDR.
+                int blocks = ((adaptiveWidth + 15) / 16) * ((adaptiveHeight + 15) / 16);
+                videoFormat.setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, blocks * 192);
+            }
         }
 
         // Android 7.0 adds color options to the MediaFormat
@@ -664,7 +717,11 @@ public class MediaCodecDecoderRenderer extends VideoDecoderRenderer implements C
         adaptivePlayback = MediaCodecHelper.decoderSupportsAdaptivePlayback(selectedDecoderInfo, mimeType);
         fusedIdrFrame = MediaCodecHelper.decoderSupportsFusedIdrFrame(selectedDecoderInfo, mimeType);
 
-        for (int tryNumber = 0;; tryNumber++) {
+        FlashLinkDecoderBounds bounds = chooseAdaptiveBounds(selectedDecoderInfo, mimeType);
+        while (true) {
+            int tryNumber = bounds.option();
+            adaptiveWidth = bounds.width();
+            adaptiveHeight = bounds.height();
             LimeLog.info("Decoder configuration try: "+tryNumber);
 
             MediaFormat mediaFormat = createBaseMediaFormat(mimeType);
@@ -673,12 +730,12 @@ public class MediaCodecDecoderRenderer extends VideoDecoderRenderer implements C
             boolean newFormat = MediaCodecHelper.setDecoderLowLatencyOptions(mediaFormat, selectedDecoderInfo, tryNumber);
 
             // Throw the underlying codec exception on the last attempt if the caller requested it
-            if (tryConfigureDecoder(selectedDecoderInfo, mediaFormat, !newFormat && throwOnCodecError)) {
+            if (tryConfigureDecoder(selectedDecoderInfo, mediaFormat, bounds.atStartupSize() && !newFormat && throwOnCodecError)) {
                 // Success!
                 break;
             }
 
-            if (!newFormat) {
+            if (!bounds.retry(newFormat)) {
                 // We couldn't even configure a decoder without any low latency options
                 return -5;
             }
@@ -992,8 +1049,9 @@ public class MediaCodecDecoderRenderer extends VideoDecoderRenderer implements C
             // NB: Since the queue limit is 2, we won't starve the decoder of output buffers
             // by holding onto them for too long. This also ensures we will have that 1 extra
             // frame of buffer to smooth over network/rendering jitter.
-            Integer nextOutputBuffer = outputBufferQueue.poll();
-            if (nextOutputBuffer != null) {
+            OutputFrame frame = outputBufferQueue.poll();
+            if (frame != null) {
+                int nextOutputBuffer = frame.index;
                 try {
                     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
                         videoDecoder.releaseOutputBuffer(nextOutputBuffer, frameTimeNanos);
@@ -1003,7 +1061,7 @@ public class MediaCodecDecoderRenderer extends VideoDecoderRenderer implements C
                     }
 
                     lastRenderedFrameTimeNanos = frameTimeNanos;
-                    activeWindowVideoStats.totalFramesRendered++;
+                    frameSubmitted(frame.size);
                 } catch (IllegalStateException ignored) {
                     try {
                         // Try to avoid leaking the output buffer by releasing it without rendering
@@ -1045,6 +1103,34 @@ public class MediaCodecDecoderRenderer extends VideoDecoderRenderer implements C
         });
     }
 
+    private static int visibleSize(MediaFormat format, String size, String start, String end, int fallback) {
+        if (format == null) return fallback;
+        if (format.containsKey(start) && format.containsKey(end)) {
+            return format.getInteger(end) - format.getInteger(start) + 1;
+        }
+        return format.containsKey(size) ? format.getInteger(size) : fallback;
+    }
+
+    private void updateOutputSize() {
+        outputFormat = videoDecoder.getOutputFormat();
+        int width = visibleSize(outputFormat, MediaFormat.KEY_WIDTH, "crop-left", "crop-right", initialWidth);
+        int height = visibleSize(outputFormat, MediaFormat.KEY_HEIGHT, "crop-top", "crop-bottom", initialHeight);
+        decoderOutputSize = (width << 16) | height;
+        LimeLog.info("New output format: " + outputFormat);
+    }
+
+    private void frameSubmitted(int size) {
+        activeWindowVideoStats.totalFramesRendered++;
+        if (size == 0) size = (initialWidth << 16) | initialHeight;
+        int previous = presentedSize;
+        boolean requested = confirmOutputAt.get() == size && confirmOutputAt.compareAndSet(size, 0);
+        if (previous == size && !requested) return;
+        if (previous != 0 && previous != size) sizeChanged = true;
+        presentedSize = size;
+        if (previous == 0) perfListener.onFirstFrameSubmitted(size >>> 16, size & 0xffff, refreshRate);
+        else perfListener.onStreamSizeChanged(size >>> 16, size & 0xffff);
+    }
+
     private void startRendererThread()
     {
         rendererThread = new Thread() {
@@ -1074,7 +1160,7 @@ public class MediaCodecDecoderRenderer extends VideoDecoderRenderer implements C
                                 }
 
                                 if (prefs.framePacing == PreferenceConfiguration.FRAME_PACING_MAX_SMOOTHNESS ||
-                                        prefs.framePacing == PreferenceConfiguration.FRAME_PACING_CAP_FPS) {
+                                        (prefs.framePacing == PreferenceConfiguration.FRAME_PACING_CAP_FPS && !dropLateCappedFrames)) {
                                     // In max smoothness or cap FPS mode, we want to never drop frames
                                     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
                                         // Use a PTS that will cause this frame to never be dropped
@@ -1095,7 +1181,9 @@ public class MediaCodecDecoderRenderer extends VideoDecoderRenderer implements C
                                     }
                                 }
 
-                                activeWindowVideoStats.totalFramesRendered++;
+                                frameSubmitted(decoderOutputSize);
+                                // Draining the queue above may also have consumed a format-change notification.
+                                if (outIndex == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) updateOutputSize();
                             }
                             else {
                                 // For balanced frame pacing case, the Choreographer callback will handle rendering.
@@ -1107,17 +1195,12 @@ public class MediaCodecDecoderRenderer extends VideoDecoderRenderer implements C
                                 // run for a while (if there is a huge mismatch between stream FPS and display
                                 // refresh rate).
                                 if (outputBufferQueue.size() == OUTPUT_BUFFER_QUEUE_LIMIT) {
-                                    try {
-                                        videoDecoder.releaseOutputBuffer(outputBufferQueue.take(), false);
-                                    } catch (InterruptedException e) {
-                                        // We're shutting down, so we can just drop this buffer on the floor
-                                        // and it will be reclaimed when the codec is released.
-                                        return;
-                                    }
+                                    OutputFrame oldest = outputBufferQueue.poll();
+                                    if (oldest != null) videoDecoder.releaseOutputBuffer(oldest.index, false);
                                 }
 
                                 // Add this buffer
-                                outputBufferQueue.add(lastIndex);
+                                outputBufferQueue.add(new OutputFrame(lastIndex, decoderOutputSize));
                             }
 
                             // Add delta time to the totals (excluding probable outliers)
@@ -1133,9 +1216,7 @@ public class MediaCodecDecoderRenderer extends VideoDecoderRenderer implements C
                                 case MediaCodec.INFO_TRY_AGAIN_LATER:
                                     break;
                                 case MediaCodec.INFO_OUTPUT_FORMAT_CHANGED:
-                                    LimeLog.info("Output format changed");
-                                    outputFormat = videoDecoder.getOutputFormat();
-                                    LimeLog.info("New output format: " + outputFormat);
+                                    updateOutputSize();
                                     break;
                                 default:
                                     break;
@@ -1393,6 +1474,8 @@ public class MediaCodecDecoderRenderer extends VideoDecoderRenderer implements C
         }
     }
 
+    private long windowVideoBytes;
+
     @SuppressWarnings("deprecation")
     @Override
     public int submitDecodeUnit(byte[] decodeUnitData, int decodeUnitLength, int decodeUnitType,
@@ -1424,6 +1507,16 @@ public class MediaCodecDecoderRenderer extends VideoDecoderRenderer implements C
 
         // Flip stats windows roughly every second
         if (SystemClock.uptimeMillis() >= activeWindowVideoStats.measurementStartTimestamp + 1000) {
+            // Sample the same completed window as the on-screen overlay, even with the UI hidden.
+            long windowMs = SystemClock.uptimeMillis() - activeWindowVideoStats.measurementStartTimestamp;
+            perfListener.onVideoWindow(windowMs, activeWindowVideoStats.totalFramesReceived,
+                    activeWindowVideoStats.totalFramesRendered, activeWindowVideoStats.framesLost,
+                    activeWindowVideoStats.decoderTimeMs, windowVideoBytes);
+            windowVideoBytes = 0;
+            android.util.Log.i("FlashLinkSession", "VIDEO width=" + (presentedSize >>> 16) + " height=" + (presentedSize & 0xffff)
+                    + " window_ms=" + windowMs + " received=" + activeWindowVideoStats.totalFramesReceived
+                    + " rendered=" + activeWindowVideoStats.totalFramesRendered + " lost=" + activeWindowVideoStats.framesLost
+                    + " decode_ms_total=" + activeWindowVideoStats.decoderTimeMs);
             if (prefs.enablePerfOverlay) {
                 VideoStats lastTwo = new VideoStats();
                 lastTwo.add(lastWindowVideoStats);
@@ -1444,7 +1537,7 @@ public class MediaCodecDecoderRenderer extends VideoDecoderRenderer implements C
                 float decodeTimeMs = (float)lastTwo.decoderTimeMs / lastTwo.totalFramesReceived;
                 long rttInfo = MoonBridge.getEstimatedRttInfo();
                 StringBuilder sb = new StringBuilder();
-                sb.append(context.getString(R.string.perf_overlay_streamdetails, initialWidth + "x" + initialHeight, fps.totalFps)).append('\n');
+                sb.append(context.getString(R.string.perf_overlay_streamdetails, (presentedSize >>> 16) + "x" + (presentedSize & 0xffff), fps.totalFps)).append('\n');
                 sb.append(context.getString(R.string.perf_overlay_decoder, decoder)).append('\n');
                 sb.append(context.getString(R.string.perf_overlay_incomingfps, fps.receivedFps)).append('\n');
                 sb.append(context.getString(R.string.perf_overlay_renderingfps, fps.renderedFps)).append('\n');
@@ -1467,6 +1560,7 @@ public class MediaCodecDecoderRenderer extends VideoDecoderRenderer implements C
             activeWindowVideoStats.clear();
             activeWindowVideoStats.measurementStartTimestamp = SystemClock.uptimeMillis();
         }
+        windowVideoBytes += decodeUnitLength;
 
         boolean csdSubmittedForThisFrame = false;
 
@@ -1486,29 +1580,11 @@ public class MediaCodecDecoderRenderer extends VideoDecoderRenderer implements C
                 // Annex B NALUs (including NALUs with escape sequences)
                 SeqParameterSet sps = H264Utils.readSPS(spsBuf);
 
-                // Some decoders rely on H264 level to decide how many buffers are needed
-                // Since we only need one frame buffered, we'll set the level as low as we can
-                // for known resolution combinations. Reference frame invalidation may need
-                // these, so leave them be for those decoders.
-                if (!refFrameInvalidationActive) {
-                    if (initialWidth <= 720 && initialHeight <= 480 && refreshRate <= 60) {
-                        // Max 5 buffered frames at 720x480x60
-                        LimeLog.info("Patching level_idc to 31");
-                        sps.levelIdc = 31;
-                    }
-                    else if (initialWidth <= 1280 && initialHeight <= 720 && refreshRate <= 60) {
-                        // Max 5 buffered frames at 1280x720x60
-                        LimeLog.info("Patching level_idc to 32");
-                        sps.levelIdc = 32;
-                    }
-                    else if (initialWidth <= 1920 && initialHeight <= 1080 && refreshRate <= 60) {
-                        // Max 4 buffered frames at 1920x1080x64
-                        LimeLog.info("Patching level_idc to 42");
-                        sps.levelIdc = 42;
-                    }
-                    else {
-                        // Leave the profile alone (currently 5.0)
-                    }
+                int level = frameRate.avcLevelIdc(sps.levelIdc, initialWidth, initialHeight,
+                        refreshRate, refFrameInvalidationActive);
+                if (level != sps.levelIdc) {
+                    LimeLog.info("Patching level_idc to " + level);
+                    sps.levelIdc = level;
                 }
 
                 // TI OMAP4 requires a reference frame count of 1 to decode successfully. Exynos 4
@@ -1733,6 +1809,14 @@ public class MediaCodecDecoderRenderer extends VideoDecoderRenderer implements C
         numFramesIn++;
 
         if (decodeUnitLength > nextInputBuffer.limit() - nextInputBuffer.position()) {
+            int size = presentedSize;
+            if (resizing || sizeChanged) {
+                // Some codecs ignore KEY_MAX_INPUT_SIZE. Request a replacement IDR once.
+                // Persistent failures after confirmation need the previous working geometry.
+                if (!resizing && ++oversizedPictures == 2) perfListener.onOversizedStreamFrame(size);
+                nextInputBuffer.clear();
+                return MoonBridge.DR_NEED_IDR;
+            }
             IllegalArgumentException exception = new IllegalArgumentException(
                     "Decode unit length "+decodeUnitLength+" too large for input buffer "+nextInputBuffer.limit());
             if (!reportedCrash) {
@@ -1745,6 +1829,7 @@ public class MediaCodecDecoderRenderer extends VideoDecoderRenderer implements C
         // Copy data from our buffer list into the input buffer
         nextInputBuffer.put(decodeUnitData, 0, decodeUnitLength);
 
+        oversizedPictures = 0;
         if (!queueNextInputBuffer(timestampUs, codecFlags)) {
             return MoonBridge.DR_NEED_IDR;
         }

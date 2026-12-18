@@ -108,6 +108,22 @@ public class ControllerHandler implements InputManager.InputDeviceListener, UsbD
 
     private final SparseArray<InputDeviceContext> inputDeviceContexts = new SparseArray<>();
     private final SparseArray<UsbDeviceContext> usbDeviceContexts = new SparseArray<>();
+    // USB gamepads report their full state from the driver's own thread, so window focus changes
+    // never reach them and forwarding has to be paused explicitly. Reports, the pause and the
+    // neutral packet share one lock: a callback that already passed the check must not be able to
+    // send its old state after the pause and the neutral packet went out.
+    private final Object usbGamepadLock = new Object();
+    private boolean usbGamepadForwarding = true;
+    private boolean oscActive;
+    private boolean oscArrivalSent;
+    private static final int OSC_SUPPORTED_BUTTONS =
+            ControllerPacket.A_FLAG | ControllerPacket.B_FLAG |
+            ControllerPacket.X_FLAG | ControllerPacket.Y_FLAG |
+            ControllerPacket.UP_FLAG | ControllerPacket.DOWN_FLAG |
+            ControllerPacket.LEFT_FLAG | ControllerPacket.RIGHT_FLAG |
+            ControllerPacket.LB_FLAG | ControllerPacket.RB_FLAG |
+            ControllerPacket.PLAY_FLAG | ControllerPacket.BACK_FLAG |
+            ControllerPacket.LS_CLK_FLAG | ControllerPacket.RS_CLK_FLAG;
 
     private final NvConnection conn;
     private final Activity activityContext;
@@ -265,27 +281,31 @@ public class ControllerHandler implements InputManager.InputDeviceListener, UsbD
     }
 
     public void stop() {
-        if (stopped) {
-            return;
+        synchronized (usbGamepadLock) {
+            if (stopped) {
+                return;
+            }
+
+            // Stop new device contexts from being created or used
+            stopped = true;
+            oscActive = false;
+            oscArrivalSent = false;
+
+            // Unregister our input device callbacks
+            inputManager.unregisterInputDeviceListener(this);
+
+            for (int i = 0; i < inputDeviceContexts.size(); i++) {
+                InputDeviceContext deviceContext = inputDeviceContexts.valueAt(i);
+                deviceContext.destroy();
+            }
+
+            for (int i = 0; i < usbDeviceContexts.size(); i++) {
+                UsbDeviceContext deviceContext = usbDeviceContexts.valueAt(i);
+                deviceContext.destroy();
+            }
+
+            deviceVibrator.cancel();
         }
-
-        // Stop new device contexts from being created or used
-        stopped = true;
-
-        // Unregister our input device callbacks
-        inputManager.unregisterInputDeviceListener(this);
-
-        for (int i = 0; i < inputDeviceContexts.size(); i++) {
-            InputDeviceContext deviceContext = inputDeviceContexts.valueAt(i);
-            deviceContext.destroy();
-        }
-
-        for (int i = 0; i < usbDeviceContexts.size(); i++) {
-            UsbDeviceContext deviceContext = usbDeviceContexts.valueAt(i);
-            deviceContext.destroy();
-        }
-
-        deviceVibrator.cancel();
     }
 
     public void destroy() {
@@ -325,9 +345,25 @@ public class ControllerHandler implements InputManager.InputDeviceListener, UsbD
         return (device.getSources() & InputDevice.SOURCE_GAMEPAD) == InputDevice.SOURCE_GAMEPAD;
     }
 
+    // Bluetooth and USB keyboards don't always report an alphabetic keyboard type.
+    // Anything that can actually type has to reach the keyboard handler.
+    private static boolean hasTypingKeys(InputDevice device) {
+        boolean[] keys = device.hasKeys(KeyEvent.KEYCODE_A, KeyEvent.KEYCODE_Z, KeyEvent.KEYCODE_0,
+                KeyEvent.KEYCODE_9, KeyEvent.KEYCODE_SPACE, KeyEvent.KEYCODE_ENTER);
+        for (boolean key : keys) {
+            if (key) {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
     public static boolean isGameControllerDevice(InputDevice device) {
         if (device == null) {
-            return true;
+            // Without a device we can't tell a gamepad from a keyboard, and the
+            // controller handler would consume the event without sending anything.
+            return false;
         }
 
         if (hasJoystickAxes(device) || hasGamepadButtons(device)) {
@@ -357,8 +393,13 @@ public class ControllerHandler implements InputManager.InputDeviceListener, UsbD
             }
         }
 
-        // Otherwise, we'll try anything that claims to be a non-alphabetic keyboard
-        return device.getKeyboardType() != InputDevice.KEYBOARD_TYPE_ALPHABETIC;
+        if (device.getKeyboardType() == InputDevice.KEYBOARD_TYPE_ALPHABETIC) {
+            return false;
+        }
+
+        // Otherwise, we'll try anything that claims to be a non-alphabetic keyboard,
+        // unless it can type. A keyboard with a non-alphabetic layout is still a keyboard.
+        return !hasTypingKeys(device);
     }
 
     public static short getAttachedControllerMask(Context context) {
@@ -420,6 +461,106 @@ public class ControllerHandler implements InputManager.InputDeviceListener, UsbD
                     (byte) 0, (byte) 0,
                     (short) 0, (short) 0,
                     (short) 0, (short) 0);
+        }
+    }
+
+    private static boolean hasControllerState(GenericControllerContext context) {
+        if (context.inputMap != 0 || context.leftTrigger != 0 || context.rightTrigger != 0 ||
+                context.leftStickX != 0 || context.leftStickY != 0 ||
+                context.rightStickX != 0 || context.rightStickY != 0) {
+            return true;
+        }
+
+        if (context instanceof InputDeviceContext) {
+            return ((InputDeviceContext) context).emulatingButtonFlags != 0;
+        }
+
+        return false;
+    }
+
+    private void releaseEmulatedMouseButtons(GenericControllerContext context) {
+        // A and B send left/right mouse buttons while mouse emulation is on. Clearing the bitmap
+        // first would leave the remote mouse button pressed, because releasing the physical
+        // button would no longer produce a change to report.
+        int pressed = context.mouseEmulationLastInputMap;
+        if ((pressed & ControllerPacket.A_FLAG) != 0) {
+            conn.sendMouseButtonUp(MouseButtonPacket.BUTTON_LEFT);
+        }
+        if ((pressed & ControllerPacket.B_FLAG) != 0) {
+            conn.sendMouseButtonUp(MouseButtonPacket.BUTTON_RIGHT);
+        }
+    }
+
+    private static void clearControllerState(GenericControllerContext context) {
+        context.inputMap = 0;
+        context.leftTrigger = 0;
+        context.rightTrigger = 0;
+        context.leftStickX = 0;
+        context.leftStickY = 0;
+        context.rightStickX = 0;
+        context.rightStickY = 0;
+        context.mouseEmulationLastInputMap = 0;
+
+        if (context instanceof InputDeviceContext) {
+            ((InputDeviceContext) context).emulatingButtonFlags = 0;
+        }
+    }
+
+    /**
+     * Pauses or resumes USB gamepad forwarding. Those devices report from their own thread, so the
+     * neutral packet from releaseAll() is overwritten as soon as the stick moves; nothing may be
+     * forwarded while the window cannot receive input. The pause takes the same lock as the
+     * reports, so a report can never overtake it.
+     */
+    public void setUsbGamepadForwarding(boolean enabled) {
+        synchronized (usbGamepadLock) {
+            usbGamepadForwarding = enabled;
+        }
+    }
+
+    /**
+     * Sends a neutral state for every gamepad we have reported to the host, so nothing stays
+     * pressed after input focus is lost, the stream is backgrounded, or an overlay takes over.
+     * Controllers that are already neutral aren't resent, which keeps the host from seeing
+     * gamepads that were never announced to it.
+     */
+    public void releaseAll() {
+        synchronized (usbGamepadLock) {
+            if (stopped) {
+                return;
+            }
+            int releasedNumbers = 0;
+            for (int i = 0; i < inputDeviceContexts.size(); i++) {
+                InputDeviceContext context = inputDeviceContexts.valueAt(i);
+                if (context.assignedControllerNumber && hasControllerState(context)) {
+                    releasedNumbers |= 1 << context.controllerNumber;
+                }
+                releaseEmulatedMouseButtons(context);
+                clearControllerState(context);
+            }
+            for (int i = 0; i < usbDeviceContexts.size(); i++) {
+                UsbDeviceContext context = usbDeviceContexts.valueAt(i);
+                if (context.assignedControllerNumber && hasControllerState(context)) {
+                    releasedNumbers |= 1 << context.controllerNumber;
+                }
+                releaseEmulatedMouseButtons(context);
+                clearControllerState(context);
+            }
+            if (defaultContext.assignedControllerNumber && hasControllerState(defaultContext)) {
+                releasedNumbers |= 1 << defaultContext.controllerNumber;
+            }
+            releaseEmulatedMouseButtons(defaultContext);
+            clearControllerState(defaultContext);
+
+            for (short controllerNumber = 0; controllerNumber < MAX_GAMEPADS; controllerNumber++) {
+                if ((releasedNumbers & (1 << controllerNumber)) != 0) {
+                    conn.sendControllerInput(controllerNumber, getActiveControllerMask(),
+                            (short) 0,
+                            (byte) 0, (byte) 0,
+                            (short) 0, (short) 0,
+                            (short) 0, (short) 0);
+                }
+            }
         }
     }
 
@@ -1088,7 +1229,7 @@ public class ControllerHandler implements InputManager.InputDeviceListener, UsbD
 
     private short getActiveControllerMask() {
         if (prefConfig.multiController) {
-            return (short)(currentControllers | initialControllers | (prefConfig.onscreenController ? 1 : 0));
+            return (short)(currentControllers | initialControllers | ((prefConfig.onscreenController || oscActive) ? 1 : 0));
         }
         else {
             // Only Player 1 is active with multi-controller disabled
@@ -2115,7 +2256,7 @@ public class ControllerHandler implements InputManager.InputDeviceListener, UsbD
             // If we didn't find a matching device, it must be the on-screen
             // controls that triggered the rumble. Vibrate the device if
             // the user has requested that behavior.
-            if (!foundMatchingDevice && prefConfig.onscreenController && !prefConfig.onlyL3R3 && prefConfig.vibrateOsc) {
+            if (!foundMatchingDevice && (prefConfig.onscreenController || oscActive) && !prefConfig.onlyL3R3 && prefConfig.vibrateOsc) {
                 rumbleSingleVibrator(deviceVibrator, lowFreqMotor, highFreqMotor);
             }
             else if (foundMatchingDevice && !vibrated && prefConfig.vibrateFallbackToDevice) {
@@ -2816,18 +2957,40 @@ public class ControllerHandler implements InputManager.InputDeviceListener, UsbD
                                short leftStickX, short leftStickY,
                                short rightStickX, short rightStickY,
                                byte leftTrigger, byte rightTrigger) {
-        defaultContext.leftStickX = leftStickX;
-        defaultContext.leftStickY = leftStickY;
+        synchronized (usbGamepadLock) {
+            if (stopped) {
+                return;
+            }
 
-        defaultContext.rightStickX = rightStickX;
-        defaultContext.rightStickY = rightStickY;
+            // Ensure Player 1 is present in activeGamepadMask even when Moonlight's built-in
+            // onscreenController pref is disabled (FlashLink drives virtual gamepad via its own overlay).
+            oscActive = true;
+            if (!oscArrivalSent) {
+                oscArrivalSent = true;
+                short capabilities = MoonBridge.LI_CCAP_ANALOG_TRIGGERS;
+                if (deviceVibrator != null && deviceVibrator.hasVibrator()) {
+                    capabilities |= MoonBridge.LI_CCAP_RUMBLE;
+                }
+                conn.sendControllerArrivalEvent((byte) defaultContext.controllerNumber,
+                        getActiveControllerMask(),
+                        MoonBridge.LI_CTYPE_XBOX,
+                        OSC_SUPPORTED_BUTTONS,
+                        capabilities);
+            }
 
-        defaultContext.leftTrigger = leftTrigger;
-        defaultContext.rightTrigger = rightTrigger;
+            defaultContext.leftStickX = leftStickX;
+            defaultContext.leftStickY = leftStickY;
 
-        defaultContext.inputMap = buttonFlags;
+            defaultContext.rightStickX = rightStickX;
+            defaultContext.rightStickY = rightStickY;
 
-        sendControllerInputPacket(defaultContext);
+            defaultContext.leftTrigger = leftTrigger;
+            defaultContext.rightTrigger = rightTrigger;
+
+            defaultContext.inputMap = buttonFlags;
+
+            sendControllerInputPacket(defaultContext);
+        }
     }
 
     @Override
@@ -2835,59 +2998,64 @@ public class ControllerHandler implements InputManager.InputDeviceListener, UsbD
                                       float leftStickX, float leftStickY,
                                       float rightStickX, float rightStickY,
                                       float leftTrigger, float rightTrigger) {
-        GenericControllerContext context = usbDeviceContexts.get(controllerId);
-        if (context == null) {
-            return;
+        synchronized (usbGamepadLock) {
+            GenericControllerContext context = usbDeviceContexts.get(controllerId);
+            if (context == null || !usbGamepadForwarding) {
+                return;
+            }
+
+            Vector2d leftStickVector = populateCachedVector(leftStickX, leftStickY);
+
+            handleDeadZone(leftStickVector, context.leftStickDeadzoneRadius);
+
+            context.leftStickX = (short) (leftStickVector.getX() * 0x7FFE);
+            context.leftStickY = (short) (-leftStickVector.getY() * 0x7FFE);
+
+            Vector2d rightStickVector = populateCachedVector(rightStickX, rightStickY);
+
+            handleDeadZone(rightStickVector, context.rightStickDeadzoneRadius);
+
+            context.rightStickX = (short) (rightStickVector.getX() * 0x7FFE);
+            context.rightStickY = (short) (-rightStickVector.getY() * 0x7FFE);
+
+            if (leftTrigger <= context.triggerDeadzone) {
+                leftTrigger = 0;
+            }
+            if (rightTrigger <= context.triggerDeadzone) {
+                rightTrigger = 0;
+            }
+
+            context.leftTrigger = (byte)(leftTrigger * 0xFF);
+            context.rightTrigger = (byte)(rightTrigger * 0xFF);
+
+            context.inputMap = buttonFlags;
+
+            sendControllerInputPacket(context);
         }
-
-        Vector2d leftStickVector = populateCachedVector(leftStickX, leftStickY);
-
-        handleDeadZone(leftStickVector, context.leftStickDeadzoneRadius);
-
-        context.leftStickX = (short) (leftStickVector.getX() * 0x7FFE);
-        context.leftStickY = (short) (-leftStickVector.getY() * 0x7FFE);
-
-        Vector2d rightStickVector = populateCachedVector(rightStickX, rightStickY);
-
-        handleDeadZone(rightStickVector, context.rightStickDeadzoneRadius);
-
-        context.rightStickX = (short) (rightStickVector.getX() * 0x7FFE);
-        context.rightStickY = (short) (-rightStickVector.getY() * 0x7FFE);
-
-        if (leftTrigger <= context.triggerDeadzone) {
-            leftTrigger = 0;
-        }
-        if (rightTrigger <= context.triggerDeadzone) {
-            rightTrigger = 0;
-        }
-
-        context.leftTrigger = (byte)(leftTrigger * 0xFF);
-        context.rightTrigger = (byte)(rightTrigger * 0xFF);
-
-        context.inputMap = buttonFlags;
-
-        sendControllerInputPacket(context);
     }
 
     @Override
     public void deviceRemoved(AbstractController controller) {
-        UsbDeviceContext context = usbDeviceContexts.get(controller.getControllerId());
-        if (context != null) {
-            LimeLog.info("Removed controller: "+controller.getControllerId());
-            releaseControllerNumber(context);
-            context.destroy();
-            usbDeviceContexts.remove(controller.getControllerId());
+        synchronized (usbGamepadLock) {
+            UsbDeviceContext context = usbDeviceContexts.get(controller.getControllerId());
+            if (context != null) {
+                LimeLog.info("Removed controller: "+controller.getControllerId());
+                releaseControllerNumber(context);
+                context.destroy();
+                usbDeviceContexts.remove(controller.getControllerId());
+            }
         }
     }
 
     @Override
     public void deviceAdded(AbstractController controller) {
-        if (stopped) {
-            return;
+        synchronized (usbGamepadLock) {
+            if (stopped) {
+                return;
+            }
+            UsbDeviceContext context = createUsbDeviceContextForDevice(controller);
+            usbDeviceContexts.put(controller.getControllerId(), context);
         }
-
-        UsbDeviceContext context = createUsbDeviceContextForDevice(controller);
-        usbDeviceContexts.put(controller.getControllerId(), context);
     }
 
     class GenericControllerContext {

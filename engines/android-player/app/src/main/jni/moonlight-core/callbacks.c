@@ -8,7 +8,6 @@
 #include <opus_multistream.h>
 #include <android/log.h>
 
-#include <cpu-features.h>
 
 static OpusMSDecoder* Decoder;
 static OPUS_MULTISTREAM_CONFIGURATION OpusConfig;
@@ -38,6 +37,10 @@ static jmethodID BridgeClSetHdrModeMethod;
 static jmethodID BridgeClRumbleTriggersMethod;
 static jmethodID BridgeClSetMotionEventStateMethod;
 static jmethodID BridgeClSetControllerLEDMethod;
+static jmethodID BridgeClBitrateResultMethod;
+static jmethodID BridgeClCursorResultMethod;
+static jmethodID BridgeClResolutionResultMethod;
+static jmethodID BridgeClFrameRateResultMethod;
 static jbyteArray DecodedFrameBuffer;
 static jshortArray DecodedAudioBuffer;
 
@@ -101,6 +104,10 @@ Java_com_limelight_nvstream_jni_MoonBridge_init(JNIEnv *env, jclass clazz) {
     BridgeClSetHdrModeMethod = (*env)->GetStaticMethodID(env, clazz, "bridgeClSetHdrMode", "(Z[B)V");
     BridgeClRumbleTriggersMethod = (*env)->GetStaticMethodID(env, clazz, "bridgeClRumbleTriggers", "(SSS)V");
     BridgeClSetMotionEventStateMethod = (*env)->GetStaticMethodID(env, clazz, "bridgeClSetMotionEventState", "(SBS)V");
+    BridgeClCursorResultMethod = (*env)->GetStaticMethodID(env, clazz, "bridgeClCursorResult", "(III)V");
+    BridgeClResolutionResultMethod = (*env)->GetStaticMethodID(env, clazz, "bridgeClResolutionResult", "(III)V");
+    BridgeClFrameRateResultMethod = (*env)->GetStaticMethodID(env, clazz, "bridgeClFrameRateResult", "(III)V");
+    BridgeClBitrateResultMethod = (*env)->GetStaticMethodID(env, clazz, "bridgeClBitrateResult", "(III)V");
     BridgeClSetControllerLEDMethod = (*env)->GetStaticMethodID(env, clazz, "bridgeClSetControllerLED", "(SBBB)V");
 }
 
@@ -378,6 +385,46 @@ void BridgeClSetMotionEventState(uint16_t controllerNumber, uint8_t motionType, 
     }
 }
 
+static void BridgeClFrameRateResult(uint32_t id, uint32_t status, uint32_t fps) {
+    JNIEnv* env = GetThreadEnv();
+    (*env)->CallStaticVoidMethod(env, GlobalBridgeClass, BridgeClFrameRateResultMethod, (jint)id, (jint)status, (jint)fps);
+}
+
+JNIEXPORT jint JNICALL
+Java_com_limelight_nvstream_jni_MoonBridge_sendFrameRateRequest(JNIEnv* env, jclass clazz, jint id, jint fps) {
+    return LiSendFrameRateRequest((uint32_t)id, (uint32_t)fps);
+}
+
+static void BridgeClCursorResult(uint32_t id, uint32_t status, uint32_t visibility) {
+    JNIEnv* env = GetThreadEnv();
+    (*env)->CallStaticVoidMethod(env, GlobalBridgeClass, BridgeClCursorResultMethod, (jint)id, (jint)status, (jint)visibility);
+}
+
+JNIEXPORT jint JNICALL
+Java_com_limelight_nvstream_jni_MoonBridge_sendCursorRequest(JNIEnv* env, jclass clazz, jint id, jint visibility) {
+    return LiSendCursorRequest((uint32_t)id, (uint32_t)visibility);
+}
+
+static void BridgeClResolutionResult(uint32_t id, uint32_t status, uint32_t size) {
+    JNIEnv* env = GetThreadEnv();
+    (*env)->CallStaticVoidMethod(env, GlobalBridgeClass, BridgeClResolutionResultMethod, (jint)id, (jint)status, (jint)size);
+}
+
+JNIEXPORT jint JNICALL
+Java_com_limelight_nvstream_jni_MoonBridge_sendResolutionRequest(JNIEnv* env, jclass clazz, jint id, jint size) {
+    return LiSendResolutionRequest((uint32_t)id, (uint32_t)size);
+}
+
+static void BridgeClBitrateResult(uint32_t id, uint32_t status, uint32_t kbps) {
+    JNIEnv* env = GetThreadEnv();
+    (*env)->CallStaticVoidMethod(env, GlobalBridgeClass, BridgeClBitrateResultMethod, (jint)id, (jint)status, (jint)kbps);
+}
+
+JNIEXPORT jint JNICALL
+Java_com_limelight_nvstream_jni_MoonBridge_sendBitrateRequest(JNIEnv* env, jclass clazz, jint id, jint kbps) {
+    return LiSendBitrateRequest((uint32_t)id, (uint32_t)kbps);
+}
+
 void BridgeClSetControllerLED(uint16_t controllerNumber, uint8_t r, uint8_t g, uint8_t b) {
     JNIEnv* env = GetThreadEnv();
 
@@ -414,6 +461,10 @@ static AUDIO_RENDERER_CALLBACKS BridgeAudioRendererCallbacks = {
 };
 
 static CONNECTION_LISTENER_CALLBACKS BridgeConnListenerCallbacks = {
+        .bitrateResult = BridgeClBitrateResult,
+        .resolutionResult = BridgeClResolutionResult,
+        .cursorResult = BridgeClCursorResult,
+        .frameRateResult = BridgeClFrameRateResult,
         .stageStarting = BridgeClStageStarting,
         .stageComplete = BridgeClStageComplete,
         .stageFailed = BridgeClStageFailed,
@@ -427,29 +478,6 @@ static CONNECTION_LISTENER_CALLBACKS BridgeConnListenerCallbacks = {
         .setMotionEventState = BridgeClSetMotionEventState,
         .setControllerLED = BridgeClSetControllerLED,
 };
-
-static bool
-hasFastAes() {
-    if (android_getCpuCount() <= 2) {
-        return false;
-    }
-
-    switch (android_getCpuFamily()) {
-        case ANDROID_CPU_FAMILY_ARM:
-            return !!(android_getCpuFeatures() & ANDROID_CPU_ARM_FEATURE_AES);
-        case ANDROID_CPU_FAMILY_ARM64:
-            return !!(android_getCpuFeatures() & ANDROID_CPU_ARM64_FEATURE_AES);
-        case ANDROID_CPU_FAMILY_X86:
-        case ANDROID_CPU_FAMILY_X86_64:
-            return !!(android_getCpuFeatures() & ANDROID_CPU_X86_FEATURE_AES_NI);
-        case ANDROID_CPU_FAMILY_MIPS:
-        case ANDROID_CPU_FAMILY_MIPS64:
-            return false;
-        default:
-            // Assume new architectures will all have crypto acceleration (RISC-V will)
-            return true;
-    }
-}
 
 JNIEXPORT jint JNICALL
 Java_com_limelight_nvstream_jni_MoonBridge_startConnection(JNIEnv *env, jclass clazz,
@@ -479,7 +507,7 @@ Java_com_limelight_nvstream_jni_MoonBridge_startConnection(JNIEnv *env, jclass c
             .audioConfiguration = audioConfiguration,
             .supportedVideoFormats = supportedVideoFormats,
             .clientRefreshRateX100 = clientRefreshRateX100,
-            .encryptionFlags = ENCFLG_AUDIO,
+            .encryptionFlags = ENCFLG_ALL,
             .colorSpace = colorSpace,
             .colorRange = colorRange
     };
@@ -493,11 +521,6 @@ Java_com_limelight_nvstream_jni_MoonBridge_startConnection(JNIEnv *env, jclass c
     (*env)->ReleaseByteArrayElements(env, riAesIv, riAesIvBuf, JNI_ABORT);
 
     BridgeVideoRendererCallbacks.capabilities = videoCapabilities;
-
-    // Enable all encryption features if the platform has fast AES support
-    if (hasFastAes()) {
-        streamConfig.encryptionFlags = ENCFLG_ALL;
-    }
 
     int ret = LiStartConnection(&serverInfo,
                                 &streamConfig,

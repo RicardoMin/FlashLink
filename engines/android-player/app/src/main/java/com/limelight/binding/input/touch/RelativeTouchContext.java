@@ -2,17 +2,19 @@ package com.limelight.binding.input.touch;
 
 import android.os.Handler;
 import android.os.Looper;
+import android.view.HapticFeedbackConstants;
 import android.view.View;
 
+import com.limelight.FlashLinkTrackpadMotion;
 import com.limelight.nvstream.NvConnection;
 import com.limelight.nvstream.input.MouseButtonPacket;
 import com.limelight.preferences.PreferenceConfiguration;
 
-public class RelativeTouchContext implements TouchContext {
-    private int lastTouchX = 0;
-    private int lastTouchY = 0;
-    private int originalTouchX = 0;
-    private int originalTouchY = 0;
+public class RelativeTouchContext implements TouchContext, FlashLinkTrackpadMotion.Output {
+    private float lastTouchX = 0;
+    private float lastTouchY = 0;
+    private float originalTouchX = 0;
+    private float originalTouchY = 0;
     private long originalTouchTime = 0;
     private boolean cancelled;
     private boolean confirmedMove;
@@ -30,6 +32,7 @@ public class RelativeTouchContext implements TouchContext {
     private final View targetView;
     private final PreferenceConfiguration prefConfig;
     private final Handler handler;
+    private final FlashLinkTrackpadMotion motion;
 
     private final Runnable dragTimerRunnable = new Runnable() {
         @Override
@@ -47,42 +50,17 @@ public class RelativeTouchContext implements TouchContext {
             // We haven't been cancelled before the timer expired so begin dragging
             confirmedDrag = true;
             conn.sendMouseButtonDown(getMouseButtonIndex());
+            targetView.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS);
         }
     };
 
-    // Indexed by MouseButtonPacket.BUTTON_XXX - 1
-    private final Runnable[] buttonUpRunnables = new Runnable[] {
-            new Runnable() {
-                @Override
-                public void run() {
-                    conn.sendMouseButtonUp(MouseButtonPacket.BUTTON_LEFT);
-                }
-            },
-            new Runnable() {
-                @Override
-                public void run() {
-                    conn.sendMouseButtonUp(MouseButtonPacket.BUTTON_MIDDLE);
-                }
-            },
-            new Runnable() {
-                @Override
-                public void run() {
-                    conn.sendMouseButtonUp(MouseButtonPacket.BUTTON_RIGHT);
-                }
-            },
-            new Runnable() {
-                @Override
-                public void run() {
-                    conn.sendMouseButtonUp(MouseButtonPacket.BUTTON_X1);
-                }
-            },
-            new Runnable() {
-                @Override
-                public void run() {
-                    conn.sendMouseButtonUp(MouseButtonPacket.BUTTON_X2);
-                }
-            }
-    };
+    private boolean tapPressed;
+    private final Runnable releaseTap = this::releaseTap;
+
+    private void releaseTap() {
+        tapPressed = false;
+        conn.sendMouseButtonUp(getMouseButtonIndex());
+    }
 
     private static final int TAP_MOVEMENT_THRESHOLD = 20;
     private static final int TAP_DISTANCE_THRESHOLD = 25;
@@ -93,8 +71,10 @@ public class RelativeTouchContext implements TouchContext {
 
     public RelativeTouchContext(NvConnection conn, int actionIndex,
                                 int referenceWidth, int referenceHeight,
-                                View view, PreferenceConfiguration prefConfig)
+                                View view, PreferenceConfiguration prefConfig,
+                                FlashLinkTrackpadMotion motion)
     {
+        this.motion = motion;
         this.conn = conn;
         this.actionIndex = actionIndex;
         this.referenceWidth = referenceWidth;
@@ -110,10 +90,10 @@ public class RelativeTouchContext implements TouchContext {
         return actionIndex;
     }
 
-    private boolean isWithinTapBounds(int touchX, int touchY)
+    private boolean isWithinTapBounds(float touchX, float touchY)
     {
-        int xDelta = Math.abs(touchX - originalTouchX);
-        int yDelta = Math.abs(touchY - originalTouchY);
+        float xDelta = Math.abs(touchX - originalTouchX);
+        float yDelta = Math.abs(touchY - originalTouchY);
         return xDelta <= TAP_MOVEMENT_THRESHOLD &&
                 yDelta <= TAP_MOVEMENT_THRESHOLD;
     }
@@ -146,8 +126,9 @@ public class RelativeTouchContext implements TouchContext {
     }
 
     @Override
-    public boolean touchDownEvent(int eventX, int eventY, long eventTime, boolean isNewFinger)
+    public boolean touchDownEvent(float eventX, float eventY, long eventTime, boolean isNewFinger)
     {
+        motion.reset();
         // Get the view dimensions to scale inputs on this touch
         xFactor = referenceWidth / (double)targetView.getWidth();
         yFactor = referenceHeight / (double)targetView.getHeight();
@@ -171,11 +152,15 @@ public class RelativeTouchContext implements TouchContext {
     }
 
     @Override
-    public void touchUpEvent(int eventX, int eventY, long eventTime)
+    public void touchUpEvent(float eventX, float eventY, long eventTime)
     {
         if (cancelled) {
             return;
         }
+
+        // Android can deliver the last movement only with UP, even for a fast swipe.
+        touchMoveEvent(eventX, eventY, eventTime);
+        motion.reset();
 
         // Cancel the drag timer
         cancelDragTimer();
@@ -184,6 +169,7 @@ public class RelativeTouchContext implements TouchContext {
 
         if (confirmedDrag) {
             // Raise the button after a drag
+            confirmedDrag = false;
             conn.sendMouseButtonUp(buttonIndex);
         }
         else if (isTap(eventTime))
@@ -193,9 +179,9 @@ public class RelativeTouchContext implements TouchContext {
 
             // Release the mouse button in 100ms to allow for apps that use polling
             // to detect mouse button presses.
-            Runnable buttonUpRunnable = buttonUpRunnables[buttonIndex - 1];
-            handler.removeCallbacks(buttonUpRunnable);
-            handler.postDelayed(buttonUpRunnable, 100);
+            tapPressed = true;
+            handler.removeCallbacks(releaseTap);
+            handler.postDelayed(releaseTap, 100);
         }
     }
 
@@ -208,7 +194,7 @@ public class RelativeTouchContext implements TouchContext {
         handler.removeCallbacks(dragTimerRunnable);
     }
 
-    private void checkForConfirmedMove(int eventX, int eventY) {
+    private void checkForConfirmedMove(float eventX, float eventY) {
         // If we've already confirmed something, get out now
         if (confirmedMove || confirmedDrag) {
             return;
@@ -238,7 +224,7 @@ public class RelativeTouchContext implements TouchContext {
     }
 
     @Override
-    public boolean touchMoveEvent(int eventX, int eventY, long eventTime)
+    public boolean touchMoveEvent(float eventX, float eventY, long eventTime)
     {
         if (cancelled) {
             return true;
@@ -249,68 +235,53 @@ public class RelativeTouchContext implements TouchContext {
             checkForConfirmedMove(eventX, eventY);
             checkForConfirmedScroll();
 
-            // We only send moves and drags for the primary touch point
-            if (actionIndex == 0) {
-                int deltaX = eventX - lastTouchX;
-                int deltaY = eventY - lastTouchY;
-
-                // Scale the deltas based on the factors passed to our constructor
-                deltaX = (int) Math.round((double) Math.abs(deltaX) * xFactor);
-                deltaY = (int) Math.round((double) Math.abs(deltaY) * yFactor);
-
-                // Fix up the signs
-                if (eventX < lastTouchX) {
-                    deltaX = -deltaX;
-                }
-                if (eventY < lastTouchY) {
-                    deltaY = -deltaY;
-                }
-
-                if (pointerCount == 2) {
-                    if (confirmedScroll) {
+            // Keep wheel units independent of the pointer sensitivity.
+            if (actionIndex == 0 && pointerCount == 2) {
+                if (confirmedScroll) {
+                    int deltaY = (int)Math.round((eventY - lastTouchY) * yFactor);
+                    if (deltaY != 0) {
                         conn.sendMouseHighResScroll((short)(deltaY * SCROLL_SPEED_FACTOR));
+                        lastTouchY = eventY;
                     }
                 } else {
-                    if (prefConfig.absoluteMouseMode) {
-                        conn.sendMouseMoveAsMousePosition(
-                                (short) deltaX,
-                                (short) deltaY,
-                                (short) targetView.getWidth(),
-                                (short) targetView.getHeight());
-                    }
-                    else {
-                        conn.sendMouseMove((short) deltaX, (short) deltaY);
-                    }
-                }
-
-                // If the scaling factor ended up rounding deltas to zero, wait until they are
-                // non-zero to update lastTouch that way devices that report small touch events often
-                // will work correctly
-                if (deltaX != 0) {
-                    lastTouchX = eventX;
-                }
-                if (deltaY != 0) {
                     lastTouchY = eventY;
                 }
-            }
-            else {
-                lastTouchX = eventX;
+            } else {
+                if (actionIndex == 0) {
+                    motion.move((eventX - lastTouchX) * xFactor, (eventY - lastTouchY) * yFactor, this);
+                }
                 lastTouchY = eventY;
             }
+            lastTouchX = eventX;
         }
 
         return true;
     }
 
     @Override
+    public void relativeMove(int dx, int dy) {
+        if (prefConfig.absoluteMouseMode) {
+            conn.sendMouseMoveAsMousePosition((short)dx, (short)dy,
+                    (short)targetView.getWidth(), (short)targetView.getHeight());
+        } else {
+            conn.sendMouseMove((short)dx, (short)dy);
+        }
+    }
+
+    @Override
     public void cancelTouch() {
+        motion.reset();
         cancelled = true;
 
         // Cancel the drag timer
         cancelDragTimer();
 
-        // If it was a confirmed drag, we'll need to raise the button now
+        if (tapPressed) {
+            handler.removeCallbacks(releaseTap);
+            releaseTap();
+        }
         if (confirmedDrag) {
+            confirmedDrag = false;
             conn.sendMouseButtonUp(getMouseButtonIndex());
         }
     }

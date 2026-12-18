@@ -19,10 +19,22 @@ public class AndroidAudioRenderer implements AudioRenderer {
     private final boolean enableAudioFx;
 
     private AudioTrack track;
+    private boolean muted;
 
     public AndroidAudioRenderer(Context context, boolean enableAudioFx) {
         this.context = context;
         this.enableAudioFx = enableAudioFx;
+    }
+
+    public synchronized int underruns() {
+        return track == null ? -1 : track.getUnderrunCount();
+    }
+
+    public synchronized void setMuted(boolean muted) {
+        this.muted = muted;
+        if (track != null) {
+            track.setVolume(muted ? 0f : 1f);
+        }
     }
 
     private AudioTrack createAudioTrack(int channelConfig, int sampleRate, int bufferSize, boolean lowLatency) {
@@ -75,7 +87,7 @@ public class AndroidAudioRenderer implements AudioRenderer {
     }
 
     @Override
-    public int setup(MoonBridge.AudioConfiguration audioConfiguration, int sampleRate, int samplesPerFrame) {
+    public synchronized int setup(MoonBridge.AudioConfiguration audioConfiguration, int sampleRate, int samplesPerFrame) {
         int channelConfig;
         int bytesPerFrame;
 
@@ -180,6 +192,7 @@ public class AndroidAudioRenderer implements AudioRenderer {
 
             try {
                 track = createAudioTrack(channelConfig, sampleRate, bufferSize, lowLatency);
+                if (muted) track.setVolume(0f);
                 track.play();
 
                 // Successfully created working AudioTrack. We're done here.
@@ -243,11 +256,12 @@ public class AndroidAudioRenderer implements AudioRenderer {
     }
 
     @Override
-    public void cleanup() {
+    public synchronized void cleanup() {
         // Immediately drop all pending data
         track.pause();
         track.flush();
 
         track.release();
+        track = null;
     }
 }

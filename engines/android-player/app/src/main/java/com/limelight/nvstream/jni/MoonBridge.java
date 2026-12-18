@@ -326,6 +326,52 @@ public class MoonBridge {
         }
     }
 
+    public static void bridgeClBitrateResult(int id, int status, int kbps) {
+        NvConnectionListener listener = connectionListener;
+        if (listener != null) listener.bitrateResult(id, status, kbps);
+    }
+
+    // startConnection()/stopConnection() own this same monitor during native setup/teardown.
+    public static synchronized long getEstimatedRttInfo(NvConnectionListener owner) {
+        return connectionListener == owner ? getEstimatedRttInfo() : -1L;
+    }
+
+    public static synchronized boolean requestBitrate(NvConnectionListener owner, int id, int kbps) {
+        return connectionListener == owner && sendBitrateRequest(id, kbps) == 0;
+    }
+
+    public static void bridgeClFrameRateResult(int id, int status, int fps) {
+        NvConnectionListener listener = connectionListener;
+        if (listener != null) listener.frameRateResult(id, status, fps);
+    }
+
+    public static synchronized boolean requestFrameRate(NvConnectionListener owner, int id, int fps) {
+        return connectionListener == owner && sendFrameRateRequest(id, fps) == 0;
+    }
+
+    public static void bridgeClCursorResult(int id, int status, int visibility) {
+        NvConnectionListener listener = connectionListener;
+        if (listener != null) listener.cursorResult(id, status, visibility);
+    }
+
+    public static synchronized boolean requestCursor(NvConnectionListener owner, int id, int visibility) {
+        return connectionListener == owner && sendCursorRequest(id, visibility) == 0;
+    }
+
+    public static void bridgeClResolutionResult(int id, int status, int size) {
+        NvConnectionListener listener = connectionListener;
+        if (listener != null) listener.resolutionResult(id, status, size);
+    }
+
+    public static synchronized boolean requestResolution(NvConnectionListener owner, int id, int size) {
+        return connectionListener == owner && sendResolutionRequest(id, size) == 0;
+    }
+
+    private static native int sendCursorRequest(int id, int visibility);
+    private static native int sendResolutionRequest(int id, int size);
+    private static native int sendFrameRateRequest(int id, int fps);
+    private static native int sendBitrateRequest(int id, int kbps);
+
     public static void setupBridge(VideoDecoderRenderer videoRenderer, AudioRenderer audioRenderer, NvConnectionListener connectionListener) {
         MoonBridge.videoRenderer = videoRenderer;
         MoonBridge.audioRenderer = audioRenderer;

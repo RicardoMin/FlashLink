@@ -4,10 +4,11 @@ import android.annotation.TargetApi;
 import android.app.Activity;
 import android.hardware.input.InputManager;
 import android.os.Build;
-import android.os.Handler;
 import android.view.InputDevice;
 import android.view.MotionEvent;
 import android.view.View;
+
+import com.limelight.LimeLog;
 
 
 // We extend AndroidPointerIconCaptureProvider because we want to also get the
@@ -15,8 +16,21 @@ import android.view.View;
 // is unavailable on this system (ex: DeX, ChromeOS)
 @TargetApi(Build.VERSION_CODES.O)
 public class AndroidNativePointerCaptureProvider extends AndroidPointerIconCaptureProvider implements InputManager.InputDeviceListener {
+    // requestPointerCapture() is rejected while a dialog or overlay owns window focus,
+    // so a single attempt is not enough to get the mouse back after focus changes.
+    private static final int MAX_CAPTURE_ATTEMPTS = 4;
+    private static final long CAPTURE_RETRY_DELAY_MS = 500;
+
     private final InputManager inputManager;
     private final View targetView;
+    private int captureAttempts;
+
+    private final Runnable retryCapture = new Runnable() {
+        @Override
+        public void run() {
+            requestCaptureWithRetries();
+        }
+    };
 
     public AndroidNativePointerCaptureProvider(Activity activity, View targetView) {
         super(activity, targetView);
@@ -47,7 +61,12 @@ public class AndroidNativePointerCaptureProvider extends AndroidPointerIconCaptu
             // Only skip on non ChromeOS devices cause the ChromeOS pointer else
             // gets disabled removing relative mouse capabilities
             // on Chromebooks with touchscreens
-            if (device.supportsSource(InputDevice.SOURCE_TOUCHSCREEN) && !targetView.getContext().getPackageManager().hasSystemFeature("org.chromium.arc.device_management")) {
+            //
+            // External devices are never skipped: a Bluetooth or USB keyboard with a
+            // trackpad, or a mouse that also reports a touchscreen, is exactly the
+            // device we need to capture.
+            if (device.supportsSource(InputDevice.SOURCE_TOUCHSCREEN) && !device.isExternal() &&
+                    !targetView.getContext().getPackageManager().hasSystemFeature("org.chromium.arc.device_management")) {
                 continue;
             }
 
@@ -61,6 +80,44 @@ public class AndroidNativePointerCaptureProvider extends AndroidPointerIconCaptu
         return false;
     }
 
+    private void requestCaptureWithRetries() {
+        targetView.removeCallbacks(retryCapture);
+
+        if (!isCapturing || isCursorVisible) {
+            captureAttempts = 0;
+            return;
+        }
+
+        if (targetView.hasPointerCapture()) {
+            // An earlier request was granted.
+            captureAttempts = 0;
+            return;
+        }
+
+        if (!hasCaptureCompatibleInputDevice()) {
+            return;
+        }
+
+        if (captureAttempts >= MAX_CAPTURE_ATTEMPTS) {
+            LimeLog.warning("Pointer capture was not granted after "+MAX_CAPTURE_ATTEMPTS+" attempts");
+            return;
+        }
+
+        // requestPointerCapture() returns void, and the request is rejected while a dialog or
+        // overlay owns window focus, so the outcome is only known from hasPointerCapture() on a
+        // later pass.
+        captureAttempts++;
+        targetView.requestPointerCapture();
+        targetView.postDelayed(retryCapture, CAPTURE_RETRY_DELAY_MS);
+    }
+
+    @Override
+    public boolean isCapturingActive() {
+        // Requesting capture can fail while a dialog or overlay owns window focus, so only
+        // claim to be capturing when the view really holds the pointer.
+        return isCapturing && targetView.hasPointerCapture();
+    }
+
     @Override
     public void showCursor() {
         super.showCursor();
@@ -69,6 +126,8 @@ public class AndroidNativePointerCaptureProvider extends AndroidPointerIconCaptu
         // because releasing pointer capture can cause an onInputDeviceChanged() callback
         // for devices with a touchpad (like a DS4 controller).
         inputManager.unregisterInputDeviceListener(this);
+        targetView.removeCallbacks(retryCapture);
+        captureAttempts = 0;
         targetView.releasePointerCapture();
     }
 
@@ -77,12 +136,12 @@ public class AndroidNativePointerCaptureProvider extends AndroidPointerIconCaptu
         super.hideCursor();
 
         // Listen for device events to enable/disable capture
+        inputManager.unregisterInputDeviceListener(this);
         inputManager.registerInputDeviceListener(this, null);
 
         // Capture now if we have a capture-capable device
-        if (hasCaptureCompatibleInputDevice()) {
-            targetView.requestPointerCapture();
-        }
+        captureAttempts = 0;
+        requestCaptureWithRetries();
     }
 
     @Override
@@ -98,15 +157,9 @@ public class AndroidNativePointerCaptureProvider extends AndroidPointerIconCaptu
         // we have to delay a bit before requesting capture because otherwise
         // we'll hit the "requestPointerCapture called for a window that has no focus"
         // error and it will not actually capture the cursor.
-        Handler h = new Handler();
-        h.postDelayed(new Runnable() {
-            @Override
-            public void run() {
-                if (hasCaptureCompatibleInputDevice()) {
-                    targetView.requestPointerCapture();
-                }
-            }
-        }, 500);
+        captureAttempts = 0;
+        targetView.removeCallbacks(retryCapture);
+        targetView.postDelayed(retryCapture, CAPTURE_RETRY_DELAY_MS);
     }
 
     @Override
@@ -145,7 +198,8 @@ public class AndroidNativePointerCaptureProvider extends AndroidPointerIconCaptu
     public void onInputDeviceAdded(int deviceId) {
         // Check if we've added a capture-compatible device
         if (!targetView.hasPointerCapture() && hasCaptureCompatibleInputDevice()) {
-            targetView.requestPointerCapture();
+            captureAttempts = 0;
+            requestCaptureWithRetries();
         }
     }
 

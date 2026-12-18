@@ -45,6 +45,9 @@ public class NvConnection {
     private LimelightCryptoProvider cryptoProvider;
     private String uniqueId;
     private ConnectionContext context;
+    // Guard each instance's ownership of the process-wide native connection under its own lock.
+    private boolean stopRequested, ownsNative;
+    private NvHTTP pendingHttp;
     private static Semaphore connectionAllowed = new Semaphore(1);
     private final boolean isMonkey;
     private final Context appContext;
@@ -87,17 +90,28 @@ public class NvConnection {
     }
 
     public void stop() {
-        // Interrupt any pending connection. This is thread-safe.
-        MoonBridge.interruptConnection();
+        synchronized (this) {
+            stopRequested = true;
+            if (pendingHttp != null) pendingHttp.cancelFlashLinkRequests();
+            if (!ownsNative) return;
+            MoonBridge.interruptConnection();
+        }
 
         // Moonlight-core is not thread-safe with respect to connection start and stop, so
         // we must not invoke that functionality in parallel.
         synchronized (MoonBridge.class) {
+            synchronized (this) {
+                // A failed startup may have already cleaned up while we waited.
+                if (!ownsNative) return;
+            }
             MoonBridge.stopConnection();
             MoonBridge.cleanupBridge();
+            releaseNativeConnection();
         }
+    }
 
-        // Now a pending connection can be processed
+    private synchronized void releaseNativeConnection() {
+        ownsNative = false;
         connectionAllowed.release();
     }
 
@@ -125,6 +139,10 @@ public class NvConnection {
     }
 
     private int detectServerConnectionType() {
+        // The FlashLink WAN bridge exposes the paired host on local loopback.
+        if ("127.0.0.1".equals(context.serverAddress.address)) {
+            return StreamConfiguration.STREAM_CFG_REMOTE;
+        }
         ConnectivityManager connMgr = (ConnectivityManager) appContext.getSystemService(Context.CONNECTIVITY_SERVICE);
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
             Network activeNetwork = connMgr.getActiveNetwork();
@@ -223,7 +241,11 @@ public class NvConnection {
     {
         NvHTTP h = new NvHTTP(context.serverAddress, context.httpsPort, uniqueId, context.serverCert, cryptoProvider);
 
-        String serverInfo = h.getServerInfo(true);
+        synchronized (this) {
+            if (stopRequested) return false;
+            pendingHttp = h;
+        }
+        String serverInfo = context.serverCert == null ? h.getServerInfo(true) : h.getAuthenticatedServerInfo();
         
         context.serverAppVersion = h.getServerVersion(serverInfo);
         if (context.serverAppVersion == null) {
@@ -315,6 +337,9 @@ public class NvConnection {
                         context.connListener.displayMessage("Failed to resume existing session");
                         return false;
                     }
+                } else if ("Desktop".equals(app.getAppName())) {
+                    context.connListener.displayMessage("电脑正在串流另一个应用，请先在电脑上结束该会话。");
+                    return false;
                 } else {
                     return quitAndLaunch(h, context);
                 }
@@ -408,6 +433,11 @@ public class NvConnection {
                     return;
                 }
 
+                synchronized (NvConnection.this) {
+                    pendingHttp = null;
+                    if (stopRequested) return;
+                }
+
                 ByteBuffer ib = ByteBuffer.allocate(16);
                 ib.putInt(context.riKeyId);
 
@@ -424,6 +454,13 @@ public class NvConnection {
                 // Moonlight-core is not thread-safe with respect to connection start and stop, so
                 // we must not invoke that functionality in parallel.
                 synchronized (MoonBridge.class) {
+                    synchronized (NvConnection.this) {
+                        if (stopRequested) {
+                            connectionAllowed.release();
+                            return;
+                        }
+                        ownsNative = true;
+                    }
                     MoonBridge.setupBridge(videoDecoderRenderer, audioRenderer, connectionListener);
                     int ret = MoonBridge.startConnection(context.serverAddress.address,
                             context.serverAppVersion, context.serverGfeVersion, context.rtspSessionUrl,
@@ -442,7 +479,8 @@ public class NvConnection {
                         // LiStartConnection() failed, so the caller is not expected
                         // to stop the connection themselves. We need to release their
                         // semaphore count for them.
-                        connectionAllowed.release();
+                        MoonBridge.cleanupBridge();
+                        releaseNativeConnection();
                         return;
                     }
                 }

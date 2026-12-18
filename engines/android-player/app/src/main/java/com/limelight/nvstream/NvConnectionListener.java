@@ -19,5 +19,9 @@ public interface NvConnectionListener {
 
     void setMotionEventState(short controllerNumber, byte motionType, short reportRateHz);
 
+    default void cursorResult(int id, int status, int visibility) {}
+    default void resolutionResult(int id, int status, int size) {}
+    default void frameRateResult(int id, int status, int fps) {}
+    default void bitrateResult(int id, int status, int kbps) {}
     void setControllerLED(short controllerNumber, byte r, byte g, byte b);
 }

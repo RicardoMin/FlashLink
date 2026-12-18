@@ -78,6 +78,9 @@ public class TvChannelHelper {
             if (channelId != null) {
                 context.getContentResolver().update(TvContract.buildChannelUri(channelId),
                         builder.toContentValues(), null, null);
+                // The system provider still holds the logo written by the version that created
+                // the channel, so refresh it for existing channels too.
+                updateChannelIcon(channelId);
                 return;
             }
 
@@ -102,7 +105,7 @@ public class TvChannelHelper {
 
     @TargetApi(Build.VERSION_CODES.O)
     private void updateChannelIcon(long channelId) {
-        Bitmap logo = drawableToBitmap(context.getResources().getDrawable(R.drawable.ic_channel));
+        Bitmap logo = drawableToBitmap(context.getResources().getDrawable(R.mipmap.fl_launcher));
         try {
             Uri localUri = TvContract.buildChannelLogoUri(channelId);
             try (OutputStream outputStream = context.getContentResolver().openOutputStream(localUri)) {

@@ -81,8 +81,9 @@ public class AbsoluteTouchContext implements TouchContext {
     }
 
     @Override
-    public boolean touchDownEvent(int eventX, int eventY, long eventTime, boolean isNewFinger)
+    public boolean touchDownEvent(float x, float y, long eventTime, boolean isNewFinger)
     {
+        int eventX = (int)x, eventY = (int)y;
         if (!isNewFinger) {
             // We don't handle finger transitions for absolute mode
             return true;
@@ -118,8 +119,9 @@ public class AbsoluteTouchContext implements TouchContext {
     }
 
     @Override
-    public void touchUpEvent(int eventX, int eventY, long eventTime)
+    public void touchUpEvent(float x, float y, long eventTime)
     {
+        int eventX = (int)x, eventY = (int)y;
         if (cancelled) {
             return;
         }
@@ -190,8 +192,9 @@ public class AbsoluteTouchContext implements TouchContext {
     }
 
     @Override
-    public boolean touchMoveEvent(int eventX, int eventY, long eventTime)
+    public boolean touchMoveEvent(float x, float y, long eventTime)
     {
+        int eventX = (int)x, eventY = (int)y;
         if (cancelled) {
             return true;
         }

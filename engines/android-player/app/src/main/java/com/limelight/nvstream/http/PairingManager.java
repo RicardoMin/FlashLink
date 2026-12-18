@@ -24,6 +24,7 @@ public class PairingManager {
     private byte[] pemCertBytes;
 
     private X509Certificate serverCert;
+    X509Certificate expectedFlashLinkCert;
     
     public enum PairState {
         NOT_PAIRED,
@@ -213,6 +214,9 @@ public class PairingManager {
 
         // Save this cert for retrieval later
         serverCert = extractPlainCert(getCert);
+        if (expectedFlashLinkCert != null && !expectedFlashLinkCert.equals(serverCert)) {
+            throw new IOException("Unexpected pairing certificate");
+        }
         if (serverCert == null) {
             // Attempting to pair while another device is pairing will cause GFE
             // to give an empty cert in the response.

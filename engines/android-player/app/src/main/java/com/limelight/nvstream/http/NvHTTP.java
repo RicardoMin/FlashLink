@@ -71,7 +71,34 @@ public class NvHTTP {
     public static final int READ_TIMEOUT = 7000;
 
     // Print URL and content to logcat on debug builds
-    private static boolean verbose = BuildConfig.DEBUG;
+    private static boolean verbose = false;
+    private String pairingName = "roth";
+    private boolean flashLinkClosed;
+    private okhttp3.Call flashLinkCall;
+
+    public String getAuthenticatedServerInfo() throws IOException, XmlPullParserException {
+        return getAuthenticatedServerInfo(LONG_CONNECTION_TIMEOUT);
+    }
+
+    public String getAuthenticatedServerInfo(int connectMs) throws IOException, XmlPullParserException {
+        if (serverCert == null) throw new IOException("Missing pinned certificate");
+        OkHttpClient probe = connectMs == LONG_CONNECTION_TIMEOUT ? httpClientLongConnectTimeout :
+                httpClientLongConnectTimeout.newBuilder().connectTimeout(connectMs, TimeUnit.MILLISECONDS).build();
+        String info = openHttpConnectionToString(probe, getHttpsUrl(true), "serverinfo");
+        getXmlString(info, "uniqueid", true);
+        return info;
+    }
+
+    public void setFlashLinkPairing(String token, X509Certificate expected) {
+        if (!token.matches("[a-f0-9]{32}")) throw new IllegalArgumentException("Invalid token");
+        pairingName = "FlashLink-" + token;
+        pm.expectedFlashLinkCert = expected;
+    }
+
+    public synchronized void cancelFlashLinkRequests() {
+        flashLinkClosed = true;
+        if (flashLinkCall != null) flashLinkCall.cancel();
+    }
 
     private HttpUrl baseUrlHttp;
 
@@ -134,6 +161,12 @@ public class NvHTTP {
                 throw new IllegalStateException("Should never be called");
             }
             public void checkServerTrusted(X509Certificate[] certs, String authType) throws CertificateException {
+                if (NvHTTP.this.serverCert != null) {
+                    if (certs.length == 0 || !NvHTTP.this.serverCert.equals(certs[0])) {
+                        throw new CertificateException("Pinned server certificate mismatch");
+                    }
+                    return;
+                }
                 try {
                     // Try the default trust manager first to allow pairing with certificates
                     // that chain up to a trusted root CA. This will raise CertificateException
@@ -438,7 +471,12 @@ public class NvHTTP {
     private ResponseBody openHttpConnection(OkHttpClient client, HttpUrl baseUrl, String path, String query) throws IOException {
         HttpUrl completeUrl = getCompleteUrl(baseUrl, path, query);
         Request request = new Request.Builder().url(completeUrl).get().build();
-        Response response = performAndroidTlsHack(client).newCall(request).execute();
+        okhttp3.Call call = performAndroidTlsHack(client).newCall(request);
+        synchronized (this) {
+            if (flashLinkClosed) throw new IOException("Session closed");
+            flashLinkCall = call;
+        }
+        Response response = call.execute();
 
         ResponseBody body = response.body();
         
@@ -703,12 +741,12 @@ public class NvHTTP {
 
     String executePairingCommand(String additionalArguments, boolean enableReadTimeout) throws HostHttpResponseException, IOException {
         return openHttpConnectionToString(enableReadTimeout ? httpClientLongConnectTimeout : httpClientLongConnectNoReadTimeout,
-                baseUrlHttp, "pair", "devicename=roth&updateState=1&" + additionalArguments);
+                baseUrlHttp, "pair", "devicename=" + pairingName + "&updateState=1&" + additionalArguments);
     }
 
     String executePairingChallenge() throws HostHttpResponseException, IOException {
         return openHttpConnectionToString(httpClientLongConnectTimeout, getHttpsUrl(true),
-                "pair", "devicename=roth&updateState=1&phrase=pairchallenge");
+                "pair", "devicename=" + pairingName + "&updateState=1&phrase=pairchallenge");
     }
 
     public void unpair() throws IOException {
