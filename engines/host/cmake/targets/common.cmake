@@ -15,3 +15,14 @@ target_link_libraries(sunshine PRIVATE ${SUNSHINE_EXTERNAL_LIBRARIES} ${EXTRA_LI
 target_compile_definitions(sunshine PRIVATE ${SUNSHINE_DEFINITIONS})
 target_compile_options(sunshine PRIVATE "$<$<COMPILE_LANGUAGE:CXX,OBJCXX>:${SUNSHINE_COMPILE_OPTIONS}>")
 target_link_options(sunshine PRIVATE ${SUNSHINE_LINK_OPTIONS})
+
+# Discard unreferenced code in the statically linked media and support libraries.
+# Keep the normal optimization level for the encoder and packet processing paths.
+if(APPLE)
+    target_link_options(sunshine PRIVATE "$<$<CONFIG:Release>:LINKER:-dead_strip>")
+else()
+    foreach(exe IN ITEMS sunshine sunshinesvc)
+        target_compile_options(${exe} PRIVATE "$<$<CONFIG:Release>:-ffunction-sections;-fdata-sections>")
+        target_link_options(${exe} PRIVATE "$<$<CONFIG:Release>:LINKER:--gc-sections>")
+    endforeach()
+endif()
