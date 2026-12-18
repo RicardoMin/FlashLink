@@ -9,7 +9,7 @@
 #include <WtsApi32.h>
 
 // local includes
-#include "src/logging.h"
+#include "src/log_rotation.h"
 
 // PROC_THREAD_ATTRIBUTE_JOB_LIST is currently missing from MinGW headers
 #ifndef PROC_THREAD_ATTRIBUTE_JOB_LIST
