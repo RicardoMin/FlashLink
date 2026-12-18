@@ -101,19 +101,9 @@ impl SessionContext {
         });
         // Run the normal pinned mTLS + UUID + PairStatus checks before any
         // launch, including the very first desktop after LAN authorization.
-        match next {
-            Next::OpenPairedBridge => {
-                self.connect_saved_host(id, true, DirectOptions::default());
-            }
-            Next::VerifyLan => {
-                let options = DirectOptions {
-                    selected: Some((address, port)),
-                    ..Default::default()
-                };
-                if self.connect_saved_host(id, false, options) {
-                    self.session_failed(Failure::MissingPairing);
-                }
-            }
+        let selected = (next == Next::VerifyLan).then_some((address, port));
+        if self.connect_saved_host(id, Some(next), selected) {
+            self.session_failed(Failure::MissingPairing);
         }
     }
 }

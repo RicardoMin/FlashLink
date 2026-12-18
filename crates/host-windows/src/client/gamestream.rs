@@ -138,7 +138,7 @@ pub fn send_consent_request(
     while conn.conn.is_handshaking() {
         conn.conn
             .complete_io(&mut conn.sock)
-            .map_err(|e| GameStreamError::CertMismatch(format!("主机证书校验失败：{e}")))?;
+            .map_err(http_io_error)?;
     }
     let leaf = conn
         .conn
@@ -950,10 +950,12 @@ mod tests {
             http_io_error(io::Error::new(io::ErrorKind::InvalidData, bad_cert)),
             GameStreamError::CertMismatch(_)
         ));
-        assert!(matches!(
-            http_io_error(io::ErrorKind::ConnectionReset.into()),
-            GameStreamError::Unreachable(_)
-        ));
+        for kind in [io::ErrorKind::ConnectionReset, io::ErrorKind::TimedOut] {
+            assert!(matches!(
+                super::super::Failure::from(http_io_error(kind.into())),
+                super::super::Failure::Transport(_)
+            ));
+        }
     }
 
     #[test]

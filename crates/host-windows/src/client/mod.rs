@@ -431,6 +431,21 @@ impl ClientManager {
     }
 }
 
+struct ConnectionPlan {
+    bridge_only: bool,
+    wait_for_registration: bool,
+}
+
+impl ConnectionPlan {
+    fn new(after_pairing: Option<pairing::Next>, force_relay: bool) -> Self {
+        // Either pairing path can finish before the host publishes its new grant.
+        Self {
+            bridge_only: force_relay || after_pairing == Some(pairing::Next::OpenPairedBridge),
+            wait_for_registration: after_pairing.is_some(),
+        }
+    }
+}
+
 struct SessionContext {
     stream_sizes: Option<ClientStreamSizes>,
     state: Arc<Mutex<ClientInner>>,
@@ -507,16 +522,11 @@ impl SessionContext {
     /// right after Sunshine already committed the authorization. Serializes disk I/O
     /// and in-memory state updates under `self.state`. A cancelled attempt must
     /// not change the active session's retry action.
-    fn persist_paired(&self, mut host: PairedHost) -> Result<(), String> {
+    fn persist_paired(&self, host: PairedHost) -> Result<(), String> {
         {
             let mut guard = self.state.lock().unwrap();
             let store = PairedHostStore::new(&self.client_dir);
             let id = host.id.clone();
-            if let Some(existing) = guard.paired.iter().find(|p| p.id == id) {
-                host.name = existing.name.clone();
-                host.last_route = existing.last_route.clone();
-                host.last_connected_unix = existing.last_connected_unix;
-            }
             let paired = store
                 .upsert(host)
                 .map_err(|e| format!("保存已配对设备记录失败：{e}"))?;
@@ -620,14 +630,7 @@ impl SessionContext {
     }
 
     fn connect_lan(&self, host_id: &str, host_name: &str, address: &str, port: u16) {
-        if !self.connect_saved_host(
-            host_id,
-            false,
-            DirectOptions {
-                selected: Some((address, port)),
-                ..DirectOptions::default()
-            },
-        ) {
+        if !self.connect_saved_host(host_id, None, Some((address, port))) {
             return;
         }
         self.update_session(|s| {
@@ -655,26 +658,26 @@ impl SessionContext {
     }
 
     fn connect_paired(&self, host_id: &str) {
-        self.connect_saved_host(host_id, false, DirectOptions::default());
+        self.connect_saved_host(host_id, None, None);
     }
 
     // Only a selected, previously unknown LAN computer may enter fresh pairing.
     fn connect_saved_host(
         &self,
         host_id: &str,
-        wait_for_registration: bool,
-        mut options: DirectOptions<'_>,
+        after_pairing: Option<pairing::Next>,
+        selected: Option<(&str, u16)>,
     ) -> bool {
         let turn_cfg = self.turn_config();
         let force_relay = turn_cfg.as_ref().is_some_and(|t| t.enabled && t.relay_only);
-        let selected = options.selected.is_some();
-        options.bridge_only |= force_relay || wait_for_registration;
+        let plan = ConnectionPlan::new(after_pairing, force_relay);
+        let options = DirectOptions { bridge_only: plan.bridge_only, selected };
         match self.request.connect(self, host_id, options) {
-            Err(Failure::MissingPairing) if selected && !self.cancelled() => return true,
+            Err(Failure::MissingPairing) if selected.is_some() && !self.cancelled() => return true,
             Err(error) => self.session_failed(error),
             Ok(Outcome::Finished) => {}
             Ok(Outcome::Fallback { device, reason }) => {
-                self.connect_bridge(device, turn_cfg, wait_for_registration, reason);
+                self.connect_bridge(device, turn_cfg, plan.wait_for_registration, reason);
             }
         }
         false

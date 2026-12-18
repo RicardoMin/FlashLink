@@ -982,6 +982,17 @@ mod tests {
     use super::*;
 
     #[test]
+    fn forced_relay_after_lan_consent_waits_for_the_new_grant() {
+        use super::super::{pairing::Next, ConnectionPlan};
+        let plan = ConnectionPlan::new(Some(Next::VerifyLan), true);
+        assert!(plan.bridge_only);
+        assert!(registration_retry_delay(plan.wait_for_registration, Some(404), Duration::ZERO).is_some());
+        assert!(!ConnectionPlan::new(Some(Next::VerifyLan), false).bridge_only);
+        assert!(ConnectionPlan::new(Some(Next::OpenPairedBridge), false).bridge_only);
+        assert!(!ConnectionPlan::new(None, true).wait_for_registration);
+    }
+
+    #[test]
     fn only_new_pairings_wait_for_delayed_registration() {
         let delay = |secs| registration_retry_delay(true, Some(404), Duration::from_secs(secs));
         assert!(delay(0).unwrap() < delay(18).unwrap());
