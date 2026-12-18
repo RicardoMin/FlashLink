@@ -10,7 +10,8 @@ import subprocess
 
 ROOT = Path(__file__).resolve().parents[2]
 MANIFEST = "flashlink-engine.json"
-BINARIES = ("sunshine.exe", "sunshinesvc.exe")
+BINARIES = {"sunshine.exe": b"FlashLink Stream Engine ",
+            "sunshinesvc.exe": b"FlashLink Stream Service "}
 BUILD_FILES = (
     "apps/flashlink_host/windows/runner/resources/app_icon.ico",
     "crates/host-windows/build-engine.sh",
@@ -53,8 +54,12 @@ def inputs(root, versions):
                 "engines/host/cmake/dependencies/Boost_Sunshine.cmake")
     if not set(required).issubset(names):
         raise ValueError("Incomplete engine checkout or untracked build scripts")
-    for name in files("--others", "--exclude-standard"):
-        if Path(name).suffix.lower() in {".h", ".hpp", ".c", ".cpp", ".cmake", ".rc", ".manifest"}:
+    # Ignored files can still be compiled or shadow a checked-in include.
+    for name in files("--others"):
+        path = Path(name)
+        if (path.name.lower() == "cmakelists.txt" or path.suffix.lower() in {
+                ".h", ".hh", ".hpp", ".hxx", ".in", ".inc", ".ipp", ".c", ".cc", ".cpp", ".cxx",
+                ".cmake", ".rc", ".manifest", ".hlsl", ".def"}):
             raise ValueError(f"Untracked engine input: {name}")
     source = hashlib.sha256()
     dependencies = hashlib.sha256()
@@ -77,11 +82,11 @@ def build_id(recipe):
 
 def manifest(root, directory, recipe):
     identity = build_id(recipe)
-    marker = f"FlashLink-Build-ID={identity}".encode("ascii")
+    marker = f"FlashLink-Build-ID={identity}\0".encode("ascii")
     binaries = {}
-    for name in BINARIES:
+    for name, role in BINARIES.items():
         data = (directory / name).read_bytes()
-        if not data.startswith(b"MZ") or marker not in data:
+        if not data.startswith(b"MZ") or role not in data or marker not in data:
             raise ValueError(f"{name} does not contain the current FlashLink build ID")
         binaries[name] = data
     if (directory / "Sunshine-LICENSE").read_bytes() != (root / "engines/host/LICENSE").read_bytes():
@@ -123,7 +128,9 @@ def main():
             recipe = inputs(ROOT, toolchain())
             identity = build_id(recipe)
             if args.action == "prepare":
-                print(identity)
+                # Native Windows Python normally emits CRLF. Bash command
+                # substitution removes just LF, leaving CR in CMake's build ID.
+                print(identity, end="")
                 return
             if os.environ.get("FLASHLINK_ENGINE_BUILD_ID") != identity:
                 raise ValueError("Engine inputs changed during compilation")

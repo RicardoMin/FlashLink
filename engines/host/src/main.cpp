@@ -186,6 +186,10 @@ static int create_flashlink_identity(const std::filesystem::path &dir) {
 }
 #endif
 
+#ifdef FLASHLINK_MANAGEMENT_TEST
+int flashlink_native_tests();
+#endif
+
 /**
  * @brief Run the main application or worker loop.
  *
@@ -309,6 +313,10 @@ int main(int argc, char *argv[]) {
   config::modified_config_settings.clear();
 
 #ifdef FLASHLINK_MANAGEMENT_TEST
+  if (config::sunshine.cmd.name == "test-native"sv) {
+    return flashlink_native_tests();
+  }
+
   // CI exercises the real TLS and pairing routes without capture, input or a system service.
   if (config::sunshine.cmd.name == "test-local-management"sv) {
     if (config::sunshine.bind_address != "127.0.0.1" ||

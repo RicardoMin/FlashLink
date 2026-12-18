@@ -13,7 +13,11 @@ import tempfile
 import uuid
 import zipfile
 
-import engine_manifest
+if __package__:
+    from . import engine_manifest, service_runtime
+else:
+    import engine_manifest
+    import service_runtime
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 ASSETS = pathlib.Path(__file__).resolve().parent / "assets"
@@ -23,7 +27,7 @@ UI_REQUIRED = ("flashlink_host.exe", "flutter_windows.dll", "data/app.so", "data
                "data/flutter_assets/AssetManifest.bin", "msvcp140.dll", "vcruntime140.dll",
                "vcruntime140_1.dll")
 DIGEST = "233008e46f4c0e501a586cbfd6c4fd4a4c0d414a0b5fc7f13c070eb92ec3824b"
-ENGINE_MEMBER = "Sunshine/FlashLinkStream.exe"
+ENGINE_MEMBER = service_runtime.ENGINE
 LEGACY_MEMBER = "Sunshine/sunshine.exe"
 VDD_DIGESTS = {
     "MttVDD.inf": "550d211fe481e74dfe3f9d724ed78be48b3a9113405965d683d9373e8d672f5d",
@@ -83,8 +87,9 @@ def runtime_libraries(archive):
             if not item.filename.lower().endswith(".dll"):
                 continue
             parts = item.filename.split("/")
-            if (parts[0] != "Sunshine" or len(parts) < 2
-                    or any(not part or part in (".", "..") or "\\" in part or ":" in part for part in parts)):
+            if (parts[0] != "Sunshine" or len(parts) < 2 or not item.file_size
+                    or any(not part or service_runtime.RESERVED.match(part) or part.endswith((" ", "."))
+                           or any(c in part for c in '\\:<>"|?*') or not part.isprintable() for part in parts)):
                 raise ValueError(f"Unexpected engine DLL path: {item.filename}")
             relative = "/".join(parts[1:])
             if relative.casefold() in libraries:
@@ -138,12 +143,16 @@ def runtime_archive(original, record, binaries, wan, player):
     """Keep the pinned lite ZIP's assets, replacing both Windows executables."""
     output = io.BytesIO()
     with zipfile.ZipFile(io.BytesIO(original)) as base, zipfile.ZipFile(output, "w") as engine:
+        names = base.namelist()
+        for member in (LEGACY_MEMBER, service_runtime.RUNNER):
+            if names.count(member) != 1:
+                raise ValueError(f"Expected one upstream runtime member: {member}")
         original_exe = base.getinfo(LEGACY_MEMBER)
         for item in base.infolist():
             if item.filename == LEGACY_MEMBER:
                 engine.writestr(zipfile.ZipInfo(ENGINE_MEMBER, item.date_time), binaries["sunshine.exe"],
                                 item.compress_type)
-            elif item.filename == "Sunshine/tools/sunshinesvc.exe":
+            elif item.filename == service_runtime.RUNNER:
                 engine.writestr(item, binaries["sunshinesvc.exe"])
             else:
                 engine.writestr(item, base.read(item))
@@ -155,8 +164,8 @@ def runtime_archive(original, record, binaries, wan, player):
     return output.getvalue()
 
 
-def build_host(original, engine_dir, target, ui_digest, bridge, player, wan_config):
-    record, binaries = engine_manifest.verify(ROOT, engine_dir)
+def build_host(original, verified_engine, target, ui_digest, bridge, player, wan_config):
+    record, binaries = verified_engine
     exe_hash = record["sha256"]["sunshine.exe"]
     runner_hash = record["sha256"]["sunshinesvc.exe"]
     wan = bridge.read_bytes()
@@ -165,10 +174,9 @@ def build_host(original, engine_dir, target, ui_digest, bridge, player, wan_conf
     player_hash = hashlib.sha256(player_bytes).hexdigest()
     version = record["inputs"]["windows"]
     major, minor, _ = version["version"].split(".")
-    from service_runtime import build_msi, product_code, service_files
     runtime_version = f"{major}.{minor}.{version['build']}"
     runtime = runtime_archive(original, record, binaries, wan, player_bytes)
-    msi = build_msi(runtime, runtime_version)
+    msi = service_runtime.build_msi(runtime, runtime_version)
     msi_hash = hashlib.sha256(msi).hexdigest()
     output = io.BytesIO(runtime)
     with zipfile.ZipFile(output, "a") as engine:
@@ -185,7 +193,8 @@ def build_host(original, engine_dir, target, ui_digest, bridge, player, wan_conf
     env["FLASHLINK_ENGINE_DLL_MANIFEST"] = dll_manifest
     env["FLASHLINK_STREAM_RUNTIME_SHA256"] = msi_hash
     env["FLASHLINK_STREAM_RUNNER_SHA256"] = runner_hash
-    env["FLASHLINK_STREAM_RUNTIME_PRODUCT"] = product_code(runtime_version, service_files(runtime))
+    env["FLASHLINK_STREAM_RUNTIME_PRODUCT"] = service_runtime.product_code(
+        runtime_version, service_runtime.service_files(runtime))
     build = subprocess.check_output(
         ["cargo", "build", "--locked", "--release", "--target", target, "-p", "flashlink-host",
          "--message-format=json-render-diagnostics"], cwd=ROOT, env=env, encoding="utf-8")
@@ -242,11 +251,15 @@ def main():
     engine_license = (ROOT / "engines/host/LICENSE").read_bytes()
     if args.sunshine_license.read_bytes() != engine_license:
         parser.error("The engine license differs from the checked-in license")
+    try:
+        verified_engine = engine_manifest.verify(ROOT, args.engine_dir)
+    except (OSError, subprocess.CalledProcessError, ValueError) as error:
+        parser.error(str(error))
     bridge, wan_licenses = build_wan_bridge(args.wan_build)
     player, player_licenses = build_win_player(args.player_build)
     wan_config = args.wan_config or ROOT / "release/wan-service.json"
     original, host, legacy_launcher = build_host(
-        original, args.engine_dir, args.target, hashlib.sha256(ui).hexdigest(), bridge, player, wan_config)
+        original, verified_engine, args.target, hashlib.sha256(ui).hexdigest(), bridge, player, wan_config)
     host = embed_ui(host, ui)
     for name, digest in VDD_DIGESTS.items():
         component = (ASSETS / "mttvdd" / name).read_bytes()
@@ -267,12 +280,7 @@ def main():
             out.writestr("FlashLink.exe", host)
             out.write(ROOT/"LICENSE", "LICENSE")
             out.write(ROOT/"LICENSES/FlashLink-MIT.txt", "licenses/FlashLink-MIT.txt")
-            notice = (ASSETS/"NOTICE.txt").read_text(encoding="utf-8")
-            notice += ("\nThe FlashLink host engine and service are built from engines/host in the "
-                       "FlashLink repository. See engines/host/README.md for build instructions and "
-                       "licenses/host/UPSTREAM.md for the original sources and modifications. "
-                       "Sunshine/flashlink-engine.json records the build inputs and executable digests.\n")
-            out.writestr("NOTICE.txt", notice)
+            out.write(ASSETS/"NOTICE.txt", "NOTICE.txt")
             out.writestr("使用说明.txt", (ASSETS/"使用说明.txt").read_text(encoding="utf-8").replace("\n", "\r\n").encode("utf-8-sig"))
             out.write(ASSETS/"mttvdd/LICENSE", "licenses/MttVDD-LICENSE")
             out.write(ASSETS/"Flutter-LICENSE.txt", "licenses/Flutter-LICENSE.txt")

@@ -1550,18 +1550,6 @@ namespace platf::audio {
       return microphone.follows_default_device;
     }
 
-    capture_e sample_after_route_update(bool opened_controller_route, bool current_controller_route) {
-      mic_wasapi_t mic;
-      mic.controller_route.reset(CreateEventW(nullptr, TRUE, current_controller_route, nullptr));
-      mic.requested_controller_route = opened_controller_route;
-      // Queue one sample so an unchanged route can be tested without hardware.
-      mic.sample_buf = util::buffer_t<float> {2};
-      mic.sample_buf[0] = 0.0f;
-      mic.sample_buf_pos = std::begin(mic.sample_buf) + 1;
-      std::vector<float> sample(1);
-      return mic.sample(sample);
-    }
-
     /**
      * @brief Exercise the production default-device-change path without live audio hardware.
      *
@@ -1592,6 +1580,22 @@ namespace platf::audio {
         nullptr
       );
 
+      std::vector<float> sample(1);
+      return mic.sample(sample);
+    }
+  }  // namespace tests
+#endif
+
+#if defined(SUNSHINE_TESTS) || defined(FLASHLINK_MANAGEMENT_TEST)
+  namespace tests {
+    capture_e sample_after_route_update(bool opened_controller_route, bool current_controller_route) {
+      mic_wasapi_t mic;
+      mic.controller_route.reset(CreateEventW(nullptr, TRUE, current_controller_route, nullptr));
+      mic.requested_controller_route = opened_controller_route;
+      // Queue one sample so an unchanged route can be tested without hardware.
+      mic.sample_buf = util::buffer_t<float> {2};
+      mic.sample_buf[0] = 0.0f;
+      mic.sample_buf_pos = std::begin(mic.sample_buf) + 1;
       std::vector<float> sample(1);
       return mic.sample(sample);
     }

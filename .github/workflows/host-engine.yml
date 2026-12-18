@@ -94,6 +94,7 @@ jobs:
         run: |
           cmake -S engines/host -B target/sunshine/cmake-build -DFLASHLINK_ENGINE_BUILD_ID=local -DFLASHLINK_MANAGEMENT_TEST=ON
           cmake --build target/sunshine/cmake-build --target sunshine --parallel 4
+          target/sunshine/cmake-build/sunshine.exe --test-native
           python engines/host/tests/flashlink/management.py target/sunshine/cmake-build/sunshine.exe
       - name: Check source tree
         shell: bash
@@ -128,6 +129,7 @@ jobs:
         run: |
           cmake -S engines/host -B target/host-baseline -DFLASHLINK_MANAGEMENT_TEST=ON
           cmake --build target/host-baseline --target sunshine --parallel 4
+          target/host-baseline/sunshine --test-native
           OPENSSL_EXE="$(brew --prefix openssl@3)/bin/openssl" python3 engines/host/tests/flashlink/management.py target/host-baseline/sunshine
       - name: Check source tree
         run: test -z "$(git status --porcelain --untracked-files=all -- engines/host)"

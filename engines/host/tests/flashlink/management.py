@@ -102,6 +102,8 @@ def exercise(root, base, authorization, proc):
     check(state["active_sessions"] == [], "Unexpected active sessions")
     api(CLIENTS, status=401, Authorization="Basic dGVzdDp3cm9uZw==")
     api(CLIENTS, status=403, Origin="https://localhost")
+    api(CLIENTS, status=403, Referer="https://localhost/")
+    api("/api/clients/unpair", "POST", {"uuid": "a"}, 400, **{"Content-Type": "text/plain"})
     api("/", status=404)
     api("/api/pin", "POST", {"pairing_id": "invalid", "pin": "1234", "name": "phone"}, 400)
     api("/api/flashlink/displays", "POST", {"session": 42}, 400 if os.name == "nt" else 501)
@@ -127,8 +129,17 @@ def exercise(root, base, authorization, proc):
             root_node = ElementTree.fromstring(conn.getresponse().read())
             check(int(root_node.get("status_code")) == expected, "Unexpected client authorization")
 
+    def set_enabled(uuid, enabled):
+        result = api("/api/clients/update", "POST", {"uuid": uuid, "enabled": enabled})
+        check(result["status"], f"Could not update {uuid} to enabled={enabled}")
+
     tablet, phone = tls("tablet"), tls("phone")
     applist(tablet, 401)  # Duplicate identity, including an alternate PEM line ending.
+    # Either position of a disabled duplicate must still make the identity ambiguous.
+    for uuid in ("a", "b"):
+        set_enabled(uuid, False)
+        applist(tablet, 401)
+        set_enabled(uuid, True)
     applist(phone, 200)
     check(api("/api/clients/unpair", "POST", {"uuid": "a"})["status"], "Unpair failed")
     remaining = api(CLIENTS)["named_certs"]
@@ -151,7 +162,11 @@ def exercise(root, base, authorization, proc):
     for key in EXTRA_DEVICES:
         check(api("/api/clients/unpair", "POST", {"uuid": key})["status"], "Fixture cleanup failed")
     measure(1)
-    check(api("/api/clients/update", "POST", {"uuid": "c", "enabled": False})["status"], "Revoke failed")
+    set_enabled("c", False)
+    applist(phone, 401)
+    set_enabled("c", True)
+    applist(phone, 200)
+    set_enabled("c", False)
     applist(phone, 401)
     saved = json.loads((root / "state.json").read_text(encoding="utf-8"))["root"]["named_devices"]
     check(len(saved) == 1 and saved[0]["uuid"] == "c" and str(saved[0]["enabled"]).lower() == "false",
