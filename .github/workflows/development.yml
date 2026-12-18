@@ -78,7 +78,7 @@ jobs:
           for test in "${tests[@]}"; do
             java -ea -cp "$classes" "com.limelight.$(basename "$test" .java)"
           done
-      - name: Test Android decoder frame pacing on the JVM
+      - name: Test Android decoder frame pacing and JNI buffer lifetime on the JVM
         run: |
           player=engines/android-player/app/src
           classes="$RUNNER_TEMP/player-tests"
@@ -86,6 +86,10 @@ jobs:
           javac --release 17 -encoding UTF-8 -sourcepath "$player/main/java" -d "$classes" \
             "$player/test/java/com/limelight/binding/video/OutputFrameQueueTest.java"
           java -ea -cp "$classes" com.limelight.binding.video.OutputFrameQueueTest
+          cc -std=c11 -Wall -Wextra -Werror -fPIC -shared -I"$JAVA_HOME/include" -I"$JAVA_HOME/include/linux" \
+            "$player/test/jni/frame_buffer_test.c" -o "$classes/libframe_buffer_test.so"
+          javac --release 17 -d "$classes" "$player/test/jni/FrameBufferTest.java"
+          java -Xcheck:jni -Xmx32m -cp "$classes" FrameBufferTest "$classes/libframe_buffer_test.so"
       - name: Test the shared client core
         run: |
           cmake -S engines/client-core/tests -B target/client-core-tests -DCMAKE_BUILD_TYPE=Release
