@@ -3,7 +3,10 @@
 #include "CFlashLinkClientCore.h"
 
 #include <Limelight.h>
+#include <opus/opus.h>
+#include <opus/opus_multistream.h>
 
+#include <math.h>
 #include <pthread.h>
 #include <stdarg.h>
 #include <stdio.h>
@@ -21,6 +24,17 @@ _Static_assert(FL_ML_ERROR_NO_VIDEO_TRAFFIC == ML_ERROR_NO_VIDEO_TRAFFIC, "ML_ER
 _Static_assert(FL_ML_ERROR_NO_VIDEO_FRAME == ML_ERROR_NO_VIDEO_FRAME, "ML_ERROR_NO_VIDEO_FRAME mismatch");
 _Static_assert(FL_STAGE_RTSP_HANDSHAKE == STAGE_RTSP_HANDSHAKE, "STAGE_RTSP_HANDSHAKE mismatch");
 _Static_assert(FL_STAGE_CONTROL_STREAM_START == STAGE_CONTROL_STREAM_START, "STAGE_CONTROL_STREAM_START mismatch");
+_Static_assert(FL_AUDIO_MAX_CHANNELS == AUDIO_CONFIGURATION_MAX_CHANNEL_COUNT, "AUDIO_MAX_CHANNELS mismatch");
+_Static_assert(FL_BUTTON_ACTION_PRESS == BUTTON_ACTION_PRESS, "BUTTON_ACTION_PRESS mismatch");
+_Static_assert(FL_BUTTON_ACTION_RELEASE == BUTTON_ACTION_RELEASE, "BUTTON_ACTION_RELEASE mismatch");
+_Static_assert(FL_BUTTON_LEFT == BUTTON_LEFT, "BUTTON_LEFT mismatch");
+_Static_assert(FL_BUTTON_RIGHT == BUTTON_RIGHT, "BUTTON_RIGHT mismatch");
+_Static_assert(FL_KEY_ACTION_DOWN == KEY_ACTION_DOWN, "KEY_ACTION_DOWN mismatch");
+_Static_assert(FL_KEY_ACTION_UP == KEY_ACTION_UP, "KEY_ACTION_UP mismatch");
+_Static_assert(FL_TOUCH_EVENT_DOWN == LI_TOUCH_EVENT_DOWN, "LI_TOUCH_EVENT_DOWN mismatch");
+_Static_assert(FL_TOUCH_EVENT_CANCEL_ALL == LI_TOUCH_EVENT_CANCEL_ALL, "LI_TOUCH_EVENT_CANCEL_ALL mismatch");
+_Static_assert(FL_ERR_UNSUPPORTED == LI_ERR_UNSUPPORTED, "LI_ERR_UNSUPPORTED mismatch");
+_Static_assert(FL_FF_PEN_TOUCH_EVENTS == LI_FF_PEN_TOUCH_EVENTS, "LI_FF_PEN_TOUCH_EVENTS mismatch");
 
 typedef struct FLBridgeState {
     uint64_t token;
@@ -60,7 +74,6 @@ static void install_bridge_callbacks(uint64_t token, const FLCoreCallbacks* call
     }
     pthread_mutex_unlock(&g_bridge_mutex);
 
-    // Release any previously registered slot reference outside the mutex.
     if (had_previous) {
         release_context_if_present(&previous);
     }
@@ -72,8 +85,6 @@ static bool snapshot_bridge(uint64_t* out_token, FLCoreCallbacks* out_callbacks)
     if (active) {
         *out_token = g_bridge_state.token;
         *out_callbacks = g_bridge_state.callbacks;
-        // Retain the callback context while still holding g_bridge_mutex so a concurrent
-        // fl_core_detach_callbacks() cannot drop the last reference while this callback is in flight.
         if (out_callbacks->context && out_callbacks->retain_context) {
             out_callbacks->retain_context(out_callbacks->context);
         }
@@ -85,6 +96,8 @@ static bool snapshot_bridge(uint64_t* out_token, FLCoreCallbacks* out_callbacks)
 static void release_bridge_snapshot(const FLCoreCallbacks* cb) {
     release_context_if_present(cb);
 }
+
+// MARK: - Connection listener bridge callbacks
 
 static void bridge_stage_starting(int stage) {
     uint64_t token = 0;
@@ -131,7 +144,6 @@ static void bridge_connection_started(void) {
 }
 
 static void bridge_connection_terminated(int error_code) {
-    // LiWasControlStreamLost() is only valid inside the connectionTerminated callback.
     bool control_lost = LiWasControlStreamLost();
     uint64_t token = 0;
     FLCoreCallbacks cb = {0};
@@ -159,6 +171,8 @@ static void bridge_log_message(const char* format, ...) {
     }
     release_bridge_snapshot(&cb);
 }
+
+// MARK: - Video decoder renderer bridge callbacks
 
 static int bridge_dr_setup(int video_format, int width, int height, int redraw_rate, void* context, int dr_flags) {
     (void)context;
@@ -274,6 +288,83 @@ static int bridge_dr_submit_decode_unit(PDECODE_UNIT du) {
     return (int)result;
 }
 
+// MARK: - Audio renderer bridge callbacks
+
+static int bridge_ar_init(int audio_configuration,
+                          const POPUS_MULTISTREAM_CONFIGURATION opus_config,
+                          void* context,
+                          int ar_flags) {
+    (void)context;
+    (void)ar_flags;
+    if (!opus_config) {
+        return -1;
+    }
+    uint64_t token = 0;
+    FLCoreCallbacks cb = {0};
+    if (!snapshot_bridge(&token, &cb)) {
+        return 0;
+    }
+    int result = 0;
+    if (cb.audio_init) {
+        FLOpusConfig cfg = {0};
+        cfg.sample_rate = (int32_t)opus_config->sampleRate;
+        cfg.channel_count = (int32_t)opus_config->channelCount;
+        cfg.streams = (int32_t)opus_config->streams;
+        cfg.coupled_streams = (int32_t)opus_config->coupledStreams;
+        cfg.samples_per_frame = (int32_t)opus_config->samplesPerFrame;
+        memcpy(cfg.mapping, opus_config->mapping, FL_AUDIO_MAX_CHANNELS);
+        result = (int)cb.audio_init(cb.context, token, (int32_t)audio_configuration, &cfg);
+    }
+    release_bridge_snapshot(&cb);
+    return result;
+}
+
+static void bridge_ar_start(void) {
+    uint64_t token = 0;
+    FLCoreCallbacks cb = {0};
+    if (snapshot_bridge(&token, &cb)) {
+        if (cb.audio_start) {
+            cb.audio_start(cb.context, token);
+        }
+        release_bridge_snapshot(&cb);
+    }
+}
+
+static void bridge_ar_stop(void) {
+    uint64_t token = 0;
+    FLCoreCallbacks cb = {0};
+    if (snapshot_bridge(&token, &cb)) {
+        if (cb.audio_stop) {
+            cb.audio_stop(cb.context, token);
+        }
+        release_bridge_snapshot(&cb);
+    }
+}
+
+static void bridge_ar_cleanup(void) {
+    uint64_t token = 0;
+    FLCoreCallbacks cb = {0};
+    if (snapshot_bridge(&token, &cb)) {
+        if (cb.audio_cleanup) {
+            cb.audio_cleanup(cb.context, token);
+        }
+        release_bridge_snapshot(&cb);
+    }
+}
+
+static void bridge_ar_decode_and_play(char* sample_data, int sample_length) {
+    uint64_t token = 0;
+    FLCoreCallbacks cb = {0};
+    if (snapshot_bridge(&token, &cb)) {
+        if (cb.audio_decode_and_play) {
+            cb.audio_decode_and_play(cb.context, token, (const uint8_t*)sample_data, (int32_t)sample_length);
+        }
+        release_bridge_snapshot(&cb);
+    }
+}
+
+// MARK: - Public lifecycle API
+
 int32_t fl_core_start_connection(uint64_t token,
                                  const FLCoreStreamParams* params,
                                  const FLCoreCallbacks* callbacks) {
@@ -327,10 +418,22 @@ int32_t fl_core_start_connection(uint64_t token,
     dr_cb.submitDecodeUnit = bridge_dr_submit_decode_unit;
     dr_cb.capabilities = CAPABILITY_DIRECT_SUBMIT;
 
+    AUDIO_RENDERER_CALLBACKS ar_cb;
+    LiInitializeAudioCallbacks(&ar_cb);
+    PAUDIO_RENDERER_CALLBACKS ar_ptr = NULL;
+    if (callbacks && callbacks->audio_init) {
+        ar_cb.init = bridge_ar_init;
+        ar_cb.start = bridge_ar_start;
+        ar_cb.stop = bridge_ar_stop;
+        ar_cb.cleanup = bridge_ar_cleanup;
+        ar_cb.decodeAndPlaySample = bridge_ar_decode_and_play;
+        ar_cb.capabilities = CAPABILITY_DIRECT_SUBMIT | CAPABILITY_SUPPORTS_ARBITRARY_AUDIO_DURATION;
+        ar_ptr = &ar_cb;
+    }
+
     LiSetPortOffset((int)params->port_offset);
 
-    // PR 1: audio callbacks are intentionally NULL until PR 2 integrates Opus + native audio.
-    int result = LiStartConnection(&server_info, &stream_cfg, &cl_cb, &dr_cb, NULL, NULL, 0, NULL, 0);
+    int result = LiStartConnection(&server_info, &stream_cfg, &cl_cb, &dr_cb, ar_ptr, NULL, 0, NULL, 0);
     return (int32_t)result;
 }
 
@@ -355,8 +458,6 @@ void fl_core_detach_callbacks(uint64_t token) {
     }
     pthread_mutex_unlock(&g_bridge_mutex);
 
-    // Release the slot's reference outside the lock. Any in-flight callback that already
-    // passed snapshot_bridge() holds its own retained reference until it returns.
     if (did_detach) {
         release_context_if_present(&detached);
     }
@@ -372,8 +473,140 @@ const char* fl_core_get_stage_name(int32_t stage) {
 }
 
 bool fl_core_abi_self_check(void) {
-    return LiGetStageName(STAGE_RTSP_HANDSHAKE) != NULL;
+    return LiGetStageName(STAGE_RTSP_HANDSHAKE) != NULL && opus_get_version_string() != NULL;
 }
+
+// MARK: - Opus multistream decoder wrapper
+
+FLOpusDecoderRef fl_opus_decoder_create(const FLOpusConfig* config, int32_t* out_error) {
+    if (!config || config->sample_rate <= 0 || config->channel_count <= 0 || config->channel_count > FL_AUDIO_MAX_CHANNELS) {
+        if (out_error) *out_error = OPUS_BAD_ARG;
+        return NULL;
+    }
+    int err = OPUS_OK;
+    OpusMSDecoder* dec = opus_multistream_decoder_create(
+        (opus_int32)config->sample_rate,
+        (int)config->channel_count,
+        (int)config->streams,
+        (int)config->coupled_streams,
+        config->mapping,
+        &err
+    );
+    if (out_error) {
+        *out_error = (int32_t)err;
+    }
+    if (!dec || err != OPUS_OK) {
+        return NULL;
+    }
+    return (FLOpusDecoderRef)dec;
+}
+
+int32_t fl_opus_decoder_decode_float(FLOpusDecoderRef decoder,
+                                     const uint8_t* data,
+                                     int32_t length,
+                                     float* pcm_out,
+                                     int32_t max_frame_size,
+                                     bool decode_fec) {
+    if (!decoder || !pcm_out || max_frame_size <= 0) {
+        return OPUS_BAD_ARG;
+    }
+    int decoded = opus_multistream_decode_float(
+        (OpusMSDecoder*)decoder,
+        data,
+        (opus_int32)length,
+        pcm_out,
+        (int)max_frame_size,
+        decode_fec ? 1 : 0
+    );
+    return (int32_t)decoded;
+}
+
+void fl_opus_decoder_destroy(FLOpusDecoderRef decoder) {
+    if (decoder) {
+        opus_multistream_decoder_destroy((OpusMSDecoder*)decoder);
+    }
+}
+
+// MARK: - Input forwarding
+
+int32_t fl_core_send_mouse_position(int16_t x, int16_t y, int16_t reference_width, int16_t reference_height) {
+    return (int32_t)LiSendMousePositionEvent(x, y, reference_width, reference_height);
+}
+
+int32_t fl_core_send_mouse_move(int16_t delta_x, int16_t delta_y) {
+    return (int32_t)LiSendMouseMoveEvent(delta_x, delta_y);
+}
+
+int32_t fl_core_send_mouse_button(int8_t action, int32_t button) {
+    return (int32_t)LiSendMouseButtonEvent((char)action, (int)button);
+}
+
+int32_t fl_core_send_high_res_scroll(int16_t scroll_amount) {
+    return (int32_t)LiSendHighResScrollEvent(scroll_amount);
+}
+
+int32_t fl_core_send_high_res_hscroll(int16_t scroll_amount) {
+    return (int32_t)LiSendHighResHScrollEvent(scroll_amount);
+}
+
+int32_t fl_core_send_touch_event(uint8_t event_type,
+                                 uint32_t pointer_id,
+                                 float x,
+                                 float y,
+                                 float pressure_or_distance,
+                                 float contact_area_major,
+                                 float contact_area_minor,
+                                 uint16_t rotation) {
+    return (int32_t)LiSendTouchEvent(
+        event_type,
+        pointer_id,
+        x,
+        y,
+        pressure_or_distance,
+        contact_area_major,
+        contact_area_minor,
+        rotation
+    );
+}
+
+int32_t fl_core_send_keyboard_event(int16_t key_code, int8_t action, int8_t modifiers, int8_t flags) {
+    return (int32_t)LiSendKeyboardEvent2(key_code, (char)action, (char)modifiers, (char)flags);
+}
+
+int32_t fl_core_send_utf8_text(const char* text, uint32_t length) {
+    if (!text || length == 0) {
+        return 0;
+    }
+    return (int32_t)LiSendUtf8TextEvent(text, (unsigned int)length);
+}
+
+int32_t fl_core_send_multi_controller_event(int16_t controller_number,
+                                            int16_t active_gamepad_mask,
+                                            int32_t button_flags,
+                                            uint8_t left_trigger,
+                                            uint8_t right_trigger,
+                                            int16_t left_stick_x,
+                                            int16_t left_stick_y,
+                                            int16_t right_stick_x,
+                                            int16_t right_stick_y) {
+    return (int32_t)LiSendMultiControllerEvent(
+        controller_number,
+        active_gamepad_mask,
+        button_flags,
+        left_trigger,
+        right_trigger,
+        left_stick_x,
+        left_stick_y,
+        right_stick_x,
+        right_stick_y
+    );
+}
+
+uint32_t fl_core_get_host_feature_flags(void) {
+    return LiGetHostFeatureFlags();
+}
+
+// MARK: - Test helpers
 
 void fl_core_test_register_callbacks(uint64_t token, const FLCoreCallbacks* callbacks) {
     install_bridge_callbacks(token, callbacks);
@@ -395,4 +628,38 @@ void fl_core_test_dispatch_stage_starting_with_hook(
         cb.stage_starting(cb.context, token, stage);
     }
     release_bridge_snapshot(&cb);
+}
+
+int32_t fl_opus_test_encode_stereo_sine(int32_t sample_rate,
+                                        int32_t frame_size,
+                                        float frequency_hz,
+                                        uint8_t* out_packet,
+                                        int32_t out_capacity) {
+    if (!out_packet || out_capacity <= 0 || sample_rate <= 0 || frame_size <= 0) {
+        return OPUS_BAD_ARG;
+    }
+    int err = OPUS_OK;
+    OpusEncoder* enc = opus_encoder_create((opus_int32)sample_rate, 2, OPUS_APPLICATION_RESTRICTED_LOWDELAY, &err);
+    if (!enc || err != OPUS_OK) {
+        return err != OPUS_OK ? (int32_t)err : OPUS_ALLOC_FAIL;
+    }
+
+    size_t sample_count = (size_t)frame_size * 2;
+    float* pcm = (float*)malloc(sample_count * sizeof(float));
+    if (!pcm) {
+        opus_encoder_destroy(enc);
+        return OPUS_ALLOC_FAIL;
+    }
+
+    const float two_pi = 6.28318530718f;
+    for (int32_t i = 0; i < frame_size; ++i) {
+        float s = 0.5f * sinf(two_pi * frequency_hz * ((float)i / (float)sample_rate));
+        pcm[i * 2] = s;
+        pcm[i * 2 + 1] = s;
+    }
+
+    opus_int32 encoded = opus_encode_float(enc, pcm, (int)frame_size, out_packet, (opus_int32)out_capacity);
+    free(pcm);
+    opus_encoder_destroy(enc);
+    return (int32_t)encoded;
 }
