@@ -56,6 +56,8 @@ pub struct TransportTuning {
     pub max_tcp_flows: usize,
     /// Preferred host loopback source IP for peer isolation (`127.0.0.2` where supported).
     pub host_loopback_source: Ipv4Addr,
+    /// A host using the source as an authorization boundary must fail closed.
+    pub require_host_loopback_source: bool,
 }
 
 impl Default for TransportTuning {
@@ -76,12 +78,21 @@ impl Default for TransportTuning {
             loopback_udp_buf_size: 2 * 1024 * 1024,
             max_tcp_flows: MAX_TCP_FLOWS,
             host_loopback_source: Ipv4Addr::new(127, 0, 0, 2),
+            require_host_loopback_source: false,
         }
     }
 }
 
 impl TransportTuning {
     pub fn build_quinn_transport(&self) -> io::Result<Arc<TransportConfig>> {
+        self.quinn_transport().map(Arc::new)
+    }
+
+    pub(crate) fn streaming_bidi_limit(&self) -> VarInt {
+        VarInt::from_u32((self.max_tcp_flows as u32).saturating_add(8))
+    }
+
+    pub(crate) fn quinn_transport(&self) -> io::Result<TransportConfig> {
         if self.min_mtu < 1200 || self.initial_mtu < self.min_mtu {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -128,11 +139,10 @@ impl TransportTuning {
         transport.keep_alive_interval(Some(self.keep_alive_interval));
         transport.datagram_receive_buffer_size(Some(self.datagram_receive_buffer_size));
         transport.datagram_send_buffer_size(self.datagram_send_buffer_size);
-        let max_bidi = (self.max_tcp_flows as u32).saturating_add(8);
-        transport.max_concurrent_bidi_streams(VarInt::from_u32(max_bidi));
+        transport.max_concurrent_bidi_streams(self.streaming_bidi_limit());
         // Reserve 1 unidirectional stream for the host-to-client session readiness signal.
         transport.max_concurrent_uni_streams(VarInt::from_u32(1));
-        Ok(Arc::new(transport))
+        Ok(transport)
     }
 }
 

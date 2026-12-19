@@ -6,6 +6,11 @@ import CoreMedia
 import CoreVideo
 import Foundation
 import QuartzCore
+#if canImport(UIKit)
+import UIKit
+#elseif canImport(AppKit)
+import AppKit
+#endif
 
 /// Presenter abstraction so PR 1 ships with `AVSampleBufferDisplayLayer` while keeping a clean
 /// seam to benchmark a Metal renderer (`CVMetalTextureCache` + `MTKView`) against the same stream.
@@ -59,7 +64,15 @@ public final class AVSampleBufferDisplayLayerPresenter: AppleVideoPresenting, @u
     private var isBackgroundSuspended = false
     private var lastPresentedSize: (width: Int, height: Int) = (0, 0)
 
-    public init(displayLayer: AVSampleBufferDisplayLayer = AVSampleBufferDisplayLayer()) {
+    private let canPresent: @MainActor @Sendable (AVSampleBufferDisplayLayer) -> Bool
+
+    public convenience init(displayLayer: AVSampleBufferDisplayLayer = AVSampleBufferDisplayLayer()) {
+        self.init(displayLayer: displayLayer, canPresent: { Self.hasVisibleOutput($0) })
+    }
+
+    init(displayLayer: AVSampleBufferDisplayLayer,
+         canPresent: @escaping @MainActor @Sendable (AVSampleBufferDisplayLayer) -> Bool) {
+        self.canPresent = canPresent
         self.displayLayer = displayLayer
         self.displayLayer.videoGravity = .resizeAspect
         self.displayLayer.backgroundColor = CGColor(red: 0, green: 0, blue: 0, alpha: 1)
@@ -203,14 +216,42 @@ public final class AVSampleBufferDisplayLayerPresenter: AppleVideoPresenting, @u
         }
     }
 
-    private func isDisplayLayerMountedAndVisibleOnMain() -> Bool {
+    @MainActor private func isDisplayLayerMountedAndVisibleOnMain() -> Bool {
         guard displayLayer.superlayer != nil,
-              !displayLayer.isHidden,
+              !displayLayer.isHidden, displayLayer.opacity > 0,
               displayLayer.bounds.width > 0,
               displayLayer.bounds.height > 0 else {
             return false
         }
-        return true
+        return canPresent(displayLayer)
+    }
+
+    // A standalone CALayer tree can complete transactions even without a window.
+    @MainActor private static func hasVisibleOutput(_ layer: AVSampleBufferDisplayLayer) -> Bool {
+        if #available(iOS 17.4, macOS 14.4, *), !layer.isReadyForDisplay { return false }
+        var ancestor = layer.superlayer
+        while let current = ancestor {
+            guard !current.isHidden, current.opacity > 0 else { return false }
+            #if canImport(UIKit)
+            if let view = current.delegate as? UIView, let window = view.window {
+                guard !window.isHidden, window.alpha > 0,
+                      window.windowScene?.activationState == .foregroundActive else { return false }
+                var parent: UIView? = view
+                while let node = parent {
+                    if node.isHidden || node.alpha == 0 { return false }
+                    parent = node.superview
+                }
+                return view.convert(view.bounds, to: window).intersects(window.bounds)
+            }
+            #elseif canImport(AppKit)
+            if let view = current.delegate as? NSView, let window = view.window {
+                return window.isVisible && !window.isMiniaturized && !view.isHiddenOrHasHiddenAncestor &&
+                    !view.visibleRect.isEmpty
+            }
+            #endif
+            ancestor = current.superlayer
+        }
+        return false
     }
 
     private func isLayerFailedOnQueue() -> Bool {

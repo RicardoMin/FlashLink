@@ -223,6 +223,25 @@ final class AudioPipelineTests: XCTestCase {
         XCTAssertFalse(renderer.diagnostics.hasActiveEngine)
     }
 
+    func testInterruptionCannotOverrideStopOrStartBeforeSystemResume() throws {
+        let renderer = AVAudioEngineAudioRenderer(enableHardwareOutput: false)
+        XCTAssertTrue(renderer.initialize(config: .stereo48k()))
+        renderer.handleSystemInterruptionBegan()
+        renderer.start()
+        XCTAssertFalse(renderer.diagnostics.isRunning)
+        renderer.handleSystemInterruptionEnded(shouldResume: false)
+        XCTAssertFalse(renderer.diagnostics.isRunning)
+
+        renderer.start()
+        XCTAssertTrue(renderer.diagnostics.isRunning)
+        renderer.handleSystemInterruptionBegan()
+        renderer.stop()
+        renderer.handleSystemInterruptionEnded(shouldResume: true)
+        renderer.decodeAndPlay(packet: try makeRealOpusStereoPacket())
+        XCTAssertFalse(renderer.diagnostics.isRunning)
+        XCTAssertEqual(renderer.diagnostics.decodedPackets, 0)
+    }
+
     func testSystemInterruptionAndRouteChangeRecovery() throws {
         let packet = try makeRealOpusStereoPacket()
         let renderer = AVAudioEngineAudioRenderer(enableHardwareOutput: false)

@@ -1,16 +1,20 @@
 //! Keep rendezvous off the engine thread. Only current LAN pairings (or an explicit temporary WAN
 //! pairing code) can start a WAN bridge.
 mod diagnostics;
+mod direct;
+#[cfg(feature = "native-ice")]
+mod ice;
 pub use diagnostics::native_event;
 
 use crate::lan::{SessionControls, SessionListener};
-use crate::wan_http::{Coordinator, OfferResponse};
+use crate::wan_http::{Coordinator, OfferResponse, PairedCapabilities, WaitSocket};
 use diagnostics::Trace;
 use flashlink_wan_signaling::transport::{is_plain, Negotiation};
 use flashlink_wan_signaling::{
     fingerprint, format_pair_code, unix_time, uses_personal_turn, valid_sdp, Envelope, Identity,
-    CLOCK_SKEW_SECS, MAX_DATA, PAIR_CODE_ALPHABET, PAIR_CODE_LEN,
+    Operation, CLOCK_SKEW_SECS, MAX_DATA, PAIR_CODE_ALPHABET, PAIR_CODE_LEN,
 };
+use flashlink_wan_tunnel::{parse_fingerprint, PairedSession};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeSet, HashMap};
 use std::io::{self, Read, Write};
@@ -22,6 +26,9 @@ use std::{fs, thread};
 
 const MAX_SESSIONS: usize = 4;
 const POLL: Duration = Duration::from_secs(9);
+// One extra poll for a still-pending direct answer can catch a fresh
+// signed ICE offer if UDP was blackholed. Keep the usual heartbeat.
+const DIRECT_RECHECK: Duration = Duration::from_secs(4);
 // The bridge has a 120s ICE/secure-channel budget once it applies the remote description.
 // Keep a separate guard for a child that never responds.
 const SETUP_TIMEOUT: Duration = Duration::from_secs(135);
@@ -172,7 +179,13 @@ impl Host {
                 if let Err(e) = supervise(
                     &dir, bridge, base, &host_name, controls, spawner, recv, &on_status, &on_pair,
                 ) {
-                    note(&dir, &format!("无法开始跨网连接 ({})", crate::wan_http::failure_category(&e)));
+                    note(
+                        &dir,
+                        &format!(
+                            "无法开始跨网连接 ({})",
+                            crate::wan_http::failure_category(&e)
+                        ),
+                    );
                     on_status(Status::new(Registration::ComponentUnavailable));
                 }
             })
@@ -250,21 +263,30 @@ impl BridgePurpose {
 
 struct Session {
     trace: Trace,
-    output: Option<thread::JoinHandle<()>>,
     client: String,
     purpose: BridgePurpose,
-    negotiation: Option<Negotiation>,
-    path_reported: bool,
     drain_until: Option<Instant>,
-    signal: SignalDir,
     listener: SessionListener,
-    child: Child,
-    _guard: Box<dyn Send>,
-    started: Instant,
+    backend: Backend,
     answered: bool,
     posting: bool,
     next_post: Instant,
     answer: Option<String>,
+}
+
+enum Backend {
+    Native(NativeBridge),
+    Quic(Box<direct::Bridge>),
+}
+
+struct NativeBridge {
+    output: Option<thread::JoinHandle<()>>,
+    negotiation: Option<Negotiation>,
+    path_reported: bool,
+    signal: SignalDir,
+    child: Child,
+    _guard: Box<dyn Send>,
+    started: Instant,
 }
 
 fn keep_session(
@@ -307,12 +329,7 @@ impl Session {
         let listener = if matches!(purpose, BridgePurpose::Pair(_)) {
             controls.listen_for_pairing()?
         } else {
-            let mut owner = [0; 32];
-            for (index, byte) in owner.iter_mut().enumerate() {
-                *byte = u8::from_str_radix(&client_id[index * 2..index * 2 + 2], 16)
-                    .map_err(io::Error::other)?;
-            }
-            controls.listen(owner)?
+            controls.listen(parse_fingerprint(client_id)?)?
         };
         let mut nonce = [0u8; 16];
         getrandom::fill(&mut nonce).map_err(|e| io::Error::other(e.to_string()))?;
@@ -354,17 +371,19 @@ impl Session {
         let started = Instant::now();
         Ok(Self {
             trace,
-            output: Some(output),
             client: client_id.to_owned(),
             purpose,
-            negotiation,
-            path_reported: false,
             drain_until: None,
-            signal,
             listener,
-            child,
-            _guard: guard,
-            started,
+            backend: Backend::Native(NativeBridge {
+                output: Some(output),
+                negotiation,
+                path_reported: false,
+                signal,
+                child,
+                _guard: guard,
+                started,
+            }),
             answered: false,
             posting: false,
             next_post: started,
@@ -372,6 +391,39 @@ impl Session {
         })
     }
 
+    fn ready(&self) -> bool {
+        match &self.backend {
+            Backend::Native(bridge) => bridge.signal.0.join("ready").is_file(),
+            Backend::Quic(bridge) => bridge.ready(),
+        }
+    }
+
+    fn update(&mut self) -> Option<&'static str> {
+        match &mut self.backend {
+            Backend::Native(bridge) => {
+                bridge.report_path(&self.trace);
+                bridge.end_reason()
+            }
+            Backend::Quic(bridge) => bridge.update(&self.trace),
+        }
+    }
+
+    fn add_status(&self, status: &mut Status) {
+        let ready = self.ready();
+        match &self.backend {
+            Backend::Native(bridge) => {
+                let mapping = fs::read_to_string(bridge.signal.0.join("mapping-status")).ok();
+                let relayed = ready
+                    && fs::read_to_string(bridge.signal.0.join("route"))
+                        .is_ok_and(|route| route.trim() == "relay");
+                status.add_session(ready, relayed, mapping.as_deref());
+            }
+            Backend::Quic(bridge) => bridge.add_status(status, ready),
+        }
+    }
+}
+
+impl NativeBridge {
     fn end_reason(&mut self) -> Option<&'static str> {
         match self.child.try_wait() {
             Ok(Some(status)) if status.success() => Some("bridge_ended"),
@@ -400,7 +452,7 @@ impl Session {
         }
     }
 
-    fn report_path(&mut self) {
+    fn report_path(&mut self, trace: &Trace) {
         let Some(selection) = &self.negotiation else {
             return;
         };
@@ -411,7 +463,7 @@ impl Session {
         // or relay candidates alone do not tell us which path won.
         if let Ok(route) = fs::read_to_string(self.signal.0.join("route")) {
             if let Some(event) = diagnostics::transport_event(&route, selection) {
-                self.trace.record(&event);
+                trace.record(&event);
                 self.path_reported = true;
             }
         }
@@ -420,6 +472,16 @@ impl Session {
 
 impl Drop for Session {
     fn drop(&mut self) {
+        match &mut self.backend {
+            Backend::Native(bridge) => bridge.stop(),
+            Backend::Quic(bridge) => bridge.stop(&self.trace),
+        }
+        self.trace.record("session_ended");
+    }
+}
+
+impl NativeBridge {
+    fn stop(&mut self) {
         // Let the bridge release its TURN allocation and router lease before
         // the guard terminates an unresponsive child.
         if fs::write(self.signal.0.join("stop"), []).is_ok() {
@@ -436,15 +498,113 @@ impl Drop for Session {
         if let Some(output) = self.output.take() {
             let _ = output.join();
         }
-        self.trace.record("session_ended");
     }
 }
 
+enum Event {
+    Discovered(PairedCapabilities),
+    Reply(Reply),
+}
+
+/// None requests one asynchronous capability check before signing anything.
+/// Reevaluate readiness after discovery, as the socket or roster can change.
+fn presence(
+    turn: bool,
+    direct_ready: bool,
+    ice: bool,
+    discovered: Option<PairedCapabilities>,
+) -> Option<Operation> {
+    if ice && discovered?.ice {
+        // The relay registration also advertises direct ICE and client TURN.
+        // It needs all three capabilities and the local ICE endpoint.
+        if turn && discovered?.relay {
+            return Some(Operation::PollTurnQuicRelay);
+        }
+        return Some(Operation::ice_presence(turn));
+    }
+    let supported = direct_ready && discovered?.direct;
+    Some(Operation::presence(turn, supported))
+}
+
+// Keep v2 advertised while the first client retrieves its signed answer, but
+// don't consume a second direct nonce until its own socket is reserved.
+// The coordinator redelivers unanswered offers. Nothing is queued locally:
+// every delivery still needs a fresh roster, signature and expiration check.
+fn can_take_offer(
+    seen: &HashMap<String, Instant>,
+    session: &str,
+    data: &str,
+    reserved: bool,
+) -> bool {
+    seen.len() < 256 && !seen.contains_key(session) && (data != PairedSession::OFFER || reserved)
+}
+
 struct Reply {
-    op: String,
+    source: Source,
+    op: Option<Operation>, // None if capability discovery failed before the POST.
     session: String,       // Empty for presence/pair polls.
     pair_seq: Option<u64>, // Identifies which ActivePair instance a pair-open poll belonged to.
-    result: io::Result<Option<OfferResponse>>,
+    result: io::Result<Option<Box<OfferResponse>>>,
+}
+
+enum Source {
+    Exchange,
+    /// A successful presence on a server supporting a follow-up wait.
+    Registered(u64),
+    /// The original registration operation determines which offers may run.
+    Waited(Arc<WaitSocket>),
+}
+
+/// One optional reader per supervisor. Its lifetime is independent of the
+/// registration heartbeat, direct UDP reservation and temporary pairing code.
+struct OfferWait(Arc<WaitSocket>);
+
+impl Drop for OfferWait {
+    fn drop(&mut self) {
+        self.0.cancel();
+    }
+}
+
+impl OfferWait {
+    fn take_current(active: &mut Option<Self>, reader: &Arc<WaitSocket>) -> bool {
+        active.take_if(|w| Arc::ptr_eq(&w.0, reader)).is_some()
+    }
+
+    fn start(
+        server: &Arc<Coordinator>,
+        output: &mpsc::Sender<Event>,
+        id: &Identity,
+        registration: Operation,
+        signed_at: u64,
+    ) -> io::Result<Self> {
+        let request = id
+            .sign(
+                Operation::WaitOffer.as_str(),
+                id.id(),
+                "",
+                "",
+                &signed_at.to_string(),
+            )
+            .map_err(io::Error::other)?;
+        let socket = Arc::new(WaitSocket::default());
+        let (server, output, reader) = (server.clone(), output.clone(), socket.clone());
+        thread::Builder::new()
+            .name("FlashLink offer wait".into())
+            .spawn(move || {
+                let result = server
+                    .host_exchange(&request, Some(&reader))
+                    .map(|(response, _)| response.map(Box::new));
+                reader.cancel();
+                let _ = output.send(Event::Reply(Reply {
+                    source: Source::Waited(reader),
+                    op: Some(registration),
+                    session: String::new(),
+                    pair_seq: None,
+                    result,
+                }));
+            })?;
+        Ok(Self(socket))
+    }
 }
 
 struct ActivePair {
@@ -546,23 +706,52 @@ fn generate_pair_code() -> io::Result<String> {
 
 fn exchange(
     server: &Arc<Coordinator>,
-    output: &mpsc::Sender<Reply>,
+    output: &mpsc::Sender<Event>,
     request: Envelope,
     pair_seq: Option<u64>,
 ) -> io::Result<()> {
     let (server, output) = (server.clone(), output.clone());
-    let op = request.op.clone();
-    let session = request.session.clone();
     thread::Builder::new()
         .name("FlashLink rendezvous".into())
         .spawn(move || {
-            let result = server.exchange(&request);
-            let _ = output.send(Reply {
-                op,
-                session,
+            let mut source = Source::Exchange;
+            let result = server
+                .host_exchange(&request, None)
+                .map(|(response, can_wait)| {
+                    if can_wait {
+                        source = Source::Registered(request.time);
+                    }
+                    response.map(Box::new)
+                });
+            let _ = output.send(Event::Reply(Reply {
+                source,
+                op: request.operation(),
+                session: request.session,
                 pair_seq,
                 result,
-            });
+            }));
+        })?;
+    Ok(())
+}
+
+// The GET cannot stall revocation or sign a stale roster after host shutdown.
+// Only the supervisor holds the identity and decides which poll to submit.
+fn discover(server: &Arc<Coordinator>, output: &mpsc::Sender<Event>) -> io::Result<()> {
+    let (server, output) = (server.clone(), output.clone());
+    thread::Builder::new()
+        .name("FlashLink WAN capabilities".into())
+        .spawn(move || {
+            let event = match server.paired_capabilities() {
+                Ok(supported) => Event::Discovered(supported),
+                Err(error) => Event::Reply(Reply {
+                    source: Source::Exchange,
+                    op: None,
+                    session: String::new(),
+                    pair_seq: None,
+                    result: Err(error),
+                }),
+            };
+            let _ = output.send(event);
         })?;
     Ok(())
 }
@@ -581,22 +770,36 @@ fn supervise<S: BridgeSpawner, F: Fn(Status), P: Fn(Option<WanPairInfo>)>(
 ) -> io::Result<()> {
     let bridge = bridge?;
     let server = Arc::new(Coordinator::load(dir)?);
-    let id = Identity::from_pem(
-        &fs::read(dir.join("flashlink-cert.pem"))?,
-        &fs::read(dir.join("flashlink-key.pem"))?,
-    )
-    .map_err(io::Error::other)?;
+    #[cfg(feature = "native-ice")]
+    let ice;
+    let (id, direct) = {
+        let cert = fs::read(dir.join("flashlink-cert.pem"))?;
+        let key = fs::read(dir.join("flashlink-key.pem"))?;
+        let id = Identity::from_pem(&cert, &key).map_err(io::Error::other)?;
+        let direct = direct::Endpoint::configured(dir, base, &cert, &key);
+        #[cfg(feature = "native-ice")]
+        {
+            ice = ice::Endpoint::configured(dir, base, &cert, &key, &server.stun);
+        }
+        (id, direct)
+    };
+    let mut reserved = None;
+    #[cfg(feature = "native-ice")]
+    let ice_enabled = ice.is_some() && direct.is_none();
+    #[cfg(not(feature = "native-ice"))]
+    let ice_enabled = false;
     let clients = controls.paired_clients();
-    let (send, replies) = mpsc::channel::<Reply>();
+    let (send, replies) = mpsc::channel::<Event>();
     let mut sessions: HashMap<String, Session> = HashMap::new();
     let mut seen = HashMap::new();
     let mut allowed = BTreeSet::new();
     let mut advertised = false;
     let mut poll_had_clients = false;
     let mut polling = false;
-    let mut polled_with_turn = false;
+    let mut waiting: Option<OfferWait> = None;
     let mut try_turn_after = Instant::now();
     let mut next_poll = Instant::now();
+    let mut direct_recheck = None;
     let mut refresh = next_poll;
     let mut retry_delay = POLL;
     let mut failed = false;
@@ -627,19 +830,30 @@ fn supervise<S: BridgeSpawner, F: Fn(Status), P: Fn(Option<WanPairInfo>)>(
                 .map(|cert| fingerprint(cert.as_ref()))
                 .collect();
             if current != allowed {
+                waiting = None;
+                // Revoke before waiting for unrelated native children to exit.
+                for session in sessions.values() {
+                    if !current.contains(&session.client) {
+                        if let Backend::Quic(bridge) = &session.backend {
+                            bridge.revoke();
+                        }
+                    }
+                }
                 next_poll = now;
                 retry_delay = POLL;
             }
             allowed = current;
+            if allowed.is_empty() {
+                reserved = None;
+            }
             refresh = now + Duration::from_secs(1);
         }
         // Close active pairing slot once its claimed client becomes formally paired.
         if let Some(pair) = active_pair.as_ref() {
             if matches!(&pair.state, PairState::Claimed { client } if allowed.contains(client))
-                && sessions.values().any(|s| {
-                    s.purpose
-                        .completes_code(pair.seq, s.signal.0.join("ready").is_file())
-                })
+                && sessions
+                    .values()
+                    .any(|s| s.purpose.completes_code(pair.seq, s.ready()))
             {
                 if let Ok(close) = id.sign("pair-close", id.id(), "", "", &pair.code) {
                     let _ = exchange(&server, &send, close, None);
@@ -681,12 +895,16 @@ fn supervise<S: BridgeSpawner, F: Fn(Status), P: Fn(Option<WanPairInfo>)>(
                 now,
             );
             let reason = if keep {
-                session.report_path();
-                session.end_reason()
+                session.update()
             } else {
                 Some("pairing_revoked")
             };
             if let Some(reason) = reason {
+                if direct.is_some() && matches!(session.backend, Backend::Quic(_)) {
+                    // This room occupied the only configured UDP endpoint.
+                    // Re-register as soon as its socket has been released.
+                    next_poll = now;
+                }
                 session.trace.record(reason);
                 if let Some(pair) = active_pair.as_mut().filter(|pair| {
                     matches!(
@@ -694,7 +912,7 @@ fn supervise<S: BridgeSpawner, F: Fn(Status), P: Fn(Option<WanPairInfo>)>(
                         BridgePurpose::Pair(seq) | BridgePurpose::Restore(seq) if seq == pair.seq
                     )
                 }) {
-                    if session.signal.0.join("ready").is_file() {
+                    if session.ready() {
                         // The client normally closes this bridge after committing
                         // pairing, possibly before the next roster refresh.
                         pair.expires = now;
@@ -708,7 +926,16 @@ fn supervise<S: BridgeSpawner, F: Fn(Status), P: Fn(Option<WanPairInfo>)>(
             reason.is_none()
         });
         seen.retain(|_, until| *until > now);
+        let mut discovered = None;
         for event in replies.try_iter() {
+            let event = match event {
+                Event::Discovered(supported) => {
+                    polling = false;
+                    discovered = Some(supported);
+                    continue;
+                }
+                Event::Reply(reply) => reply,
+            };
             if !event.session.is_empty() {
                 if let Some(session) = sessions.get_mut(&event.session) {
                     session.posting = false;
@@ -716,6 +943,14 @@ fn supervise<S: BridgeSpawner, F: Fn(Status), P: Fn(Option<WanPairInfo>)>(
                         Ok(None) => {
                             session.answered = true;
                             session.trace.record("answer_post_acked");
+                            if !failed
+                                && direct.is_some()
+                                && matches!(session.backend, Backend::Quic(_))
+                                && !session.ready()
+                            {
+                                direct_recheck =
+                                    Some((now + DIRECT_RECHECK, event.session.clone()));
+                            }
                         }
                         Ok(Some(_)) => session
                             .trace
@@ -726,7 +961,7 @@ fn supervise<S: BridgeSpawner, F: Fn(Status), P: Fn(Option<WanPairInfo>)>(
                                 crate::wan_http::failure_category(&e)
                             ));
                             // Never retry a rejected selection, identity or revoked room.
-                            if event.op == "answer"
+                            if event.op == Some(Operation::Answer)
                                 && matches!(
                                     crate::wan_http::http_status(&e),
                                     Some(400 | 401 | 403 | 404 | 409)
@@ -741,10 +976,10 @@ fn supervise<S: BridgeSpawner, F: Fn(Status), P: Fn(Option<WanPairInfo>)>(
                 }
                 continue;
             }
-            if event.op == "pair-close" {
+            if event.op == Some(Operation::PairClose) {
                 continue;
             }
-            if event.op == "pair-open" {
+            if event.op == Some(Operation::PairOpen) {
                 let matches_active = active_pair
                     .as_ref()
                     .is_some_and(|pair| Some(pair.seq) == event.pair_seq);
@@ -831,16 +1066,41 @@ fn supervise<S: BridgeSpawner, F: Fn(Status), P: Fn(Option<WanPairInfo>)>(
                 }
                 continue;
             }
-            polling = false;
+            let via_wait = matches!(event.source, Source::Waited(_));
+            if let Source::Waited(reader) = &event.source {
+                // A late result for a retired registration must not touch
+                // polling state, including a new reservation for the same pin.
+                if !OfferWait::take_current(&mut waiting, reader) {
+                    continue;
+                }
+            } else {
+                polling = false;
+                direct_recheck = None;
+                if !event.op.is_some_and(Operation::supports_transport_v2) || event.result.is_err()
+                {
+                    reserved = None;
+                }
+            }
             let response = match event.result {
+                // A missed wakeup is harmless. Never retry it in a loop or
+                // infer a different transport from a wait's HTTP status.
+                Ok(value) if via_wait => value,
+                Err(_) if via_wait => continue,
                 Ok(value) => {
                     advertised = poll_had_clients;
                     failed = false;
                     retry_delay = POLL;
+                    if let (Source::Registered(stamp), Some(op)) = (event.source, event.op) {
+                        if advertised && !allowed.is_empty() && now < next_poll {
+                            waiting = OfferWait::start(&server, &send, &id, op, stamp).ok();
+                        }
+                    }
                     value
                 }
                 Err(e) => {
-                    if polled_with_turn && crate::wan_http::legacy_poll_required(&e) {
+                    if event.op == Some(Operation::PollTurn)
+                        && crate::wan_http::legacy_poll_required(&e)
+                    {
                         // Older coordinators reject the new signed operation. Keep
                         // direct service online and notice a server upgrade later.
                         try_turn_after = now + Duration::from_secs(300);
@@ -854,7 +1114,13 @@ fn supervise<S: BridgeSpawner, F: Fn(Status), P: Fn(Option<WanPairInfo>)>(
                         continue;
                     }
                     if !failed {
-                        note(dir, &format!("信令服务暂不可用 ({})", crate::wan_http::failure_category(&e)));
+                        note(
+                            dir,
+                            &format!(
+                                "信令服务暂不可用 ({})",
+                                crate::wan_http::failure_category(&e)
+                            ),
+                        );
                     }
                     failed = true;
                     next_poll = now + retry_delay;
@@ -865,8 +1131,7 @@ fn supervise<S: BridgeSpawner, F: Fn(Status), P: Fn(Option<WanPairInfo>)>(
             let Some(response) = response else { continue };
             let offer = response.offer();
             if sessions.len() == MAX_SESSIONS
-                || seen.len() >= 256
-                || seen.contains_key(&offer.session)
+                || !can_take_offer(&seen, &offer.session, &offer.data, reserved.is_some())
                 || offer.op != "offer"
                 || offer.host != id.id()
                 || !allowed.contains(&offer.client)
@@ -882,6 +1147,46 @@ fn supervise<S: BridgeSpawner, F: Fn(Status), P: Fn(Option<WanPairInfo>)>(
                 continue;
             };
             trace.record("offer_verified");
+            if via_wait {
+                trace.record("offer_received_by_wait");
+                // A second paired session (e.g. starting playback after the
+                // app list) should not have to wait a full idle heartbeat.
+                // Leave the single fixed UDP slot on its own recheck timer.
+                if direct.is_none() {
+                    next_poll = next_poll.min(now + Duration::from_secs(1));
+                }
+            }
+            if offer.data == PairedSession::OFFER {
+                // A direct room never enters the SDP path, including on setup failure.
+                let (Some(endpoint), Some(socket)) = (&direct, reserved.take()) else {
+                    trace.record("direct_unavailable");
+                    continue;
+                };
+                match endpoint.start(socket, &id, offer, &controls, trace.clone()) {
+                    Ok((session, answer)) => {
+                        trace.record("answer_post_started");
+                        exchange(&server, &send, answer, None)?;
+                        sessions.insert(offer.session.clone(), session);
+                    }
+                    Err(error) => trace.record(&format!("direct_start_failed reason={error:?}")),
+                }
+                continue;
+            }
+            #[cfg(feature = "native-ice")]
+            if let Some(mode) = ice::Mode::parse(&offer.data) {
+                if let Some(endpoint) = ice
+                    .as_ref()
+                    .filter(|_| ice_enabled && event.op.is_some_and(|op| mode.supported_by(op)))
+                {
+                    match endpoint.start(offer, mode, &controls, trace.clone()) {
+                        Ok(session) => {
+                            sessions.insert(offer.session.clone(), session);
+                        }
+                        Err(error) => trace.record(&format!("ice_start_failed reason={error:?}")),
+                    }
+                }
+                continue;
+            }
             if !valid_sdp(offer.data.as_bytes(), uses_personal_turn(&offer.data)) {
                 trace.record("offer_candidates_rejected");
                 continue;
@@ -931,25 +1236,53 @@ fn supervise<S: BridgeSpawner, F: Fn(Status), P: Fn(Option<WanPairInfo>)>(
                 pair.last_reported = Some(info);
             }
         }
-        if !polling && now >= next_poll && (!allowed.is_empty() || advertised) {
-            let mut data = base.to_string();
-            for peer in &allowed {
-                data.push('\n');
-                data.push_str(peer);
-            }
-            polled_with_turn = now >= try_turn_after;
-            let op = if polled_with_turn {
-                "poll-turn"
+        let recheck = direct_recheck.as_ref().is_some_and(|(at, token)| {
+            now >= *at && sessions.get(token).is_some_and(|s| !s.ready())
+        });
+        if !polling && (now >= next_poll || recheck) && (!allowed.is_empty() || advertised) {
+            waiting = None;
+            // Withdrawing v2 also retires the room at the coordinator. Let any
+            // in-flight answer POST finish first, including a retry that raced
+            // READY after a lost HTTP acknowledgement.
+            let direct_ready = if direct.is_none() {
+                false
+            } else if let Some(active) = sessions
+                .values()
+                .find(|s| matches!(s.backend, Backend::Quic(_)))
+            {
+                active.posting || !active.ready()
             } else {
-                "poll"
+                if !allowed.is_empty() && reserved.is_none() {
+                    reserved = direct.as_ref().and_then(|endpoint| endpoint.reserve(dir));
+                }
+                reserved.is_some()
             };
-            let poll = id
-                .sign(op, id.id(), "", "", &data)
-                .map_err(io::Error::other)?;
-            exchange(&server, &send, poll, None)?;
-            poll_had_clients = !allowed.is_empty();
+            let use_ice = ice_enabled && !allowed.is_empty();
+            let turn = now >= try_turn_after;
+            let operation = presence(turn, direct_ready, use_ice, discovered);
+            if let Some(op) = operation {
+                let mut data = base.to_string();
+                for peer in &allowed {
+                    data.push('\n');
+                    data.push_str(peer);
+                }
+                if !op.supports_transport_v2() {
+                    reserved = None;
+                }
+                let poll = id
+                    .sign(op.as_str(), id.id(), "", "", &data)
+                    .map_err(io::Error::other)?;
+                exchange(&server, &send, poll, None)?;
+                poll_had_clients = !allowed.is_empty();
+                // A slower ICE gather may miss the early check. Keep the
+                // ordinary poll unless that would reuse the same timestamp.
+                if now + Duration::from_secs(1) >= next_poll {
+                    next_poll = now + POLL;
+                }
+            } else {
+                discover(&server, &send)?;
+            }
             polling = true;
-            next_poll = now + POLL;
         }
         for (token, session) in &mut sessions {
             if session.drain_until.is_none() {
@@ -959,20 +1292,24 @@ fn supervise<S: BridgeSpawner, F: Fn(Status), P: Fn(Option<WanPairInfo>)>(
                 continue;
             }
             if session.answer.is_none() {
-                let Ok(sdp) = session.read_answer() else {
+                let data = match &mut session.backend {
+                    Backend::Native(bridge) => bridge.read_answer().ok(),
+                    Backend::Quic(bridge) => bridge.take_answer(),
+                };
+                let Some(sdp) = data else {
                     continue;
                 };
                 session.answer = Some(sdp);
                 session.trace.record("answer_generated");
-            } else if session.signal.0.join("ready").is_file() {
-                // The peer can only open both channels after it has applied this answer.
+            } else if session.ready() {
+                // The peer can only finish admission after it has applied this answer.
                 // Its proof also stops duplicate POSTs when the HTTP acknowledgement was lost.
                 session.trace.record("answer_confirmed_by_peer");
                 session.answered = true;
                 continue;
             }
-            if let Some(sdp) = &session.answer {
-                // The room deduplicates by SDP. Re-sign retries so a lost response does
+            if let Some(data) = &session.answer {
+                // The room deduplicates by payload. Re-sign retries so a lost response does
                 // not make us submit a stale timestamp for the rest of the setup budget.
                 let answer_op = if session.purpose != BridgePurpose::Paired {
                     "pair-answer"
@@ -980,8 +1317,11 @@ fn supervise<S: BridgeSpawner, F: Fn(Status), P: Fn(Option<WanPairInfo>)>(
                     "answer"
                 };
                 let answer = id
-                    .sign(answer_op, id.id(), &session.client, token, sdp)
+                    .sign(answer_op, id.id(), &session.client, token, data)
                     .map_err(io::Error::other)?;
+                if let Backend::Quic(bridge) = &mut session.backend {
+                    bridge.signed(&answer);
+                }
                 session.trace.record("answer_post_started");
                 exchange(&server, &send, answer, None)?;
                 session.posting = true;
@@ -1001,12 +1341,7 @@ fn supervise<S: BridgeSpawner, F: Fn(Status), P: Fn(Option<WanPairInfo>)>(
             };
             let mut status = Status::new(registration);
             for session in sessions.values() {
-                let mapping = fs::read_to_string(session.signal.0.join("mapping-status")).ok();
-                let ready = session.signal.0.join("ready").is_file();
-                let relayed = ready
-                    && fs::read_to_string(session.signal.0.join("route"))
-                        .is_ok_and(|route| route.trim() == "relay");
-                status.add_session(ready, relayed, mapping.as_deref());
+                session.add_status(&mut status);
             }
             if last_status != Some(status) {
                 on_status(status);
@@ -1045,6 +1380,11 @@ fn supervise<S: BridgeSpawner, F: Fn(Status), P: Fn(Option<WanPairInfo>)>(
                 on_pair(None);
             }
             Ok(WanCommand::Stop) | Err(mpsc::RecvTimeoutError::Disconnected) => {
+                for session in sessions.values() {
+                    if let Backend::Quic(bridge) = &session.backend {
+                        bridge.cancel();
+                    }
+                }
                 if let Some(old) = active_pair.take() {
                     if let Ok(close) = id.sign("pair-close", id.id(), "", "", &old.code) {
                         let _ = exchange(&server, &send, close, None);
@@ -1061,6 +1401,81 @@ fn supervise<S: BridgeSpawner, F: Fn(Status), P: Fn(Option<WanPairInfo>)>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn late_wait_result_cannot_disarm_a_replacement_or_run_twice() {
+        let old = Arc::new(WaitSocket::default());
+        let current = Arc::new(WaitSocket::default());
+        let mut waiting = Some(OfferWait(old.clone()));
+        drop(waiting.take());
+        assert!(!OfferWait::take_current(&mut waiting, &old));
+        waiting = Some(OfferWait(current.clone()));
+        assert!(!OfferWait::take_current(&mut waiting, &old));
+        assert!(OfferWait::take_current(&mut waiting, &current));
+        assert!(!OfferWait::take_current(&mut waiting, &current));
+    }
+
+    #[test]
+    fn busy_direct_slot_defers_only_new_direct_offers_without_consuming_their_nonce() {
+        let first = "a".repeat(32);
+        let next = "b".repeat(32);
+        let mut seen = HashMap::from([(first.clone(), Instant::now())]);
+        let direct = PairedSession::OFFER;
+        let sdp = "v=0\r\nm=application 9 UDP/DTLS/SCTP webrtc-datachannel\r\n";
+        assert!(!can_take_offer(&seen, &next, direct, false));
+        assert!(can_take_offer(&seen, &"c".repeat(32), sdp, false));
+        assert!(!can_take_offer(&seen, &first, direct, true));
+        assert!(can_take_offer(&seen, &next, direct, true));
+        seen.insert(next.clone(), Instant::now());
+        assert!(!can_take_offer(&seen, &next, direct, true));
+        assert!(!can_take_offer(&seen, &next, sdp, false));
+    }
+
+    #[test]
+    fn a_single_presence_preserves_turn_and_requires_both_direct_capabilities() {
+        let legacy_service = Some(PairedCapabilities::default());
+        let direct_service = Some(PairedCapabilities {
+            direct: true,
+            ice: true,
+            relay: false,
+        });
+        let new_service = Some(PairedCapabilities {
+            direct: true,
+            ice: true,
+            relay: true,
+        });
+        let relay_alone = Some(PairedCapabilities {
+            relay: true,
+            ..Default::default()
+        });
+        for (turn, legacy, direct) in [
+            (true, Operation::PollTurn, Operation::PollTurnTransportV2),
+            (false, Operation::Poll, Operation::PollTransportV2),
+        ] {
+            assert_eq!(presence(turn, false, false, None), Some(legacy));
+            assert_eq!(presence(turn, true, false, None), None);
+            assert_eq!(presence(turn, true, false, legacy_service), Some(legacy));
+            assert_eq!(presence(turn, true, false, direct_service), Some(direct));
+            assert_eq!(presence(turn, false, true, None), None);
+            assert_eq!(presence(turn, false, true, legacy_service), Some(legacy));
+            assert_eq!(
+                presence(turn, false, true, direct_service),
+                Some(Operation::ice_presence(turn))
+            );
+            assert_eq!(presence(turn, false, true, relay_alone), Some(legacy));
+            assert_eq!(presence(turn, true, false, new_service), Some(direct));
+            assert_eq!(
+                presence(turn, false, true, new_service),
+                Some(if turn {
+                    Operation::PollTurnQuicRelay
+                } else {
+                    Operation::PollQuicIce
+                })
+            );
+            // A positive probe that completes after losing the endpoint cannot enable QUIC.
+            assert_eq!(presence(turn, false, false, direct_service), Some(legacy));
+        }
+    }
 
     #[test]
     fn only_a_paired_stream_negotiates_and_it_still_requires_authorization() {
@@ -1089,7 +1504,10 @@ mod tests {
     #[test]
     fn pairing_reports_if_the_signaling_worker_has_stopped() {
         let (commands, receiver) = mpsc::channel();
-        let host = Host { commands, worker: None };
+        let host = Host {
+            commands,
+            worker: None,
+        };
         assert!(host.open_pair_code());
         assert!(matches!(receiver.try_recv(), Ok(WanCommand::OpenPairCode)));
         drop(receiver);
@@ -1185,7 +1603,13 @@ mod tests {
             assert!(!pair.should_poll(when));
         }
         let purpose = BridgePurpose::Pair(pair.seq);
-        assert!(keep_session(purpose, false, Some(pair.seq), None, code_deadline));
+        assert!(keep_session(
+            purpose,
+            false,
+            Some(pair.seq),
+            None,
+            code_deadline
+        ));
         assert!(!keep_session(purpose, false, None, None, code_deadline));
         assert!(!keep_session(purpose, false, Some(4), None, code_deadline));
         let drain = Some(now + Duration::from_secs(3));
