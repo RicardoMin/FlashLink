@@ -145,7 +145,9 @@ impl Endpoint {
             return Err(TunnelError::Revoked);
         }
         let owner = parse_fingerprint(&offer.client).map_err(|_| TunnelError::Identity)?;
-        let listener = controls.listen(owner).map_err(|_| TunnelError::Local)?;
+        let listener = controls
+            .listen_quic(owner)
+            .map_err(|_| TunnelError::Local)?;
         let config = HostBridgeConfig {
             base_port: self.base,
             sidecar_port: listener.port().map_err(|_| TunnelError::Local)?,
@@ -154,7 +156,7 @@ impl Endpoint {
             tuning: TransportTuning {
                 host_loopback_source: WAN_SOURCE,
                 require_host_loopback_source: true,
-                ..Default::default()
+                ..TransportTuning::paired_streaming()
             },
         };
         let (permit, authorized) = watch::channel(true);
@@ -206,7 +208,7 @@ impl Reservation {
         let _ = sock.set_recv_buffer_size(tuning.loopback_udp_buf_size);
         let _ = sock.set_send_buffer_size(tuning.loopback_udp_buf_size);
         let runtime = Builder::new_multi_thread()
-            .worker_threads(2)
+            .worker_threads(flashlink_wan_tunnel::runtime_worker_threads(2))
             .thread_name("FlashLink QUIC")
             .enable_all()
             .build()?;
@@ -309,7 +311,10 @@ impl Bridge {
                 "bridge_ready path={} transport=quic-v2 fallback=none",
                 self.path.details().0
             ));
-            if let Some(q) = self.host().and_then(|host| host.telemetry().quic) {
+            if let Some(q) = self
+                .host()
+                .and_then(|host| host.telemetry().quic.or_else(|| host.final_path().cloned()))
+            {
                 trace.record(&format!(
                     "quic_limits mtu={} max_datagram={} max_udp_payload={}",
                     q.current_mtu,
@@ -389,8 +394,10 @@ impl Bridge {
         let Some(host) = self.host() else { return };
         self.runtime.block_on(host.wait_closed());
         let snapshot = host.telemetry();
+        let final_path = host.final_path().cloned();
         // An admitted short request may finish between two supervisor ticks.
         if self.reported
+            || final_path.is_some()
             || snapshot.tcp_streams_opened > 0
             || [&snapshot.video, &snapshot.audio, &snapshot.control]
                 .iter()
@@ -398,6 +405,16 @@ impl Bridge {
         {
             self.report_ready(trace);
             trace.record(&stats(&snapshot));
+            if let Some(path) = &final_path {
+                trace.record(&format!(
+                    "quic_metrics {} control_peak={} audio_peak={} video_peak={} video_wait_us={} video_full={} video_expired={} video_oversize={} video_congestion={}",
+                    snapshot.path_metrics(path),
+                    snapshot.control.peak_queued_packets, snapshot.audio.peak_queued_packets,
+                    snapshot.video.peak_queued_packets, snapshot.video.max_queue_wait_us,
+                    snapshot.video.dropped_queue_full, snapshot.video.dropped_expired,
+                    snapshot.video.dropped_oversize, snapshot.video.dropped_congestion,
+                ));
+            }
         }
     }
 }

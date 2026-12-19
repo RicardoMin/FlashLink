@@ -3,7 +3,7 @@
 //! Only the worker calling connect/close may wait for setup or port teardown.
 use crate::transport::{Carrier, Link, Path};
 use flashlink_wan_tunnel::{
-    ClientBridge, ClientBridgeConfig, Identity, PairedSession, TunnelError,
+    ClientBridge, ClientBridgeConfig, Identity, PairedSession, TransportTuning, TunnelError,
 };
 use jni::objects::{JByteArray, JClass, JObject, JString, JValue};
 use jni::sys::{jboolean, jint, jlong, jstring, JNI_TRUE};
@@ -19,6 +19,8 @@ struct Attempt {
     phase: Mutex<Phase>,
     #[cfg(feature = "native-ice")]
     nomination_ms: std::sync::atomic::AtomicI32,
+    #[cfg(feature = "native-ice")]
+    mapping: std::sync::OnceLock<&'static str>,
 }
 
 enum Phase {
@@ -48,6 +50,14 @@ fn lookup(id: jlong) -> Option<Arc<Attempt>> {
 }
 
 #[no_mangle]
+pub extern "system" fn Java_com_limelight_FlashLinkQuicTunnel_iceAvailable(
+    _: JNIEnv,
+    _: JClass,
+) -> jboolean {
+    cfg!(feature = "native-ice").into()
+}
+
+#[no_mangle]
 pub extern "system" fn Java_com_limelight_FlashLinkQuicTunnel_create(
     _: JNIEnv,
     _: JClass,
@@ -73,6 +83,8 @@ pub extern "system" fn Java_com_limelight_FlashLinkQuicTunnel_create(
         phase: Mutex::new(Phase::Reserved),
         #[cfg(feature = "native-ice")]
         nomination_ms: std::sync::atomic::AtomicI32::new(-1),
+        #[cfg(feature = "native-ice")]
+        mapping: std::sync::OnceLock::new(),
     }));
     id
 }
@@ -85,6 +97,7 @@ fn category(error: TunnelError) -> &'static str {
         TunnelError::Protocol => "protocol",
         TunnelError::Timeout => "timeout",
         TunnelError::NoResponse => "no_response",
+        TunnelError::IceNoResponse => "ice_no_response",
         TunnelError::Network => "network",
         TunnelError::Local => "local",
         TunnelError::Cancelled => "cancelled",
@@ -240,7 +253,7 @@ pub extern "system" fn Java_com_limelight_FlashLinkQuicTunnel_connect(
             },
             remote_addr,
             expected_host_fingerprint: read(&host_pin)?,
-            tuning: Default::default(),
+            tuning: TransportTuning::paired_streaming(),
         };
         attempt.connect(
             identity(&mut env, cert, signer)?,
@@ -289,6 +302,9 @@ fn gather(
     if *attempt.stop.borrow() {
         return None;
     }
+    if !agent.is_turn() {
+        let _ = attempt.mapping.set(agent.mapping());
+    }
     *phase = Phase::Gathered(agent);
     Some(data)
 }
@@ -309,6 +325,62 @@ pub extern "system" fn Java_com_limelight_FlashLinkQuicTunnel_iceOffer(
         Some(data) => java_string(&mut env, &data),
         None => std::ptr::null_mut(),
     }
+}
+
+#[cfg(not(feature = "native-ice"))]
+#[no_mangle]
+pub extern "system" fn Java_com_limelight_FlashLinkQuicTunnel_iceOfferObserved(
+    _: JNIEnv,
+    _: JClass,
+    _: jlong,
+    _: JString,
+    _: JString,
+    _: jboolean,
+) -> jstring {
+    std::ptr::null_mut()
+}
+
+#[cfg(feature = "native-ice")]
+#[no_mangle]
+pub extern "system" fn Java_com_limelight_FlashLinkQuicTunnel_iceOfferObserved(
+    mut env: JNIEnv,
+    _: JClass,
+    id: jlong,
+    stun: JString,
+    alternate: JString,
+    allow_silent_relay: jboolean,
+) -> jstring {
+    let offer = gather(id, || {
+        let stun: String = env.get_string(&stun).ok()?.into();
+        let alternate: String = if alternate.is_null() {
+            String::new()
+        } else {
+            env.get_string(&alternate).ok()?.into()
+        };
+        let agent =
+            flashlink_wan_tunnel::ice_agent::Agent::offer_observed(&stun, &alternate).ok()?;
+        Some(if allow_silent_relay == JNI_TRUE {
+            agent.with_silent_relay()
+        } else {
+            agent
+        })
+    });
+    offer.map_or(std::ptr::null_mut(), |s| java_string(&mut env, &s))
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_limelight_FlashLinkQuicTunnel_iceMapping(
+    mut env: JNIEnv,
+    _: JClass,
+    _id: jlong,
+) -> jstring {
+    #[cfg(feature = "native-ice")]
+    let mapping = lookup(_id)
+        .and_then(|a| a.mapping.get().copied())
+        .unwrap_or("unknown");
+    #[cfg(not(feature = "native-ice"))]
+    let mapping = "unknown";
+    java_string(&mut env, mapping)
 }
 
 #[cfg(not(feature = "native-ice"))]
@@ -397,7 +469,7 @@ pub extern "system" fn Java_com_limelight_FlashLinkQuicTunnel_connectIce(
                 bind_addr: path.local_addr().map_err(|_| TunnelError::Local)?,
                 remote_addr: path.peer_addr().map_err(|_| TunnelError::Network)?,
                 expected_host_fingerprint: host,
-                tuning: Default::default(),
+                tuning: TransportTuning::paired_streaming(),
             };
             let bridge = ClientBridge::connect_ice(&identity, config, path, session).await?;
             Ok((bridge, if relay { Path::Relay } else { Path::IceDirect }))
@@ -434,6 +506,23 @@ fn java_string(env: &mut JNIEnv, value: &str) -> jstring {
             std::ptr::null_mut()
         }
     }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_limelight_FlashLinkQuicTunnel_metrics(
+    mut env: JNIEnv,
+    _: JClass,
+    id: jlong,
+) -> jstring {
+    let metrics = lookup(id).and_then(|attempt| {
+        let phase = attempt.phase.try_lock().ok()?;
+        let Phase::Ready(bridge, _) = &*phase else {
+            return None;
+        };
+        let stats = bridge.telemetry();
+        Some(stats.path_metrics(stats.quic.as_ref()?))
+    });
+    metrics.map_or(std::ptr::null_mut(), |s| java_string(&mut env, &s))
 }
 
 #[no_mangle]

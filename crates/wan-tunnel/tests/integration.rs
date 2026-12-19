@@ -251,6 +251,12 @@ async fn tcp_routes_preserve_half_close_and_reject_unknown_routes() {
     t2.abort();
 }
 
+// Run one timed load at a time on a single Tokio scheduler. Otherwise
+// independent video bursts and oversubscribed worker pools can starve
+// the test's probe clock on small runners. Within each case both peers,
+// media, control and any impairment proxy still run concurrently.
+static VIDEO_MEASUREMENT: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 /// The source and receiver share a wall clock. Confirm the unreliable trigger
 /// arrived before starting the video clock or scheduling any control probes.
 struct VideoBurst {
@@ -409,8 +415,9 @@ fn idle_and_timed_out_replies_cannot_mask_a_control_outage() {
     assert!(timely_rtts(&sent, &arrivals, end).is_empty());
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[tokio::test]
 async fn udp_routes_preserve_boundaries_and_prioritize_control_under_video_burst() {
+    let _measurement = VIDEO_MEASUREMENT.lock().await;
     let host_id = generate_identity("host.udp");
     let client_id = generate_identity("client.udp");
 
@@ -480,8 +487,9 @@ async fn udp_routes_preserve_boundaries_and_prioritize_control_under_video_burst
     t_sidecar.abort();
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[tokio::test]
 async fn weak_network_bbr_preserves_control_rtt_and_video_delivery() {
+    let _measurement = VIDEO_MEASUREMENT.lock().await;
     let host_id = generate_identity("host.weak");
     let client_id = generate_identity("client.weak");
 
@@ -604,6 +612,7 @@ async fn host_bridge_signals_session_end_and_clears_active_connection() {
 
     assert!(!host.is_closed());
     assert!(host.telemetry().quic.is_some());
+    assert!(host.final_path().is_none());
 
     client.shutdown().await;
     tokio::time::timeout(Duration::from_secs(2), host.wait_closed())
@@ -611,13 +620,21 @@ async fn host_bridge_signals_session_end_and_clears_active_connection() {
         .expect("host must observe client disconnect promptly");
     assert!(host.is_closed());
     assert!(host.telemetry().quic.is_none());
+    let path = host
+        .final_path()
+        .expect("capture path before releasing socket");
+    let metrics = host.telemetry().path_metrics(path);
+    assert!(metrics.starts_with("family=ipv4 mtu="));
+    assert!(metrics.contains(" control_drop=0 audio_drop=0"));
+    assert!(!metrics.contains("127.0.0.1"));
 
     host.shutdown().await;
     t_sidecar.abort();
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[tokio::test]
 async fn congested_link_sheds_video_and_preserves_control_priority() {
+    let _measurement = VIDEO_MEASUREMENT.lock().await;
     let host_id = generate_identity("host.cong");
     let client_id = generate_identity("client.cong");
 
@@ -674,6 +691,8 @@ async fn congested_link_sheds_video_and_preserves_control_priority() {
         .await;
     let video_rx = video.received.await.unwrap();
     let drops = host.telemetry().video;
+    assert!(drops.peak_queued_packets > 0);
+    assert!(drops.max_queue_wait_us > 0);
     assert!(
         video_rx > 0,
         "video must still deliver packets under congestion"

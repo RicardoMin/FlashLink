@@ -4,6 +4,11 @@
 //! Runs an identical multi-route workload (bursty 60fps video + 50Hz control RTT probes +
 //! 50Hz audio packets) over either `crates/wan-tunnel` (BBR / Cubic / NewReno) or an
 //! external legacy `wan_bridge` binary, optionally through a deterministic UDP impairment proxy.
+//! `--burst-factor N` multiplies the first frame each second at constant total bytes.
+//! `--frame-deadline-ms` measures complete frame delivery from source generation.
+//! `--dip-kbps N` lowers the rate during the middle third of a wan-tunnel run.
+//! `--probe-diagnostics` adds scheduling delays and QUIC route counters.
+//! `--workers N` fixes the benchmark worker count for scheduler comparisons.
 
 #[cfg(flashlink_ice_lab)]
 mod ice_lab;
@@ -13,6 +18,12 @@ mod identity;
 mod impairment;
 #[path = "bench/legacy.rs"]
 mod legacy;
+#[path = "bench/probes.rs"]
+mod probes;
+#[path = "bench/recovery.rs"]
+mod recovery;
+#[path = "bench/video.rs"]
+mod video;
 
 use flashlink_wan_tunnel::{
     ClientBridge, ClientBridgeConfig, CongestionControl, HostBridge, HostBridgeConfig, Identity,
@@ -40,6 +51,9 @@ struct BenchReport {
     jitter_ms: u64,
     loss_pct: f64,
     bandwidth_kbps: Option<u64>,
+    seed: u64,
+    burst_factor: u32,
+    frame_deadline_ms: u64,
     target_video_mbps: f64,
     duration_secs: u64,
     video_packet_bytes: usize,
@@ -49,6 +63,8 @@ struct BenchReport {
     video_delivery_pct: f64,
     video_goodput_mbps: f64,
     video_max_gap_ms: f64,
+    #[serde(flatten)]
+    video: video::Measurements,
     control_sent: u32,
     control_received: u32,
     control_delivery_pct: f64,
@@ -58,6 +74,8 @@ struct BenchReport {
     audio_sent: u32,
     audio_received: u32,
     audio_delivery_pct: f64,
+    audio_rtt_p50_ms: Option<f64>,
+    audio_rtt_p95_ms: Option<f64>,
     // Video flows host -> client. The route byte consumes part of the QUIC budget.
     quic_pmtu: Option<u16>,
     quic_max_datagram_size: Option<u32>,
@@ -65,6 +83,10 @@ struct BenchReport {
     quic_lost_packets: Option<u64>,
     host_video: Option<RouteSnapshot>,
     client_video_received_packets: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    recovery: Option<recovery::Report>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    probe_diagnostics: Option<probes::Report>,
     #[cfg(flashlink_ice_lab)]
     #[serde(flatten)]
     ice: Option<ice_lab::Measurements>,
@@ -76,11 +98,18 @@ struct Args {
     cc: CongestionControl,
     video_mbps: f64,
     video_packet_bytes: usize,
+    burst_factor: u32,
+    frame_deadline_ms: u64,
+    seed: u64,
     seconds: u64,
     one_way_ms: u64,
     jitter_ms: u64,
     loss_pct: f64,
     bandwidth_kbps: Option<u64>,
+    dip_kbps: Option<u64>,
+    dip: impairment::BandwidthDip,
+    probe_diagnostics: bool,
+    workers: Option<usize>,
 }
 
 impl Args {
@@ -94,7 +123,7 @@ impl Args {
             jitter: Duration::from_millis(self.jitter_ms),
             loss_rate: self.loss_pct / 100.0,
             bandwidth_kbps: self.bandwidth_kbps,
-            seed: 120,
+            seed: self.seed,
         })
     }
 
@@ -111,11 +140,18 @@ fn parse_args() -> Args {
         cc: CongestionControl::Bbr,
         video_mbps: 25.0,
         video_packet_bytes: 1120,
+        burst_factor: 1,
+        frame_deadline_ms: 50,
+        seed: 120,
         seconds: 4,
         one_way_ms: 0,
         jitter_ms: 0,
         loss_pct: 0.0,
         bandwidth_kbps: None,
+        dip_kbps: None,
+        dip: Default::default(),
+        probe_diagnostics: false,
+        workers: None,
     };
     let mut it = env::args().skip(1);
     while let Some(flag) = it.next() {
@@ -133,11 +169,17 @@ fn parse_args() -> Args {
             }
             "--video-mbps" => args.video_mbps = val().parse().unwrap(),
             "--packet-bytes" => args.video_packet_bytes = val().parse().unwrap(),
+            "--burst-factor" => args.burst_factor = val().parse().unwrap(),
+            "--frame-deadline-ms" => args.frame_deadline_ms = val().parse().unwrap(),
+            "--seed" => args.seed = val().parse().unwrap(),
             "--seconds" => args.seconds = val().parse().unwrap(),
             "--one-way-ms" => args.one_way_ms = val().parse().unwrap(),
             "--jitter-ms" => args.jitter_ms = val().parse().unwrap(),
             "--loss-pct" => args.loss_pct = val().parse().unwrap(),
             "--bandwidth-kbps" => args.bandwidth_kbps = Some(val().parse().unwrap()),
+            "--dip-kbps" => args.dip_kbps = Some(val().parse().unwrap()),
+            "--probe-diagnostics" => args.probe_diagnostics = true,
+            "--workers" => args.workers = Some(val().parse().unwrap()),
             other => panic!("unknown flag {other}"),
         }
     }
@@ -155,6 +197,15 @@ fn parse_args() -> Args {
         "--seconds must be positive and the video packet count must fit in u32"
     );
     assert!(
+        (1..FPS).contains(&args.burst_factor)
+            && args.packets_per_frame() * (FPS - args.burst_factor) >= FPS - 1,
+        "--burst-factor must be positive and leave at least one packet per other frame"
+    );
+    assert!(
+        (1..=2000).contains(&args.frame_deadline_ms),
+        "--frame-deadline-ms must be positive and fit within the two-second drain interval"
+    );
+    assert!(
         (0.0..=100.0).contains(&args.loss_pct),
         "--loss-pct must be in 0..=100"
     );
@@ -162,6 +213,19 @@ fn parse_args() -> Args {
         args.bandwidth_kbps != Some(0),
         "--bandwidth-kbps must be positive"
     );
+    assert!(
+        args.workers.is_none_or(|n| (1..=4).contains(&n)),
+        "--workers must be in 1..=4"
+    );
+    if let Some(rate) = args.dip_kbps {
+        assert!(
+            args.target == "wan-tunnel"
+                && args.seconds.is_multiple_of(3)
+                && rate > 0
+                && args.bandwidth_kbps.is_some_and(|normal| normal > rate),
+            "--dip-kbps requires wan-tunnel, --seconds divisible by 3, and 0 < dip < bandwidth"
+        );
+    }
     assert!(
         args.target != "paired-quic" || args.network_profile().is_none(),
         "paired-quic pins the UDP address; use wan-tunnel for proxy tests"
@@ -293,8 +357,8 @@ async fn receive_unique(
     expected: u32,
     deadline: Instant,
     mut on_packet: impl FnMut(&[u8], Instant),
-) -> io::Result<u32> {
-    let mut seen = vec![false; expected as usize];
+) -> io::Result<(u32, Vec<Option<Instant>>)> {
+    let mut arrivals = vec![None; expected as usize];
     let mut received = 0;
     let mut buf = vec![0u8; MAX_UDP_DATAGRAM + 1];
     while received < expected && Instant::now() < deadline {
@@ -305,13 +369,14 @@ async fn receive_unique(
             continue;
         }
         let seq = u32::from_be_bytes(buf[..4].try_into().unwrap()) as usize;
-        if let Some(false) = seen.get(seq) {
-            seen[seq] = true;
+        if let Some(slot @ None) = arrivals.get_mut(seq) {
+            let now = Instant::now();
+            *slot = Some(now);
             received += 1;
-            on_packet(&buf[..size], Instant::now());
+            on_packet(&buf[..size], now);
         }
     }
-    Ok(received)
+    Ok((received, arrivals))
 }
 
 async fn echo(socket: UdpSocket) {
@@ -328,25 +393,33 @@ async fn probes<const SIZE: usize>(
     count: u32,
     started: Instant,
     deadline: Instant,
-) -> io::Result<Vec<f64>> {
+) -> io::Result<(Vec<Option<f64>>, probes::Timing)> {
+    let mut timing = probes::Timing::default();
     let send = async {
         let mut packet = [0u8; SIZE];
         for seq in 0..count {
-            sleep_until((started + Duration::from_millis(seq as u64 * 20)).into()).await;
+            let scheduled = probes::scheduled(seq);
+            sleep_until((started + scheduled).into()).await;
             packet[..4].copy_from_slice(&seq.to_be_bytes());
-            packet[4..12].copy_from_slice(&(started.elapsed().as_nanos() as u64).to_be_bytes());
+            let elapsed = started.elapsed();
+            timing.sent(elapsed.saturating_sub(scheduled));
+            packet[4..12].copy_from_slice(&(elapsed.as_nanos() as u64).to_be_bytes());
             socket.send(&packet).await?;
         }
         Ok(())
     };
-    let mut rtts = Vec::with_capacity(count as usize);
+    let mut rtts = vec![None; count as usize];
+    let mut on_time = 0;
     let recv = receive_unique(&socket, SIZE, count, deadline, |packet, now| {
+        let seq = u32::from_be_bytes(packet[..4].try_into().unwrap());
         let nanos = u64::from_be_bytes(packet[4..12].try_into().unwrap());
         let rtt = (now - started).saturating_sub(Duration::from_nanos(nanos));
-        rtts.push(rtt.as_secs_f64() * 1000.0);
+        on_time += u32::from(probes::on_time(seq, now - started));
+        rtts[seq as usize] = Some(rtt.as_secs_f64() * 1000.0);
     });
     tokio::try_join!(send, recv)?;
-    Ok(rtts)
+    timing.replies_within_200ms = on_time;
+    Ok((rtts, timing))
 }
 
 async fn client_socket(base: u16, route: UdpRoute) -> io::Result<UdpSocket> {
@@ -363,8 +436,8 @@ async fn run_workload(host_base: u16, client_base: u16, args: &Args) -> io::Resu
     #[cfg(windows)]
     let _timer = impairment::timer::TimerPeriod::request();
     let total_frames = FPS * args.seconds as u32;
-    let pkts_per_frame = args.packets_per_frame();
-    let expected_video = total_frames * pkts_per_frame;
+    let plan = video::Plan::new(args.packets_per_frame(), args.burst_factor);
+    let expected_video = total_frames * args.packets_per_frame();
     let pkt_bytes = args.video_packet_bytes;
 
     let host_video =
@@ -384,14 +457,23 @@ async fn run_workload(host_base: u16, client_base: u16, args: &Args) -> io::Resu
     let audio_echo = tokio::spawn(echo(host_audio));
     let started = Instant::now();
     let duration = Duration::from_secs(args.seconds);
+    if let Some(rate) = args.dip_kbps {
+        let third = duration / 3;
+        args.dip
+            .set((started + third..started + third * 2, rate))
+            .unwrap();
+    }
     let deadline = started + duration + Duration::from_secs(2);
     let video_tx = tokio::spawn(async move {
         let mut sent = 0;
+        let mut seq = 0u32;
+        let mut generated = Vec::with_capacity(total_frames as usize);
         let mut packet = vec![0xEEu8; pkt_bytes];
         for frame in 0..total_frames {
-            for idx in 0..pkts_per_frame {
-                let seq = frame * pkts_per_frame + idx;
+            generated.push(Instant::now());
+            for _ in 0..plan.packets(frame) {
                 packet[..4].copy_from_slice(&seq.to_be_bytes());
+                seq += 1;
                 if host_video.send_to(&packet, peer).await.is_ok() {
                     sent += 1;
                 }
@@ -399,7 +481,7 @@ async fn run_workload(host_base: u16, client_base: u16, args: &Args) -> io::Resu
             let next = started + Duration::from_nanos((frame + 1) as u64 * 16_666_667);
             sleep_until(next.into()).await;
         }
-        sent
+        (sent, generated)
     });
 
     let video_rx = tokio::spawn(async move {
@@ -427,14 +509,21 @@ async fn run_workload(host_base: u16, client_base: u16, args: &Args) -> io::Resu
     let (tx, rx, ctrl, audio) = tokio::join!(video_tx, video_rx, ctrl, audio);
     ctrl_echo.abort();
     audio_echo.abort();
-    let sent = tx?;
+    let (sent, generated) = tx?;
     if sent == 0 {
         return Err(io::Error::other("video source sent no packets"));
     }
-    let (received, video_duration, max_gap) = rx??;
-    let mut rtts = ctrl??;
+    let ((received, arrivals), video_duration, max_gap) = rx??;
+    let (control, control_timing) = ctrl??;
+    let (audio, audio_timing) = audio??;
+    let recovery = args
+        .dip_kbps
+        .map(|rate| recovery::measure(args, rate, &generated, &arrivals, &control, &audio));
+    let mut rtts: Vec<_> = control.into_iter().flatten().collect();
     rtts.sort_by(f64::total_cmp);
-    let audio_rx = audio??.len() as u32;
+    let mut audio: Vec<_> = audio.into_iter().flatten().collect();
+    audio.sort_by(f64::total_cmp);
+    let audio_rx = audio.len() as u32;
     let elapsed = video_duration.max(duration).as_secs_f64();
     Ok(BenchReport {
         target: args.target.clone(),
@@ -447,6 +536,9 @@ async fn run_workload(host_base: u16, client_base: u16, args: &Args) -> io::Resu
         jitter_ms: args.jitter_ms,
         loss_pct: args.loss_pct,
         bandwidth_kbps: args.bandwidth_kbps,
+        seed: args.seed,
+        burst_factor: args.burst_factor,
+        frame_deadline_ms: args.frame_deadline_ms,
         target_video_mbps: args.video_mbps,
         duration_secs: args.seconds,
         video_packet_bytes: pkt_bytes,
@@ -456,6 +548,11 @@ async fn run_workload(host_base: u16, client_base: u16, args: &Args) -> io::Resu
         video_delivery_pct: received as f64 * 100.0 / sent as f64,
         video_goodput_mbps: received as f64 * pkt_bytes as f64 * 8.0 / (elapsed * 1_000_000.0),
         video_max_gap_ms: max_gap.as_secs_f64() * 1000.0,
+        video: plan.measure(
+            &generated,
+            &arrivals,
+            Duration::from_millis(args.frame_deadline_ms),
+        ),
         control_sent: count,
         control_received: rtts.len() as u32,
         control_delivery_pct: rtts.len() as f64 * 100.0 / count as f64,
@@ -465,12 +562,20 @@ async fn run_workload(host_base: u16, client_base: u16, args: &Args) -> io::Resu
         audio_sent: count,
         audio_received: audio_rx,
         audio_delivery_pct: audio_rx as f64 * 100.0 / count as f64,
+        audio_rtt_p50_ms: percentile(&audio, 0.50),
+        audio_rtt_p95_ms: percentile(&audio, 0.95),
         quic_pmtu: None,
         quic_max_datagram_size: None,
         quic_max_udp_payload_bytes: None,
         quic_lost_packets: None,
         host_video: None,
         client_video_received_packets: None,
+        recovery,
+        probe_diagnostics: args.probe_diagnostics.then(|| probes::Report {
+            workers: tokio::runtime::Handle::current().metrics().num_workers(),
+            control: control_timing,
+            audio: audio_timing,
+        }),
         #[cfg(flashlink_ice_lab)]
         ice: None,
     })
@@ -478,6 +583,11 @@ async fn run_workload(host_base: u16, client_base: u16, args: &Args) -> io::Resu
 
 fn record_quic(report: &mut BenchReport, host: &HostBridge, client: &ClientBridge) {
     let tel = host.telemetry();
+    let client = client.telemetry();
+    if let Some(probes) = report.probe_diagnostics.as_mut() {
+        probes.control.counters(&client.control, &tel.control);
+        probes.audio.counters(&client.audio, &tel.audio);
+    }
     if let Some(path) = tel.quic {
         report.quic_pmtu = Some(path.current_mtu);
         report.quic_max_datagram_size = Some(path.max_datagram_size);
@@ -485,12 +595,22 @@ fn record_quic(report: &mut BenchReport, host: &HostBridge, client: &ClientBridg
         report.quic_lost_packets = Some(path.lost_packets);
     }
     report.host_video = Some(tel.video);
-    report.client_video_received_packets = Some(client.telemetry().video.recv_packets);
+    report.client_video_received_packets = Some(client.video.recv_packets);
 }
 
-#[tokio::main(flavor = "multi_thread", worker_threads = 4)]
-async fn main() -> io::Result<()> {
+fn main() -> io::Result<()> {
     let args = parse_args();
+    let workers = args
+        .workers
+        .unwrap_or_else(|| flashlink_wan_tunnel::runtime_worker_threads(4));
+    tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(workers)
+        .enable_all()
+        .build()?
+        .block_on(benchmark(args))
+}
+
+async fn benchmark(args: Args) -> io::Result<()> {
     let profile = args.network_profile();
     let host_base = find_free_base_port(44100);
     let client_base = find_free_base_port(host_base + 64);
@@ -524,7 +644,14 @@ async fn main() -> io::Result<()> {
             .unwrap();
 
             let proxy = if let Some(profile) = profile {
-                Some(UdpImpairmentProxy::start(host.local_addr(), profile).await?)
+                Some(
+                    UdpImpairmentProxy::start_with_dip(
+                        host.local_addr(),
+                        profile,
+                        args.dip.clone(),
+                    )
+                    .await?,
+                )
             } else {
                 None
             };
@@ -616,9 +743,10 @@ mod tests {
         let recv = receive_unique(&rx, 4, 2, deadline, |packet, _| {
             ids.push(u32::from_be_bytes(packet.try_into().unwrap()));
         });
-        let (received, _) = tokio::try_join!(recv, send)?;
+        let ((received, arrivals), _) = tokio::try_join!(recv, send)?;
         assert_eq!(received, 2);
         assert_eq!(ids, [1, 0]);
+        assert!(arrivals[1] < arrivals[0]);
         Ok(())
     }
 }
