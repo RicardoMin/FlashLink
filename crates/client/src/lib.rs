@@ -2,13 +2,18 @@
 //! decoded stream: the Moonlight activity also handles pairing and app selection.
 pub mod discovery;
 pub mod pairing;
+mod resolver;
 pub mod session;
+pub mod transport;
 
 use std::net::IpAddr;
 use std::sync::Mutex;
 
 #[cfg(target_os = "android")]
 mod quic;
+
+#[cfg(any(test, all(target_os = "android", target_arch = "x86_64")))]
+mod android_alloc;
 
 const INVALID: i64 = -1;
 const BUSY: i64 = -2;

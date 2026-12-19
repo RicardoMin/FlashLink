@@ -72,6 +72,8 @@ public final class FlashLinkSessionActivity extends Activity {
     private boolean resumed;
     private final FlashLinkReconnect recovery = new FlashLinkReconnect();
     private final Runnable recoveryTimeout = this::expireRecovery;
+    private final Runnable recoveryAttempt = this::startRecoveryAttempt;
+    private boolean retryOnResume;
     private boolean gameOpen;
     private boolean useIce;
     private Intent ready;
@@ -657,7 +659,7 @@ public final class FlashLinkSessionActivity extends Activity {
             }
             // High-quality 7.1 may exceed the direct ICE datagram budget
             // even before RTP and encryption. Do not silently lose audio.
-            if (experiment != null && experiment.ice
+            if (experiment != null && experiment.ice && !experiment.automatic
                     && PreferenceConfiguration.readPreferences(this).audioConfiguration.channelCount > 6) {
                 throw new UserVisibleError("QUIC ICE 测试暂不支持 7.1 声道。请选择立体声或 5.1 声道，或关闭该测试。");
             }
@@ -674,7 +676,8 @@ public final class FlashLinkSessionActivity extends Activity {
             // A locate miss only retries that lookup, without repeating discovery or trying
             // another route. Reload the pairing and settings even on those retries.
             boolean forcedTest = experiment != null && !experiment.automatic;
-            boolean tryKnownAddresses = !forcedTest && !recovery.waitingForRegistration()
+            boolean tryKnownAddresses = !forcedTest && recovery.relayReason() == null
+                    && !recovery.waitingForRegistration()
                     && FlashLinkWanProbe.tryKnownAddresses(useIce, turn);
             if (recovery.attempts > 1 && tryKnownAddresses) {
                 try {
@@ -765,7 +768,8 @@ public final class FlashLinkSessionActivity extends Activity {
                     FlashLinkWanRoute first = newWanRoute(paired, identity);
                     attempt = first;
                     String path = forcedTest ? "path_fallback=none" : FlashLinkWanProbe.pathFallback(useIce, turn);
-                    first.diagnostic.mark(path);
+                    if (recovery.relayReason() == null) first.diagnostic.mark(path);
+                    String prior = experiment != null && experiment.mixed(turn) ? "previous_" + path : path;
                     String uuid = saved.uuid;
                     ComputerDatabaseManager pairedDevices = database;
                     byte[] scope = experiment != null && experiment.automatic
@@ -773,7 +777,7 @@ public final class FlashLinkSessionActivity extends Activity {
                                     configuredAddress, experiment) : null;
                     FlashLinkWanRoute.Opened opened = first.openPreferred(experiment, turn, signal,
                             this::setProgressDetail, () -> newFallbackRoute(first, pairedDevices, paired,
-                                    digest, uuid, scope, path));
+                                    digest, uuid, scope, prior));
                     attempt = opened.route;
                     address = opened.address;
                     bridged = true;
@@ -1017,7 +1021,9 @@ public final class FlashLinkSessionActivity extends Activity {
             expireRecovery();
         } else if (result == FlashLinkGame.NETWORK_LOST && data != null) {
             long deadline = data.getLongExtra(FlashLinkGame.DEADLINE, 0);
-            if (recovery.deadline != deadline) recovery.interrupted(SystemClock.elapsedRealtime(), deadline);
+            if (recovery.deadline != deadline)
+                recovery.interrupted(data.getLongExtra(FlashLinkGame.INTERRUPTED_AT, 0), deadline);
+            recovery.requestRelay(data.getStringExtra(FlashLinkGame.RELAY_REASON));
             scheduleRecovery();
         } else {
             finish();
@@ -1035,22 +1041,30 @@ public final class FlashLinkSessionActivity extends Activity {
         hidePin();
         hideRetry();
         updatePhase(Phase.CONNECTING);
-        setStatus("连接中断，正在尝试重连…");
-        setDetail("正在重新查找已配对电脑的可用连接");
+        boolean relay = recovery.relayReason() != null;
+        setStatus(relay ? "正在通过个人 TURN 重新连接…" : "连接中断，正在尝试重连…");
+        setDetail("direct_degraded".equals(recovery.relayReason()) ? "直连持续丢帧，正在切换线路"
+                : "正在重新查找已配对电脑的可用连接");
         closeButton.setText("取消重连");
+        retryOnResume = false;
+        handler.removeCallbacks(recoveryAttempt);
         handler.removeCallbacks(recoveryTimeout);
         handler.postDelayed(recoveryTimeout, recovery.deadline - now);
-        if (delay < 0) return;
-        handler.postDelayed(() -> {
-            if (stopped || !resumed) return;
-            if (SystemClock.elapsedRealtime() >= recovery.deadline) {
-                expireRecovery();
-                return;
-            }
-            recovery.attempts++;
-            Log.i(FlashLinkGame.LOG, "RETRY_ATTEMPT");
-            new Thread(this::connect, "FlashLink reconnect").start();
-        }, delay);
+        if (delay >= 0) handler.postDelayed(recoveryAttempt, delay);
+    }
+
+    private void startRecoveryAttempt() {
+        if (stopped || isFinishing() || gameOpen) return;
+        // An immediate relay handoff can arrive before onResume.
+        retryOnResume = !resumed;
+        if (retryOnResume) return;
+        if (SystemClock.elapsedRealtime() >= recovery.deadline) {
+            expireRecovery();
+            return;
+        }
+        recovery.attempts++;
+        Log.i(FlashLinkGame.LOG, "RETRY_ATTEMPT");
+        new Thread(this::connect, "FlashLink reconnect").start();
     }
 
     private void expireRecovery() {
@@ -1102,6 +1116,7 @@ public final class FlashLinkSessionActivity extends Activity {
         if (rendererProbe != null) rendererProbe.onResume();
         resumed = true;
         applyMotion();
+        if (retryOnResume) startRecoveryAttempt();
         openIfResumed();
     }
     @Override protected void onPause() {

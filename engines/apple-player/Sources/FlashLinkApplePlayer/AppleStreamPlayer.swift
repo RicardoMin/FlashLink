@@ -216,6 +216,15 @@ private final class PlayerSessionCoordinator: @unchecked Sendable {
         group?.wait()
     }
 
+    private func enableInputIfCurrent(token: UInt64) {
+        inputController.enableIfCurrent {
+            stateLock.lock()
+            defer { stateLock.unlock() }
+            guard let session = activeSession, session.token == token else { return false }
+            return session.acceptingInput && !session.stopRequested && !session.isBackgroundSuspended
+        }
+    }
+
     func handleDidEnterBackground() {
         inputController.setInputEnabled(false)
 
@@ -239,7 +248,6 @@ private final class PlayerSessionCoordinator: @unchecked Sendable {
         // cannot be deadlocked by a slow or paused UI presenter.
         presenter.suspendForBackground(sessionToken: target.token)
 
-        var didSuspendMedia = false
         mediaControlLock.lock()
         stateLock.lock()
         let stillMatchingSuspend = (activeSession?.token == target.token &&
@@ -253,13 +261,9 @@ private final class PlayerSessionCoordinator: @unchecked Sendable {
             inputController.setInputEnabled(false)
             decoder.suspendForBackground()
             audioRenderer.suspendForBackground()
-            didSuspendMedia = true
-        }
-        mediaControlLock.unlock()
-
-        if didSuspendMedia {
             emit(.backgroundSuspended(attemptId: target.attemptId, timestampNs: clock.nowNanoseconds()))
         }
+        mediaControlLock.unlock()
     }
 
     func handleWillEnterForeground() {
@@ -282,48 +286,35 @@ private final class PlayerSessionCoordinator: @unchecked Sendable {
         // will be caught under `mediaControlLock` before touching decoder, audio, core, or input.
         presenter.resumeFromBackground(sessionToken: target.token)
 
-        var shouldEnableInput = false
-        var didResume = false
-        var requestedIDR = false
-
         mediaControlLock.lock()
+        defer { mediaControlLock.unlock() }
         stateLock.lock()
-        if let session = activeSession,
-           session.token == target.token,
-           (session.phase == .starting || session.phase == .established),
-           !session.stopRequested,
-           !session.isBackgroundSuspended,
-           session.backgroundEpoch == target.epoch {
-            let isEstablished = (session.phase == .established)
-            session.acceptingInput = isEstablished
-            if isEstablished && session.timeline.firstFramePresentedAtNs != nil {
-                session.awaitingResumeFirstFrame = true
-            }
-            shouldEnableInput = isEstablished
-            requestedIDR = isEstablished
-            didResume = true
+        guard let session = activeSession,
+              session.token == target.token,
+              (session.phase == .starting || session.phase == .established),
+              !session.stopRequested, !session.isBackgroundSuspended,
+              session.backgroundEpoch == target.epoch else {
+            stateLock.unlock()
+            return
         }
+        let established = session.phase == .established
+        session.acceptingInput = established
+        session.awaitingResumeFirstFrame = established && session.timeline.firstFramePresentedAtNs != nil
         stateLock.unlock()
 
-        if didResume {
-            decoder.resumeFromBackground()
-            audioRenderer.resumeFromBackground()
-            if requestedIDR {
-                backend.requestIdrFrame()
-            }
-            if shouldEnableInput {
-                inputController.setInputEnabled(true)
-            }
-        }
-        mediaControlLock.unlock()
-
-        guard didResume else { return }
-
+        // Enqueue the waiting state before resuming decode: an immediate IDR can
+        // otherwise publish the new frame first and leave the UI stuck waiting.
         emit(.foregroundResumed(
             attemptId: target.attemptId,
-            requestedIDR: requestedIDR,
+            requestedIDR: established,
             timestampNs: clock.nowNanoseconds()
         ))
+        decoder.resumeFromBackground()
+        audioRenderer.resumeFromBackground()
+        if established && isTokenCurrentAndActive(target.token) {
+            backend.requestIdrFrame()
+            enableInputIfCurrent(token: target.token)
+        }
     }
 
     var resourceDiagnostics: PlayerResourceDiagnostics {
@@ -431,7 +422,7 @@ private final class PlayerSessionCoordinator: @unchecked Sendable {
         stateLock.unlock()
 
         if shouldEnableInputAfterStart {
-            inputController.setInputEnabled(true)
+            enableInputIfCurrent(token: session.token)
         }
 
         if let failureToEmit {
@@ -651,7 +642,7 @@ private final class PlayerSessionCoordinator: @unchecked Sendable {
                 self.stateLock.unlock()
 
                 if enabledInput {
-                    self.inputController.setInputEnabled(true)
+                    self.enableInputIfCurrent(token: cbToken)
                 }
 
                 if let elapsedMs {

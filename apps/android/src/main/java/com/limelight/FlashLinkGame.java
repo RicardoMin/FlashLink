@@ -21,6 +21,7 @@ import android.widget.Toast;
 
 import com.limelight.binding.audio.AndroidAudioRenderer;
 import com.limelight.nvstream.NvConnection;
+import com.limelight.nvstream.StreamConfiguration;
 import com.limelight.nvstream.input.KeyboardPacket;
 import com.limelight.nvstream.jni.MoonBridge;
 import com.limelight.preferences.PreferenceConfiguration;
@@ -37,6 +38,8 @@ import java.util.function.Consumer;
 /** Thin shell around Moonlight's real Activity and its native callbacks. */
 public final class FlashLinkGame extends Game {
     static final String DEADLINE = "dev.flashlink.recoveryDeadline";
+    static final String INTERRUPTED_AT = "dev.flashlink.interruptedAt";
+    static final String RELAY_REASON = "dev.flashlink.relayReason";
     static final String WAN_BRIDGE = "dev.flashlink.wanBridge";
     static final String PUBLIC_DIRECT = "dev.flashlink.publicDirect";
     static final int NETWORK_LOST = RESULT_FIRST_USER + 1;
@@ -51,8 +54,13 @@ public final class FlashLinkGame extends Game {
     private static final String LOCK_ON_PRIVACY_EXIT = "flashlink_lock_on_privacy_exit";
     private final Handler timer = new Handler();
     private final Runnable expire = () -> endWith(EXPIRED, 0);
+    private final Runnable tunnelCheck = this::checkPlaybackTunnel;
+    private boolean manualExit;
     private long recoveryDeadline;
+    private long interruptedAt;
     private final FlashLinkReconnect.PlaybackLoss playbackLoss = new FlashLinkReconnect.PlaybackLoss();
+    private final FlashLinkReconnect.RelayHealth relayHealth = new FlashLinkReconnect.RelayHealth();
+    private boolean degradedDirect;
     private long startedAt;
     private boolean switchingToIce;
     private boolean foreground;
@@ -383,6 +391,7 @@ public final class FlashLinkGame extends Game {
     }
 
     private void closeLiveSettings() {
+        timer.removeCallbacks(tunnelCheck);
         cancelVirtualMatch();
         displays.menu(false);
         timer.removeCallbacks(displayPoll);
@@ -425,15 +434,19 @@ public final class FlashLinkGame extends Game {
         }
     }
 
-    static int maxStreamPacketSizeForPath(String quicPath) {
-        // ICE caps QUIC UDP payloads at 1200. Leave space for QUIC, the
-        // tunnel route byte and RTP even when Android sees loopback as LAN.
-        return "ice_direct".equals(quicPath) || "personal_turn".equals(quicPath) ? 1024 : DEFAULT_STREAM_PACKET_SIZE;
+    static StreamConfiguration.Builder streamConfigurationForPlayback(String id) {
+        StreamConfiguration.Builder config = defaultStreamConfiguration();
+        int packetSize = FlashLinkWanRoute.quicPlaybackPacketSize(id);
+        if (packetSize != 0) {
+            // AUTO would replace the verified budget with 1024 for every loopback host.
+            config.setRemoteConfiguration(StreamConfiguration.STREAM_CFG_REMOTE).setMaxPacketSize(packetSize);
+            FlashLinkWanRoute.playbackEvent(id, "quic_video_packet_size=" + packetSize);
+        }
+        return config;
     }
 
-    @Override protected int maxStreamPacketSize() {
-        return maxStreamPacketSizeForPath(
-                FlashLinkWanRoute.quicPlaybackPath(getIntent().getStringExtra(WAN_BRIDGE)));
+    @Override protected StreamConfiguration.Builder newStreamConfiguration() {
+        return streamConfigurationForPlayback(getIntent().getStringExtra(WAN_BRIDGE));
     }
 
     @Override protected void showConnectionProgress() {
@@ -482,6 +495,7 @@ public final class FlashLinkGame extends Game {
             if (connectingScreen != null && activeQuality == null) connectingScreen.awaitFirstFrame(desktopRestricted);
             Log.i(LOG, recoveryDeadline == 0 ? "STREAM_STARTED" : "STREAM_RESUMED");
             FlashLinkWanRoute.playbackEvent(getIntent().getStringExtra(WAN_BRIDGE), "stream_started");
+            watchPlaybackTunnel();
             if (privacyLease == null) privacyLease = startLease(null);
             else privacyLease.connected();
             if (!managedAudio() && recoveryDeadline == 0) {
@@ -737,7 +751,7 @@ public final class FlashLinkGame extends Game {
             FlashLinkStreamMetrics.VideoWindow window = new FlashLinkStreamMetrics.VideoWindow(
                     windowMs, received, rendered, lost, decodeMs, videoBytes);
             if (streamStatus != null) streamStatus.onSample(window.renderedFps(), sampledAt);
-            boolean busy = !foreground || isFinishing() || isDestroyed() || switchingToIce || desktopRestricted
+            boolean busy = !foreground || isFinishing() || isDestroyed() || switchingToIce || manualExit || desktopRestricted
                     || privacy.leaving() || privacy.state() == FlashLinkPrivacyControl.State.PREPARING
                     || displays.pending() || qualityOpen || requestedQuality != null || waitingForSetting()
                     || SystemClock.uptimeMillis() - sampledAt >= 1000;
@@ -746,6 +760,15 @@ public final class FlashLinkGame extends Game {
                     + " auto=" + adaptiveBitrate.enabled() + " ceiling=" + adaptiveBitrate.ceiling()
                     + " confirmed=" + adaptiveBitrate.confirmed() + " recommended=" + recommended
                     + " pending=" + adaptiveBitrate.pending());
+            String room = getIntent().getStringExtra(WAN_BRIDGE);
+            boolean eligible = !busy && !isInPictureInPictureMode() && hasWindowFocus()
+                    && keyRecording == null && privacy.state() == FlashLinkPrivacyControl.State.OFF
+                    && privacy.notice() == FlashLinkPrivacyControl.Notice.NONE
+                    && adaptiveBitrate.pending() == 0 && startedAt > 0
+                    && SystemClock.elapsedRealtime() - startedAt >= FlashLinkReconnect.WINDOW_MS
+                    && FlashLinkWanRoute.maySwitchLive(room);
+            if (relayHealth.degraded(sampledAt, window, activeQuality.fps, poorConnection, eligible))
+                switchToPersonalRelay(room);
         });
     }
 
@@ -907,7 +930,7 @@ public final class FlashLinkGame extends Game {
     @Override public void connectionTerminated(int code) {
         runOnUiThread(() -> {
             if (isFinishing() || isDestroyed() || switchingToIce) return;
-            if (privacy.leaving()) {
+            if (manualExit || privacy.leaving()) {
                 closeLiveSettings();
                 closeLease(true);
                 finish();
@@ -928,7 +951,10 @@ public final class FlashLinkGame extends Game {
                 switchToIce();
                 return;
             }
-            if (!FlashLinkReconnect.transportLost(code) || (startedAt == 0 && recoveryDeadline == 0)) {
+            boolean lostBeforeStart = startedAt == 0 && recoveryDeadline == 0;
+            boolean canRelay = lostBeforeStart && (code > 0 || code == -100)
+                    && FlashLinkWanRoute.maySwitchLive(getIntent().getStringExtra(WAN_BRIDGE));
+            if (!FlashLinkReconnect.transportLost(code) || (lostBeforeStart && !canRelay)) {
                 timer.removeCallbacks(expire);
                 // Upstream collects connectivity diagnostics before displaying its error screen.
                 new Thread(() -> super.connectionTerminated(code), "FlashLink stream error").start();
@@ -943,9 +969,11 @@ public final class FlashLinkGame extends Game {
         runOnUiThread(() -> { if (startedAt == 0) closeLease(false); });
         boolean rtsp = (ports & MoonBridge.ML_PORT_FLAG_TCP_48010) != 0;
         boolean control = (ports & MoonBridge.ML_PORT_FLAG_UDP_47999) != 0;
-        if (canRetryPublicRoute() && FlashLinkReconnect.retryPublicHandshake(rtsp, control, error)) {
+        boolean networkError = FlashLinkReconnect.retryHandshake(rtsp, control, error);
+        if (networkError && canRetryPublicRoute()) {
             runOnUiThread(this::switchToIce);
-        } else if (recoveryDeadline > 0 && ports != 0 && FlashLinkReconnect.retryRecoveryHandshake(error)) {
+        } else if (networkError && (recoveryDeadline > 0
+                || FlashLinkWanRoute.maySwitchLive(getIntent().getStringExtra(WAN_BRIDGE)))) {
             runOnUiThread(this::transportInterrupted);
         } else {
             timer.removeCallbacks(expire);
@@ -958,16 +986,68 @@ public final class FlashLinkGame extends Game {
     }
 
     private void switchToIce() {
-        if (switchingToIce || isFinishing() || isDestroyed()) return;
+        if (manualExit || switchingToIce || isFinishing() || isDestroyed()) return;
         cancelVirtualMatch();
         switchingToIce = true;
         stopConnectionForQuality(() -> endWith(RETRY_WITH_ICE, 0));
     }
 
+    private void switchToPersonalRelay(String room) {
+        if (FlashLinkWanRoute.playbackRecovery(room) != FlashLinkWanRoute.Recovery.PERSONAL) return;
+        FlashLinkWanRoute.playbackEvent(room, "direct_sustained_loss");
+        degradedDirect = true;
+        stopForRecovery();
+    }
+
+    // The native QUIC timeout can precede Moonlight's control timeout.
+    // Do not depend on a decoder callback when the entire path is silent.
+    private void watchPlaybackTunnel() {
+        timer.removeCallbacks(tunnelCheck);
+        if (startedAt > 0 && foreground && !switchingToIce && !manualExit
+                && !privacySender.isShutdown()
+                && FlashLinkWanRoute.quicPlaybackPath(getIntent().getStringExtra(WAN_BRIDGE)) != null)
+            timer.postDelayed(tunnelCheck, 500);
+    }
+
+    private void checkPlaybackTunnel() {
+        if (!foreground || switchingToIce || manualExit || isFinishing() || isDestroyed()
+                || privacy.leaving() || privacySender.isShutdown()) return;
+        String room = getIntent().getStringExtra(WAN_BRIDGE);
+        switch (FlashLinkWanRoute.playbackStatus(room)) {
+            case WAIT:
+                timer.postDelayed(tunnelCheck, 500);
+                break;
+            case LOST:
+                FlashLinkWanRoute.playbackEvent(room, "quic_transport_lost");
+                stopForRecovery();
+                break;
+            case STOP:
+                FlashLinkWanRoute.playbackEvent(room, "quic_transport_ended");
+                switchingToIce = true;
+                releaseControls();
+                closeLiveSettings();
+                closeLease(true);
+                stopConnectionForQuality(() -> showConnectionFailure(
+                        "QUIC 连接已终止", "请核对配对身份和电脑端授权后重新连接。"));
+                break;
+        }
+    }
+
+    private void stopForRecovery() {
+        interruptedAt = SystemClock.elapsedRealtime();
+        switchingToIce = true;
+        releaseControls();
+        closeLiveSettings();
+        closeLease(false);
+        stopConnectionForQuality(this::transportInterrupted);
+    }
+
     private void transportInterrupted() {
-        if (isFinishing() || isDestroyed()) return;
+        if (isFinishing() || isDestroyed() || manualExit || privacy.leaving()) return;
+        if (interruptedAt == 0) interruptedAt = SystemClock.elapsedRealtime();
+        timer.removeCallbacks(tunnelCheck);
         timer.removeCallbacks(expire);
-        playbackLoss.record(SystemClock.elapsedRealtime(), startedAt, recoveryDeadline,
+        playbackLoss.record(interruptedAt, startedAt, recoveryDeadline,
                 getIntent().hasExtra(WAN_BRIDGE));
         Log.i(LOG, "STREAM_INTERRUPTED");
         returnInterruptedPlayback();
@@ -976,10 +1056,6 @@ public final class FlashLinkGame extends Game {
     private boolean returnInterruptedPlayback() {
         long deadline = playbackLoss.takeDeadline(foreground);
         if (deadline == 0) return false;
-        if (FlashLinkWanRoute.playbackRejected(getIntent().getStringExtra(WAN_BRIDGE))) {
-            showConnectionFailure("QUIC 连接已终止", "请核对配对身份和电脑端授权后重新连接。");
-            return true;
-        }
         endWith(SystemClock.elapsedRealtime() >= deadline ? EXPIRED : NETWORK_LOST, deadline);
         return true;
     }
@@ -987,7 +1063,19 @@ public final class FlashLinkGame extends Game {
     private void endWith(int result, long deadline) {
         if (isFinishing() || isDestroyed()) return;
         releaseControls();
-        setResult(result, new Intent().putExtra(DEADLINE, deadline));
+        Intent outcome = new Intent().putExtra(DEADLINE, deadline);
+        if (result == NETWORK_LOST) {
+            outcome.putExtra(INTERRUPTED_AT, interruptedAt);
+            FlashLinkWanRoute.Recovery action = FlashLinkWanRoute.finishForRecovery(
+                    getIntent().getStringExtra(WAN_BRIDGE));
+            if (action == FlashLinkWanRoute.Recovery.STOP) {
+                showConnectionFailure("QUIC 连接已终止", "请核对配对身份和电脑端授权后重新连接。");
+                return;
+            }
+            if (action.reason != null)
+                outcome.putExtra(RELAY_REASON, degradedDirect ? "direct_degraded" : action.reason);
+        }
+        setResult(result, outcome);
         finish();
     }
 
@@ -1284,7 +1372,9 @@ public final class FlashLinkGame extends Game {
     }
 
     void leaveStream() {
-        if (privacy.leaving()) return;
+        if (manualExit || privacy.leaving()) return;
+        manualExit = true;
+        timer.removeCallbacks(tunnelCheck);
         releaseControls();
         Log.i(LOG, "MANUAL_EXIT");
         if (startedAt != 0 && privacyLease != null && !privacySender.isShutdown()) {
@@ -1317,6 +1407,7 @@ public final class FlashLinkGame extends Game {
         foreground = true;
         setUsbGamepadForwarding(hasWindowFocus());
         if (returnInterruptedPlayback()) return;
+        watchPlaybackTunnel();
         privacy.foreground(true);
         controlMenuChanged();
         refreshStatusOverlay();
@@ -1337,6 +1428,8 @@ public final class FlashLinkGame extends Game {
     }
     @Override protected void onPause() {
         foreground = false;
+        timer.removeCallbacks(tunnelCheck);
+        relayHealth.reset();
         adaptiveBitrate.resetWindows();
         privacy.foreground(false);
         controlMenuChanged();

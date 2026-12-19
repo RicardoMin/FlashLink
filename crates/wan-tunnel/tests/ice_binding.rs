@@ -3,8 +3,13 @@
 #[path = "common/identity.rs"]
 mod identity;
 #[cfg(feature = "native-ice")]
+#[path = "ice_binding/observed.rs"]
+mod observed;
+#[cfg(feature = "native-ice")]
 #[path = "ice_binding/turn.rs"]
 mod turn;
+#[path = "common/video.rs"]
+mod video;
 
 use flashlink_wan_signaling::{valid_sdp, Envelope};
 use flashlink_wan_tunnel::{
@@ -17,6 +22,7 @@ use quinn::{AsyncUdpSocket, Runtime, UdpPoller};
 use std::io::{self, IoSliceMut};
 use std::net::{Ipv4Addr, SocketAddr, UdpSocket as StdUdp};
 use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::task::{Context, Poll};
 use std::time::Duration;
@@ -212,6 +218,7 @@ fn network_ice_requires_paired_pins_and_an_unmodified_offer_and_answer() {
 struct Path {
     socket: Arc<dyn AsyncUdpSocket>,
     peer: SocketAddr,
+    blackhole: AtomicBool,
 }
 
 impl NominatedIce for Path {
@@ -228,6 +235,9 @@ impl AsyncUdpSocket for Path {
     fn try_send(&self, transmit: &Transmit<'_>) -> io::Result<()> {
         assert_eq!(transmit.destination, self.peer);
         assert!(transmit.contents.len() <= 1200);
+        if self.blackhole.load(Ordering::Relaxed) {
+            return Ok(());
+        }
         self.socket.try_send(transmit)
     }
 
@@ -259,10 +269,12 @@ fn paths() -> (Arc<Path>, Arc<Path>) {
         Arc::new(Path {
             socket: h,
             peer: client,
+            blackhole: AtomicBool::new(false),
         }),
         Arc::new(Path {
             socket: c,
             peer: host,
+            blackhole: AtomicBool::new(false),
         }),
     )
 }
@@ -329,6 +341,7 @@ async fn reject_changed_nomination_and_cross_transport_before_sending() {
     let replaced = Arc::new(Path {
         socket: other.socket.clone(),
         peer: c.peer,
+        blackhole: AtomicBool::new(false),
     });
     assert!(matches!(
         connect(replaced, pair()).await,
@@ -374,6 +387,95 @@ async fn same_pins_and_ports_but_different_signed_ice_credentials_fail_bind() {
     server.shutdown().await;
 }
 
+// Exercise both directions of the upgrade with real TLS, signed BIND/READY
+// and a loss switch below QUIC. Local UDP sends keep succeeding throughout.
+async fn check_idle_loss(new_host: bool, new_client: bool, first_port: u16) {
+    let (h, c) = paths();
+    let (_permit, authorized) = watch::channel(true);
+    let sidecar = TcpListener::bind((IP, 0)).await.unwrap();
+    let mut cfg = host_config(&h, sidecar.local_addr().unwrap().port());
+    if new_host {
+        cfg.tuning = TransportTuning {
+            require_host_loopback_source: cfg.tuning.require_host_loopback_source,
+            ..TransportTuning::paired_streaming()
+        };
+    }
+    let mut client_cfg = client_config(&c);
+    if new_client {
+        client_cfg.tuning = TransportTuning::paired_streaming();
+    }
+    let base = (first_port..first_port + 500)
+        .find(|&port| {
+            TcpRoute::ALL
+                .iter()
+                .all(|r| std::net::TcpListener::bind((IP, r.port(port))).is_ok())
+                && UdpRoute::ALL
+                    .iter()
+                    .all(|r| StdUdp::bind((IP, r.port(port))).is_ok())
+        })
+        .unwrap();
+    client_cfg.base_port = base;
+    let room = || session(&h, &c, BASE, "live");
+    let server = HostBridge::start_ice(&host().tunnel(), cfg, h.clone(), room(), authorized)
+        .await
+        .unwrap();
+    let viewer = ClientBridge::connect_ice(&client().tunnel(), client_cfg, c.clone(), room())
+        .await
+        .unwrap();
+    let cut = |lost| {
+        h.blackhole.store(lost, Ordering::Relaxed);
+        c.blackhole.store(lost, Ordering::Relaxed);
+    };
+    let (mut player, mut sender) = timeout(Duration::from_secs(3), async {
+        let mut player = TcpStream::connect((IP, TcpRoute::Session.port(base)))
+            .await
+            .unwrap();
+        player.write_u8(1).await.unwrap();
+        let (mut sender, _) = sidecar.accept().await.unwrap();
+        assert_eq!(sender.read_u8().await.unwrap(), 1);
+        (player, sender)
+    })
+    .await
+    .unwrap();
+    // Long application silence must not be mistaken for a dead peer.
+    tokio::time::sleep(Duration::from_secs(6)).await;
+    cut(true);
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert_eq!(viewer.close_reason(), None);
+    cut(false);
+    timeout(Duration::from_secs(3), async {
+        sender.write_u8(2).await.unwrap();
+        assert_eq!(player.read_u8().await.unwrap(), 2);
+        player.write_u8(3).await.unwrap();
+        assert_eq!(sender.read_u8().await.unwrap(), 3);
+    })
+    .await
+    .unwrap();
+    let start = std::time::Instant::now();
+    cut(true);
+    timeout(Duration::from_secs(11), viewer.wait_closed())
+        .await
+        .unwrap();
+    assert_eq!(viewer.close_reason(), Some(TunnelError::Timeout));
+    let elapsed = start.elapsed();
+    eprintln!(
+        "new_host={new_host} new_client={new_client} failure_ms={}",
+        elapsed.as_millis()
+    );
+    assert!(elapsed >= Duration::from_secs(4));
+    viewer.shutdown().await;
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn paired_idle_survives_short_loss_and_detects_a_dead_path_with_either_peer_upgraded() {
+    tokio::join!(
+        check_idle_loss(true, true, 21600),
+        check_idle_loss(true, false, 22200),
+        check_idle_loss(false, true, 22800)
+    );
+}
+
 #[tokio::test]
 async fn nominated_sockets_carry_tcp_and_bounded_udp_until_revocation() {
     let (h, c) = paths();
@@ -381,6 +483,7 @@ async fn nominated_sockets_carry_tcp_and_bounded_udp_until_revocation() {
     let sidecar = TcpListener::bind((IP, 0)).await.unwrap();
     let (base, sink) = (27000..28000)
         .find_map(|base| {
+            StdUdp::bind((IP, UdpRoute::Video.port(base))).ok()?;
             StdUdp::bind((IP, UdpRoute::Control.port(base)))
                 .ok()
                 .map(|s| (base, s))
@@ -417,6 +520,7 @@ async fn nominated_sockets_carry_tcp_and_bounded_udp_until_revocation() {
         .await
         .unwrap();
     assert_eq!(viewer.connection().remote_address(), c.peer);
+    assert_eq!(viewer.video_packet_size(), Some(1136));
     assert_eq!(viewer.telemetry().quic.unwrap().current_mtu, 1200);
     timeout(Duration::from_secs(5), async {
         let mut stream = TcpStream::connect((IP, TcpRoute::Session.port(local_base)))
@@ -443,6 +547,7 @@ async fn nominated_sockets_carry_tcp_and_bounded_udp_until_revocation() {
         let n = player.recv(&mut buffer).await.unwrap();
         assert_eq!(&buffer[..n], b"pong");
         assert_eq!(viewer.telemetry().control.dropped_oversize, 1);
+        video::downlink(&server, base, local_base, 1152, true).await;
 
         permit.send(false).unwrap();
         server.wait_closed().await;

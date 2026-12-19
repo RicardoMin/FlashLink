@@ -25,6 +25,27 @@ pub(super) struct Endpoint {
     address: SocketAddr,
     base: u16,
     identity: TunnelIdentity,
+    packet_override: bool,
+}
+
+// Sunshine can unilaterally shorten an SDP request. Preserve the old player
+// size when the user sets a cap, so an increase cannot desync FEC recovery.
+// Don't attempt to replace the engine's numeric parser or edit its profile.
+pub(super) fn packet_override(dir: &Path) -> bool {
+    let file = match std::fs::File::open(dir.join("flashlink-demo.conf")) {
+        Ok(file) => file,
+        Err(e) => return e.kind() != io::ErrorKind::NotFound,
+    };
+    let mut config = String::new();
+    if file.take(65537).read_to_string(&mut config).is_err() || config.len() > 65536 {
+        return true;
+    }
+    config.trim_start_matches('\u{feff}').lines().any(|line| {
+        let entry = line.split('#').next().unwrap_or_default();
+        entry
+            .split_once('=')
+            .is_some_and(|(key, value)| key.trim() == "packetsize" && value.trim() != "0")
+    })
 }
 
 fn parse_address(input: &str, base: u16) -> Option<SocketAddr> {
@@ -78,6 +99,7 @@ impl Endpoint {
             address,
             base,
             identity,
+            packet_override: packet_override(dir),
         })
     }
 
@@ -123,7 +145,9 @@ impl Endpoint {
             return Err(TunnelError::Revoked);
         }
         let owner = parse_fingerprint(&offer.client).map_err(|_| TunnelError::Identity)?;
-        let listener = controls.listen(owner).map_err(|_| TunnelError::Local)?;
+        let listener = controls
+            .listen_quic(owner)
+            .map_err(|_| TunnelError::Local)?;
         let config = HostBridgeConfig {
             base_port: self.base,
             sidecar_port: listener.port().map_err(|_| TunnelError::Local)?,
@@ -132,7 +156,7 @@ impl Endpoint {
             tuning: TransportTuning {
                 host_loopback_source: WAN_SOURCE,
                 require_host_loopback_source: true,
-                ..Default::default()
+                ..TransportTuning::paired_streaming()
             },
         };
         let (permit, authorized) = watch::channel(true);
@@ -140,7 +164,9 @@ impl Endpoint {
             &self.identity,
             config,
             reserved.socket,
-            binding.with_admission_deadline(Instant::now() + ADMISSION_LIMIT),
+            binding
+                .with_host_packet_override(self.packet_override)
+                .with_admission_deadline(Instant::now() + ADMISSION_LIMIT),
             authorized,
         ))?;
         trace.record("answer_generated");
@@ -182,7 +208,7 @@ impl Reservation {
         let _ = sock.set_recv_buffer_size(tuning.loopback_udp_buf_size);
         let _ = sock.set_send_buffer_size(tuning.loopback_udp_buf_size);
         let runtime = Builder::new_multi_thread()
-            .worker_threads(2)
+            .worker_threads(flashlink_wan_tunnel::runtime_worker_threads(2))
             .thread_name("FlashLink QUIC")
             .enable_all()
             .build()?;
@@ -285,7 +311,10 @@ impl Bridge {
                 "bridge_ready path={} transport=quic-v2 fallback=none",
                 self.path.details().0
             ));
-            if let Some(q) = self.host().and_then(|host| host.telemetry().quic) {
+            if let Some(q) = self
+                .host()
+                .and_then(|host| host.telemetry().quic.or_else(|| host.final_path().cloned()))
+            {
                 trace.record(&format!(
                     "quic_limits mtu={} max_datagram={} max_udp_payload={}",
                     q.current_mtu,
@@ -365,8 +394,10 @@ impl Bridge {
         let Some(host) = self.host() else { return };
         self.runtime.block_on(host.wait_closed());
         let snapshot = host.telemetry();
+        let final_path = host.final_path().cloned();
         // An admitted short request may finish between two supervisor ticks.
         if self.reported
+            || final_path.is_some()
             || snapshot.tcp_streams_opened > 0
             || [&snapshot.video, &snapshot.audio, &snapshot.control]
                 .iter()
@@ -374,6 +405,16 @@ impl Bridge {
         {
             self.report_ready(trace);
             trace.record(&stats(&snapshot));
+            if let Some(path) = &final_path {
+                trace.record(&format!(
+                    "quic_metrics {} control_peak={} audio_peak={} video_peak={} video_wait_us={} video_full={} video_expired={} video_oversize={} video_congestion={}",
+                    snapshot.path_metrics(path),
+                    snapshot.control.peak_queued_packets, snapshot.audio.peak_queued_packets,
+                    snapshot.video.peak_queued_packets, snapshot.video.max_queue_wait_us,
+                    snapshot.video.dropped_queue_full, snapshot.video.dropped_expired,
+                    snapshot.video.dropped_oversize, snapshot.video.dropped_congestion,
+                ));
+            }
         }
     }
 }
@@ -428,6 +469,22 @@ mod tests {
         for address in ["127.0.0.1:1234", "[::1]:1234"] {
             assert_eq!(parse_address(address, 47989), address.parse().ok());
         }
+    }
+
+    #[test]
+    fn manual_packet_cap_preserves_legacy_video_size() {
+        let dir = std::env::temp_dir().join(format!("flashlink-quic-cap-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("flashlink-demo.conf");
+        assert!(!packet_override(&dir));
+        std::fs::write(&path, "# packetsize=1024\npacketsize = 0 # default\n").unwrap();
+        assert!(!packet_override(&dir));
+        for cap in ["1024", "\"1024\"", "0x400"] {
+            std::fs::write(&path, format!("\u{feff}packetsize = {cap} # custom\r\n")).unwrap();
+            assert!(packet_override(&dir));
+        }
+        std::fs::remove_file(path).unwrap();
+        std::fs::remove_dir(dir).unwrap();
     }
 
     #[test]

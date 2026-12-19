@@ -98,46 +98,57 @@ public final class ClientCoreStreamingBackend: StreamingCoreBackend, @unchecked 
 
     private let trackingLock = NSLock()
     private var trackedTokens: Set<UInt64> = []
+    private var registeringTokens: Set<UInt64> = []
 
     public init() {}
 
+    private func beginRegistration(_ token: UInt64) {
+        trackingLock.lock()
+        defer { trackingLock.unlock() }
+        // Also prune on reuse: callers need not read diagnostics between sessions.
+        _ = snapshotLocked()
+        trackedTokens.insert(token)
+        registeringTokens.insert(token)
+    }
+
+    private func finishRegistration(_ token: UInt64) {
+        trackingLock.lock()
+        registeringTokens.remove(token)
+        trackingLock.unlock()
+    }
+
     public var callbackBridgeStatus: CoreCallbackBridgeStatus {
         trackingLock.lock()
-        let tokens = trackedTokens
-        trackingLock.unlock()
+        defer { trackingLock.unlock() }
+        return snapshotLocked()
+    }
 
+    private func snapshotLocked() -> CoreCallbackBridgeStatus {
         var anyActive = false
         var totalInFlight = 0
-        var retiredToPrune: [UInt64] = []
-
-        for token in tokens {
+        for token in trackedTokens {
             let active = fl_core_is_callback_slot_active_for_token(token)
             let inFlight = Int(fl_core_in_flight_callback_count_for_token(token))
             if active { anyActive = true }
-            totalInFlight += max(0, inFlight)
-            if !active && inFlight == 0 {
-                retiredToPrune.append(token)
+            totalInFlight += inFlight
+            // A read between Swift registration and installation of the C slot must
+            // not forget this token. The C call may block, so never hold the lock over it.
+            if !active && inFlight == 0 && !registeringTokens.contains(token) {
+                trackedTokens.remove(token)
             }
         }
-
-        if !retiredToPrune.isEmpty {
-            trackingLock.lock()
-            for token in retiredToPrune {
-                if !fl_core_is_callback_slot_active_for_token(token),
-                   fl_core_in_flight_callback_count_for_token(token) == 0 {
-                    trackedTokens.remove(token)
-                }
-            }
-            trackingLock.unlock()
+        if !anyActive && totalInFlight == 0 && !registeringTokens.isEmpty {
+            return .unobserved
         }
-
         return .observed(hasActiveCallbackSlot: anyActive, inFlightCallbackCount: totalInFlight)
     }
 
-    internal func registerCallbacksForTesting(token: UInt64, callbacks: StreamingCoreCallbacks) {
-        trackingLock.lock()
-        trackedTokens.insert(token)
-        trackingLock.unlock()
+    internal func registerCallbacksForTesting(
+        token: UInt64, callbacks: StreamingCoreCallbacks, beforeInstall: () -> Void = {}
+    ) {
+        beginRegistration(token)
+        defer { finishRegistration(token) }
+        beforeInstall()
 
         var cCallbacks = makeCCallbacks(callbacks)
         fl_core_test_register_callbacks(token, &cCallbacks)
@@ -148,9 +159,8 @@ public final class ClientCoreStreamingBackend: StreamingCoreBackend, @unchecked 
         params: AppleStreamLaunchParameters,
         callbacks: StreamingCoreCallbacks
     ) -> Int32 {
-        trackingLock.lock()
-        trackedTokens.insert(token)
-        trackingLock.unlock()
+        beginRegistration(token)
+        defer { finishRegistration(token) }
 
         var cCallbacks = makeCCallbacks(callbacks)
 

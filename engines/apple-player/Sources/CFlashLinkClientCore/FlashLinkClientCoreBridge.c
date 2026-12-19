@@ -81,11 +81,11 @@ static void retire_active_slot_locked(FLCoreCallbacks* out_detached_cb,
     }
 }
 
-static void install_bridge_callbacks(uint64_t token, const FLCoreCallbacks* callbacks) {
+static bool install_bridge_callbacks(uint64_t token, const FLCoreCallbacks* callbacks) {
     FLBridgeSlot* slot = (FLBridgeSlot*)calloc(1, sizeof(FLBridgeSlot));
     if (!slot) {
         release_context_if_present(callbacks);
-        return;
+        return false;
     }
     slot->token = token;
     slot->active = true;
@@ -109,6 +109,7 @@ static void install_bridge_callbacks(uint64_t token, const FLCoreCallbacks* call
     if (slot_to_free) {
         free(slot_to_free);
     }
+    return true;
 }
 
 static FLBridgeSlot* snapshot_bridge(uint64_t* out_token, FLCoreCallbacks* out_callbacks) {
@@ -452,7 +453,9 @@ int32_t fl_core_start_connection(uint64_t token,
         return -1;
     }
 
-    install_bridge_callbacks(token, callbacks);
+    if (!install_bridge_callbacks(token, callbacks)) {
+        return -1;
+    }
 
     SERVER_INFORMATION server_info;
     LiInitializeServerInformation(&server_info);

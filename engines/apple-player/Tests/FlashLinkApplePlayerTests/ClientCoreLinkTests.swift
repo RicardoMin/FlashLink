@@ -226,7 +226,10 @@ final class ClientCoreLinkTests: XCTestCase {
             onSubmitDecodeUnit: { _, _ in .ok }
         )
 
-        backendA.registerCallbacksForTesting(token: tokenA, callbacks: emptyCallbacks)
+        backendA.registerCallbacksForTesting(token: tokenA, callbacks: emptyCallbacks) {
+            // Reading before C publishes the slot cannot certify zero or lose ownership.
+            XCTAssertFalse(backendA.callbackBridgeStatus.isVerifiedZero)
+        }
         XCTAssertTrue(fl_core_has_active_callback_slot())
         XCTAssertEqual(
             playerA.resourceDiagnostics.callbackBridgeStatus,
