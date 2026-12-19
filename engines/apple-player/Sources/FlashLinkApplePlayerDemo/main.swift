@@ -477,6 +477,8 @@ private func runLiveSession(_ options: CLIOptions) -> Int32 {
             print("[attempt #\(attempt)] backgroundSuspended")
         case let .foregroundResumed(attempt, requestedIDR, _):
             print("[attempt #\(attempt)] foregroundResumed (requestedIDR=\(requestedIDR))")
+        case let .foregroundFirstFramePresented(attempt, w, h, _):
+            print("[attempt #\(attempt)] foregroundFirstFramePresented: \(w)x\(h)")
         case let .failed(attempt, failure, _):
             fputs("[attempt #\(attempt)] FAILED [\(failure.category)]: \(failure.message)\n", stderr)
         case let .stopped(attempt, reason, timeline, _):

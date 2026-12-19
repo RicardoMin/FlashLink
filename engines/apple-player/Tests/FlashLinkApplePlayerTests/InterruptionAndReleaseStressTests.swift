@@ -6,7 +6,7 @@ import CoreGraphics
 import CoreMedia
 import CoreVideo
 import Darwin
-import FlashLinkApplePlayer
+@testable import FlashLinkApplePlayer
 import Foundation
 import QuartzCore
 import VideoToolbox
@@ -149,7 +149,10 @@ final class InterruptionAndReleaseStressTests: XCTestCase {
         let center = NotificationCenter()
         let backend = StressStreamingBackend()
         let decoder = VideoToolboxDecoder()
-        let presenter = AVSampleBufferDisplayLayerPresenter()
+        let presenter = AVSampleBufferDisplayLayerPresenter(
+            displayLayer: AVSampleBufferDisplayLayer(),
+            canPresent: { _ in true }
+        )
         let hostLayer = CALayer()
         hostLayer.bounds = CGRect(x: 0, y: 0, width: 640, height: 360)
         presenter.displayLayer.frame = hostLayer.bounds
@@ -444,6 +447,212 @@ final class InterruptionAndReleaseStressTests: XCTestCase {
         XCTAssertEqual(backend.requestIdrCalls, idrBefore + 1)
 
         player.stopAndWait()
+        XCTAssertTrue(player.resourceDiagnostics.isCleanlyReleased)
+    }
+
+    /// Regression test (PR #170 P1): if `handleWillEnterForeground()` pauses inside
+    /// `presenter.resumeFromBackground` while another thread completes `stopAndWait()` (and even
+    /// starts a new session B), unblocking the stale resume must NOT call `requestIdrFrame()`,
+    /// re-enable input, or touch decoder/audio.
+    func testPausedForegroundResumeDoesNotRequestIdrOrTouchMediaAfterStopAndWait() throws {
+        final class PausingPresenter: AppleVideoPresenting, @unchecked Sendable {
+            let resumeEntered = DispatchSemaphore(value: 0)
+            let allowResumeFinish = DispatchSemaphore(value: 0)
+            let lock = NSLock()
+            var pauseNextResume = false
+
+            func beginSession(token: UInt64) {}
+            func enqueue(
+                _ frame: DecodedVideoFrame,
+                onEnqueued: @escaping @Sendable (Int, Int) -> Void,
+                onPresented: @escaping @Sendable (Int, Int) -> Void
+            ) -> Bool { true }
+            func resetForFormatChange(sessionToken: UInt64, generation: UInt64) {}
+            func flushAndClear(sessionToken: UInt64?) {}
+            func suspendForBackground(sessionToken: UInt64) {}
+            func resumeFromBackground(sessionToken: UInt64) {
+                lock.lock()
+                let shouldPause = pauseNextResume
+                pauseNextResume = false
+                lock.unlock()
+                if shouldPause {
+                    resumeEntered.signal()
+                    allowResumeFinish.wait()
+                }
+            }
+        }
+
+        let backend = StressStreamingBackend()
+        let presenter = PausingPresenter()
+        let audioRenderer = AVAudioEngineAudioRenderer(enableHardwareOutput: false)
+        let player = AppleStreamPlayer(
+            backend: backend,
+            presenter: presenter,
+            audioRenderer: audioRenderer,
+            sessionGate: ProcessStreamingSessionGate()
+        )
+
+        let connected = expectation(description: "connected")
+        player.setEventHandler { event in
+            if case .connectionStarted = event { connected.fulfill() }
+        }
+
+        let params = AppleStreamLaunchParameters(
+            attemptId: 1201,
+            address: "192.168.1.50",
+            remoteInputAesKey: Data(repeating: 0x88, count: 16),
+            remoteInputAesIv: AppleStreamLaunchParameters.makeAesIv(rikeyId: 1201)
+        )
+        try player.start(with: params)
+        wait(for: [connected], timeout: 2.0)
+
+        player.handleDidEnterBackground()
+        XCTAssertTrue(player.resourceDiagnostics.isBackgroundSuspended)
+
+        // Pause foreground resume inside presenter.resumeFromBackground.
+        presenter.lock.lock()
+        presenter.pauseNextResume = true
+        presenter.lock.unlock()
+
+        let resumeThreadDone = DispatchSemaphore(value: 0)
+        DispatchQueue.global().async {
+            player.handleWillEnterForeground()
+            resumeThreadDone.signal()
+        }
+        XCTAssertEqual(presenter.resumeEntered.wait(timeout: .now() + 2.0), .success)
+
+        // Stop on another thread and wait until teardown finishes completely.
+        player.stopAndWait()
+        XCTAssertTrue(player.resourceDiagnostics.isCleanlyReleased)
+
+        backend.lock.lock()
+        let idrAfterStop = backend.requestIdrCalls
+        let stopCountAfterStop = backend.stopCalls
+        backend.lock.unlock()
+        XCTAssertEqual(stopCountAfterStop, 1)
+
+        // Unblock the stale foreground resume and verify zero post-stop side effects.
+        presenter.allowResumeFinish.signal()
+        XCTAssertEqual(resumeThreadDone.wait(timeout: .now() + 2.0), .success)
+
+        backend.lock.lock()
+        let idrAfterUnblock = backend.requestIdrCalls
+        backend.lock.unlock()
+
+        XCTAssertEqual(idrAfterUnblock, idrAfterStop, "Stale foreground resume must not request IDR after stopAndWait()")
+        XCTAssertFalse(player.inputController.isInputEnabled)
+        XCTAssertFalse(audioRenderer.diagnostics.isRunning)
+        XCTAssertTrue(player.resourceDiagnostics.isCleanlyReleased)
+    }
+
+    /// Regression test (PR #170 P2): after a playing session backgrounds and returns to foreground,
+    /// presenting the first post-resume frame must restore UI status from "等待关键帧" back to "播放中"
+    /// while keeping `firstFramePresented` emitted only once with the original first-frame latency intact.
+    @MainActor
+    func testForegroundResumePresentationRestoresPlayingStatusWithoutResettingOriginalFirstFrame() throws {
+        let framesInitial = encodeRealH264AnnexB(width: 640, height: 360, count: 2, basePtsMs: 0)
+        let framesResumed = encodeRealH264AnnexB(width: 640, height: 360, count: 2, basePtsMs: 100)
+        XCTAssertEqual(framesInitial.count, 2)
+        XCTAssertEqual(framesResumed.count, 2)
+
+        let backend = StressStreamingBackend()
+        let presenter = AVSampleBufferDisplayLayerPresenter(
+            displayLayer: AVSampleBufferDisplayLayer(),
+            canPresent: { _ in true }
+        )
+        let hostLayer = CALayer()
+        hostLayer.bounds = CGRect(x: 0, y: 0, width: 640, height: 360)
+        presenter.displayLayer.frame = hostLayer.bounds
+        hostLayer.addSublayer(presenter.displayLayer)
+
+        let audioRenderer = AVAudioEngineAudioRenderer(enableHardwareOutput: false)
+        let player = AppleStreamPlayer(
+            backend: backend,
+            decoder: VideoToolboxDecoder(),
+            presenter: presenter,
+            audioRenderer: audioRenderer,
+            sessionGate: ProcessStreamingSessionGate()
+        )
+        let model = AppleStreamPlayerTestModel(player: player, presenter: presenter)
+
+        let connectedSem = DispatchSemaphore(value: 0)
+        let initialFirstFrameSem = DispatchSemaphore(value: 0)
+        let fgResumedSem = DispatchSemaphore(value: 0)
+        let fgFirstFrameSem = DispatchSemaphore(value: 0)
+        let countLock = NSLock()
+        var firstFramePresentedCount = 0
+        var foregroundFirstFrameCount = 0
+
+        player.setEventHandler { event in
+            DispatchQueue.main.async {
+                model.handle(event)
+                switch event {
+                case .connectionStarted:
+                    connectedSem.signal()
+                case .firstFramePresented:
+                    countLock.lock()
+                    firstFramePresentedCount += 1
+                    countLock.unlock()
+                    initialFirstFrameSem.signal()
+                case .foregroundResumed:
+                    fgResumedSem.signal()
+                case .foregroundFirstFramePresented:
+                    countLock.lock()
+                    foregroundFirstFrameCount += 1
+                    countLock.unlock()
+                    fgFirstFrameSem.signal()
+                default:
+                    break
+                }
+            }
+        }
+
+        // Start via model.connect() so model.attemptId matches the player's attempt.
+        model.address = "192.168.1.50"
+        model.rikeyHex = String(repeating: "ab", count: 16)
+        model.rikeyIdText = "1202"
+        model.connect()
+        waitSemaphoreDrivingMainRunLoop(connectedSem, timeout: 2.0)
+
+        backend.lock.lock()
+        let tok = backend.lastToken
+        let cb = try XCTUnwrap(backend.lastCallbacks)
+        backend.lock.unlock()
+
+        for unit in framesInitial {
+            _ = cb.onSubmitDecodeUnit(tok, unit)
+        }
+        waitSemaphoreDrivingMainRunLoop(initialFirstFrameSem, timeout: 4.0)
+
+        let originalFirstPresentMs = try XCTUnwrap(model.firstPresentElapsedMs)
+        XCTAssertEqual(model.statusText, "播放中")
+
+        // Background -> foreground transitions status to waiting for keyframe.
+        model.handleDidEnterBackground()
+        RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+        XCTAssertEqual(model.statusText, "后台已挂起")
+
+        model.handleWillEnterForeground()
+        waitSemaphoreDrivingMainRunLoop(fgResumedSem, timeout: 2.0)
+        XCTAssertEqual(model.statusText, "前台恢复，等待关键帧...")
+
+        // Present post-resume keyframe -> UI must return to "播放中" without altering original metric.
+        for unit in framesResumed {
+            _ = cb.onSubmitDecodeUnit(tok, unit)
+        }
+        waitSemaphoreDrivingMainRunLoop(fgFirstFrameSem, timeout: 4.0)
+
+        XCTAssertEqual(model.statusText, "播放中")
+        XCTAssertEqual(model.firstPresentElapsedMs, originalFirstPresentMs)
+
+        countLock.lock()
+        XCTAssertEqual(firstFramePresentedCount, 1, "Original firstFramePresented must fire only once per session")
+        XCTAssertEqual(foregroundFirstFrameCount, 1)
+        countLock.unlock()
+
+        withExtendedLifetime(hostLayer) {
+            player.stopAndWait()
+        }
         XCTAssertTrue(player.resourceDiagnostics.isCleanlyReleased)
     }
 

@@ -38,6 +38,21 @@ public final class ProcessStreamingSessionGate: @unchecked Sendable {
     }
 }
 
+private final class GlobalSessionTokenGenerator: @unchecked Sendable {
+    static let shared = GlobalSessionTokenGenerator()
+    private let lock = NSLock()
+    private var nextValue: UInt64 = 1
+
+    func next() -> UInt64 {
+        lock.lock()
+        defer { lock.unlock() }
+        let value = nextValue
+        nextValue &+= 1
+        if nextValue == 0 { nextValue = 1 }
+        return value
+    }
+}
+
 /// Owns all synchronized session state and asynchronous start/teardown execution independently
 /// of `AppleStreamPlayer`'s ARC lifetime.
 ///
@@ -65,6 +80,8 @@ private final class PlayerSessionCoordinator: @unchecked Sendable {
         var lastStageFailure: PlayerFailure?
         var startReturned = false
         var isBackgroundSuspended = false
+        var backgroundEpoch: UInt64 = 0
+        var awaitingResumeFirstFrame = false
         let completionGroup = DispatchGroup()
 
         init(token: UInt64, params: AppleStreamLaunchParameters, startedAtNs: UInt64) {
@@ -84,11 +101,16 @@ private final class PlayerSessionCoordinator: @unchecked Sendable {
     let sessionGate: ProcessStreamingSessionGate
 
     let stateLock = NSLock()
+    /// Serializes tokenless media/core lifecycle mutations (background suspend, foreground resume,
+    /// IDR requests, decoder/audio teardown, and `backend.stopConnection`) so a stale foreground
+    /// resume can never invoke `requestIdrFrame` or touch decoder/audio after teardown or on a
+    /// newer session. Lock ordering: ALWAYS `mediaControlLock` -> `stateLock`; NEVER acquired from
+    /// C streaming callback threads (which `LiStopConnection` joins).
+    let mediaControlLock = NSLock()
     let startQueue = DispatchQueue(label: "com.flashlink.apple-player.start", qos: .userInitiated)
     let stopQueue = DispatchQueue(label: "com.flashlink.apple-player.stop", qos: .userInitiated)
     let eventQueue = DispatchQueue(label: "com.flashlink.apple-player.events", qos: .userInitiated)
 
-    var nextToken: UInt64 = 1
     var completedSessionsCount: UInt64 = 0
     var activeSession: ActiveSession?
     var eventHandler: (@Sendable (PlayerEvent) -> Void)?
@@ -162,8 +184,7 @@ private final class PlayerSessionCoordinator: @unchecked Sendable {
             throw AppleStreamValidationError.sessionAlreadyActive(activeAttemptId: existingGlobal)
         }
 
-        let token = nextToken
-        nextToken &+= 1
+        let token = GlobalSessionTokenGenerator.shared.next()
         let startedAtNs = clock.nowNanoseconds()
         let session = ActiveSession(token: token, params: params, startedAtNs: startedAtNs)
         activeSession = session
@@ -198,7 +219,7 @@ private final class PlayerSessionCoordinator: @unchecked Sendable {
     func handleDidEnterBackground() {
         inputController.setInputEnabled(false)
 
-        var suspendedTarget: (token: UInt64, attemptId: UInt64)?
+        var suspendedTarget: (token: UInt64, attemptId: UInt64, epoch: UInt64)?
         stateLock.lock()
         if let session = activeSession,
            (session.phase == .starting || session.phase == .established),
@@ -206,63 +227,103 @@ private final class PlayerSessionCoordinator: @unchecked Sendable {
            !session.isBackgroundSuspended {
             session.isBackgroundSuspended = true
             session.acceptingInput = false
-            suspendedTarget = (session.token, session.params.attemptId)
+            session.awaitingResumeFirstFrame = false
+            session.backgroundEpoch &+= 1
+            suspendedTarget = (session.token, session.params.attemptId, session.backgroundEpoch)
         }
         stateLock.unlock()
 
-        if let target = suspendedTarget {
-            presenter.suspendForBackground(sessionToken: target.token)
+        guard let target = suspendedTarget else { return }
+
+        // Presenter is token-scoped and safe to invoke outside `mediaControlLock` so teardown
+        // cannot be deadlocked by a slow or paused UI presenter.
+        presenter.suspendForBackground(sessionToken: target.token)
+
+        var didSuspendMedia = false
+        mediaControlLock.lock()
+        stateLock.lock()
+        let stillMatchingSuspend = (activeSession?.token == target.token &&
+                                    (activeSession?.phase == .starting || activeSession?.phase == .established) &&
+                                    activeSession?.stopRequested == false &&
+                                    activeSession?.isBackgroundSuspended == true &&
+                                    activeSession?.backgroundEpoch == target.epoch)
+        stateLock.unlock()
+
+        if stillMatchingSuspend {
+            inputController.setInputEnabled(false)
             decoder.suspendForBackground()
             audioRenderer.suspendForBackground()
+            didSuspendMedia = true
+        }
+        mediaControlLock.unlock()
+
+        if didSuspendMedia {
             emit(.backgroundSuspended(attemptId: target.attemptId, timestampNs: clock.nowNanoseconds()))
         }
     }
 
     func handleWillEnterForeground() {
-        var resumeTarget: (token: UInt64, attemptId: UInt64, isEstablished: Bool)?
+        var resumeTarget: (token: UInt64, attemptId: UInt64, epoch: UInt64)?
         stateLock.lock()
         if let session = activeSession,
            (session.phase == .starting || session.phase == .established),
            !session.stopRequested,
            session.isBackgroundSuspended {
             session.isBackgroundSuspended = false
-            let established = (session.phase == .established)
-            session.acceptingInput = established
-            resumeTarget = (session.token, session.params.attemptId, established)
+            session.backgroundEpoch &+= 1
+            resumeTarget = (session.token, session.params.attemptId, session.backgroundEpoch)
         }
         stateLock.unlock()
 
         guard let target = resumeTarget else { return }
 
+        // Presenter is token-scoped and invoked outside `mediaControlLock` so concurrent stop
+        // cannot be blocked if the presenter pauses. Any concurrent teardown or re-backgrounding
+        // will be caught under `mediaControlLock` before touching decoder, audio, core, or input.
         presenter.resumeFromBackground(sessionToken: target.token)
-        decoder.resumeFromBackground()
-        audioRenderer.resumeFromBackground()
-        if target.isEstablished {
-            backend.requestIdrFrame()
-        }
 
-        // Re-verify the session was not stopped or re-backgrounded concurrently while resuming media subsystems.
+        var shouldEnableInput = false
+        var didResume = false
+        var requestedIDR = false
+
+        mediaControlLock.lock()
         stateLock.lock()
-        let stillActive = (activeSession?.token == target.token &&
-                           (activeSession?.phase == .starting || activeSession?.phase == .established) &&
-                           activeSession?.stopRequested == false &&
-                           activeSession?.isBackgroundSuspended == false)
-        let shouldEnableInput = stillActive && (activeSession?.phase == .established)
-        if !shouldEnableInput, let current = activeSession, current.token == target.token {
-            current.acceptingInput = false
+        if let session = activeSession,
+           session.token == target.token,
+           (session.phase == .starting || session.phase == .established),
+           !session.stopRequested,
+           !session.isBackgroundSuspended,
+           session.backgroundEpoch == target.epoch {
+            let isEstablished = (session.phase == .established)
+            session.acceptingInput = isEstablished
+            if isEstablished && session.timeline.firstFramePresentedAtNs != nil {
+                session.awaitingResumeFirstFrame = true
+            }
+            shouldEnableInput = isEstablished
+            requestedIDR = isEstablished
+            didResume = true
         }
         stateLock.unlock()
 
-        if shouldEnableInput {
-            inputController.setInputEnabled(true)
+        if didResume {
+            decoder.resumeFromBackground()
+            audioRenderer.resumeFromBackground()
+            if requestedIDR {
+                backend.requestIdrFrame()
+            }
+            if shouldEnableInput {
+                inputController.setInputEnabled(true)
+            }
         }
-        if stillActive {
-            emit(.foregroundResumed(
-                attemptId: target.attemptId,
-                requestedIDR: target.isEstablished,
-                timestampNs: clock.nowNanoseconds()
-            ))
-        }
+        mediaControlLock.unlock()
+
+        guard didResume else { return }
+
+        emit(.foregroundResumed(
+            attemptId: target.attemptId,
+            requestedIDR: requestedIDR,
+            timestampNs: clock.nowNanoseconds()
+        ))
     }
 
     var resourceDiagnostics: PlayerResourceDiagnostics {
@@ -271,6 +332,7 @@ private final class PlayerSessionCoordinator: @unchecked Sendable {
         let heldInputs = inputController.hasHeldInputs
         let inputEnabled = inputController.isInputEnabled
         let gateAttempt = sessionGate.currentAttemptId
+        let bridgeStatus = backend.callbackBridgeStatus
 
         stateLock.lock()
         let state: PlayerLifecycleState
@@ -303,6 +365,7 @@ private final class PlayerSessionCoordinator: @unchecked Sendable {
             hasHeldInputs: heldInputs,
             isInputEnabled: inputEnabled,
             isBackgroundSuspended: bgSuspended,
+            callbackBridgeStatus: bridgeStatus,
             completedSessionsCount: completed
         )
     }
@@ -483,6 +546,9 @@ private final class PlayerSessionCoordinator: @unchecked Sendable {
     ) {
         inputController.setInputEnabled(false)
         backend.detachCallbacks(token: session.token)
+
+        mediaControlLock.lock()
+        inputController.setInputEnabled(false)
         decoder.shutdown()
         audioRenderer.cleanup()
         presenter.flushAndClear(sessionToken: session.token)
@@ -492,9 +558,11 @@ private final class PlayerSessionCoordinator: @unchecked Sendable {
         }
 
         // Re-flush after core stop in case any media frame raced right before detach.
+        inputController.setInputEnabled(false)
         decoder.shutdown()
         audioRenderer.cleanup()
         presenter.flushAndClear(sessionToken: session.token)
+        mediaControlLock.unlock()
 
         var snapshot: PlayerTimelineSnapshot?
         var shouldNotify = false
@@ -504,6 +572,7 @@ private final class PlayerSessionCoordinator: @unchecked Sendable {
             session.phase = .finished
             session.acceptingInput = false
             session.isBackgroundSuspended = false
+            session.awaitingResumeFirstFrame = false
             completedSessionsCount &+= 1
             snapshot = session.timeline.snapshot()
             if activeSession === session {
@@ -714,9 +783,9 @@ private final class PlayerSessionCoordinator: @unchecked Sendable {
             },
             onAudioStart: { [weak self] cbToken in
                 guard let self, self.isTokenCurrentAndActive(cbToken) else { return }
-                if !self.isSessionBackgroundSuspended(cbToken) {
-                    self.audioRenderer.start()
-                }
+                // Always record playback intent in the renderer even if currently backgrounded;
+                // `AVAudioEngineAudioRenderer` keeps hardware paused until foreground resumes.
+                self.audioRenderer.start()
             },
             onAudioStop: { [weak self] cbToken in
                 guard let self, self.isTokenCurrentAndActive(cbToken) else { return }
@@ -786,10 +855,20 @@ private final class PlayerSessionCoordinator: @unchecked Sendable {
                 guard let self else { return }
                 let presentNow = self.clock.nowNanoseconds()
                 var firstPresentElapsedMs: Double?
+                var resumedFirstFrame = false
 
                 self.stateLock.lock()
-                if let active = self.activeSession, active.token == token, !active.stopRequested {
+                if let active = self.activeSession,
+                   active.token == token,
+                   !active.stopRequested,
+                   !active.isBackgroundSuspended {
                     firstPresentElapsedMs = active.timeline.recordFramePresented(at: presentNow)
+                    if firstPresentElapsedMs != nil {
+                        active.awaitingResumeFirstFrame = false
+                    } else if active.awaitingResumeFirstFrame {
+                        active.awaitingResumeFirstFrame = false
+                        resumedFirstFrame = true
+                    }
                 }
                 self.stateLock.unlock()
 
@@ -799,6 +878,13 @@ private final class PlayerSessionCoordinator: @unchecked Sendable {
                         width: presentedWidth,
                         height: presentedHeight,
                         elapsedMs: firstPresentElapsedMs,
+                        timestampNs: presentNow
+                    ))
+                } else if resumedFirstFrame {
+                    self.emit(.foregroundFirstFramePresented(
+                        attemptId: attemptId,
+                        width: presentedWidth,
+                        height: presentedHeight,
                         timestampNs: presentNow
                     ))
                 }

@@ -74,6 +74,11 @@ public protocol StreamingCoreBackend: Sendable {
     func detachCallbacks(token: UInt64)
     func requestIdrFrame()
     func stageName(for stage: Int32) -> String
+    var callbackBridgeStatus: CoreCallbackBridgeStatus { get }
+}
+
+public extension StreamingCoreBackend {
+    var callbackBridgeStatus: CoreCallbackBridgeStatus { .unobserved }
 }
 
 /// Production backend backed directly by `engines/client-core` through `CFlashLinkClientCore`.
@@ -91,13 +96,102 @@ public final class ClientCoreStreamingBackend: StreamingCoreBackend, @unchecked 
         }
     }
 
+    private let trackingLock = NSLock()
+    private var trackedTokens: Set<UInt64> = []
+
     public init() {}
+
+    public var callbackBridgeStatus: CoreCallbackBridgeStatus {
+        trackingLock.lock()
+        let tokens = trackedTokens
+        trackingLock.unlock()
+
+        var anyActive = false
+        var totalInFlight = 0
+        var retiredToPrune: [UInt64] = []
+
+        for token in tokens {
+            let active = fl_core_is_callback_slot_active_for_token(token)
+            let inFlight = Int(fl_core_in_flight_callback_count_for_token(token))
+            if active { anyActive = true }
+            totalInFlight += max(0, inFlight)
+            if !active && inFlight == 0 {
+                retiredToPrune.append(token)
+            }
+        }
+
+        if !retiredToPrune.isEmpty {
+            trackingLock.lock()
+            for token in retiredToPrune {
+                if !fl_core_is_callback_slot_active_for_token(token),
+                   fl_core_in_flight_callback_count_for_token(token) == 0 {
+                    trackedTokens.remove(token)
+                }
+            }
+            trackingLock.unlock()
+        }
+
+        return .observed(hasActiveCallbackSlot: anyActive, inFlightCallbackCount: totalInFlight)
+    }
+
+    internal func registerCallbacksForTesting(token: UInt64, callbacks: StreamingCoreCallbacks) {
+        trackingLock.lock()
+        trackedTokens.insert(token)
+        trackingLock.unlock()
+
+        var cCallbacks = makeCCallbacks(callbacks)
+        fl_core_test_register_callbacks(token, &cCallbacks)
+    }
 
     public func startConnection(
         token: UInt64,
         params: AppleStreamLaunchParameters,
         callbacks: StreamingCoreCallbacks
     ) -> Int32 {
+        trackingLock.lock()
+        trackedTokens.insert(token)
+        trackingLock.unlock()
+
+        var cCallbacks = makeCCallbacks(callbacks)
+
+        return params.address.withCString { addrPtr in
+            params.appVersion.withCString { appVerPtr in
+                withOptionalCString(params.gfeVersion) { gfePtr in
+                    withOptionalCString(params.rtspSessionURL) { rtspPtr in
+                        var cParams = FLCoreStreamParams()
+                        cParams.address = addrPtr
+                        cParams.server_info_app_version = appVerPtr
+                        cParams.server_info_gfe_version = gfePtr
+                        cParams.rtsp_session_url = rtspPtr
+                        cParams.server_codec_mode_support = params.serverCodecModeSupport
+                        cParams.width = params.width
+                        cParams.height = params.height
+                        cParams.fps = params.fps
+                        cParams.bitrate_kbps = params.bitrateKbps
+                        cParams.packet_size = params.packetSize
+                        cParams.streaming_remotely = params.streamingMode.rawValue
+                        cParams.supported_video_formats = params.codec.limelightFormatMask
+                        cParams.client_refresh_rate_x100 = params.clientRefreshRateX100
+                        cParams.color_space = params.colorSpace
+                        cParams.color_range = params.colorRange
+                        cParams.encryption_flags = params.encryptionFlags
+                        cParams.port_offset = params.portOffset
+
+                        _ = withUnsafeMutableBytes(of: &cParams.remote_input_aes_key) { dst in
+                            params.remoteInputAesKey.copyBytes(to: dst)
+                        }
+                        _ = withUnsafeMutableBytes(of: &cParams.remote_input_aes_iv) { dst in
+                            params.remoteInputAesIv.copyBytes(to: dst)
+                        }
+
+                        return fl_core_start_connection(token, &cParams, &cCallbacks)
+                    }
+                }
+            }
+        }
+    }
+
+    private func makeCCallbacks(_ callbacks: StreamingCoreCallbacks) -> FLCoreCallbacks {
         let box = CallbackBox(callbacks)
         // Ownership of this +1 reference transfers to the C bridge slot and is released on detach
         // or slot replacement, while each in-flight callback retains/releases its own reference.
@@ -222,42 +316,7 @@ public final class ClientCoreStreamingBackend: StreamingCoreBackend, @unchecked 
             }
             box.callbacks.onAudioDecodeAndPlay(tok, packet)
         }
-
-        return params.address.withCString { addrPtr in
-            params.appVersion.withCString { appVerPtr in
-                withOptionalCString(params.gfeVersion) { gfePtr in
-                    withOptionalCString(params.rtspSessionURL) { rtspPtr in
-                        var cParams = FLCoreStreamParams()
-                        cParams.address = addrPtr
-                        cParams.server_info_app_version = appVerPtr
-                        cParams.server_info_gfe_version = gfePtr
-                        cParams.rtsp_session_url = rtspPtr
-                        cParams.server_codec_mode_support = params.serverCodecModeSupport
-                        cParams.width = params.width
-                        cParams.height = params.height
-                        cParams.fps = params.fps
-                        cParams.bitrate_kbps = params.bitrateKbps
-                        cParams.packet_size = params.packetSize
-                        cParams.streaming_remotely = params.streamingMode.rawValue
-                        cParams.supported_video_formats = params.codec.limelightFormatMask
-                        cParams.client_refresh_rate_x100 = params.clientRefreshRateX100
-                        cParams.color_space = params.colorSpace
-                        cParams.color_range = params.colorRange
-                        cParams.encryption_flags = params.encryptionFlags
-                        cParams.port_offset = params.portOffset
-
-                        _ = withUnsafeMutableBytes(of: &cParams.remote_input_aes_key) { dst in
-                            params.remoteInputAesKey.copyBytes(to: dst)
-                        }
-                        _ = withUnsafeMutableBytes(of: &cParams.remote_input_aes_iv) { dst in
-                            params.remoteInputAesIv.copyBytes(to: dst)
-                        }
-
-                        return fl_core_start_connection(token, &cParams, &cCallbacks)
-                    }
-                }
-            }
-        }
+        return cCallbacks
     }
 
     public func interruptConnection() {
