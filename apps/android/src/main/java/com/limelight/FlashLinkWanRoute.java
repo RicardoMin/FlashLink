@@ -87,6 +87,7 @@ final class FlashLinkWanRoute implements AutoCloseable {
     private Thread bridgeOutput;
     private volatile HttpsURLConnection activeHttp;
     private volatile boolean closed;
+    private String bridgePath;
     private String selectedRoute = "P2P 直连";
     // SessionCore admits one foreground player. Its bridge must outlive a stopped
     // connection Activity that Android may reclaim while the Game remains visible.
@@ -620,6 +621,7 @@ final class FlashLinkWanRoute implements AutoCloseable {
             throw new Rejected("实际连接路径与此电脑的中继设置不符。请检查自建中继并重试。", null);
         }
         checkOpen();
+        bridgePath = selected;
         selectedRoute = FlashLinkWanProbe.routeLabel(selected);
         unusedRelay = turn != null && !turn.relayOnly && !"relay".equals(selected);
         progress.onRouteSelected(selected);
@@ -629,6 +631,7 @@ final class FlashLinkWanRoute implements AutoCloseable {
         return new ComputerDetails.AddressTuple("127.0.0.1", base);
     }
 
+    String selectedPath() { return usingQuic() ? quicPath : bridgePath; }
     String selectedRoute() { return selectedRoute; }
     boolean hasUnusedRelay() { return unusedRelay; }
 

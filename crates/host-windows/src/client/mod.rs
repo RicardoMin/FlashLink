@@ -993,6 +993,31 @@ fn build_snapshot(inner: &ClientInner) -> ClientSnapshot {
         })
         .collect();
     let mut session = inner.session.clone();
+    // Keep localized preparation and pairing messages in the adapter. The
+    // core owns playback, including the gap between release and the next probe.
+    if matches!(session.phase, ClientSessionPhase::Connecting | ClientSessionPhase::Streaming) {
+        use flashlink_client::lifecycle::SessionPhase;
+        if let Some(request) = &inner.request {
+            let view = request.snapshot();
+            match view.phase {
+                SessionPhase::Player(phase) => {
+                    if let Some(link) = view.link {
+                        paired::report(&mut session, link);
+                    }
+                    if phase == session::Phase::Playing {
+                        session.phase = ClientSessionPhase::Streaming;
+                    }
+                }
+                SessionPhase::Backoff | SessionPhase::Switching(_) => {
+                    session.phase = ClientSessionPhase::Connecting;
+                    session.route = None;
+                    session.actual_path = None;
+                    session.transport = None;
+                }
+                _ => {}
+            }
+        }
+    }
     let failed = session.phase == ClientSessionPhase::Failed;
     session.needs_pair_code = failed && matches!(inner.retry, Some(Retry::EnterNewCode));
     session.can_retry = failed && matches!(inner.retry, Some(Retry::Connect(_)));

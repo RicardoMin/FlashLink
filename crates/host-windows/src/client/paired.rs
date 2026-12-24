@@ -97,6 +97,9 @@ impl session::Platform for SessionContext {
     fn recovering(&self) {
         self.update_session(|s| {
             s.phase = ClientSessionPhase::Connecting;
+            s.route = None;
+            s.actual_path = None;
+            s.transport = None;
             s.stage = "网络中断，正在恢复连接…".into();
         });
     }
@@ -117,6 +120,8 @@ impl session::Platform for SessionContext {
         let route = label(NetworkPath::Address(probe.route));
         self.update_session(|s| {
             s.route = Some(route.into());
+            s.actual_path = None;
+            s.transport = None;
             s.stage = format!("正在尝试{route}（{}）…", probe.address);
         });
         let info = device

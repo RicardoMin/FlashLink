@@ -26,12 +26,9 @@ final class FlashLinkWanProbe {
     // A previous endpoint only ranks current candidates. Never resurrect a deleted override.
     static int addressPriority(String host, int port, boolean local, String previous, boolean manual) {
         boolean recent = (host + ":" + port).equals(previous);
-        if (local) return recent ? 0 : 1;
         java.net.Inet4Address v4 = FlashLinkHotspot.parseIpv4(host);
-        if (!manual && v4 != null && (v4.isSiteLocalAddress() || v4.isLinkLocalAddress())) {
-            return recent ? 5 : 6; // Still try routed subnets, including VPNs.
-        }
-        return recent ? 2 : manual ? 3 : 4;
+        boolean privateV4 = v4 != null && (v4.isSiteLocalAddress() || v4.isLinkLocalAddress());
+        return FlashLinkSession.addressPriority(local, recent, manual, privateV4);
     }
 
     // The HTTP client and control socket may wrap a failed TLS handshake in an IOException.
