@@ -634,7 +634,7 @@ public final class FlashLinkSessionActivity extends Activity {
                 break;
             }
         }
-        if (!stillPaired) throw new Revoked();
+        if (!stillPaired) throw new FlashLinkWanProbe.PeerRejected(FlashLinkSession.AUTH_REVOKED);
         LimelightCryptoProvider currentIdentity = PlatformBinding.getCryptoProvider(this);
         FlashLinkTurn currentTurn = FlashLinkTurnStore.active(this, digest);
         byte[] currentScope = FlashLinkReconnect.scope(digest, uuid,
@@ -682,7 +682,9 @@ public final class FlashLinkSessionActivity extends Activity {
     private void connect(long id) {
         if (stopped) return;
         Runnable timeout = () -> {
-            if (ownsPreparation(id)) fail("配对已超时，请在两端重新发起连接。");
+            if (ownsPreparation(id)) {
+                setupFailure("配对已超时，请在两端重新发起连接。", FlashLinkSession.PAIRING_TIMEOUT);
+            }
         };
         ComputerDatabaseManager database = null;
         FlashLinkWanRoute attempt = null;
@@ -746,7 +748,7 @@ public final class FlashLinkSessionActivity extends Activity {
                 throw new UserVisibleError("QUIC ICE 测试暂不支持 7.1 声道。请选择立体声或 5.1 声道，或关闭该测试。");
             }
             if (recovery.deadline > 0 || useIce) {
-                if (saved == null) throw new Revoked();
+                if (saved == null) throw new FlashLinkWanProbe.PeerRejected(FlashLinkSession.AUTH_REVOKED);
                 if (!recovery.samePlayback(FlashLinkReconnect.scope(digest, saved.uuid, clientId, uid,
                         signal, turn, configuredAddress, experiment))) {
                     throw new UserVisibleError("配对身份或连接设置已变更，请从设备列表重新连接。");
@@ -819,7 +821,7 @@ public final class FlashLinkSessionActivity extends Activity {
                             verifiedCapability = caps;
                         }
                     } catch (HostHttpResponseException e) {
-                        if (e.getErrorCode() != 401 && e.getErrorCode() != 403) throw e;
+                        if (!FlashLinkWanProbe.authorizationRejected(e.getErrorCode())) throw e;
                         checked = null;
                     } catch (IOException unreachable) {
                         if (stopped) return;
@@ -827,7 +829,8 @@ public final class FlashLinkSessionActivity extends Activity {
                         continue;
                     }
                     if (checked == null) {
-                        if (custom || !localLink || recovery.deadline > 0) throw new Revoked();
+                        if (custom || !localLink || recovery.deadline > 0)
+                            throw new FlashLinkWanProbe.PeerRejected(FlashLinkSession.AUTH_REVOKED);
                         // A revoked session must stop. Only a separate user action can
                         // request fresh approval, after rediscovery on the same LAN.
                         if (!getIntent().getBooleanExtra(REAUTHORIZE, false)) {
@@ -895,8 +898,14 @@ public final class FlashLinkSessionActivity extends Activity {
                     route = attempt.selectedRoute();
                     rememberAddress = false;
                     http = client(address, uid, trusted, identity);
-                    details = http.getComputerDetails(http.getAuthenticatedServerInfo());
-                    if (!authorized(saved, details)) throw new Revoked();
+                    try {
+                        details = http.getComputerDetails(http.getAuthenticatedServerInfo());
+                    } catch (HostHttpResponseException response) {
+                        FlashLinkWanProbe.checkPairedHttp(response.getErrorCode());
+                        throw response;
+                    }
+                    if (!authorized(saved, details))
+                        throw new FlashLinkWanProbe.PeerRejected(FlashLinkSession.AUTH_REVOKED);
                 }
                 if (bridged) {
                     synchronized (this) {
@@ -1035,22 +1044,16 @@ public final class FlashLinkSessionActivity extends Activity {
             completion = () -> { ready = game; openIfResumed(); };
         } catch (Exception e) {
             if (stopped) return;
-            boolean identityFailure = FlashLinkWanProbe.identityFailure(e);
-            boolean network = e instanceof IOException && (attempt == null || !attempt.quicTerminal())
-                    && !identityFailure && !(e instanceof HostHttpResponseException);
+            int kind = FlashLinkWanProbe.preparationKind(e, e instanceof HostHttpResponseException,
+                    attempt == null ? 0 : attempt.playbackFailure());
             android.util.Log.w("FlashLink", stage + " · " + e.getClass().getSimpleName());
             String message = e instanceof UserVisibleError || e instanceof FlashLinkWanRoute.Failure
                     || e instanceof FlashLinkWanRoute.Rejected ? e.getMessage()
-                    : identityFailure
-                    ? "无法核实电脑身份，请重新搜索并核对电脑。"
                     : "协商跨网连接".equals(stage)
                     ? "无法启动跨网连接，请确认两端已经更新 FlashLink。"
                     : ("读取电脑串流信息".equals(stage) || "验证已配对的电脑".equals(stage))
                     ? stage + "失败。请在电脑端「设置 → 防火墙规则」放行串流端口，并确认当前 Wi-Fi/热点为“专用网络”。"
                     : stage + "失败。请确认电脑仍在运行 FlashLink，并检查电脑上的授权提示。";
-            int kind = identityFailure ? FlashLinkSession.IDENTITY_CHANGED
-                    : e instanceof Revoked ? FlashLinkSession.AUTH_REVOKED
-                    : network ? FlashLinkSession.NETWORK_ERROR : FlashLinkSession.SETUP_ERROR;
             completion = () -> setupFailure(message, kind);
         } finally {
             if (database != null) database.close();
@@ -1096,9 +1099,9 @@ public final class FlashLinkSessionActivity extends Activity {
         if (ready == null || !setupPending || player != 0 || !resumed || stopped || isFinishing()) return;
         // The user may have left this screen between TLS verification and playback.
         // Never hand a loopback endpoint to the player after its tunnel has closed.
-        if (wan != null && !wan.canStartPlayback()) {
-            setupFailure("串流通道已关闭，请检查网络和电脑端授权后重试。", wan.quicTerminal()
-                    ? FlashLinkSession.SETUP_ERROR : FlashLinkSession.NETWORK_ERROR);
+        int failure = wan == null ? 0 : wan.playbackFailure();
+        if (failure != 0) {
+            setupFailure("串流通道已关闭，请检查网络和电脑端授权后重试。", failure);
             return;
         }
         handler.removeCallbacksAndMessages(null);
@@ -1191,6 +1194,8 @@ public final class FlashLinkSessionActivity extends Activity {
         setupPending = false;
         if (action > 0) scheduleRecovery();
         else if (action == FlashLinkSession.EXPIRED) expireRecovery();
+        else if (kind == FlashLinkSession.AUTH_REVOKED) fail(REVOKED);
+        else if (kind == FlashLinkSession.IDENTITY_CHANGED) fail("无法核实电脑身份，请重新搜索并核对电脑。");
         else fail(message);
     }
 
@@ -1350,11 +1355,7 @@ public final class FlashLinkSessionActivity extends Activity {
         super.onDestroy();
     }
 
-    private static final class Revoked extends UserVisibleError {
-        Revoked() { super(REVOKED); }
-    }
-
-    private static class UserVisibleError extends Exception {
+    private static final class UserVisibleError extends Exception {
         UserVisibleError(String message) { super(message); }
     }
 

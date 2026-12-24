@@ -474,6 +474,7 @@ final class FlashLinkWanRoute implements AutoCloseable {
                         || policy.mayRelay(error, turn, closed, now, setupDeadline)) return null;
                 if ("ice_no_response".equals(error))
                     throw new Rejected("跨网直连无响应，请检查网络或配置个人 TURN。", null);
+                FlashLinkWanProbe.checkQuicPeer(status);
                 if (FlashLinkQuicExperiment.terminal(status))
                     throw new Rejected("QUIC 连接已拒绝。请核对配对身份、端点和电脑端授权。", null);
                 if (policy.automatic || policy.ice)
@@ -515,8 +516,13 @@ final class FlashLinkWanRoute implements AutoCloseable {
         return usingQuic() && FlashLinkQuicExperiment.terminal(quicStats());
     }
 
+    int playbackFailure() {
+        int kind = usingQuic() ? FlashLinkWanProbe.quicFailure(quicStats()) : 0;
+        return kind == 0 && closed ? FlashLinkSession.NETWORK_ERROR : kind;
+    }
+
     boolean canStartPlayback() {
-        return !closed && (!usingQuic() || quicStats().startsWith("state=ready"));
+        return playbackFailure() == 0;
     }
 
     private static boolean supportsQuicDescriptions(JSONObject service, FlashLinkQuicDescription.Wire wire)

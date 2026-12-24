@@ -40,6 +40,50 @@ final class FlashLinkWanProbe {
         return false;
     }
 
+    static boolean authorizationRejected(int status) {
+        return status == 401 || status == 403;
+    }
+
+    // Read the status before tearing down the tunnel: close() loses the peer's reason.
+    static int quicFailure(String stats) {
+        String state = FlashLinkQuicExperiment.safeStats(stats).split(" ", 2)[0];
+        switch (state) {
+            case "state=revoked": return FlashLinkSession.AUTH_REVOKED;
+            case "state=identity": return FlashLinkSession.IDENTITY_CHANGED;
+            case "state=ready": return 0;
+            case "state=network":
+            case "state=timeout": return FlashLinkSession.NETWORK_ERROR;
+            default: return FlashLinkSession.SETUP_ERROR;
+        }
+    }
+
+    // A paired host response is distinct from a coordinator or pairing-code rejection.
+    static void checkPairedHttp(int status) throws PeerRejected {
+        if (authorizationRejected(status)) throw new PeerRejected(FlashLinkSession.AUTH_REVOKED);
+    }
+
+    static int preparationKind(Throwable failure, boolean httpError, int tunnelFailure) {
+        if (identityFailure(failure)) return FlashLinkSession.IDENTITY_CHANGED;
+        if (failure instanceof PeerRejected) return ((PeerRejected) failure).kind;
+        if (tunnelFailure == FlashLinkSession.IDENTITY_CHANGED || tunnelFailure == FlashLinkSession.AUTH_REVOKED)
+            return tunnelFailure;
+        if (failure instanceof java.io.IOException && !httpError
+                && tunnelFailure != FlashLinkSession.SETUP_ERROR)
+            return FlashLinkSession.NETWORK_ERROR;
+        return FlashLinkSession.SETUP_ERROR;
+    }
+
+    static void checkQuicPeer(String status) throws PeerRejected {
+        int kind = quicFailure(status);
+        if (kind == FlashLinkSession.AUTH_REVOKED || kind == FlashLinkSession.IDENTITY_CHANGED)
+            throw new PeerRejected(kind);
+    }
+
+    static final class PeerRejected extends Exception {
+        final int kind;
+        PeerRejected(int kind) { this.kind = kind; }
+    }
+
     static String pathFallback(boolean retryWithIce, FlashLinkTurn turn) {
         if (turn != null && turn.relayOnly) return "path_fallback=none";
         return retryWithIce ? "path_fallback=public_stream_unreachable" : "path_fallback=known_unavailable";

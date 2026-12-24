@@ -399,6 +399,71 @@ public final class FlashLinkSessionTest {
         assert returned(request) && snapshot(request, third) == null;
     }
 
+    private static void rejectedDuringRecovery(int kind, String expected) {
+        long request = begin();
+        long first = interrupt(request, BRIDGE, false);
+        long second = next(request, first, 1_750);
+        assert preparationFailed(request, second, 1_751, kind) == STOP;
+        Snapshot view = snapshot(request, second);
+        assert view.failure.equals(expected);
+        assert view.canRetry && view.retryAt == -1 && view.deadline == 0;
+        assert prepare(request, second, NEXT, 2_501) == IGNORED;
+        assert returned(request);
+    }
+
+    private static void peerRejections() {
+        for (String reason : new String[]{"identity", "revoked"}) {
+            // Handshake failure, before the route owns a usable tunnel.
+            try {
+                FlashLinkWanProbe.checkQuicPeer("state=" + reason);
+                throw new AssertionError("peer rejection lost");
+            } catch (FlashLinkWanProbe.PeerRejected e) {
+                rejectedDuringRecovery(FlashLinkWanProbe.preparationKind(e, false, 0), reason);
+            }
+            // A ready tunnel can also be rejected while the Activity is paused.
+            String status = "state=" + reason + " video_rx=0 audio_rx=0 control_tx=0 control_rx=0"
+                    + " video_bytes=0 path=personal_turn transport=quic-v2";
+            int failure = FlashLinkWanProbe.quicFailure(status);
+            rejectedDuringRecovery(failure, reason);
+            rejectedDuringRecovery(FlashLinkWanProbe.preparationKind(
+                    new java.io.IOException("closed"), false, failure), reason);
+        }
+        for (int status : new int[]{401, 403}) {
+            try {
+                FlashLinkWanProbe.checkPairedHttp(status);
+                throw new AssertionError("host refusal lost");
+            } catch (FlashLinkWanProbe.PeerRejected e) {
+                rejectedDuringRecovery(FlashLinkWanProbe.preparationKind(e, false, 0), "revoked");
+            }
+        }
+        assert !FlashLinkWanProbe.authorizationRejected(503);
+        assert FlashLinkWanProbe.quicFailure("state=timeout") == NETWORK_ERROR;
+        assert FlashLinkWanProbe.quicFailure("state=ready") == 0;
+    }
+
+    private static void pairingTimeoutAndBack() {
+        for (boolean back : new boolean[]{false, true}) {
+            long request = begin();
+            long first = prepare(request, 0, FIRST, 0);
+            assert preparationFailed(request, first, 1, PAIRING_TIMEOUT) == IGNORED;
+            assert authorizing(request, first);
+            if (back) {
+                cancel(request, first, 89_999);
+                assert preparationFailed(request, first, 90_000, PAIRING_TIMEOUT) == IGNORED;
+            } else {
+                assert preparationFailed(request, first, 90_000, PAIRING_TIMEOUT) == STOP;
+                cancel(request, first, 90_001);
+            }
+            Snapshot view = snapshot(request, first);
+            assert view.phase.equals("finished") && view.canRetry;
+            assert view.failure.equals(back ? "cancelled" : "pairing_timeout");
+            long next = prepare(request, first, MANUAL, 90_002);
+            assert next > first && authorizing(request, next);
+            assert preparationFailed(request, first, 90_003, PAIRING_TIMEOUT) == IGNORED;
+            assert snapshot(request, next).failure.isEmpty() && returned(request);
+        }
+    }
+
     public static void main(String[] args) {
         boolean enabled = false;
         assert (enabled = true);
@@ -409,16 +474,8 @@ public final class FlashLinkSessionTest {
         assert event(timed, stale, TIMEOUT, 16_000, false) == IGNORED;
         assert event(timed, stale, SETUP_TIMEOUT, 16_000, false) == EXPIRED;
         assert snapshot(timed, stale).failure.equals("expired") && returned(timed);
-        for (int kind : new int[]{IDENTITY_CHANGED, AUTH_REVOKED}) {
-            long request = begin();
-            long first = interrupt(request, ADDRESS, false);
-            long second = next(request, first, 1_750);
-            assert preparationFailed(request, second, 1_751, kind) == STOP;
-            Snapshot view = snapshot(request, second);
-            assert view.failure.equals(kind == AUTH_REVOKED ? "revoked" : "identity");
-            assert view.canRetry && view.retryAt == -1 && view.deadline == 0;
-            assert returned(request);
-        }
+        peerRejections();
+        pairingTimeoutAndBack();
         assert peerStatus(true, true) == VERIFIED;
         assert peerStatus(false, true) == IDENTITY_ERROR;
         assert peerStatus(true, false) == REVOKED;

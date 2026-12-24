@@ -13,6 +13,7 @@ use std::time::{Duration, Instant};
 pub enum Failure {
     Cancelled,
     RecoveryExpired,
+    PairingTimeout,
     Channel(crate::transport::ChannelError),
     MissingPairing,
     Identity,

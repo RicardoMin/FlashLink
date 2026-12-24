@@ -481,6 +481,7 @@ impl SessionContext {
     ) {
         let message = message.into();
         self.update_session(|s| {
+            paired::clear_link(s);
             s.phase = ClientSessionPhase::Failed;
             if host_id.is_some() {
                 s.host_id = host_id;
@@ -1010,9 +1011,7 @@ fn build_snapshot(inner: &ClientInner) -> ClientSnapshot {
                 }
                 SessionPhase::Backoff | SessionPhase::Switching(_) => {
                     session.phase = ClientSessionPhase::Connecting;
-                    session.route = None;
-                    session.actual_path = None;
-                    session.transport = None;
+                    paired::clear_link(&mut session);
                 }
                 _ => {}
             }
@@ -1084,6 +1083,36 @@ fn now_unix() -> u64 {
 #[cfg(test)]
 mod routing_tests {
     use super::*;
+
+    #[test]
+    fn released_relay_is_absent_from_a_failed_windows_snapshot() {
+        let root = std::env::temp_dir().join(format!("flashlink-relay-{}", random_hex(8).unwrap()));
+        let manager = ClientManager::new(root.join("DemoHost"), None, || {});
+        let (tx, rx) = mpsc::channel();
+        manager.start_session(Retry::after_commit("pc".into()), None, move |ctx| {
+            let channel = Channel {
+                handle: (),
+                link: Link { path: NetworkPath::Relay, carrier: Carrier::BridgeV1 },
+                unused_relay: false,
+            };
+            let error = ctx.verify_bridge(channel.link, || {
+                let live = ctx.state.lock().unwrap().session.clone();
+                assert_eq!(live.actual_path.as_deref(), Some("personal_turn"));
+                assert_eq!(live.transport.as_deref(), Some("bridge-v1"));
+                Err::<(), _>(GameStreamError::AuthRejected(403, "revoked".into()))
+            }).unwrap_err();
+            drop(channel);
+            ctx.session_failed(error);
+            tx.send(()).unwrap();
+        });
+        rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        let failed = manager.snapshot().session;
+        assert_eq!(failed.phase, ClientSessionPhase::Failed);
+        assert_eq!(failed.failure_category, FailureCategory::AuthRevoked);
+        assert!(failed.error_message.is_some() && failed.can_retry);
+        assert!(failed.route.is_none() && failed.actual_path.is_none() && failed.transport.is_none());
+        std::fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn wan_code_failure_requires_new_input_and_commit_only_retries_the_saved_id() {

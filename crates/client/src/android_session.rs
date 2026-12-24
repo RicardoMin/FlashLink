@@ -162,6 +162,7 @@ pub extern "system" fn Java_com_limelight_FlashLinkSession_preparationFailed(
             2 => Failure::Transport(String::new()),
             3 => Failure::Identity,
             4 => Failure::Revoked,
+            5 if s.phase() == SessionPhase::Authorizing => Failure::PairingTimeout,
             _ => return IGNORED,
         };
         let failed = Input::PreparationFailed {
@@ -318,6 +319,7 @@ pub extern "system" fn Java_com_limelight_FlashLinkSession_snapshot(
         None => "",
         Some(FailureKind::Cancelled) => "cancelled",
         Some(FailureKind::Expired) => "expired",
+        Some(FailureKind::PairingTimeout) => "pairing_timeout",
         Some(FailureKind::Player) => "player",
         Some(FailureKind::Network) => "network",
         Some(FailureKind::Revoked) => "revoked",

@@ -84,6 +84,7 @@ impl SessionSnapshot {
 pub enum FailureKind {
     Cancelled,
     Expired,
+    PairingTimeout,
     Identity,
     Revoked,
     MissingPairing,
@@ -101,6 +102,7 @@ impl From<&Failure> for FailureKind {
         match error {
             Failure::Cancelled => Self::Cancelled,
             Failure::RecoveryExpired => Self::Expired,
+            Failure::PairingTimeout => Self::PairingTimeout,
             Failure::MissingPairing => Self::MissingPairing,
             Failure::Identity => Self::Identity,
             Failure::Revoked => Self::Revoked,

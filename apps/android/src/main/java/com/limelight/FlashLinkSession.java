@@ -24,7 +24,7 @@ final class FlashLinkSession {
     static native long prepare(long request, long previous, int mode, long now);
     static native boolean authorizing(long request, long attempt);
     static native void cancel(long request, long attempt, long now);
-    static final int SETUP_ERROR = 1, NETWORK_ERROR = 2, IDENTITY_CHANGED = 3, AUTH_REVOKED = 4;
+    static final int SETUP_ERROR = 1, NETWORK_ERROR = 2, IDENTITY_CHANGED = 3, AUTH_REVOKED = 4, PAIRING_TIMEOUT = 5;
     static native long preparationFailed(long request, long attempt, long now, int kind);
     static native long openLink(long request, long attempt, int route, long now, String selected);
     static native boolean active(long request, long attempt);
