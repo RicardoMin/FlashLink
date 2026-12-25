@@ -238,7 +238,7 @@ internal final class RemoteKeyboardAccessoryBar: UIInputView {
         config.title = title
         config.baseBackgroundColor = UIColor.secondarySystemFill.withAlphaComponent(0.9)
         config.baseForegroundColor = .white
-        config.contentInsets = NSDirectionalEdgeInsets(top: 6, left: 10, bottom: 6, right: 10)
+        config.contentInsets = NSDirectionalEdgeInsets(top: 6, leading: 10, bottom: 6, trailing: 10)
         config.cornerStyle = .medium
         config.titleTextAttributesTransformer = UIConfigurationTextAttributesTransformer { incoming in
             var out = incoming
