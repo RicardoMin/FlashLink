@@ -28,6 +28,7 @@ struct Fake {
     return_transport: bool,
     ice: bool,
     no_backup: bool,
+    silent_direct: Cell<bool>,
 }
 
 impl Fake {
@@ -449,10 +450,11 @@ impl Transport for Fake {
         if let Some(cancel) = &self.cancel_open {
             cancel.cancel();
         }
+        let relay = options.relay_only || self.silent_direct.take();
         Ok(Channel {
             handle,
             link: Link {
-                path: if options.relay_only {
+                path: if relay {
                     Path::Relay
                 } else if self.ice {
                     Path::IceDirect
@@ -461,7 +463,7 @@ impl Transport for Fake {
                 },
                 carrier: if self.ice { Carrier::QuicV2 } else { Carrier::BridgeV1 },
             },
-            unused_relay: !options.relay_only && !self.no_backup,
+            unused_relay: !relay && !self.no_backup,
         })
     }
 
@@ -662,6 +664,25 @@ fn verified_ice_loss_uses_the_backup_only_during_this_run() {
     assert_eq!(choices, [false, true, true, false]);
     assert_eq!(fake.recoveries.get(), 2);
     assert!(!fake.live.get());
+}
+
+#[test]
+fn already_relayed_quic_reopens_only_the_relay_after_video_loss() {
+    let fake = Fake {
+        ice: true,
+        silent_direct: Cell::new(true),
+        ..Fake::default()
+    };
+    fake.scripts.borrow_mut().extend([
+        vec![Event::FirstFrame, Event::NetworkError("lost".into())],
+        vec![Event::FirstFrame, Event::UserClosed],
+        vec![Event::FirstFrame, Event::UserClosed],
+    ]);
+    bridge(&Request::default(), &fake, false).unwrap();
+    bridge(&Request::default(), &fake, false).unwrap();
+    let choices: Vec<_> = fake.opens.borrow().iter().map(|o| o.relay_only).collect();
+    assert_eq!(choices, [false, true, false]);
+    assert_eq!(fake.links.borrow()[1].path, Path::Relay);
 }
 
 #[test]

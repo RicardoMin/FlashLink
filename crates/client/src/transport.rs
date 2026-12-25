@@ -185,11 +185,13 @@ impl Request {
                 // relay only for this run. A later reconnect starts from prefs.
                 if matches!(result, Err(Failure::Interrupted(_)))
                     && channel.link.carrier == Carrier::QuicV2
-                    && channel.link.path == Path::IceDirect
-                    && player.alternative == Some(Fallback::Relay)
                 {
-                    open.relay_only = true;
-                    player.immediate_handoff = true;
+                    // The initial open may already have selected TURN after
+                    // proven ICE silence. Don't probe the dead path again.
+                    let handoff = channel.link.path == Path::IceDirect
+                        && player.alternative == Some(Fallback::Relay);
+                    open.relay_only |= relay || handoff;
+                    player.immediate_handoff = handoff;
                 }
             }
             if let Err(error) = &result {
