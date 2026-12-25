@@ -106,11 +106,9 @@ public final class MobileTouchGestureEngine {
             remainingId: UInt32, remainingStart: CGPoint,
             tapAnchor: CGPoint, startTime: TimeInterval
         )
-        case twoFingerScroll(id1: UInt32, p1: CGPoint, id2: UInt32, p2: CGPoint, lastMid: CGPoint)
-        case twoFingerViewport(
-            id1: UInt32, p1: CGPoint, id2: UInt32, p2: CGPoint,
-            lastMid: CGPoint, lastSpan: CGFloat
-        )
+        case twoFingerScroll(id1: UInt32, id2: UInt32, lastMid: CGPoint)
+        case twoFingerPan(id1: UInt32, id2: UInt32, lastMid: CGPoint, anchorSpan: CGFloat)
+        case twoFingerViewport(id1: UInt32, id2: UInt32, lastMid: CGPoint, lastSpan: CGFloat)
         case draining
     }
 
@@ -187,17 +185,31 @@ public final class MobileTouchGestureEngine {
     }
 
     public func touchMoved(id: UInt32, to point: CGPoint, timestamp: TimeInterval) {
-        guard activePointers[id] != nil else { return }
-        activePointers[id] = point
+        touchesMoved([(id: id, point: point)], timestamp: timestamp)
+    }
+
+    /// Processes all pointer movements belonging to the same display frame together so
+    /// two-finger midpoint and pinch span never suffer single-finger skew mid-frame.
+    public func touchesMoved(_ updates: [(id: UInt32, point: CGPoint)], timestamp: TimeInterval) {
+        var appliedIds: [UInt32] = []
+        appliedIds.reserveCapacity(updates.count)
+        for update in updates {
+            guard activePointers[update.id] != nil else { continue }
+            activePointers[update.id] = update.point
+            appliedIds.append(update.id)
+        }
+        guard !appliedIds.isEmpty else { return }
 
         switch state {
         case .idle, .directLongPressCompleted, .draining:
             return
 
-        case let .outsideSingle(id1, _) where id1 == id:
+        case let .outsideSingle(id1, _):
+            guard let point = activePointers[id1], appliedIds.contains(id1) else { return }
             state = .outsideSingle(id: id1, point: point)
 
-        case let .directCandidate(id1, start, _, startTime) where id1 == id:
+        case let .directCandidate(id1, start, _, startTime):
+            guard let point = activePointers[id1], appliedIds.contains(id1) else { return }
             if timestamp - startTime >= configuration.longPressDuration &&
                 distance(start, point) <= configuration.tapSlopPoints {
                 triggerLongPress(at: timestamp)
@@ -209,12 +221,14 @@ public final class MobileTouchGestureEngine {
                 state = .directCandidate(id: id1, start: start, last: point, startTime: startTime)
             }
 
-        case let .directDrag(id1) where id1 == id:
+        case let .directDrag(id1):
+            guard let point = activePointers[id1], appliedIds.contains(id1) else { return }
             if let mapped = inputController.handlePointerMoved(to: point, clampToVideoBounds: true) {
                 feedbackDelegate?.mobileGestureDidMapPoint(mapped)
             }
 
-        case let .trackpadCandidate(id1, start, last, startTime) where id1 == id:
+        case let .trackpadCandidate(id1, start, last, startTime):
+            guard let point = activePointers[id1], appliedIds.contains(id1) else { return }
             if timestamp - startTime >= configuration.longPressDuration &&
                 distance(start, point) <= configuration.tapSlopPoints {
                 triggerLongPress(at: timestamp)
@@ -234,18 +248,20 @@ public final class MobileTouchGestureEngine {
                 state = .trackpadCandidate(id: id1, start: start, last: point, startTime: startTime)
             }
 
-        case let .trackpadMove(id1, last) where id1 == id:
+        case let .trackpadMove(id1, last):
+            guard let point = activePointers[id1], appliedIds.contains(id1) else { return }
             emitTrackpadDelta(from: last, to: point)
             state = .trackpadMove(id: id1, last: point)
 
-        case let .trackpadDrag(id1, last) where id1 == id:
+        case let .trackpadDrag(id1, last):
+            guard let point = activePointers[id1], appliedIds.contains(id1) else { return }
             emitTrackpadDelta(from: last, to: point)
             state = .trackpadDrag(id: id1, last: point)
 
-        case let .twoFingerPending(id1, p1, start1, id2, p2, start2, startMid, startSpan, startTime):
-            guard id == id1 || id == id2 else { return }
-            let nextP1 = (id == id1) ? point : p1
-            let nextP2 = (id == id2) ? point : p2
+        case let .twoFingerPending(id1, _, start1, id2, _, start2, startMid, startSpan, startTime):
+            guard appliedIds.contains(id1) || appliedIds.contains(id2),
+                  let nextP1 = activePointers[id1],
+                  let nextP2 = activePointers[id2] else { return }
             let curMid = midpoint(nextP1, nextP2)
             let curSpan = distance(nextP1, nextP2)
             let spanDelta = abs(curSpan - startSpan)
@@ -254,22 +270,22 @@ public final class MobileTouchGestureEngine {
 
             if spanDelta >= configuration.minPinchSpanDeltaPoints {
                 state = .twoFingerViewport(
-                    id1: id1, p1: nextP1, id2: id2, p2: nextP2,
+                    id1: id1, id2: id2,
                     lastMid: curMid, lastSpan: max(1, curSpan)
                 )
                 applyViewportStep(from: startMid, to: curMid, fromSpan: startSpan, toSpan: curSpan)
             } else if midDelta > configuration.tapSlopPoints {
                 if isZoomed {
-                    state = .twoFingerViewport(
-                        id1: id1, p1: nextP1, id2: id2, p2: nextP2,
-                        lastMid: curMid, lastSpan: max(1, curSpan)
+                    state = .twoFingerPan(
+                        id1: id1, id2: id2,
+                        lastMid: curMid, anchorSpan: max(1, curSpan)
                     )
-                    applyViewportStep(from: startMid, to: curMid, fromSpan: startSpan, toSpan: curSpan)
+                    applyViewportStep(from: startMid, to: curMid, fromSpan: 1, toSpan: 1)
                 } else {
                     scrollRemainderV = 0
                     scrollRemainderH = 0
                     emitScrollDelta(from: startMid, to: curMid)
-                    state = .twoFingerScroll(id1: id1, p1: nextP1, id2: id2, p2: nextP2, lastMid: curMid)
+                    state = .twoFingerScroll(id1: id1, id2: id2, lastMid: curMid)
                 }
             } else {
                 state = .twoFingerPending(
@@ -280,32 +296,42 @@ public final class MobileTouchGestureEngine {
             }
 
         case let .twoFingerOneLeft(remainingId, remainingStart, _, _):
-            if id == remainingId && distance(remainingStart, point) > configuration.tapSlopPoints {
+            if let point = activePointers[remainingId],
+               appliedIds.contains(remainingId),
+               distance(remainingStart, point) > configuration.tapSlopPoints {
                 state = .draining
             }
 
-        case let .twoFingerScroll(id1, p1, id2, p2, lastMid):
-            guard id == id1 || id == id2 else { return }
-            let nextP1 = (id == id1) ? point : p1
-            let nextP2 = (id == id2) ? point : p2
+        case let .twoFingerScroll(id1, id2, lastMid):
+            guard appliedIds.contains(id1) || appliedIds.contains(id2),
+                  let nextP1 = activePointers[id1],
+                  let nextP2 = activePointers[id2] else { return }
             let curMid = midpoint(nextP1, nextP2)
             emitScrollDelta(from: lastMid, to: curMid)
-            state = .twoFingerScroll(id1: id1, p1: nextP1, id2: id2, p2: nextP2, lastMid: curMid)
+            state = .twoFingerScroll(id1: id1, id2: id2, lastMid: curMid)
 
-        case let .twoFingerViewport(id1, p1, id2, p2, lastMid, lastSpan):
-            guard id == id1 || id == id2 else { return }
-            let nextP1 = (id == id1) ? point : p1
-            let nextP2 = (id == id2) ? point : p2
+        case let .twoFingerPan(id1, id2, lastMid, anchorSpan):
+            guard appliedIds.contains(id1) || appliedIds.contains(id2),
+                  let nextP1 = activePointers[id1],
+                  let nextP2 = activePointers[id2] else { return }
+            let curMid = midpoint(nextP1, nextP2)
+            let curSpan = max(1, distance(nextP1, nextP2))
+            if abs(curSpan - anchorSpan) >= configuration.minPinchSpanDeltaPoints {
+                applyViewportStep(from: lastMid, to: curMid, fromSpan: anchorSpan, toSpan: curSpan)
+                state = .twoFingerViewport(id1: id1, id2: id2, lastMid: curMid, lastSpan: curSpan)
+            } else {
+                applyViewportStep(from: lastMid, to: curMid, fromSpan: 1, toSpan: 1)
+                state = .twoFingerPan(id1: id1, id2: id2, lastMid: curMid, anchorSpan: anchorSpan)
+            }
+
+        case let .twoFingerViewport(id1, id2, lastMid, lastSpan):
+            guard appliedIds.contains(id1) || appliedIds.contains(id2),
+                  let nextP1 = activePointers[id1],
+                  let nextP2 = activePointers[id2] else { return }
             let curMid = midpoint(nextP1, nextP2)
             let curSpan = max(1, distance(nextP1, nextP2))
             applyViewportStep(from: lastMid, to: curMid, fromSpan: lastSpan, toSpan: curSpan)
-            state = .twoFingerViewport(
-                id1: id1, p1: nextP1, id2: id2, p2: nextP2,
-                lastMid: curMid, lastSpan: curSpan
-            )
-
-        default:
-            return
+            state = .twoFingerViewport(id1: id1, id2: id2, lastMid: curMid, lastSpan: curSpan)
         }
     }
 
@@ -508,7 +534,7 @@ public final class MobileTouchGestureEngine {
             }
             state = activePointers.isEmpty ? .idle : .draining
 
-        case .twoFingerScroll, .twoFingerViewport, .outsideSingle, .directLongPressCompleted, .draining, .idle:
+        case .twoFingerScroll, .twoFingerPan, .twoFingerViewport, .outsideSingle, .directLongPressCompleted, .draining, .idle:
             scrollRemainderV = 0
             scrollRemainderH = 0
             state = activePointers.isEmpty ? .idle : .draining

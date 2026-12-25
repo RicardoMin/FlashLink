@@ -256,8 +256,10 @@ final class MobileInteractionTests: XCTestCase {
         forwarder.clear()
         engine.touchBegan(id: 3, at: CGPoint(x: 360, y: 300), timestamp: 2.0)
         engine.touchBegan(id: 4, at: CGPoint(x: 440, y: 300), timestamp: 2.01)
-        engine.touchMoved(id: 3, to: CGPoint(x: 360, y: 268), timestamp: 2.05)
-        engine.touchMoved(id: 4, to: CGPoint(x: 440, y: 268), timestamp: 2.05)
+        engine.touchesMoved([
+            (id: 3, point: CGPoint(x: 360, y: 268)),
+            (id: 4, point: CGPoint(x: 440, y: 268)),
+        ], timestamp: 2.05)
         engine.touchEnded(id: 3, at: CGPoint(x: 360, y: 268), timestamp: 2.10)
         engine.touchEnded(id: 4, at: CGPoint(x: 440, y: 268), timestamp: 2.10)
         let totalVerticalScroll = forwarder.snapshot().reduce(0) { sum, event in
@@ -270,22 +272,29 @@ final class MobileInteractionTests: XCTestCase {
         forwarder.clear()
         engine.touchBegan(id: 5, at: CGPoint(x: 350, y: 300), timestamp: 3.0)
         engine.touchBegan(id: 6, at: CGPoint(x: 450, y: 300), timestamp: 3.01)
-        engine.touchMoved(id: 5, to: CGPoint(x: 300, y: 300), timestamp: 3.05)
-        engine.touchMoved(id: 6, to: CGPoint(x: 500, y: 300), timestamp: 3.05)
+        engine.touchesMoved([
+            (id: 5, point: CGPoint(x: 300, y: 300)),
+            (id: 6, point: CGPoint(x: 500, y: 300)),
+        ], timestamp: 3.05)
         engine.touchEnded(id: 5, at: CGPoint(x: 300, y: 300), timestamp: 3.10)
         engine.touchEnded(id: 6, at: CGPoint(x: 500, y: 300), timestamp: 3.10)
         XCTAssertTrue(mapper.currentLayout.zoomTransform.isZoomed)
         XCTAssertEqual(mapper.currentLayout.zoomTransform.scale, 2.0, accuracy: 0.05)
         XCTAssertTrue(forwarder.snapshot().isEmpty)
 
-        // When zoomed, two-finger parallel drag pans viewport without sending remote scroll events.
+        // When zoomed, two-finger parallel drag pans viewport without changing zoom or scrolling,
+        // even with minor span jitter below minPinchSpanDeltaPoints.
         let originBeforePan = mapper.videoDisplayRect.origin
+        let scaleBeforePan = mapper.currentLayout.zoomTransform.scale
         engine.touchBegan(id: 7, at: CGPoint(x: 360, y: 300), timestamp: 4.0)
         engine.touchBegan(id: 8, at: CGPoint(x: 440, y: 300), timestamp: 4.01)
-        engine.touchMoved(id: 7, to: CGPoint(x: 410, y: 300), timestamp: 4.05)
-        engine.touchMoved(id: 8, to: CGPoint(x: 490, y: 300), timestamp: 4.05)
+        engine.touchesMoved([
+            (id: 7, point: CGPoint(x: 410, y: 300)),
+            (id: 8, point: CGPoint(x: 494, y: 300)),
+        ], timestamp: 4.05)
         engine.touchEnded(id: 7, at: CGPoint(x: 410, y: 300), timestamp: 4.10)
-        engine.touchEnded(id: 8, at: CGPoint(x: 490, y: 300), timestamp: 4.10)
+        engine.touchEnded(id: 8, at: CGPoint(x: 494, y: 300), timestamp: 4.10)
+        XCTAssertEqual(mapper.currentLayout.zoomTransform.scale, scaleBeforePan, accuracy: 0.001)
         XCTAssertGreaterThan(mapper.videoDisplayRect.origin.x, originBeforePan.x)
         XCTAssertTrue(forwarder.snapshot().isEmpty)
     }

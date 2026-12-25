@@ -157,12 +157,14 @@ public final class DisplayLayerHostUIView: UIView {
     public override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent?) {
         guard let gestureEngine else { return }
         let now = ProcessInfo.processInfo.systemUptime
+        var updates: [(id: UInt32, point: CGPoint)] = []
+        updates.reserveCapacity(touches.count)
         for touch in touches {
             let key = ObjectIdentifier(touch)
             guard let pointerId = touchPointerIds[key] else { continue }
-            let loc = touch.location(in: self)
-            gestureEngine.touchMoved(id: pointerId, to: loc, timestamp: now)
+            updates.append((id: pointerId, point: touch.location(in: self)))
         }
+        gestureEngine.touchesMoved(updates, timestamp: now)
         syncLongPressTimer()
     }
 
