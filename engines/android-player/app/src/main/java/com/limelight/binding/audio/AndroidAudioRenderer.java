@@ -19,9 +19,11 @@ public class AndroidAudioRenderer implements AudioRenderer {
     private final Context context;
     private final boolean enableAudioFx;
 
-    private AudioTrack track;
+    private volatile AudioTrack track;
     private volatile FlashLinkAudioOutput output;
+    private volatile boolean started;
     private boolean muted;
+    private int effectSession, priorUnderruns, trackUnderruns;
 
     public AndroidAudioRenderer(Context context, boolean enableAudioFx) {
         this.context = context;
@@ -31,7 +33,13 @@ public class AndroidAudioRenderer implements AudioRenderer {
     public FlashLinkAudioOutput output() { return output; }
 
     public synchronized int underruns() {
-        return track == null ? -1 : track.getUnderrunCount();
+        if (track == null) return -1;
+        try {
+            trackUnderruns = Math.max(trackUnderruns, track.getUnderrunCount());
+        } catch (IllegalStateException ignored) {
+            // The device may already have lost this track.
+        }
+        return priorUnderruns + trackUnderruns;
     }
 
     public synchronized void setMuted(boolean muted) {
@@ -131,98 +139,68 @@ public class AndroidAudioRenderer implements AudioRenderer {
 
         bytesPerFrame = audioConfiguration.channelCount * samplesPerFrame * 2;
 
-        // We're not supposed to request less than the minimum
-        // buffer size for our buffer, but it appears that we can
-        // do this on many devices and it lowers audio latency.
-        // We'll try the small buffer size first and if it fails,
-        // use the recommended larger buffer size.
-
-        for (int i = 0; i < 4; i++) {
-            boolean lowLatency;
-            int bufferSize;
-
-            // We will try:
-            // 1) Small buffer, low latency mode
-            // 2) Large buffer, low latency mode
-            // 3) Small buffer, standard mode
-            // 4) Large buffer, standard mode
-
-            switch (i) {
-                case 0:
-                case 1:
-                    lowLatency = true;
-                    break;
-                case 2:
-                case 3:
-                    lowLatency = false;
-                    break;
-                default:
-                    // Unreachable
-                    throw new IllegalStateException();
-            }
-
-            switch (i) {
-                case 0:
-                case 2:
-                    bufferSize = bytesPerFrame * 2;
-                    break;
-
-                case 1:
-                case 3:
-                    // Try the larger buffer size
-                    bufferSize = Math.max(AudioTrack.getMinBufferSize(sampleRate,
-                            channelConfig,
-                            AudioFormat.ENCODING_PCM_16BIT),
-                            bytesPerFrame * 2);
-
-                    // Round to next frame
-                    bufferSize = (((bufferSize + (bytesPerFrame - 1)) / bytesPerFrame) * bytesPerFrame);
-                    break;
-                default:
-                    // Unreachable
-                    throw new IllegalStateException();
-            }
-
-            // Skip low latency options if hardware sample rate doesn't match the content
-            if (AudioTrack.getNativeOutputSampleRate(AudioManager.STREAM_MUSIC) != sampleRate && lowLatency) {
-                continue;
-            }
-
-            // Skip low latency options when using audio effects, since low latency mode
-            // precludes the use of the audio effect pipeline (as of Android 13).
-            if (enableAudioFx && lowLatency) {
-                continue;
-            }
-
-            try {
-                track = createAudioTrack(channelConfig, sampleRate, bufferSize, lowLatency);
-                if (muted) track.setVolume(0f);
-                track.play();
-
-                // Successfully created working AudioTrack. We're done here.
-                LimeLog.info("Audio track configuration: "+bufferSize+" "+lowLatency);
-                break;
-            } catch (Exception e) {
-                // Try to release the AudioTrack if we got far enough
-                e.printStackTrace();
-                try {
-                    if (track != null) {
-                        track.release();
-                        track = null;
-                    }
-                } catch (Exception ignored) {}
-            }
-        }
-
-        if (track == null) {
-            // Couldn't create any audio track for playback
-            return -2;
-        }
+        priorUnderruns = trackUnderruns = 0;
+        if (!openTrack(channelConfig, sampleRate, bytesPerFrame, false)) return -2;
 
         output = new FlashLinkAudioOutput(audioConfiguration.channelCount,
                 (pcm, offset, length, blocking) -> track.write(pcm, offset, length,
-                        blocking ? AudioTrack.WRITE_BLOCKING : AudioTrack.WRITE_NON_BLOCKING));
+                        blocking ? AudioTrack.WRITE_BLOCKING : AudioTrack.WRITE_NON_BLOCKING),
+                () -> replaceTrack(channelConfig, sampleRate, bytesPerFrame));
         return 0;
+    }
+
+    // Only the decoder thread replaces a track. Neither opening a device
+    // nor a blocking write holds the monitor needed by stop() and setMuted().
+    private boolean replaceTrack(int channelConfig, int sampleRate, int bytesPerFrame) {
+        AudioTrack old;
+        synchronized (this) {
+            if (!started) return false;
+            old = track;
+            if (old != null) {
+                priorUnderruns = underruns();
+                trackUnderruns = 0;
+                effects(false);
+                track = null;
+            }
+        }
+        release(old);
+        return openTrack(channelConfig, sampleRate, bytesPerFrame, true);
+    }
+
+    private boolean openTrack(int channelConfig, int sampleRate, int bytesPerFrame, boolean replacing) {
+        // Preserve the original fallback order. Try two blocks, then the
+        // device minimum rounded to whole blocks, first low latency then standard.
+        for (int i = 0; i < 4; i++) {
+            if (replacing && !started) return false;
+            boolean lowLatency = i < 2;
+            AudioTrack candidate = null;
+            try {
+                if (lowLatency && (enableAudioFx ||
+                        AudioTrack.getNativeOutputSampleRate(AudioManager.STREAM_MUSIC) != sampleRate)) continue;
+                int bufferSize = bytesPerFrame * 2;
+                if (i % 2 != 0) {
+                    int minimum = AudioTrack.getMinBufferSize(sampleRate, channelConfig, AudioFormat.ENCODING_PCM_16BIT);
+                    bufferSize = Math.max(bufferSize, (minimum + bytesPerFrame - 1) / bytesPerFrame * bytesPerFrame);
+                }
+                candidate = createAudioTrack(channelConfig, sampleRate, bufferSize, lowLatency);
+                synchronized (this) {
+                    // During creation the user may have stopped or changed the audio destination.
+                    if (replacing && !started) return false;
+                    if (muted && candidate.setVolume(0f) != AudioTrack.SUCCESS) continue;
+                    candidate.play();
+                    track = candidate;
+                    candidate = null;
+                    if (replacing) effects(true);
+                }
+                LimeLog.info("Audio track configuration: "+bufferSize+" "+lowLatency);
+                return true;
+            } catch (RuntimeException e) {
+                LimeLog.warning("Audio track unavailable: " + e.getClass().getSimpleName());
+            } finally {
+                release(candidate);
+            }
+        }
+        return false;
     }
 
     @Override
@@ -230,41 +208,64 @@ public class AndroidAudioRenderer implements AudioRenderer {
         output.play(audioData, MoonBridge.getPendingAudioDuration());
     }
 
-    @Override
-    public void start() {
-        if (enableAudioFx) {
-            // Open an audio effect control session to allow equalizers to apply audio effects
-            Intent i = new Intent(AudioEffect.ACTION_OPEN_AUDIO_EFFECT_CONTROL_SESSION);
-            i.putExtra(AudioEffect.EXTRA_AUDIO_SESSION, track.getAudioSessionId());
-            i.putExtra(AudioEffect.EXTRA_PACKAGE_NAME, context.getPackageName());
-            i.putExtra(AudioEffect.EXTRA_CONTENT_TYPE, AudioEffect.CONTENT_TYPE_GAME);
-            context.sendBroadcast(i);
+    // Pair the effect broadcasts using the saved session ID, even when
+    // the old device is gone or creating its replacement fails.
+    private void effects(boolean open) {
+        if (!enableAudioFx || (!open && effectSession == 0)) return;
+        try {
+            int id = open ? track.getAudioSessionId() : effectSession;
+            Intent intent = new Intent(open ? AudioEffect.ACTION_OPEN_AUDIO_EFFECT_CONTROL_SESSION
+                    : AudioEffect.ACTION_CLOSE_AUDIO_EFFECT_CONTROL_SESSION);
+            intent.putExtra(AudioEffect.EXTRA_AUDIO_SESSION, id);
+            intent.putExtra(AudioEffect.EXTRA_PACKAGE_NAME, context.getPackageName());
+            if (open) intent.putExtra(AudioEffect.EXTRA_CONTENT_TYPE, AudioEffect.CONTENT_TYPE_GAME);
+            context.sendBroadcast(intent);
+            effectSession = open ? id : 0;
+        } catch (RuntimeException e) {
+            effectSession = 0;
+            LimeLog.warning("Audio effect control unavailable");
         }
     }
 
     @Override
-    public void stop() {
-        // The core joins the decoder thread before cleanup(). Interrupt a
-        // pending write now rather than waiting for the device to drain.
-        output.stop();
-        track.pause();
-        if (enableAudioFx) {
-            // Close our audio effect control session when we're stopping
-            Intent i = new Intent(AudioEffect.ACTION_CLOSE_AUDIO_EFFECT_CONTROL_SESSION);
-            i.putExtra(AudioEffect.EXTRA_AUDIO_SESSION, track.getAudioSessionId());
-            i.putExtra(AudioEffect.EXTRA_PACKAGE_NAME, context.getPackageName());
-            context.sendBroadcast(i);
+    public synchronized void start() {
+        started = true;
+        effects(true);
+    }
+
+    @Override
+    public synchronized void stop() {
+        // The core joins the decoder thread before cleanup(). A replacement
+        // may be in progress, with no published track to interrupt.
+        started = false;
+        if (output != null) output.stop();
+        if (track != null) {
+            try {
+                track.pause();
+            } catch (IllegalStateException ignored) {}
+        }
+        effects(false);
+    }
+
+    private static void release(AudioTrack device) {
+        if (device == null) return;
+        try {
+            device.release();
+        } catch (RuntimeException e) {
+            LimeLog.warning("Audio track release failed");
         }
     }
 
     @Override
     public synchronized void cleanup() {
         // Decoder initialization can fail after setup(), without a stop().
-        output.stop();
-        track.pause();
-        track.flush();
-
-        track.release();
-        track = null;
+        stop();
+        if (track != null) {
+            try {
+                track.flush();
+            } catch (IllegalStateException ignored) {}
+            release(track);
+            track = null;
+        }
     }
 }

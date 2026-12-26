@@ -44,7 +44,11 @@
 
 **音频连续性**　[音频输出](../apps/android/src/main/java/com/limelight/FlashLinkAudioOutput.java) 不增加播放缓冲。待解码积压首次达到 40 ms 时，仅尝试立即写入。积压更高或持续达到阈值时仍跳过旧音频。系统只接收了部分 PCM 时，仅对剩余部分做一次非阻塞补写。停止播放先暂停音轨，让解码线程能退出。
 
-每次尝试的摘要中，`audio_pending_peak_ms` 是解码队列积压峰值，`audio_boundary_saved` 是首次达到阈值时完整写入的块数，`audio_backlog_skips` 是因积压整块跳过的次数。`audio_short_writes` 记录首次写入仅完成一部分的次数，`audio_write_errors` 记录负返回值或正常阻塞写入没有进展的次数。`audio_unwritten_frames` 按每个声道的采样帧计算，包含跳过的块和未补齐的尾部。各计数可能重叠，不应相加估算断音时间。
+当系统写入返回 [`ERROR_DEAD_OBJECT`](https://developer.android.com/reference/android/media/AudioTrack#ERROR_DEAD_OBJECT) 时，播放器在本次串流内重建音轨，沿用采样率、声道、系统音效设置和最新的静音选择。积压达到 40 ms 时延后重建。两轮重建至少间隔 500 ms，期间不再向失效音轨写入。重建成功后只对未接收的部分做非阻塞补写。如果原有积压加上写入和重建耗时已达 40 ms，就从下一块继续播放。
+
+每次尝试的摘要中，`audio_pending_peak_ms` 是解码队列积压峰值，`audio_boundary_saved` 是首次达到阈值时完整写入的块数，`audio_backlog_skips` 是因积压整块跳过的次数。`audio_short_writes` 记录只接收了部分 PCM、需要补写的块数，`audio_write_errors` 记录负返回值或正常阻塞写入没有进展的次数。`audio_unwritten_frames` 按每个声道的采样帧计算，包含跳过的块和未补齐的尾部。各计数可能重叠，不应相加估算断音时间。
+
+`audio_track_rebuilds` 和 `audio_rebuild_failures` 分别记录新音轨成功启动的次数和所有候选配置均失败的轮数。启动成功后仍可能发生写入错误。更换音轨时保留已观测的欠载次数。若采样时音轨暂不可用，欠载增量从下次可用的采样重新计算。
 
 **诊断口径**　「复制最近串流诊断」按设备保存最近播放的 64 条事件，自动恢复跨尝试保留，手动重试重新开始。只在播放器结束尝试时写入。每次尝试的摘要中，`auto_rises`、`auto_cuts`、`probe_reversals` 分别统计已确认的自动上调、自动降档和反转次数。时间从首个播放器启动算起，`player_first_frame_ms` 从当前播放器启动算起，`recovery_first_frame_ms` 从判定中断算起。视频窗最大间隔包含静态桌面，音频欠载增量无法直接推算断音时长。
 
