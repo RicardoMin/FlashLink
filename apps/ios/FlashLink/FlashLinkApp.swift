@@ -62,6 +62,7 @@ private struct ConnectionView: View {
     private struct Join {
         let host: AppleDiscoveredHost
         let pairing: Bool
+        var wan = false
     }
 
     private var streamSettings: Binding<AppleLANStreamSettings> {
@@ -86,6 +87,7 @@ private struct ConnectionView: View {
                     sheet = .search
                 },
                 connect: { connect(Join(host: $0, pairing: false)) },
+                connectWAN: { connect(Join(host: $0, pairing: false, wan: true)) },
                 forget: { forgetTarget = $0 }, refresh: refresh,
                 guide: { sheet = .guide }
             )
@@ -96,6 +98,7 @@ private struct ConnectionView: View {
                 Color.black.opacity(0.35).ignoresSafeArea()
                 JoinProgress(
                     name: joining.host.name, pairing: joining.pairing && !playback.pairingSaved,
+                    wan: joining.wan,
                     code: scenePhase == .active && !cancelling ? playback.confirmationCode : nil,
                     cancelling: cancelling, cancel: cancelPreparation
                 )
@@ -240,8 +243,10 @@ private struct ConnectionView: View {
                 savedRevision += 1
             }
             do {
-                try await playback.connect(to: selected, pairing: next.pairing, settings: settings) {
-                    recordAddress(selected)
+                try await playback.connect(
+                    to: selected, pairing: next.pairing, settings: settings, wan: next.wan
+                ) {
+                    if !next.wan { recordAddress(selected) }
                 }
             } catch is CancellationError {
                 return
@@ -288,9 +293,9 @@ private extension AppleLANPlayback {
             return recoveredConnections > 0 ? "上次串流已自动重连 \(recoveredConnections) 次。" : nil
         }
         switch failure {
-        case .connectionFailed(_, let code, _): return "建流失败（\(code)），请检查主机和本地网络权限。"
+        case .connectionFailed(_, let code, _): return "建流失败（\(code)），请检查主机和网络连接。"
         case .noVideoTraffic: return "已连接，但没有收到视频。请检查网络和主机防火墙。"
-        case .noCompleteVideoFrame: return "未收到完整关键帧，请检查局域网质量。"
+        case .noCompleteVideoFrame: return "未收到完整关键帧，请检查网络质量。"
         case .firstFrameDecodeFailed, .localDecodeFailed: return "本机视频解码失败，请检查主机编码设置。"
         case .streamInterrupted: return "串流中断，请重新启动主机会话。"
         case .remoteGracefulTermination: return "电脑已结束本次串流。"

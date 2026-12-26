@@ -12,6 +12,7 @@ private struct HomeFixture: View {
     @State private var settings = AppleLANStreamSettings()
     @State private var guide = false
     @State private var connecting: AppleDiscoveredHost?
+    @State private var wan = false
     let empty: Bool
     private let desktop = AppleDiscoveredHost(
         id: String(repeating: "1", count: 64), name: "书房电脑", address: "192.168.1.8", port: 47989
@@ -26,12 +27,14 @@ private struct HomeFixture: View {
                 hosts: empty ? [] : [desktop, notebook],
                 statuses: [desktop.id: .responded, notebook.id: .noResponse],
                 refreshing: false, loading: false, feedback: nil, previous: nil, release: nil, outcome: nil,
-                selection: $selection, settings: $settings, add: { connecting = desktop },
-                connect: { connecting = $0 }, forget: { _ in }, refresh: {}, guide: { guide = true }
+                selection: $selection, settings: $settings, add: { wan = false; connecting = desktop },
+                connect: { wan = false; connecting = $0 },
+                connectWAN: { wan = true; connecting = $0 },
+                forget: { _ in }, refresh: {}, guide: { guide = true }
             ).disabled(connecting != nil)
             if let connecting {
                 Color.black.opacity(0.35).ignoresSafeArea()
-                JoinProgress(name: connecting.name, pairing: true, code: "DEMO DEMO DEMO 0000",
+                JoinProgress(name: connecting.name, pairing: !wan, wan: wan, code: wan ? nil : "DEMO DEMO DEMO 0000",
                              cancelling: false, cancel: { self.connecting = nil })
             }
         }

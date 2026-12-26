@@ -234,6 +234,7 @@ dependencies = [
  "aes",
  "base64",
  "flashlink-device",
+ "flashlink-host-core",
  "flashlink-wan-signaling",
  "flashlink-wan-tunnel",
  "getrandom 0.3.4",

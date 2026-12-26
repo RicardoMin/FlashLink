@@ -396,8 +396,14 @@ int32_t fl_client_session_snapshot(
  * All buffers, including callback data, are borrowed only for the call.
  * Provide 16384 bytes for identity, 8192 for launch. A new pairing requires a
  * zero-length record. A reconnect requires the stored record and its identity.
+ * Optional input wan:true requires apple-wan and a paired record. address/port
+ * still identify the saved LAN endpoint for launch and control. Only the core
+ * selects the bridge. A WAN result adds wan:true, local_base, remote_base and
+ * signed port_offset = local_base - remote_base. Its RTSP URL is loopback in
+ * remote port space. Translate the RTSP port exactly once before playback.
  * Errors: -1 invalid, -2 identity, -3 revoked, -4 transport, -5 authorization,
- * -6 storage, -7 missing Desktop, -8 busy, -9 cancelled, -10 protocol. */
+ * -6 storage, -7 missing Desktop, -8 busy, -9 cancelled, -10 protocol,
+ * -11 WAN setup, -12 direct path unavailable, -13 host offline. */
 int32_t fl_client_lan_identity(uint8_t *out, size_t capacity);
 typedef int32_t (*FlLanNotify)(void *context, int32_t kind, const uint8_t *data, size_t len);
 int32_t fl_client_lan_launch(

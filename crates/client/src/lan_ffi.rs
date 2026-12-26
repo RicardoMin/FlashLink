@@ -1,4 +1,4 @@
-//! Blocking, single-use LAN preparation for native clients. The platform owns
+//! Blocking, single-use GameStream preparation for native clients. The platform owns
 //! protected storage, UI, and the player. Never return raw protocol errors to it.
 use crate::gamestream::{self, GameStreamClient, GameStreamError};
 use crate::identity::ClientIdentity;
@@ -15,6 +15,8 @@ use std::{
 };
 
 mod control;
+#[cfg(feature = "apple-wan")]
+mod wan;
 
 const INVALID: i32 = -1;
 const IDENTITY: i32 = -2;
@@ -26,10 +28,23 @@ const NO_DESKTOP: i32 = -7;
 const BUSY: i32 = -8;
 const CANCELLED: i32 = -9;
 const PROTOCOL: i32 = -10;
+const WAN_SETUP: i32 = -11;
+const WAN_DIRECT: i32 = -12;
+const WAN_OFFLINE: i32 = -13;
 const TIMEOUT: Duration = Duration::from_secs(6);
 
 fn status(err: Failure) -> i32 {
+    use crate::transport::ChannelErrorKind as Channel;
     match err {
+        Failure::Channel(error) => match error.kind {
+            Channel::HostOffline => WAN_OFFLINE,
+            Channel::AuthRevoked => REVOKED,
+            Channel::Network | Channel::DirectConnectFailed => WAN_DIRECT,
+            Channel::ConnectionSetupFailed if error.transient() => WAN_DIRECT,
+            Channel::ConnectionSetupFailed | Channel::SignalingUnavailable => WAN_SETUP,
+            Channel::RelayFailed | Channel::PairCodeInvalid => PROTOCOL,
+        },
+        Failure::RecoveryExpired => WAN_DIRECT,
         Failure::Identity | Failure::MissingPairing => IDENTITY,
         Failure::Revoked => REVOKED,
         Failure::Transport(_) => NETWORK,
@@ -112,6 +127,8 @@ struct Target {
     device_name: String,
     pairing: bool,
     #[serde(default)]
+    wan: bool,
+    #[serde(default)]
     settings: StreamSettings,
 }
 
@@ -133,8 +150,15 @@ impl Target {
         }
         let t: Target = serde_json::from_slice(bytes).map_err(|_| INVALID)?;
         endpoint(&t.id, &t.address, t.port)?;
-        if t.device_name.trim().is_empty() || t.device_name.len() > 128 || t.pairing == has_record {
+        if t.device_name.trim().is_empty()
+            || t.device_name.len() > 128
+            || t.pairing == has_record
+            || (t.wan && !has_record)
+        {
             return Err(INVALID);
+        }
+        if t.wan && !cfg!(feature = "apple-wan") {
+            return Err(WAN_SETUP);
         }
         Ok(t)
     }
@@ -170,6 +194,8 @@ pub(super) struct PendingLaunch {
     attempt: i64,
     worker: Request,
     peer: OnceLock<Peer>,
+    #[cfg(feature = "apple-wan")]
+    bridge: OnceLock<wan::Open>,
 }
 
 impl PendingLaunch {
@@ -179,7 +205,17 @@ impl PendingLaunch {
             attempt,
             worker: Request::default(),
             peer: OnceLock::new(),
+            #[cfg(feature = "apple-wan")]
+            bridge: OnceLock::new(),
         })
+    }
+
+    #[cfg(feature = "apple-wan")]
+    pub(super) fn channel_result(&self) -> Result<(), Failure> {
+        match self.bridge.get().and_then(|b| b.tunnel.close_reason()) {
+            Some(error) => Err(crate::quic_tunnel::failure_from_tunnel(error, false)),
+            None => Ok(()),
+        }
     }
 
     // A session may be released or re-prepared during blocking GameStream I/O
@@ -193,6 +229,20 @@ impl PendingLaunch {
                 Ok(())
             }
             _ => Err(Failure::Cancelled),
+        }
+    }
+}
+
+#[cfg(feature = "apple-wan")]
+impl Drop for PendingLaunch {
+    fn drop(&mut self) {
+        if let Some(bridge) = self.bridge.take() {
+            // The seat can be released under CLIENT on the UI thread. Wake the
+            // bridge now, but drain its listeners and runtime off that thread.
+            bridge.tunnel.cancel();
+            let _ = std::thread::Builder::new()
+                .name("flashlink-close".into())
+                .spawn(move || drop(bridge));
         }
     }
 }
@@ -250,6 +300,10 @@ pub extern "C" fn fl_client_lan_cancel(request: i64, attempt: i64) {
         }
     };
     pending.worker.cancel();
+    #[cfg(feature = "apple-wan")]
+    if let Some(bridge) = pending.bridge.get() {
+        bridge.tunnel.cancel();
+    }
 }
 
 type Notify = unsafe extern "C" fn(*mut c_void, i32, *const u8, usize) -> i32;
@@ -374,13 +428,43 @@ fn prepare(
         serde_json::from_slice(record).map_err(|_| Failure::Identity)?
     };
     saved.validate(&target.id, client)?;
-    let gs = GameStreamClient::new(
-        client,
-        &target.address,
-        target.port,
-        Some(saved.certificate),
-    )
-    .with_request(&pending.worker);
+    #[cfg(feature = "apple-wan")]
+    if target.wan {
+        pending.check()?;
+        let bridge = wan::open(client, &target.id, &saved.certificate, &pending.worker)?;
+        pending.check()?;
+        pending.bridge.set(bridge).map_err(|_| Failure::Busy)?;
+    }
+    let result = launch(pending, target, client, saved);
+    #[cfg(feature = "apple-wan")]
+    if matches!(result, Ok(_) | Err(Failure::Transport(_))) {
+        pending.channel_result()?;
+    }
+    result
+}
+
+fn launch(
+    pending: &PendingLaunch,
+    target: &Target,
+    client: &ClientIdentity,
+    saved: Record,
+) -> Result<Vec<u8>, Failure> {
+    // The stored address binds the session and control ABI, but must never
+    // become a destination (including fallback) for a cross-network attempt.
+    let (address, local, remote) = if target.wan {
+        #[cfg(feature = "apple-wan")]
+        {
+            let bridge = pending.bridge.get().ok_or(Failure::Cancelled)?;
+            ("127.0.0.1", bridge.local_base, bridge.remote_base)
+        }
+        #[cfg(not(feature = "apple-wan"))]
+        return Err(Failure::Cancelled);
+    } else {
+        (target.address.as_str(), target.port, target.port)
+    };
+    let offset = i32::from(local) - i32::from(remote);
+    let gs = GameStreamClient::new(client, address, local, Some(saved.certificate))
+        .with_request(&pending.worker);
     pending.check()?;
     let info = gs.server_info_https(TIMEOUT)?;
     pairing::verify_peer(&saved.uuid, &info.unique_id, info.paired)?;
@@ -409,17 +493,31 @@ fn prepare(
         &key,
         iv,
         target.settings.play_local_audio,
-        0,
+        offset,
     )?;
     pending.check()?;
-    let bytes = serde_json::to_vec(&serde_json::json!({
-        "address": target.address, "rtsp_url": launch.rtsp_session_url,
+    let mut metadata = serde_json::json!({
+        "address": address, "rtsp_url": launch.rtsp_session_url,
         "app_version": info.app_version, "gfe_version": info.gfe_version,
         "server_codec_mode_support": info.server_codec_mode_support,
         "width": width, "height": height, "fps": fps, "bitrate_kbps": bitrate_kbps,
         "aes_key_hex": gamestream::hex_upper(&key), "aes_iv_u32": iv,
-    }))
-    .map_err(|_| Failure::Protocol("launch metadata".into()))?;
+    });
+    if target.wan {
+        let port = u32::from(remote) + 21;
+        if !["rtsp", "rtspenc"]
+            .iter()
+            .any(|scheme| launch.rtsp_session_url == format!("{scheme}://{address}:{port}"))
+        {
+            return Err(Failure::Protocol("bridge RTSP endpoint".into()));
+        }
+        metadata["wan"] = true.into();
+        metadata["local_base"] = local.into();
+        metadata["remote_base"] = remote.into();
+        metadata["port_offset"] = offset.into();
+    }
+    let bytes =
+        serde_json::to_vec(&metadata).map_err(|_| Failure::Protocol("launch metadata".into()))?;
     pending
         .peer
         .set(Peer {

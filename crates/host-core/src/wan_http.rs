@@ -96,7 +96,7 @@ fn selected(dir: &Path) -> io::Result<(SignalSettings, Coordinator)> {
                 let public = stored.filter(|s| Config::validated(s.as_bytes()).is_ok());
                 (
                     SignalSource::Default,
-                    Config::validated(include_bytes!(env!("FLASHLINK_EMBEDDED_WAN_CONFIG")))?,
+                    Config::validated(BUILTIN_PROFILE)?,
                     public,
                 )
             }
@@ -312,7 +312,15 @@ impl Config {
     }
 }
 
+const BUILTIN_PROFILE: &[u8] = include_bytes!(env!("FLASHLINK_EMBEDDED_WAN_CONFIG"));
+
 impl Coordinator {
+    /// Use only the pinned profile shipped in the binary. Mobile clients
+    /// must not inherit desktop file or environment overrides at runtime.
+    pub fn embedded() -> io::Result<Self> {
+        Self::from_profile(BUILTIN_PROFILE)
+    }
+
     pub fn load(dir: &Path) -> io::Result<Self> {
         selected(dir).map(|(_, coordinator)| coordinator)
     }
@@ -693,9 +701,7 @@ pub fn failure_category(error: &io::Error) -> String {
 /// Older host logs may include the destination of a failed TLS connection.
 /// Redact only the built-in endpoints so LAN and custom addresses stay useful.
 pub fn redact_builtin_endpoints(mut text: String) -> String {
-    let Ok(config) =
-        serde_json::from_slice::<Config>(include_bytes!(env!("FLASHLINK_EMBEDDED_WAN_CONFIG")))
-    else {
+    let Ok(config) = serde_json::from_slice::<Config>(BUILTIN_PROFILE) else {
         return "无法读取信令配置，已隐藏日志。".into();
     };
     let mut hosts = Vec::new();

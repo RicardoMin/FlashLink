@@ -191,6 +191,10 @@ struct StreamView: View {
                         .frame(width: 23, height: 23).accessibilityHidden(true)
                     Text("串流控制").font(.headline)
                     Spacer()
+                    if playback.isWAN {
+                        Label("跨网直连", systemImage: "globe")
+                            .font(.caption.weight(.medium)).foregroundStyle(.secondary)
+                    }
                 }
                 Button(action: closeControls) {
                     Image(systemName: "xmark.circle.fill")
@@ -380,6 +384,7 @@ struct StreamView: View {
     private var diagnostics: some View {
         let audio = playback.player.audioDiagnostics
         return VStack(spacing: 8) {
+            LabeledContent("连接方式", value: playback.isWAN ? "跨网直连 · QUIC" : "局域网")
             if let timeline = playback.player.currentTimeline {
                 StreamMetrics(timeline: timeline)
             }

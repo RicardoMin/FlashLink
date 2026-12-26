@@ -26,6 +26,7 @@ BUILD_TYPE="Release"
 OUTPUT_DIR="$REPO_ROOT/target/apple-player/prebuilt"
 MBEDTLS_DIR="${FLASHLINK_MBEDTLS_DIR:-}"
 OPUS_DIR="${FLASHLINK_OPUS_DIR:-}"
+JUICE_DIR="${FLASHLINK_LIBJUICE_DIR:-}"
 OPENSSL_PREFIX="${FLASHLINK_OPENSSL_PREFIX:-}"
 OPUS_PREFIX="${FLASHLINK_OPUS_PREFIX:-}"
 MAKE_XCFRAMEWORK=0
@@ -52,7 +53,7 @@ Options:
   --opus-prefix <d>     Prebuilt Opus prefix for macOS direct-clang builds
   --xcframework         Package built slices into FlashLinkClientCore.xcframework (requires Xcode)
   --run-core-tests      Build and run engines/client-core/tests on host macOS
-  --direct-clang        Force direct clang build without CMake
+  --direct-clang        LAN-only macOS development build without CMake
   -h, --help            Show this help message
 EOF
 }
@@ -245,6 +246,7 @@ verify_rust_header_sync() {
 
 build_rust_client_slice() {
     local target="$1"
+    local ice_dir="${2:-}"
     local rust_target
     rust_target="$(rust_target_for_target "$target")"
 
@@ -270,6 +272,11 @@ build_rust_client_slice() {
 
     echo "[apple-player] Cargo build flashlink-client staticlib ($target -> $rust_target, $rust_profile)" >&2
     (
+        local features=gamestream
+        if [[ -n "$ice_dir" ]]; then
+            export FLASHLINK_ICE_NATIVE_DIR="$ice_dir"
+            features=apple-wan
+        fi
         if [[ "$target" == ios-* ]]; then
             # Unset SDKROOT so host build scripts and proc-macros link against macOS SDK
             # while cc-rs resolves iphoneos / iphonesimulator for the iOS target triple.
@@ -282,13 +289,13 @@ build_rust_client_slice() {
         cargo rustc --locked \
             --manifest-path "$REPO_ROOT/Cargo.toml" \
             -p flashlink-client \
-            --features gamestream \
+            --features "$features" \
             --lib \
             --crate-type staticlib \
             --target "$rust_target" \
             --target-dir "$rust_target_dir" \
             ${profile_args[@]+"${profile_args[@]}"} >&2
-    )
+    ) || return 1
 
     local rust_lib="$rust_target_dir/$rust_target/$rust_profile/libflashlink_client.a"
     if [[ ! -f "$rust_lib" ]]; then
@@ -358,8 +365,6 @@ build_target_with_cmake() {
     mkdir -p "$build_dir" "$out_slice_dir"
 
     local cmake_args=(
-        -S "$PLAYER_DIR/cmake"
-        -B "$build_dir"
         -DCMAKE_BUILD_TYPE="$BUILD_TYPE"
         -DCMAKE_SYSTEM_NAME="$sysname"
         -DCMAKE_OSX_SYSROOT="$sdk"
@@ -374,6 +379,16 @@ build_target_with_cmake() {
             -DCMAKE_TRY_COMPILE_TARGET_TYPE=STATIC_LIBRARY
             -DCMAKE_XCODE_ATTRIBUTE_CODE_SIGNING_ALLOWED=NO
         )
+    fi
+
+    # Keep native archives per SDK and architecture, including the two arm64
+    # variants. Only the unpatched, pinned sources may be reused by other slices.
+    local ice_dir="$REPO_ROOT/target/apple-player/ice-$target"
+    cmake -S "$REPO_ROOT/tools/wan-probe/native" -B "$ice_dir" "${cmake_args[@]}" \
+        -DFLASHLINK_ICE_ONLY=ON -DFETCHCONTENT_SOURCE_DIR_LIBJUICE="$JUICE_DIR"
+    cmake --build "$ice_dir" --target ice_lab --parallel "$(sysctl -n hw.ncpu 2>/dev/null || echo 4)"
+    if [[ -z "$JUICE_DIR" ]]; then
+        JUICE_DIR="$ice_dir/_deps/libjuice-src"
     fi
 
     if [[ "$crypto" == "mbedtls" ]]; then
@@ -396,7 +411,7 @@ build_target_with_cmake() {
     fi
 
     echo "[apple-player] CMake configure ($target, crypto=$crypto, sdk=$sdk)"
-    cmake "${cmake_args[@]}"
+    cmake -S "$PLAYER_DIR/cmake" -B "$build_dir" "${cmake_args[@]}"
 
     echo "[apple-player] CMake build ($target: flashlink-client-core + opus)"
     cmake --build "$build_dir" --target flashlink-client-core opus --parallel "$(sysctl -n hw.ncpu 2>/dev/null || echo 4)"
@@ -427,7 +442,8 @@ build_target_with_cmake() {
     fi
 
     local rust_client_lib
-    rust_client_lib="$(build_rust_client_slice "$target")"
+    # cargo bundles the native ICE archives in its staticlib.
+    rust_client_lib="$(build_rust_client_slice "$target" "$ice_dir")"
     merge_inputs+=("$rust_client_lib")
 
     libtool -static -o "$out_slice_dir/libflashlink-client-core-all.a" "${merge_inputs[@]}"
@@ -435,6 +451,7 @@ build_target_with_cmake() {
     mkdir -p "$OUTPUT_DIR/include"
     cp "$RUST_CLIENT_HEADER" "$OUTPUT_DIR/include/flashlink_client.h"
     collect_base_licenses
+    cp -f "$ice_dir/wan-licenses/"* "$OUTPUT_DIR/licenses/"
     if [[ -d "$build_dir/player-licenses" ]]; then
         cp -f "$build_dir/player-licenses/"* "$OUTPUT_DIR/licenses/"
     fi
@@ -701,6 +718,11 @@ for target in "${EXPANDED_TARGETS[@]}"; do
     if command -v cmake >/dev/null 2>&1 && [[ "$FORCE_DIRECT_CLANG" -eq 0 ]]; then
         build_target_with_cmake "$target" "$crypto"
     else
+        if [[ "$target" == ios-* ]]; then
+            echo "Error: iOS device and simulator builds require CMake for native ICE." >&2
+            exit 1
+        fi
+        echo "[apple-player] Direct clang development build: LAN only (no native ICE)." >&2
         build_target_direct_clang "$target" "$crypto"
     fi
 done

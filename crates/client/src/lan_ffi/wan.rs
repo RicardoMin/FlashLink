@@ -1,0 +1,459 @@
+// SPDX-License-Identifier: GPL-3.0-only
+//! Paired, direct-only Apple connections. The GameStream client keeps the
+//! resulting loopback bridge alive for the lifetime of the player.
+use crate::{
+    gamestream,
+    identity::ClientIdentity,
+    pairing,
+    quic_tunnel::{failure_from_tunnel, IceConnect, QuicTunnel},
+    session::{Failure, Pending, Request},
+    transport::{Carrier, ChannelError, ChannelErrorKind, Link, Path},
+};
+use base64::{engine::general_purpose::STANDARD, Engine as _};
+use flashlink_host_core::wan_http::{self, Coordinator};
+use flashlink_wan_signaling::{unix_time, Envelope, Identity};
+use serde_json::Value;
+use std::{
+    io,
+    net::{Ipv4Addr, Shutdown, TcpListener, TcpStream, UdpSocket},
+    sync::Arc,
+    time::{Duration, Instant},
+};
+
+pub(super) struct Open {
+    pub tunnel: Arc<QuicTunnel>,
+    pub local_base: u16,
+    pub remote_base: u16,
+}
+
+pub(super) fn open(
+    client: &ClientIdentity,
+    host_id: &str,
+    host_cert: &[u8],
+    cancel: &Request,
+) -> Result<Open, Failure> {
+    cancel.check()?;
+    pairing::verify_certificate(host_id, host_cert)?;
+    let signer = client.wan_identity().map_err(|_| Failure::Identity)?;
+    let identity = client.tunnel_identity().map_err(|_| Failure::Identity)?;
+    if signer.id() != client.fingerprint() || identity.fingerprint() != signer.id() {
+        return Err(Failure::Identity);
+    }
+    let service = Coordinator::embedded()
+        .map_err(|_| channel(ChannelErrorKind::SignalingUnavailable, "embedded_profile"))?;
+    let signal = Signal {
+        service: &service,
+        cancel,
+    };
+    let nonce = gamestream::random_hex(16).map_err(|_| Failure::Identity)?;
+    let locate = signer
+        .sign("locate", host_id, signer.id(), &nonce, "")
+        .map_err(|_| Failure::Identity)?;
+    let location = signal
+        .send(&locate)?
+        .ok_or_else(|| channel(ChannelErrorKind::HostOffline, "locate_empty"))?;
+    let remote_base = direct_base(&location)?;
+    if !signal.supports_ice()? {
+        return Err(channel(
+            ChannelErrorKind::SignalingUnavailable,
+            "unsupported_coordinator",
+        ));
+    }
+    let local_base = local_base(remote_base)?;
+    let tunnel = Arc::new(QuicTunnel::new().map_err(|e| failure_from_tunnel(e, false))?);
+    let interrupt = || {
+        let tunnel = Arc::clone(&tunnel);
+        cancel.pending(move || tunnel.cancel())
+    };
+    // Release the ICE interrupt before installing the HTTPS socket interrupt.
+    let data = {
+        let _guard = interrupt()?;
+        let gathered = tunnel.offer_ice_observed(
+            &service.stun,
+            service.stun_alternate.as_deref().unwrap_or_default(),
+            false,
+        );
+        cancel.check()?;
+        gathered.map_err(|e| failure_from_tunnel(e, false))?
+    };
+    let offer = signer
+        .sign("offer", host_id, signer.id(), &nonce, &data)
+        .map_err(|_| Failure::Identity)?;
+    let answer = signed_answer(&signer, &offer, host_cert, cancel, |msg| signal.send(msg))?;
+    let _guard = interrupt()?;
+    // The tunnel also verifies the signed ICE dialect, binding to this offer,
+    // the remote base port and the actual mutual TLS client identity.
+    let result = tunnel.connect_ice(
+        IceConnect {
+            offer: &offer,
+            answer: &answer,
+            nonce: &nonce,
+            host_pin: host_id,
+            remote_base,
+            local_base,
+        },
+        identity,
+    );
+    cancel.check()?;
+    let link = result.map_err(|e| failure_from_tunnel(e, false))?;
+    if !matches!(
+        link,
+        Link {
+            path: Path::IceDirect,
+            carrier: Carrier::QuicV2
+        }
+    ) {
+        return Err(Failure::Protocol("unexpected_path".into()));
+    }
+    Ok(Open {
+        tunnel,
+        local_base,
+        remote_base,
+    })
+}
+
+fn direct_base(location: &Value) -> Result<u16, Failure> {
+    let flag = |name: &str| match location.get(name) {
+        Some(Value::Bool(value)) => Ok(*value),
+        None => Ok(false),
+        _ => Err(Failure::Protocol("invalid_capability".into())),
+    };
+    let ice = flag("pairedQuicIceV1")?;
+    let relay = flag("pairedQuicIceTurnV1")?;
+    let client_turn = flag("clientTurnSupported")?;
+    let host_turn = flag("relaySupported")?;
+    let only = flag("pairedQuicOnlyV1")?;
+    let audio = flag("pairedQuicAudioV1")?;
+    // Same consistency rules as the Windows paired client. Even if both
+    // routes are advertised, this client never requests a relay.
+    if (only || audio) && !(ice && relay && client_turn && host_turn) {
+        return Err(Failure::Protocol("incomplete_capabilities".into()));
+    }
+    if !ice {
+        return Err(channel(
+            ChannelErrorKind::ConnectionSetupFailed,
+            "unsupported_host",
+        ));
+    }
+    location
+        .get("base")
+        .and_then(Value::as_u64)
+        .and_then(|port| u16::try_from(port).ok())
+        .filter(|port| (1032..=65514).contains(port))
+        .ok_or_else(|| Failure::Protocol("invalid_base".into()))
+}
+
+fn local_base(preferred: u16) -> Result<u16, Failure> {
+    // Probe the six loopback sockets together. The bridge owns the final
+    // binds and fails closed if another process acquires a port meanwhile.
+    std::iter::once(preferred)
+        .chain((51000..=58000).step_by(50))
+        .find(|&base| {
+            let tcp = [base - 8, base - 5, base + 21]
+                .map(|port| TcpListener::bind((Ipv4Addr::LOCALHOST, port)));
+            let udp = [base + 9, base + 10, base + 11]
+                .map(|port| UdpSocket::bind((Ipv4Addr::LOCALHOST, port)));
+            tcp.iter().all(Result::is_ok) && udp.iter().all(Result::is_ok)
+        })
+        .ok_or(Failure::Busy)
+}
+
+fn signed_answer(
+    signer: &Identity,
+    offer: &Envelope,
+    host_cert: &[u8],
+    cancel: &Request,
+    mut send: impl FnMut(&Envelope) -> Result<Option<Value>, Failure>,
+) -> Result<Envelope, Failure> {
+    cancel.check()?;
+    send(offer)?;
+    let end = Instant::now() + Duration::from_secs(60);
+    let mut delays = [150, 350, 650].into_iter();
+    loop {
+        cancel.check()?;
+        if Instant::now() >= end {
+            return Err(channel(ChannelErrorKind::HostOffline, "answer_timeout"));
+        }
+        let read = signer
+            .sign("read", &offer.host, signer.id(), &offer.session, "")
+            .map_err(|_| Failure::Identity)?;
+        if let Some(value) = send(&read)? {
+            let answer: Envelope = serde_json::from_value(value)
+                .map_err(|_| Failure::Protocol("invalid_answer".into()))?;
+            if answer.op != "answer"
+                || answer.host != offer.host
+                || answer.client != signer.id()
+                || answer.session != offer.session
+                || answer.verify(unix_time()).is_err()
+                || STANDARD.decode(&answer.cert).as_deref().ok() != Some(host_cert)
+            {
+                return Err(Failure::Identity);
+            }
+            return Ok(answer);
+        }
+        let delay = Duration::from_millis(delays.next().unwrap_or(1000));
+        cancel.wait(delay.min(end.saturating_duration_since(Instant::now())))?;
+    }
+}
+
+fn channel(kind: ChannelErrorKind, detail: &str) -> Failure {
+    Failure::Channel(ChannelError::new(kind, "跨网连接失败。", detail))
+}
+
+struct Signal<'a> {
+    service: &'a Coordinator,
+    cancel: &'a Request,
+}
+
+impl Signal<'_> {
+    fn send(&self, request: &Envelope) -> Result<Option<Value>, Failure> {
+        exchange(self.cancel, || {
+            self.service.exchange_json_guarded(
+                request,
+                |host, port| self.cancel.resolve(host, port),
+                |limit| self.timeout(limit),
+                |socket| self.watch(socket),
+            )
+        })
+    }
+
+    fn supports_ice(&self) -> Result<bool, Failure> {
+        exchange(self.cancel, || {
+            self.service
+                .paired_capabilities_guarded(
+                    |host, port| self.cancel.resolve(host, port),
+                    |limit| self.timeout(limit),
+                    |socket| self.watch(socket),
+                )
+                .map(|caps| caps.ice)
+        })
+    }
+
+    fn timeout(&self, limit: Duration) -> io::Result<Duration> {
+        self.cancel
+            .timeout(limit)
+            .map_err(|_| io::ErrorKind::Interrupted.into())
+    }
+
+    fn watch(&self, socket: &TcpStream) -> io::Result<Pending<'_>> {
+        let socket = socket.try_clone()?;
+        self.cancel
+            .pending(move || {
+                let _ = socket.shutdown(Shutdown::Both);
+            })
+            .map_err(|_| io::ErrorKind::Interrupted.into())
+    }
+}
+
+// Repeat a transiently lost request once with its original signed envelope.
+fn exchange<T>(cancel: &Request, mut send: impl FnMut() -> io::Result<T>) -> Result<T, Failure> {
+    use io::ErrorKind::*;
+    let transient = |err: &io::Error| {
+        matches!(
+            err.kind(),
+            ConnectionReset
+                | ConnectionAborted
+                | BrokenPipe
+                | UnexpectedEof
+                | TimedOut
+                | WouldBlock
+                | NotConnected
+        )
+    };
+    cancel.check()?;
+    let mut result = send();
+    if result.as_ref().is_err_and(transient) {
+        cancel.wait(Duration::from_millis(300))?;
+        result = send();
+    }
+    cancel.check()?;
+    result.map_err(|err| {
+        let kind = match wan_http::http_status(&err) {
+            Some(404) => ChannelErrorKind::HostOffline,
+            None if transient(&err) || err.kind() == ConnectionRefused => ChannelErrorKind::Network,
+            // Even a valid pairing gets 401 on clock skew. Only the pinned
+            // host can tell us its authorization has actually been revoked.
+            _ => ChannelErrorKind::SignalingUnavailable,
+        };
+        channel(kind, &wan_http::failure_category(&err))
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn location_requires_direct_ice_and_a_valid_port_block() {
+        let mut location = json!({"pairedQuicIceV1":true, "base":47989});
+        assert_eq!(direct_base(&location), Ok(47989));
+        for field in [
+            "pairedQuicIceV1",
+            "pairedQuicIceTurnV1",
+            "clientTurnSupported",
+            "relaySupported",
+            "pairedQuicOnlyV1",
+            "pairedQuicAudioV1",
+        ] {
+            let mut invalid = location.clone();
+            invalid[field] = json!(1);
+            assert!(matches!(direct_base(&invalid), Err(Failure::Protocol(_))));
+        }
+        for port in [json!(1031), json!(65515), json!(65536), json!("47989")] {
+            let mut invalid = location.clone();
+            invalid["base"] = port;
+            assert!(direct_base(&invalid).is_err());
+        }
+        location["pairedQuicAudioV1"] = true.into();
+        assert!(direct_base(&location).is_err());
+        for flag in [
+            "pairedQuicIceTurnV1",
+            "clientTurnSupported",
+            "relaySupported",
+        ] {
+            location[flag] = true.into();
+        }
+        assert_eq!(direct_base(&location), Ok(47989));
+        location["pairedQuicAudioV1"] = false.into();
+        location["pairedQuicIceV1"] = false.into();
+        assert!(direct_base(&location).is_err());
+    }
+
+    #[test]
+    fn occupied_tcp_or_udp_port_moves_the_entire_loopback_block() {
+        let base = local_base(47989).unwrap();
+        let tcp = TcpListener::bind((Ipv4Addr::LOCALHOST, base - 5)).unwrap();
+        assert_ne!(local_base(base).unwrap(), base);
+        drop(tcp);
+        let _udp = UdpSocket::bind((Ipv4Addr::LOCALHOST, base + 10)).unwrap();
+        assert_ne!(local_base(base).unwrap(), base);
+    }
+
+    #[test]
+    fn exchange_retries_only_a_transient_loss_and_sanitizes_errors() {
+        let cancel = Request::default();
+        let mut calls = 0;
+        let result = exchange(&cancel, || {
+            calls += 1;
+            Err::<(), _>(io::Error::new(
+                io::ErrorKind::ConnectionReset,
+                "private endpoint",
+            ))
+        });
+        assert_eq!(calls, 2);
+        assert_eq!(
+            result,
+            Err(channel(ChannelErrorKind::Network, "connection_lost"))
+        );
+        let result = exchange(&cancel, || {
+            calls += 1;
+            Err::<(), _>(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "private certificate",
+            ))
+        });
+        assert_eq!(calls, 3);
+        assert_eq!(
+            result,
+            Err(channel(
+                ChannelErrorKind::SignalingUnavailable,
+                "invalid_response"
+            ))
+        );
+        assert_eq!(
+            exchange(&cancel, || {
+                cancel.cancel();
+                Err::<(), _>(io::ErrorKind::ConnectionReset.into())
+            }),
+            Err(Failure::Cancelled)
+        );
+        assert_eq!(
+            exchange::<()>(&cancel, || panic!("called after cancel")),
+            Err(Failure::Cancelled)
+        );
+    }
+
+    #[test]
+    fn cancellation_shuts_down_the_watched_socket() {
+        use std::io::Read;
+        let cancel = Request::default();
+        let service = Coordinator::embedded().unwrap();
+        let signal = Signal {
+            service: &service,
+            cancel: &cancel,
+        };
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let socket = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (mut peer, _) = listener.accept().unwrap();
+        peer.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let _guard = signal.watch(&socket).unwrap();
+        cancel.cancel();
+        assert_eq!(peer.read(&mut [0]).unwrap(), 0);
+    }
+
+    #[test]
+    fn signed_exchange_binds_both_paired_devices_and_one_nonce() {
+        let generate =
+            || ClientIdentity::from_saved(&ClientIdentity::generate_saved().unwrap()).unwrap();
+        let host = generate();
+        let client = generate();
+        let cancel = Request::default();
+        assert!(matches!(
+            open(&client, host.fingerprint(), client.cert_der(), &cancel),
+            Err(Failure::Identity)
+        ));
+        let signer = client.wan_identity().unwrap();
+        let responder = host.wan_identity().unwrap();
+        assert_eq!(signer.id(), client.tunnel_identity().unwrap().fingerprint());
+        let nonce = gamestream::random_hex(16).unwrap();
+        let offer = signer
+            .sign("offer", responder.id(), signer.id(), &nonce, "ice")
+            .unwrap();
+        let answer = |op, id, session| {
+            responder
+                .sign(op, responder.id(), id, session, "reply")
+                .unwrap()
+        };
+        let verify = |response: &Envelope, cert: &[u8]| {
+            let mut sent = Vec::new();
+            let result = signed_answer(&signer, &offer, cert, &cancel, |message| {
+                message.verify(unix_time()).unwrap();
+                assert_eq!(message.host, responder.id());
+                assert_eq!(message.client, signer.id());
+                assert_eq!(message.session, nonce);
+                sent.push(message.op.clone());
+                Ok((message.op == "read").then(|| json!(response)))
+            });
+            assert_eq!(sent, ["offer", "read"]);
+            result
+        };
+        let good = answer("answer", signer.id(), &nonce);
+        assert_eq!(verify(&good, host.cert_der()).unwrap().data, "reply");
+        assert!(matches!(
+            verify(&good, client.cert_der()),
+            Err(Failure::Identity)
+        ));
+        let mut tampered = good.clone();
+        tampered.data.push('!');
+        for invalid in [
+            answer("pair-answer", signer.id(), &nonce),
+            answer("answer", responder.id(), &nonce),
+            answer("answer", signer.id(), &gamestream::random_hex(16).unwrap()),
+            tampered,
+        ] {
+            assert!(matches!(
+                verify(&invalid, host.cert_der()),
+                Err(Failure::Identity)
+            ));
+        }
+        assert!(matches!(
+            signed_answer(&signer, &offer, host.cert_der(), &cancel, |request| {
+                assert_eq!(request.op, "offer");
+                cancel.cancel();
+                Ok(None)
+            }),
+            Err(Failure::Cancelled)
+        ));
+    }
+}

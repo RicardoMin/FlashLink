@@ -6,6 +6,7 @@ import Foundation
 /// Keep this value only for the current attempt. Never persist or log the source JSON.
 public struct AppleLANLaunch: Sendable, CustomStringConvertible, CustomReflectable {
     public let address: String
+    let isWAN: Bool
     private let template: AppleStreamLaunchParameters
 
     public var description: String { "AppleLANLaunch(<redacted>)" }
@@ -16,18 +17,39 @@ public struct AppleLANLaunch: Sendable, CustomStringConvertible, CustomReflectab
         try self.init(data: Data(json.utf8))
     }
 
-    init(data: Data, expectedSettings: AppleLANStreamSettings? = nil) throws {
+    init(data: Data, expectedSettings: AppleLANStreamSettings? = nil, wan: Bool = false) throws {
         // Bound the one-shot handoff and never forward Foundation errors containing input.
         guard data.count <= 8192,
               let payload = try? JSONDecoder().decode(Payload.self, from: data) else {
             throw InvalidLaunch.json
         }
-        guard AppleLANDiscovery.isPrivateIPv4(payload.address),
-              (payload.port_offset ?? 0) == 0, payload.watch_direct != true else {
+        // Only an explicit paired WAN request may consume a loopback handoff.
+        guard (payload.wan ?? false) == wan, payload.watch_direct != true else {
             throw InvalidLaunch.address
         }
-        guard Self.isLocalRTSPURL(payload.rtsp_url, address: payload.address) else {
-            throw InvalidLaunch.rtsp
+        let sessionURL: String
+        if wan {
+            guard payload.address == "127.0.0.1",
+                  let local = payload.local_base, let remote = payload.remote_base,
+                  (1032...65514).contains(local), (1032...65514).contains(remote),
+                  payload.port_offset == Int32(local) - Int32(remote) else {
+                throw InvalidLaunch.address
+            }
+            let scheme = payload.rtsp_url.hasPrefix("rtspenc:") ? "rtspenc" : "rtsp"
+            guard payload.rtsp_url == "\(scheme)://127.0.0.1:\(Int(remote) + 21)" else {
+                throw InvalidLaunch.rtsp
+            }
+            // Connection.c reads RTSP directly. LiSetPortOffset only shifts
+            // the remote SETUP ports for the media and control streams.
+            sessionURL = "\(scheme)://127.0.0.1:\(Int(local) + 21)"
+        } else {
+            guard AppleLANDiscovery.isPrivateIPv4(payload.address),
+                  payload.local_base == nil, payload.remote_base == nil,
+                  (payload.port_offset ?? 0) == 0 else { throw InvalidLaunch.address }
+            guard Self.isLocalRTSPURL(payload.rtsp_url, address: payload.address) else {
+                throw InvalidLaunch.rtsp
+            }
+            sessionURL = payload.rtsp_url
         }
         guard payload.aes_key_hex.utf8.count == 32,
               payload.aes_key_hex.allSatisfy({ $0.isASCII && $0.isHexDigit }),
@@ -64,9 +86,10 @@ public struct AppleLANLaunch: Sendable, CustomStringConvertible, CustomReflectab
             throw InvalidLaunch.host
         }
         address = payload.address
+        isWAN = wan
         template = AppleStreamLaunchParameters(
             attemptId: 1, address: payload.address, appVersion: appVersion, gfeVersion: gfeVersion,
-            rtspSessionURL: payload.rtsp_url, serverCodecModeSupport: codecs,
+            rtspSessionURL: sessionURL, serverCodecModeSupport: codecs, portOffset: payload.port_offset ?? 0,
             width: width, height: height, fps: fps, bitrateKbps: bitrate,
             codec: .h264, remoteInputAesKey: key,
             remoteInputAesIv: AppleStreamLaunchParameters.makeAesIv(rikeyId: payload.aes_iv_u32)
@@ -80,14 +103,15 @@ public struct AppleLANLaunch: Sendable, CustomStringConvertible, CustomReflectab
         return parameters
     }
 
-    // Rust lan_ffi::prepare emits the GameStream subset of the Windows PlayerLaunchPayload.
-    // Only the Windows handoff includes port_offset and watch_direct. Neither may
-    // redirect a LAN session to a tunnel. Windows-only UI fields are discarded.
+    // The paired WAN handoff includes both tunnel bases. Windows-only UI fields are discarded.
     private struct Payload: Decodable {
         let address: String
         let rtsp_url: String
         let aes_key_hex: String
         let aes_iv_u32: UInt32
+        let wan: Bool?
+        let local_base: UInt16?
+        let remote_base: UInt16?
         let port_offset: Int32?
         let watch_direct: Bool?
         let app_version: String?
@@ -130,7 +154,7 @@ public struct AppleLANLaunch: Sendable, CustomStringConvertible, CustomReflectab
         var errorDescription: String? {
             switch self {
             case .json: return "请检查会话 JSON 的格式、必填字段和数值范围。"
-            case .address: return "仅支持局域网私有 IPv4 地址和零端口偏移。"
+            case .address: return "会话地址或端口偏移与连接方式不符。"
             case .rtsp: return "RTSP 地址需指向同一台电脑，并包含有效的端口。"
             case .key: return "会话密钥应为 32 个十六进制字符。"
             case .video: return "分辨率、帧率或码率超出 Windows 直连设置范围。"

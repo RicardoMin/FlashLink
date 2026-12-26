@@ -3,7 +3,7 @@
 import Combine
 import Foundation
 
-/// Owns the local Rust seat from LAN preparation through player teardown. No credentials
+/// Owns the local Rust seat from connection preparation through player teardown. No credentials
 /// are cached for retry: /launch or /resume must supply a fresh session.
 @MainActor
 public final class AppleLANPlayback: ObservableObject {
@@ -12,6 +12,7 @@ public final class AppleLANPlayback: ObservableObject {
     }
 
     @Published public private(set) var phase = Phase.idle
+    @Published public private(set) var isWAN = false
     @Published public private(set) var lastTimeline: PlayerTimelineSnapshot?
     @Published public private(set) var lastFailure: PlayerFailureCategory?
     @Published public private(set) var timedOut = false
@@ -54,7 +55,7 @@ public final class AppleLANPlayback: ObservableObject {
         self.init(player: player, clock: clock, controls: controls) { target, request, generation, pairing, onCode in
             try await AppleLANConnector.prepare(
                 host: target.host, requestID: request, attempt: generation, pairing: pairing,
-                settings: target.settings, onCode: onCode
+                settings: target.settings, wan: target.wan, onCode: onCode
             )
         }
     }
@@ -82,11 +83,14 @@ public final class AppleLANPlayback: ObservableObject {
         return (next, generation)
     }
 
+    /// WAN requires an existing pairing. The first-frame address update is
+    /// LAN-only, and automatic recovery keeps the original connection mode.
     public func connect(
         to host: AppleDiscoveredHost, pairing: Bool, settings: AppleLANStreamSettings = .init(),
-        onFirstFrame: (@MainActor () -> Void)? = nil
+        wan: Bool = false, onFirstFrame: (@MainActor () -> Void)? = nil
     ) async throws {
         try Task.checkCancellation()
+        guard !(wan && pairing) else { throw LANFailure.invalid }
         let (next, generation) = try begin(host: host.address)
         let request = next.requestId
         preparingRequest = request
@@ -96,9 +100,10 @@ public final class AppleLANPlayback: ObservableObject {
             confirmationCode = nil
             pairingSaved = false
         }
-        let target = LANPlaybackTarget(host: host, settings: settings)
+        let target = LANPlaybackTarget(host: host, settings: settings, wan: wan)
         let operation = Task {
             try await prepare(target, request, generation, pairing) { [weak self] code in
+                guard pairing else { return }
                 DispatchQueue.main.async { [weak self] in
                     guard let self, self.preparingRequest == request else { return }
                     self.confirmationCode = code
@@ -124,6 +129,8 @@ public final class AppleLANPlayback: ObservableObject {
     }
 
     public func start(_ launch: AppleLANLaunch, onFirstFrame: (@MainActor () -> Void)? = nil) throws {
+        // A tunnel belongs to the request that prepared it, never to a new seat.
+        guard !launch.isWAN else { throw LANFailure.protocolError }
         let (next, generation) = try begin(host: launch.address)
         do {
             try start(launch, session: next, generation: generation, target: nil, onFirstFrame: onFirstFrame)
@@ -137,6 +144,7 @@ public final class AppleLANPlayback: ObservableObject {
         _ launch: AppleLANLaunch, session next: AppleClientSession, generation: Int64,
         target: LANPlaybackTarget?, onFirstFrame: (@MainActor () -> Void)?
     ) throws {
+        guard launch.isWAN == (target?.wan ?? false) else { throw LANFailure.protocolError }
         let request = next.requestId
 
         // The adapter invokes both observers on the player's serialized event
@@ -166,17 +174,20 @@ public final class AppleLANPlayback: ObservableObject {
                 self.desktopControls.video.receive(feedback)
             }
         }
+        let route: AppleSessionPlaybackRoute = launch.isWAN ? .bridge : (target == nil ? .once : .direct)
         try adapter.startPlayback(
-            session: next, attempt: generation, route: target == nil ? .once : .direct, selectedPath: "lan"
+            session: next, attempt: generation, route: route, selectedPath: launch.isWAN ? "ice_direct" : "lan"
         ) { launch.parameters(attemptId: $0) }
         _ = player.inputController.coordinateMapper.resetZoom()
         self.generation = generation
         self.target = target
         session = next
+        isWAN = launch.isWAN
         // Bind success to this session even if the device view is covered by
         // the player. Foreground resumes must not repeat the address update.
         if recoveryPlan == nil {
-            firstFrameHandler = onFirstFrame
+            // The loopback endpoint never updates a saved LAN address.
+            firstFrameHandler = launch.isWAN ? nil : onFirstFrame
             controlExitWarning = nil
             userStopped = false
             lastTimeline = nil
@@ -197,6 +208,7 @@ public final class AppleLANPlayback: ObservableObject {
 
     private func activateDesktopControls() {
         guard desktopReady, !isInactive, !isInBackground, !userStopped, let session, let target else { return }
+        // Rust resolves the paired host to the tunnel owned by this request and attempt.
         let peer = LANControlTarget(host: target.host, request: session.requestId, attempt: generation)
         desktopControls.activate(peer) { [weak player] kind, id, value in
             player?.sendVideoSetting(kind, id: id, value: value) == true
@@ -372,7 +384,7 @@ public final class AppleLANPlayback: ObservableObject {
         }
     }
 
-    private static let expiredMessage = "自动重连超时，请检查电脑和局域网后重新进入桌面。"
+    private static let expiredMessage = "自动重连超时，请检查电脑和网络后重新进入桌面。"
 
     private func clearRecovery() {
         recoveryTimer?.cancel()
@@ -395,10 +407,11 @@ public final class AppleLANPlayback: ObservableObject {
         session = nil
         lastRelease = player.resourceDiagnostics
         phase = .idle
+        isWAN = false
     }
 }
 
-// MARK: - Reconnect a verified local desktop after the previous player drains
+// MARK: - Reconnect a verified desktop after the previous player drains
 
 extension AppleLANPlayback {
     private func scheduleRecovery(_ action: AppleSessionAction, _ snapshot: AppleSessionSnapshot?) -> Bool {
@@ -451,7 +464,7 @@ extension AppleLANPlayback {
             }
             return
         }
-        // Cancel LAN I/O while Rust still recognizes this preparing generation.
+        // Cancel I/O while Rust still recognizes this preparing generation.
         preparation?.cancel()
         _ = current.recordEvent(attempt: generation, kind: .expireRecovery, nowMs: nowMs)
         recoveryError = Self.expiredMessage

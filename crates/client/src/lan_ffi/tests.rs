@@ -189,13 +189,13 @@ fn exercise_controls(
     (req, attempt): (i64, i64),
     identity: &[u8],
     saved: &Value,
-    base: u16,
+    (address, base): (&str, u16),
     tls: &Arc<ServerConfig>,
     listener: &TcpListener,
 ) {
     let client = ClientIdentity::from_saved(identity).unwrap();
     let record: Record = serde_json::from_value(saved.clone()).unwrap();
-    let target = json!({"address":ADDRESS, "id":cert_fingerprint(&record.certificate),
+    let target = json!({"address":address, "id":cert_fingerprint(&record.certificate),
         "port":base, "action":"heartbeat"});
     let cancel = AtomicBool::new(false);
     let heartbeat = || invoke_control(req, attempt, identity, &target, saved, &cancel);
@@ -617,6 +617,21 @@ fn lan_pairing_denial_and_verified_desktop_launch_or_resume() {
     let mut foreign = record.clone();
     foreign["client_id"] = json!("0".repeat(64));
     assert_eq!(launch(&input, &foreign, false).err(), Some(IDENTITY));
+    let mut wan_input = input.clone();
+    wan_input["wan"] = json!(true);
+    let mut wan_first = first.clone();
+    wan_first["wan"] = json!(true);
+    assert_eq!(
+        invoke(&identity, &wan_first, None, false, &mut vec![]),
+        Err(INVALID)
+    );
+    #[cfg(not(feature = "apple-wan"))]
+    assert_eq!(launch(&wan_input, &record, false), Err(WAN_SETUP));
+    #[cfg(feature = "apple-wan")]
+    {
+        assert_eq!(launch(&wan_input, &foreign, false), Err(IDENTITY));
+        assert_eq!(launch(&wan_input, &record, true), Err(CANCELLED));
+    }
     assert_idle();
 
     let reply = |path: &str, body: &str| {
@@ -726,7 +741,14 @@ fn lan_pairing_denial_and_verified_desktop_launch_or_resume() {
                 assert!(first_key.as_deref() != Some(param("rikey=")));
                 assert_eq!(open_direct(req, attempt, 1_900), ACCEPTED);
                 if quality.is_none() {
-                    exercise_controls((req, attempt), &identity, &record, base, &tls, &consent);
+                    exercise_controls(
+                        (req, attempt),
+                        &identity,
+                        &record,
+                        (ADDRESS, base),
+                        &tls,
+                        &consent,
+                    );
                 } else {
                     assert_eq!(fl_client_session_event(req, attempt, 2, 1_950, 0), ACCEPTED);
                     assert_eq!(fl_client_session_event(req, attempt, 5, 2_000, 0), ACCEPTED);
@@ -736,6 +758,99 @@ fn lan_pairing_denial_and_verified_desktop_launch_or_resume() {
         }
         assert_eq!(fl_client_event(req, 2), 1);
         assert_idle();
+    }
+
+    // Supply the bridge's already-bound local endpoints in place of the
+    // coordinator. Neither the saved address nor the remote base is reachable.
+    #[cfg(feature = "apple-wan")]
+    {
+        let address = "192.168.50.7";
+        let saved_port = 47989;
+        wan_input["address"] = json!(address);
+        wan_input["port"] = json!(saved_port);
+        let target = Target::parse(&serde_json::to_vec(&wan_input).unwrap(), true).unwrap();
+        for (remote, url) in [
+            (1032, "rtspenc://127.0.0.1:1053"),
+            (65514, ""),
+            (47989, "rtsp://192.168.50.7:48010"),
+            (47989, "rtsp://127.0.0.1:48011"),
+        ] {
+            let req = unsafe { fl_client_begin(address.as_ptr(), address.len()) };
+            let attempt = fl_client_session_prepare(req, 0, 1, 0);
+            let pending = reserve(req, attempt, address).unwrap();
+            let run = || {
+                super::launch(
+                    &pending,
+                    &target,
+                    &client,
+                    serde_json::from_value(record.clone()).unwrap(),
+                )
+            };
+            assert!(matches!(run(), Err(Failure::Cancelled)));
+            assert!(pending
+                .bridge
+                .set(wan::Open {
+                    tunnel: Arc::new(crate::quic_tunnel::QuicTunnel::new().unwrap()),
+                    local_base: base,
+                    remote_base: remote,
+                })
+                .is_ok());
+            let result = thread::scope(|scope| {
+                scope.spawn(|| {
+                    desktop(42);
+                    reply(
+                        "/resume",
+                        &format!("<resume>1</resume><sessionUrl0>{url}</sessionUrl0>"),
+                    );
+                });
+                run()
+            });
+            if remote == 47989 {
+                assert!(matches!(result, Err(Failure::Protocol(_))));
+                assert!(pending.peer.get().is_none());
+                assert_eq!(
+                    c_api::session_preparation_failed(req, attempt, 90, 1, 0, false),
+                    STOP
+                );
+                assert_eq!(Arc::strong_count(&pending), 1);
+            } else {
+                let payload: Value = serde_json::from_slice(&result.unwrap()).unwrap();
+                assert_eq!(payload["wan"], true);
+                assert_eq!(payload["address"], ADDRESS);
+                assert_eq!(payload["local_base"], base);
+                assert_eq!(payload["remote_base"], remote);
+                assert_eq!(payload["port_offset"], i32::from(base) - i32::from(remote));
+                assert_eq!(
+                    payload["rtsp_url"],
+                    if url.is_empty() {
+                        "rtsp://127.0.0.1:65535"
+                    } else {
+                        url
+                    }
+                );
+                let path = b"ice_direct";
+                assert_eq!(
+                    unsafe {
+                        fl_client_session_open_link(req, attempt, 3, 100, path.as_ptr(), path.len())
+                    },
+                    ACCEPTED
+                );
+                assert_eq!(fl_client_event(req, 1), 1);
+                assert_eq!(fl_client_session_event(req, attempt, 1, 150, 0), ACCEPTED);
+                exercise_controls(
+                    (req, attempt),
+                    &identity,
+                    &record,
+                    (address, saved_port),
+                    &tls,
+                    &consent,
+                );
+                assert_eq!(fl_client_session_finished(req, attempt, 2_010, 0, 0), STOP);
+                assert_eq!(Arc::strong_count(&pending), 1);
+            }
+            assert_eq!(fl_client_event(req, 2), 1);
+            assert_idle();
+        }
     }
 
     // A stale response must not give Swift usable launch material after the

@@ -162,7 +162,7 @@ jobs:
     # Run PRs (including the iOS 16 compiler checks) on the newer arm64 pool.
     # Keep manual native builds on the same image as the Apple player job.
     runs-on: ${{ github.event_name == 'pull_request' && 'macos-26' || 'macos-15' }}
-    timeout-minutes: 15
+    timeout-minutes: 20
     env:
       CARGO_PROFILE_TEST_DEBUG: '0'
     steps:
@@ -199,6 +199,7 @@ jobs:
           cargo test --locked -p flashlink-wan-tunnel -p flashlink-client -p flashlink-host-core \
             --features native-ice --lib --test authorization --test paired --test lifecycle \
             --test c_api --test ice_binding --test inprocess_quic --example quic_probe
+          cargo test --locked -p flashlink-client --features apple-wan
       - name: Check Apple player sources on the same Mac
         if: github.event_name == 'pull_request'
         run: |
@@ -206,11 +207,15 @@ jobs:
           cmp -s crates/client/include/flashlink_client.h engines/apple-player/Sources/CFlashLinkClientCore/include/FlashLinkRustClient.h
           swift package --package-path engines/apple-player dump-package > /dev/null
           # Compare the merge result to its first parent, including earlier PR commits.
-          if git diff --quiet HEAD^1 HEAD -- apps/ios crates/client crates/device engines/apple-player engines/client-core .github/workflows/development.yml .gitattributes; then
+          if git diff --quiet HEAD^1 HEAD -- apps/ios crates/client crates/device crates/host-core \
+            crates/wan-signaling crates/wan-tunnel tools/wan-probe/native release/wan-service.json \
+            engines/apple-player engines/client-core .github/workflows/development.yml .gitattributes; then
             echo "iOS app, Apple player, Rust client core, and shared C core unchanged"
             exit 0
           fi
           plutil -lint apps/ios/FlashLink/Info.plist apps/ios/FlashLink.xcodeproj/project.pbxproj
+          # Only share the checkout, not the host's router library or 14.2 deployment target.
+          export FLASHLINK_LIBJUICE_DIR="$PWD/target/wan-probe-macos/build/_deps/libjuice-src"
           engines/apple-player/scripts/build-client-core.sh --target host --crypto mbedtls --run-core-tests
           cd engines/apple-player
           swift test
@@ -223,11 +228,33 @@ jobs:
           find ../../apps/ios/FlashLink -name '*.swift' -print0 | xargs -0 xcrun --sdk iphoneos swiftc \
             "${ios_flags[@]}" -I "$RUNNER_TEMP" -module-name FlashLink -D DEBUG -typecheck
 
+  apple-build-scope:
+    name: Check Apple native build inputs
+    runs-on: ubuntu-24.04
+    outputs:
+      link: ${{ steps.scope.outputs.link }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+          fetch-depth: 2
+          sparse-checkout: .github
+      - id: scope
+        # The ordinary PR job typechecks Swift, but cannot catch incorrect
+        # SDKs, missing native dependencies or the wrong XCFramework slice.
+        run: |
+          if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ]] || ! git diff --quiet HEAD^1 HEAD -- \
+              apps/ios/FlashLink.xcodeproj engines/apple-player/{Package.swift,cmake,scripts} \
+              crates/client/Cargo.toml crates/wan-tunnel/build.rs tools/wan-probe/native; then
+            echo "link=true" >> "$GITHUB_OUTPUT"
+          fi
+
   apple-player:
     name: Apple player
-    if: github.event_name == 'workflow_dispatch'
+    needs: apple-build-scope
+    if: needs.apple-build-scope.outputs.link == 'true'
     runs-on: macos-15
-    timeout-minutes: 25
+    timeout-minutes: 35
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
@@ -237,6 +264,8 @@ jobs:
             crates
             engines/client-core
             engines/apple-player
+            release
+            tools/wan-probe
       - name: Build client-core slices, XCFramework and run C tests
         run: |
           if ! command -v cmake >/dev/null 2>&1; then

@@ -250,6 +250,7 @@ struct NearbyComputers: View {
 struct JoinProgress: View {
     let name: String
     let pairing: Bool
+    let wan: Bool
     let code: String?
     let cancelling: Bool
     let cancel: () -> Void
@@ -269,7 +270,11 @@ struct JoinProgress: View {
             Image("FlashLinkMark").resizable().scaledToFit().frame(width: 42, height: 42)
                 .accessibilityHidden(true)
             Text(name).font(.title3.bold()).lineLimit(2).truncationMode(.middle)
-            if let code {
+            if wan {
+                ProgressView(cancelling ? "正在取消…" : "正在跨网直连…").font(.headline)
+                Text("请让电脑保持唤醒，并确认 Windows 端使用默认信令服务。")
+                    .font(.subheadline).foregroundStyle(.secondary).multilineTextAlignment(.center)
+            } else if let code {
                 Text("请核对确认码").font(.headline)
                 Text(code).font(.title3.monospaced().bold()).privacySensitive()
                     .multilineTextAlignment(.center).fixedSize(horizontal: false, vertical: true)
@@ -327,6 +332,8 @@ struct OperationGuide: View {
                 Section("连接电脑") {
                     Text("点加号自动查找附近电脑。Windows 端需要支持附近发现并使用专用网络。找不到时，选「手动输入」填写电脑的 IPv4 地址。")
                     Text("下拉刷新只检查已配对的电脑。未响应时仍可直接连接。地址变化后点加号，选择标有「地址已变化」的电脑。")
+                    Label("先在同一局域网内配对。外出时，选择已配对的电脑，点「跨网直连」。", systemImage: "globe")
+                    Text("电脑需允许其他设备连接本机，并使用默认信令服务。直连失败时不会切换到中继。使用蜂窝网络时建议选择「流畅」。")
                     Text("画质和电脑声音偏好用于下次连接。电脑上还有其他串流时，恢复桌面可能沿用原声音设置。")
                 }
             }

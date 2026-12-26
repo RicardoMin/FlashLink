@@ -1,6 +1,6 @@
 # FlashLink Apple 共享原生串流播放器（PR 1 + PR 2 + PR 3）
 
-独立 iPhone 和 iPad 控制端的构建步骤、配对流程和验收记录见 [apps/ios](../../apps/ios/README.md)。共享包新增单播发现、Keychain 适配和一次性局域网播放协调。构建脚本为 Rust 启用 `gamestream`，旧的静态库和 XCFramework 需要重建。
+独立 iPhone 和 iPad 控制端的构建步骤、配对流程和验收记录见 [apps/ios](../../apps/ios/README.md)。CMake 构建默认给 Rust 控制端启用 `apple-wan`，包含 `gamestream`、`native-ice` 和共享的 `host-core`。请重建旧的静态库和 XCFramework。
 
 本目录实现 [Issue #147](https://github.com/RicardoMin/FlashLink/issues/147) 的共享 Apple 原生串流播放器 Swift Package（`FlashLinkApplePlayer`），面向 **iOS 16+、iPadOS 16+ 和 macOS 13+**，直接复用仓库内 [engines/client-core](../client-core/README.md) 及其配套 ENet 与单一头文件 `Limelight.h`，不向 Flutter 或 Rust 业务层传递每帧媒体数据。
 
@@ -33,31 +33,35 @@
 | Mbed TLS | `3.6.8` (`82e69999f91126589a28b70dd75b69fbcabe2711`，与 `tools/win-player` 一致) | Apache-2.0 OR GPL-2.0-or-later | Apple 全平台推荐加密后端，构建产物自动收集 `mbedtls.txt` 至 `target/apple-player/prebuilt/licenses/` |
 | OpenSSL（仅 macOS 本地开发可选） | Homebrew `openssl@3` / `openssl@4` | Apache-2.0 | 与 GPL-3.0-only 兼容；仅用于无 CMake 时的 macOS 本地快速迭代，不用于 iOS 发布 |
 | libopus（PR 2 接入） | `v1.5.2`（与 `tools/win-player` 一致） | BSD-3-Clause | 静态编译接入 Opus 多声道解码 |
+| libjuice | [固定提交 `9924b454`](https://github.com/paullouisageneau/libjuice/tree/9924b454794e00237192c799b7d07d9c7b00af2e) | MPL-2.0 | 复用 [WAN 原生构建](../../tools/wan-probe/native/CMakeLists.txt) 的 STUN 观测补丁，许可与补丁随构建产物保存 |
 
 ## 干净检出后的构建命令
 
-日常 PR 在已有的 `macOS host` 任务中检查构建脚本、Rust C 头文件同步和 Swift 包清单。改动 `apps/ios`、`crates/client`、`crates/device`、`engines/apple-player`、`engines/client-core`、`.gitattributes` 或 [检查流程](../../.github/workflows/development.yml) 时，还会编译本机切片（含 `crates/client` 静态库）、运行 C 和 Swift 测试，并以 iOS 16 为最低部署版本对播放器与应用进行 Swift 类型检查。
+日常 PR 在 [`macOS host` 任务](../../.github/workflows/development.yml) 中复用主机 ICE 产物运行 `cargo test --locked -p flashlink-client --features apple-wan`，检查构建脚本、Rust C 头文件同步和 Swift 包清单。改动 iOS 应用、播放器、Rust 控制端、共享核心或 WAN 依赖时，还会编译本机切片、运行 C 和 Swift 测试，并以 iOS 16 为最低部署版本对播放器与应用进行 Swift 类型检查。
 
-需要验证 XCFramework 打包、iOS 真机与模拟器链接、离线 H.264 自检时，在 GitHub Actions 中选择 `PR checks`，点击 `Run workflow` 并选择待测分支。完整的 `Apple player` 任务只在手动运行时申请独立的 macOS 机器。
+改动 Xcode 工程、Apple 包清单或原生构建脚本、Rust 客户端依赖清单、隧道构建脚本或原生 ICE 代码的 PR 还会运行 `Apple player`，验证 XCFramework 打包、iOS 真机与模拟器的无签名链接和离线 H.264 自检。也可以在 GitHub Actions 中选择 `PR checks`，点击 `Run workflow` 并选择待测分支。
 
 ### 1. 编译 `engines/client-core` 与打包 XCFramework（并运行 C 核心测试）
 
-在安装完整 Xcode 和 CMake 的 Mac 上，推荐一次构建 macOS、iOS 真机和 iOS 模拟器切片并生成 XCFramework（自动同步到 `engines/apple-player/.prebuilt/FlashLinkClientCore.xcframework`，`Package.swift` 将通过原生 `binaryTarget` 按目标平台自动选择切片，无需手动切换全局目录或环境变量）：
+安装完整 Xcode、Git、CMake 3.24+ 和 Rust。稀疏检出需包括 `crates`、`engines/client-core`、`engines/apple-player`、`tools/wan-probe/native` 和内置服务配置 `release/wan-service.json`。脚本按 SDK 和架构分别构建 ICE 静态库。所有播放器切片均跳过 libplum 路由器端口映射。
+
+推荐一次构建 macOS、iOS 真机和 iOS 模拟器切片。脚本自动同步 XCFramework 到 `engines/apple-player/.prebuilt/FlashLinkClientCore.xcframework`，SwiftPM 按目标平台选择切片。
 
 ```bash
 # 一次构建 macOS + iOS 真机 + iOS 模拟器并打包 XCFramework，同时运行 C 核心测试
+rustup target add aarch64-apple-darwin aarch64-apple-ios aarch64-apple-ios-sim
 engines/apple-player/scripts/build-client-core.sh \
   --target macos-arm64 --target ios-arm64 --target ios-sim-arm64 \
   --crypto mbedtls --xcframework --run-core-tests
 ```
 
-在仅安装 CommandLineTools（无 Xcode / CMake）的 macOS 上，也可以仅构建本机 macOS 切片：
+macOS 本机开发可通过 Command Line Tools 和本地 OpenSSL、Opus 构建仅支持局域网的版本。此模式仅启用 `gamestream`。iOS 真机和模拟器构建始终需要 CMake。
 
 ```bash
-engines/apple-player/scripts/build-client-core.sh --target host --run-core-tests
+engines/apple-player/scripts/build-client-core.sh --target host --direct-clang --run-core-tests
 ```
 
-构建产物位于 `target/apple-player/prebuilt/<target>/libflashlink-client-core-all.a`，对应许可文件位于 `target/apple-player/prebuilt/licenses/`。支持通过环境变量 `FLASHLINK_MBEDTLS_DIR` 指定离线 Mbed TLS 3.6.x 源码目录。
+构建产物位于 `target/apple-player/prebuilt/<target>/libflashlink-client-core-all.a`，对应许可文件位于 `target/apple-player/prebuilt/licenses/`。可通过环境变量 `FLASHLINK_MBEDTLS_DIR`、`FLASHLINK_OPUS_DIR`、`FLASHLINK_LIBJUICE_DIR` 指定本地源码目录。libjuice 应为上述固定提交的未打补丁版本，构建过程会在独立副本上应用补丁。
 
 ### 2. 编译与测试 Swift Package（macOS / iOS 16 真机与模拟器）
 

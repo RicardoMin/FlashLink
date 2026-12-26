@@ -8,6 +8,7 @@ publish = false
 [features]
 gamestream = ["dep:aes", "dep:base64", "dep:getrandom", "dep:rsa", "dep:rustls", "dep:serde", "dep:serde_json"]
 native-ice = ["flashlink-wan-tunnel/native-ice"]
+apple-wan = ["gamestream", "native-ice", "dep:flashlink-host-core"]
 
 [lib]
 crate-type = ["cdylib", "staticlib", "rlib"]
@@ -16,6 +17,7 @@ crate-type = ["cdylib", "staticlib", "rlib"]
 aes = { version = "0.8", optional = true }
 base64 = { version = "0.22.1", optional = true }
 flashlink-device = { path = "../device" }
+flashlink-host-core = { path = "../host-core", optional = true }
 # Also used by the host JVM session adapter in debug builds.
 jni = { version = "0.21.1", default-features = false }
 flashlink-wan-signaling = { path = "../wan-signaling" }
