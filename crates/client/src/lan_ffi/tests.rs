@@ -346,6 +346,33 @@ fn exercise_controls(
             json!({"status":"ok", "displays":[{"id":"X","name":"内屏"}]}),
         ),
         (
+            "desktop",
+            "FLASHLINK_DESKTOP/1 query\n",
+            "DESKTOP/1 OK 1366 768 PRIMARY\n",
+            json!({"status":"ok","desktop":{"size":{"width":1366,"height":768},"isVirtual":false,"modes":[]}}),
+        ),
+        (
+            "desktop",
+            "FLASHLINK_DESKTOP/1 query\n",
+            "DESKTOP/1 OK 1920 1080 VIRTUAL 2048x1536 2560x1600\n",
+            json!({"status":"ok","desktop":{
+                "size":{"width":1920,"height":1080},"isVirtual":true,
+                "modes":[{"width":2048,"height":1536},{"width":2560,"height":1600}]
+            }}),
+        ),
+        (
+            "virtual",
+            "FLASHLINK_DESKTOP/1 virtual 2048 1536\n",
+            "DESKTOP/1 UNAVAILABLE\n",
+            json!({"status":"unavailable"}),
+        ),
+        (
+            "virtual",
+            "FLASHLINK_DESKTOP/1 virtual 2048 1536\n",
+            "DESKTOP/1 OK 2048 1536 VIRTUAL\n",
+            json!({"status":"ok","desktop":{"size":{"width":2048,"height":1536},"isVirtual":true,"modes":[]}}),
+        ),
+        (
             "select",
             "FLASHLINK_DISPLAYS/1 select abc-_9\n",
             "DISPLAYS/1 OK abc-_9 2\nX 内屏\nabc-_9 屏幕 2\n",
@@ -356,6 +383,9 @@ fn exercise_controls(
         command["action"] = json!(action);
         if action == "select" {
             command["display_id"] = json!("abc-_9");
+        } else if action == "virtual" {
+            command["width"] = json!(2048);
+            command["height"] = json!(1536);
         }
         thread::scope(|scope| {
             scope.spawn(|| receive(line).write_all(reply.as_bytes()).unwrap());

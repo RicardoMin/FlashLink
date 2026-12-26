@@ -310,6 +310,10 @@ struct OperationGuide: View {
                     Label("轻点浮动闪电切换触控模式或复位视图。拖动闪电可调整位置。", systemImage: "bolt")
                     Label("连接鼠标或触控板后，可用指针移动、点击、右键、拖动和滚动。", systemImage: "computermouse")
                 }
+                Section("串流画质") {
+                    Label("点浮动闪电打开「串流画质」，按电脑支持情况分别调整分辨率、帧率和码率。重新连接会使用设备页偏好。", systemImage: "slider.horizontal.3")
+                    Text("开启防窥后，可以选择电脑支持的尺寸，同步串流与虚拟屏。只有你一人观看时才能修改虚拟屏。")
+                }
                 Section("显示器与防窥") {
                     Label("点浮动闪电，选择「显示器与防窥」。轻点其他显示器，等对勾移动后再操作。", systemImage: "display.2")
                     Text("在 Windows 端准备好防窥组件后即可开启。请等到「已开启」再处理敏感内容。防窥期间不能切换实体显示器。")

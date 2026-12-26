@@ -16,6 +16,10 @@ struct Input {
     action: String,
     #[serde(default, deserialize_with = "display_id")]
     display_id: Option<String>,
+    #[serde(default, deserialize_with = "dimension")]
+    width: Option<u16>,
+    #[serde(default, deserialize_with = "dimension")]
+    height: Option<u16>,
 }
 
 // Only an omitted field may be None. Reject explicit null and invalid tokens.
@@ -25,6 +29,17 @@ fn display_id<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<String>, 
         return Err(serde::de::Error::custom("invalid display ID"));
     }
     Ok(Some(id))
+}
+
+fn dimension<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<u16>, D::Error> {
+    u16::deserialize(d).map(Some)
+}
+
+// Same bounds as the Windows guard's VirtualSize and the live video channel.
+// They apply to mode changes and driver hints, not the primary desktop.
+fn valid_mode(width: u16, height: u16) -> bool {
+    let valid = |n: u16| (64..=4096).contains(&n) && n.is_multiple_of(2);
+    valid(width) && valid(height) && u32::from(width) * u32::from(height) <= 4096 * 2160
 }
 
 fn valid_id(id: &str) -> bool {
@@ -41,11 +56,23 @@ enum Reply {
     Privacy,
     Leave,
     Displays,
+    Desktop,
+    Virtual(u16, u16),
 }
 
 impl Input {
     fn command(&self) -> Result<(Reply, String), i32> {
         let action = self.action.as_str();
+        if self.width.is_some() || self.height.is_some() {
+            let (width, height) = self.width.zip(self.height).ok_or(INVALID)?;
+            if action != "virtual" || self.display_id.is_some() || !valid_mode(width, height) {
+                return Err(INVALID);
+            }
+            return Ok((
+                Reply::Virtual(width, height),
+                format!("FLASHLINK_DESKTOP/1 virtual {width} {height}\n"),
+            ));
+        }
         Ok(match (action, self.display_id.as_deref()) {
             ("heartbeat", None) => (Reply::Heartbeat, "FLASHLINK_STREAM/1\n".into()),
             ("query" | "on" | "off", None) => {
@@ -55,6 +82,7 @@ impl Input {
                 (Reply::Leave, format!("FLASHLINK_PRIVACY/1 {action}\n"))
             }
             ("list", None) => (Reply::Displays, "FLASHLINK_DISPLAYS/1 list\n".into()),
+            ("desktop", None) => (Reply::Desktop, "FLASHLINK_DESKTOP/1 query\n".into()),
             ("select", Some(id)) => (
                 Reply::Displays,
                 format!("FLASHLINK_DISPLAYS/1 select {id}\n"),
@@ -126,6 +154,48 @@ fn displays(header: &str, reader: &mut impl BufRead) -> Result<Value, i32> {
     Ok(reply)
 }
 
+fn desktop(line: &str, expected: Option<(u16, u16)>) -> Result<Value, i32> {
+    fn pixels(text: &str) -> Result<u16, i32> {
+        if text.starts_with('0') || !text.bytes().all(|c| c.is_ascii_digit()) {
+            return Err(PROTOCOL);
+        }
+        text.parse().map_err(|_| PROTOCOL)
+    }
+
+    let mut fields = line
+        .strip_prefix("DESKTOP/1 OK ")
+        .ok_or(PROTOCOL)?
+        .split(' ');
+    let width = pixels(fields.next().ok_or(PROTOCOL)?)?;
+    let height = pixels(fields.next().ok_or(PROTOCOL)?)?;
+    let is_virtual = match fields.next() {
+        Some("PRIMARY") => false,
+        Some("VIRTUAL") => true,
+        _ => return Err(PROTOCOL),
+    };
+    if let Some(size) = expected {
+        if !is_virtual || size != (width, height) {
+            return Err(PROTOCOL);
+        }
+    }
+
+    // The optional, unique mode hints fit in the same 512-byte reply.
+    // Older hosts and successful resize replies can omit them entirely.
+    let mut modes = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for field in fields {
+        let (w, h) = field.split_once('x').ok_or(PROTOCOL)?;
+        let (w, h) = (pixels(w)?, pixels(h)?);
+        if !is_virtual || !valid_mode(w, h) || !seen.insert((w, h)) {
+            return Err(PROTOCOL);
+        }
+        modes.push(json!({"width":w, "height":h}));
+    }
+    Ok(json!({"status":"ok", "desktop":{
+        "size":{"width":width, "height":height}, "isVirtual":is_virtual, "modes":modes
+    }}))
+}
+
 fn read_reply(kind: Reply, stream: impl Read) -> Result<Value, i32> {
     let mut reader = BufReader::new(stream);
     let header = line(&mut reader)?;
@@ -146,6 +216,11 @@ fn read_reply(kind: Reply, stream: impl Read) -> Result<Value, i32> {
         (Reply::Displays, "DISPLAYS/1 PRIVATE") => json!({"status":"private"}),
         (Reply::Displays, "DISPLAYS/1 UNAVAILABLE") => json!({"status":"unavailable"}),
         (Reply::Displays, line) => displays(line, &mut reader)?,
+        (Reply::Desktop | Reply::Virtual(..), "DESKTOP/1 UNAVAILABLE") => {
+            json!({"status":"unavailable"})
+        }
+        (Reply::Desktop, line) => desktop(line, None)?,
+        (Reply::Virtual(w, h), line) => desktop(line, Some((w, h)))?,
         _ => return Err(PROTOCOL),
     };
     if !reader.buffer().is_empty() {
@@ -185,11 +260,11 @@ fn exchange(
     command: &str,
     cancelled: &dyn Fn() -> bool,
 ) -> Result<Value, i32> {
-    // Windows may spend 4.5 s switching displays or 1.5 s changing privacy.
+    // Allow for the Windows operation plus the pinned handshake.
     let budget = match kind {
         Reply::Heartbeat => Duration::from_secs(2),
-        Reply::Privacy | Reply::Leave => Duration::from_secs(3),
-        Reply::Displays => Duration::from_secs(6),
+        Reply::Privacy | Reply::Leave | Reply::Desktop => Duration::from_secs(3),
+        Reply::Displays | Reply::Virtual(..) => Duration::from_secs(6),
     };
     let deadline = Instant::now() + budget;
     let stream = TcpStream::connect_timeout(&address, Duration::from_secs(1)).map_err(io_error)?;
@@ -333,6 +408,21 @@ mod tests {
             json!({"action":"select","display_id":"a b"}),
             json!({"display_id":"x"}),
             json!({"display_id":null}),
+            json!({"action":"virtual"}),
+            json!({"action":"virtual","width":1920}),
+            json!({"action":"virtual","height":1080}),
+            json!({"action":"virtual","width":1920,"height":null}),
+            json!({"action":"virtual","width":1920,"height":"1080"}),
+            json!({"action":"virtual","width":1920.5,"height":1080}),
+            json!({"action":"virtual","width":1920,"height":1079}),
+            json!({"action":"virtual","width":4096,"height":2162}),
+            json!({"action":"virtual","width":8192,"height":64}),
+            json!({"action":"virtual","width":62,"height":64}),
+            json!({"action":"virtual","width":1920,"height":1080,"display_id":"A"}),
+            json!({"action":"desktop","width":1920,"height":1080}),
+            json!({"action":"desktop","display_id":"A"}),
+            json!({"action":"desktop","height":null}),
+            json!({"action":"on","width":null}),
             json!({"extra":true}),
             json!({"address":"1.1.1.1"}),
             json!({"port":1031}),
@@ -350,9 +440,81 @@ mod tests {
     }
 
     #[test]
+    fn desktop_size_is_independent_of_driver_modes_and_resize_needs_exact_confirmation() {
+        let primary = b"DESKTOP/1 OK 65535 1 PRIMARY\n";
+        assert_eq!(
+            read_reply(Reply::Desktop, &primary[..]),
+            Ok(json!({"status":"ok","desktop":{
+                "size":{"width":65535,"height":1},"isVirtual":false,"modes":[]
+            }}))
+        );
+        let modes = b"DESKTOP/1 OK 2560 1600 VIRTUAL 64x64 4096x2160 2160x4096\n";
+        assert_eq!(
+            read_reply(Reply::Desktop, &modes[..]),
+            Ok(json!({"status":"ok","desktop":{
+                "size":{"width":2560,"height":1600},"isVirtual":true,
+                "modes":[{"width":64,"height":64},{"width":4096,"height":2160},{"width":2160,"height":4096}]
+            }}))
+        );
+        for invalid in [
+            "65536 1 PRIMARY",
+            "1 0 PRIMARY",
+            "1 +2 PRIMARY",
+            "1 02 PRIMARY",
+            "1 2 PRIMARY 64x64",
+            "1 2 OTHER",
+            "1 2 VIRTUAL ",
+            "1  2 VIRTUAL",
+            "1 2 VIRTUAL 4096x2162",
+            "1 2 VIRTUAL 64x64 64x64",
+            "1 2 VIRTUAL 63x64",
+            "1 2 VIRTUAL 64x+64",
+            "1 2 VIRTUAL 164x064",
+            "1 2 VIRTUAL 66x67",
+            "1 2 VIRTUAL 66X66",
+            "1 2 VIRTUAL 66x66x66",
+        ] {
+            let line = format!("DESKTOP/1 OK {invalid}\n");
+            assert_eq!(
+                read_reply(Reply::Desktop, line.as_bytes()),
+                Err(PROTOCOL),
+                "{invalid}"
+            );
+        }
+        let oversize = format!(
+            "DESKTOP/1 OK 1280 720 VIRTUAL{}\n",
+            (64..250)
+                .step_by(2)
+                .map(|n| format!(" 64x{n}"))
+                .collect::<String>()
+        );
+        assert_eq!(
+            read_reply(Reply::Desktop, oversize.as_bytes()),
+            Err(PROTOCOL)
+        );
+        for mismatch in [
+            "DESKTOP/1 OK 1600 1200 PRIMARY\n",
+            "DESKTOP/1 OK 1200 1600 VIRTUAL\n",
+            "PRIVACY/1 ON\n",
+        ] {
+            assert_eq!(
+                read_reply(Reply::Virtual(1600, 1200), mismatch.as_bytes()),
+                Err(PROTOCOL)
+            );
+        }
+    }
+
+    #[test]
     fn bounded_utf8_and_action_specific_replies() {
         use Reply::*;
-        for kind in [Heartbeat, Privacy, Leave, Displays] {
+        for kind in [
+            Heartbeat,
+            Privacy,
+            Leave,
+            Displays,
+            Desktop,
+            Virtual(640, 360),
+        ] {
             assert_eq!(
                 read_reply(kind, &b"NO\n"[..]),
                 Ok(json!({"status":"legacy"}))

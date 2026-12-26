@@ -159,6 +159,13 @@ public final class AppleLANPlayback: ObservableObject {
                 break
             }
         }
+        player.setVideoFeedbackHandler { [weak self] feedback in
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.session?.requestId == request, self.generation == generation,
+                      self.desktopReady, !self.userStopped, !self.isInactive else { return }
+                self.desktopControls.video.receive(feedback)
+            }
+        }
         try adapter.startPlayback(
             session: next, attempt: generation, route: target == nil ? .once : .direct, selectedPath: "lan"
         ) { launch.parameters(attemptId: $0) }
@@ -190,7 +197,10 @@ public final class AppleLANPlayback: ObservableObject {
 
     private func activateDesktopControls() {
         guard desktopReady, !isInactive, !isInBackground, !userStopped, let session, let target else { return }
-        desktopControls.activate(LANControlTarget(host: target.host, request: session.requestId, attempt: generation))
+        let peer = LANControlTarget(host: target.host, request: session.requestId, attempt: generation)
+        desktopControls.activate(peer) { [weak player] kind, id, value in
+            player?.sendVideoSetting(kind, id: id, value: value) == true
+        }
     }
 
     /// Only an explicit user action may ask Windows to restore physical screens.
@@ -199,6 +209,7 @@ public final class AppleLANPlayback: ObservableObject {
         guard desktopReady, let request = session?.requestId, target != nil else { stop(); return }
         userStopped = true
         let attempt = generation
+        player.cancelVideoSettings()
         player.handleFocusLost()
         if desktopControls.needsExitConfirmation {
             // Preserve the warning if the player stops before the reply arrives.
@@ -237,6 +248,7 @@ public final class AppleLANPlayback: ObservableObject {
     /// A frame cannot be confirmed on an inactive scene.
     public func enterInactive() {
         isInactive = true
+        player.cancelVideoSettings()
         if desktopControls.isLeaving { stop(); return }
         desktopControls.suspend()
         waitTask?.cancel()
@@ -371,6 +383,7 @@ public final class AppleLANPlayback: ObservableObject {
 
     private func finishSession() {
         clearRecovery()
+        player.setVideoFeedbackHandler(nil)
         desktopControls.end()
         firstFrameHandler = nil
         target = nil

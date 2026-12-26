@@ -10,13 +10,18 @@ struct StreamView: View {
     let presenter: AVSampleBufferDisplayLayerPresenter
 
     @ObservedObject private var desktop: AppleLANDesktopControls
-    @State private var desktopPage = false
+    private enum Page { case input, desktop, quality }
+    @ObservedObject private var video: AppleLANVideoControls
+    @State private var page = Page.input
+    @State private var windowSize: CGSize = .zero
+    @Environment(\.displayScale) private var displayScale
     @State private var confirmExit = false
 
     init(playback: AppleLANPlayback, presenter: AVSampleBufferDisplayLayerPresenter) {
         self.playback = playback
         self.presenter = presenter
         desktop = playback.desktopControls
+        video = playback.desktopControls.video
     }
 
     @Environment(\.scenePhase) private var scenePhase
@@ -34,7 +39,7 @@ struct StreamView: View {
 
     private var allowsInput: Bool {
         playback.desktopReady && scenePhase == .active && !controlsOpen && !desktop.isLeaving
-            && desktop.switchingDisplay == nil && !desktop.changingPrivacy
+            && desktop.switchingDisplay == nil && !desktop.changingPrivacy && !video.resizing
     }
 
     private var speedTenths: Int { max(3, min(60, speed)) }
@@ -117,7 +122,16 @@ struct StreamView: View {
         }
         .ignoresSafeArea(.keyboard)
         .statusBarHidden()
-        .onChange(of: desktopPage) { desktop.setPanelVisible($0) }
+        .background(GeometryReader { geometry in
+            Color.clear
+                .onAppear { windowSize = geometry.size }
+                .onChange(of: geometry.size) { windowSize = $0 }
+        })
+        .onChange(of: page) { next in
+            desktop.setPanelVisible(next == .desktop)
+            video.setPanelVisible(next == .quality)
+        }
+        .onChange(of: video.viewportRevision) { _ in resetTrigger &+= 1 }
         .onChange(of: desktop.viewportRevision) { _ in resetTrigger &+= 1 }
         .onChange(of: scenePhase) { phase in
             if phase != .active { suspendInput() }
@@ -157,18 +171,21 @@ struct StreamView: View {
     private var controls: some View {
         VStack(spacing: 0) {
             HStack {
-                if desktopPage {
-                    Button { desktopPage = false } label: {
+                if page != .input {
+                    Button { page = .input } label: {
                         Image(systemName: "chevron.left").frame(width: 44, height: 44)
                     }
                     .accessibilityLabel("返回串流控制")
-                    Text("显示器与防窥").font(.headline)
+                    Text(page == .desktop ? "显示器与防窥" : "串流画质").font(.headline)
                     Spacer()
-                    Button(action: desktop.refresh) {
+                    Button {
+                        if page == .desktop { desktop.refresh() } else { video.refresh() }
+                    } label: {
                         Image(systemName: "arrow.clockwise").frame(width: 44, height: 44)
                     }
-                    .accessibilityLabel("刷新显示器和防窥状态")
-                    .disabled(desktop.changingPrivacy || desktop.switchingDisplay != nil)
+                    .accessibilityLabel(page == .desktop ? "刷新显示器和防窥状态" : "刷新串流画质")
+                    .disabled(desktop.changingPrivacy || desktop.switchingDisplay != nil ||
+                              video.isBusy || video.checking || video.loadingDesktop)
                 } else {
                     Image("FlashLinkMark").resizable().scaledToFit()
                         .frame(width: 23, height: 23).accessibilityHidden(true)
@@ -185,7 +202,9 @@ struct StreamView: View {
             }
 
             ScrollView {
-                if desktopPage {
+                if page == .quality {
+                    qualityPanel
+                } else if page == .desktop {
                     DesktopControlsPanel(
                         privacy: desktop.privacy, connected: desktop.hasHeartbeat,
                         canToggle: desktop.canTogglePrivacy, warning: desktop.warning,
@@ -209,9 +228,23 @@ struct StreamView: View {
         .accessibilityAddTraits(.isModal)
     }
 
+    private var qualityPanel: some View {
+        LiveQualityPanel(
+            values: video.values, unsupported: video.unsupported, resolution: video.resolution,
+            presented: video.presented, checking: video.checking, progress: video.progress,
+            notice: video.notice, privateScreen: desktop.canRestoreOnExit,
+            loadingDesktop: video.loadingDesktop, desktop: video.virtualDesktop,
+            window: AppleVideoSize(width: Int(windowSize.width * displayScale),
+                                   height: Int(windowSize.height * displayScale)),
+            setResolution: video.setResolution, setFrameRate: video.setFrameRate,
+            setBitrate: video.setBitrate, matchVirtual: video.matchVirtual
+        )
+    }
+
     private var panelHeight: CGFloat {
-        if desktopPage { return 445 }
-        return showDiagnostics ? 628 : (mode == .trackpad ? 504 : 414)
+        if page == .desktop { return 445 }
+        if page == .quality { return desktop.canRestoreOnExit ? 590 : 375 }
+        return showDiagnostics ? 686 : (mode == .trackpad ? 562 : 472)
     }
 
     private var exitButton: some View {
@@ -263,7 +296,21 @@ struct StreamView: View {
             }
             .font(.subheadline)
             .buttonStyle(.bordered)
-            Button { desktopPage = true } label: {
+            Button { page = .quality } label: {
+                HStack {
+                    Label("串流画质", systemImage: "slider.horizontal.3")
+                    Spacer()
+                    if let size = video.presented {
+                        Text(size.pixels).font(.subheadline).foregroundStyle(.secondary)
+                    }
+                    Image(systemName: "chevron.right").font(.footnote).foregroundStyle(.secondary)
+                }
+                .frame(minHeight: 44)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .disabled(desktop.changingPrivacy || desktop.switchingDisplay != nil || desktop.privacy == .preparing)
+            Button { page = .desktop } label: {
                 HStack {
                     Label("显示器与防窥", systemImage: "display.2")
                     Spacer()
@@ -276,6 +323,7 @@ struct StreamView: View {
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
+            .disabled(video.isBusy)
             Toggle("外接键盘控制电脑", isOn: $forwardHardwareKeyboard)
             // Apply the change even if a disconnect removes the menu this turn.
             Toggle("仅本机静音", isOn: Binding(
@@ -337,12 +385,12 @@ struct StreamView: View {
         keyboardVisible = false
         playback.player.handleFocusLost()
         muted = playback.player.isAudioMuted
-        desktopPage = showDesktop
+        page = showDesktop ? .desktop : .input
         controlsOpen = true
     }
 
     private func closeControls() {
-        desktopPage = false
+        page = .input
         confirmExit = false
         controlsOpen = false
         showDiagnostics = false

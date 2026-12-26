@@ -11,6 +11,21 @@ struct LANControlTarget: Equatable, Sendable {
 
 enum LANControlAction: Equatable, Sendable {
     case heartbeat, query, on, off, leaveRestore, leaveLock, list, select(String)
+    case desktop, virtual(AppleVideoSize)
+}
+
+/// Windows primary desktop pixels, independent of the encoded frame size.
+/// A physical secondary monitor may be the current capture instead.
+public struct AppleLANDesktop: Equatable, Sendable, Decodable {
+    public let size: AppleVideoSize
+    public let isVirtual: Bool
+    public let modes: [AppleVideoSize]
+
+    public init(size: AppleVideoSize, isVirtual: Bool, modes: [AppleVideoSize]) {
+        self.size = size
+        self.isVirtual = isVirtual
+        self.modes = modes
+    }
 }
 
 public struct AppleLANDisplay: Identifiable, Equatable, Sendable, Decodable {
@@ -27,6 +42,7 @@ enum LANControlReply: Equatable, Sendable {
     case heartbeat, off, preparing, on, unavailable(String), leaving
     case displays(current: String?, items: [AppleLANDisplay])
     case privateDisplay, legacy
+    case desktop(AppleLANDesktop)
 }
 
 enum AppleLANControlTransport {
@@ -108,12 +124,15 @@ enum AppleLANControlTransport {
             let port: UInt16
             let action: String
             let display_id: String?
+            let width: Int?
+            let height: Int?
         }
 
         let host = target.host
         guard target.request > 0, target.attempt > 0, LANKeychain.validHint(host) else { throw LANFailure.invalid }
         let verb: String
         var displayID: String?
+        var size: AppleVideoSize?
         switch action {
         case .heartbeat: verb = "heartbeat"
         case .query: verb = "query"
@@ -122,13 +141,19 @@ enum AppleLANControlTransport {
         case .leaveRestore: verb = "leave_restore"
         case .leaveLock: verb = "leave_lock"
         case .list: verb = "list"
+        case .desktop: verb = "desktop"
+        case .virtual(let requested):
+            guard requested.isValidMode else { throw LANFailure.invalid }
+            verb = "virtual"
+            size = requested
         case .select(let id):
             guard validID(id) else { throw LANFailure.invalid }
             verb = "select"
             displayID = id
         }
         return try JSONEncoder().encode(Request(id: host.id, address: host.address, port: host.port,
-                                                action: verb, display_id: displayID))
+                                                action: verb, display_id: displayID,
+                                                width: size?.width, height: size?.height))
     }
 
     private static func validText(_ text: String) -> Bool {
@@ -145,10 +170,30 @@ enum AppleLANControlTransport {
             let reason: String?
             let current: String?
             let displays: [AppleLANDisplay]?
+            let desktop: AppleLANDesktop?
         }
 
         guard data.count <= capacity, let response = try? JSONDecoder().decode(Response.self, from: data) else {
             throw LANFailure.protocolError
+        }
+        if let desktop = response.desktop {
+            let size = desktop.size
+            guard response.status == "ok", response.reason == nil, response.displays == nil,
+                  response.current == nil, (1...65_535).contains(size.width), (1...65_535).contains(size.height),
+                  desktop.isVirtual || desktop.modes.isEmpty else { throw LANFailure.protocolError }
+            switch action {
+            case .desktop: break
+            case .virtual(let requested) where desktop.isVirtual && size == requested && requested.isValidMode: break
+            default: throw LANFailure.protocolError
+            }
+            // Use the Windows wire limit even when decoding a larger FFI buffer.
+            var bytes = "DESKTOP/1 OK \(size.width) \(size.height) VIRTUAL\n".utf8.count
+            var seen = Set<AppleVideoSize>()
+            for mode in desktop.modes {
+                bytes += " \(mode.width)x\(mode.height)".utf8.count
+                guard bytes <= 512, mode.isValidMode, seen.insert(mode).inserted else { throw LANFailure.protocolError }
+            }
+            return .desktop(desktop)
         }
         if let displays = response.displays {
             guard response.status == "ok", response.reason == nil, (1...32).contains(displays.count) else {
@@ -185,6 +230,7 @@ enum AppleLANControlTransport {
         case (.heartbeat, "ok"): return .heartbeat
         case (.list, "private"), (.select, "private"): return .privateDisplay
         case (.list, "unavailable"), (.select, "unavailable"): return .unavailable("")
+        case (.desktop, "unavailable"), (.virtual, "unavailable"): return .unavailable("")
         case (.query, "on"), (.on, "on"), (.off, "on"): return .on
         case (.query, "off"), (.on, "off"), (.off, "off"): return .off
         case (.query, "preparing"), (.on, "preparing"), (.off, "preparing"): return .preparing

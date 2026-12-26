@@ -222,6 +222,30 @@ static void bridge_connection_terminated(int error_code) {
     }
 }
 
+static void bridge_video_setting_result(uint32_t kind, uint32_t id, uint32_t status, uint32_t value) {
+    uint64_t token = 0;
+    FLCoreCallbacks cb = {0};
+    FLBridgeSlot* slot = snapshot_bridge(&token, &cb);
+    if (slot) {
+        if (cb.video_setting_result) {
+            cb.video_setting_result(cb.context, token, kind, id, status, value);
+        }
+        release_bridge_snapshot(slot, &cb);
+    }
+}
+
+static void bridge_bitrate_result(uint32_t id, uint32_t status, uint32_t value) {
+    bridge_video_setting_result(FL_VIDEO_SETTING_BITRATE, id, status, value);
+}
+
+static void bridge_frame_rate_result(uint32_t id, uint32_t status, uint32_t value) {
+    bridge_video_setting_result(FL_VIDEO_SETTING_FRAME_RATE, id, status, value);
+}
+
+static void bridge_resolution_result(uint32_t id, uint32_t status, uint32_t value) {
+    bridge_video_setting_result(FL_VIDEO_SETTING_RESOLUTION, id, status, value);
+}
+
 static void bridge_log_message(const char* format, ...) {
     uint64_t token = 0;
     FLCoreCallbacks cb = {0};
@@ -491,6 +515,9 @@ int32_t fl_core_start_connection(uint64_t token,
     cl_cb.connectionStarted = bridge_connection_started;
     cl_cb.connectionTerminated = bridge_connection_terminated;
     cl_cb.logMessage = bridge_log_message;
+    cl_cb.bitrateResult = bridge_bitrate_result;
+    cl_cb.frameRateResult = bridge_frame_rate_result;
+    cl_cb.resolutionResult = bridge_resolution_result;
 
     DECODER_RENDERER_CALLBACKS dr_cb;
     LiInitializeVideoCallbacks(&dr_cb);
@@ -549,6 +576,18 @@ void fl_core_detach_callbacks(uint64_t token) {
 
 void fl_core_request_idr_frame(void) {
     LiRequestIdrFrame();
+}
+
+int32_t fl_core_send_video_setting(uint64_t token, uint32_t kind, uint32_t id, uint32_t value) {
+    if (!id || !fl_core_is_callback_slot_active_for_token(token)) {
+        return -1;
+    }
+    switch (kind) {
+        case FL_VIDEO_SETTING_BITRATE: return LiSendBitrateRequest(id, value);
+        case FL_VIDEO_SETTING_FRAME_RATE: return LiSendFrameRateRequest(id, value);
+        case FL_VIDEO_SETTING_RESOLUTION: return LiSendResolutionRequest(id, value);
+        default: return -1;
+    }
 }
 
 const char* fl_core_get_stage_name(int32_t stage) {
@@ -986,6 +1025,14 @@ uint32_t fl_core_get_host_feature_flags(void) {
 
 void fl_core_test_register_callbacks(uint64_t token, const FLCoreCallbacks* callbacks) {
     install_bridge_callbacks(token, callbacks);
+}
+
+void fl_core_test_dispatch_video_setting_result(uint32_t kind, uint32_t id, uint32_t status, uint32_t value) {
+    switch (kind) {
+        case FL_VIDEO_SETTING_BITRATE: bridge_bitrate_result(id, status, value); break;
+        case FL_VIDEO_SETTING_FRAME_RATE: bridge_frame_rate_result(id, status, value); break;
+        case FL_VIDEO_SETTING_RESOLUTION: bridge_resolution_result(id, status, value); break;
+    }
 }
 
 void fl_core_test_dispatch_stage_starting_with_hook(

@@ -14,7 +14,8 @@ final class AppleLANControlTransportTests: XCTestCase {
     func testOnlySelectionIncludesADisplayAndNoCredentialsEnterRequestJSON() throws {
         let actions: [(LANControlAction, String)] = [
             (.heartbeat, "heartbeat"), (.query, "query"), (.on, "on"), (.off, "off"),
-            (.leaveRestore, "leave_restore"), (.leaveLock, "leave_lock"), (.list, "list"), (.select("A_0-x"), "select")
+            (.leaveRestore, "leave_restore"), (.leaveLock, "leave_lock"), (.list, "list"), (.select("A_0-x"), "select"),
+            (.desktop, "desktop"), (.virtual(AppleVideoSize(width: 2048, height: 1536)), "virtual")
         ]
         for (action, verb) in actions {
             let data = try Transport.request(action, to: target)
@@ -24,7 +25,9 @@ final class AppleLANControlTransportTests: XCTestCase {
             XCTAssertEqual(json["port"] as? Int, Int(host.port))
             XCTAssertEqual(json["action"] as? String, verb)
             XCTAssertEqual(json["display_id"] as? String, verb == "select" ? "A_0-x" : nil)
-            XCTAssertEqual(json.count, verb == "select" ? 5 : 4)
+            XCTAssertEqual(json["width"] as? Int, verb == "virtual" ? 2048 : nil)
+            XCTAssertEqual(json["height"] as? Int, verb == "virtual" ? 1536 : nil)
+            XCTAssertEqual(json.count, verb == "virtual" ? 6 : (verb == "select" ? 5 : 4))
         }
         for id in ["", "-", "a b", "screen\non", "A/B", "a.", "显示器", String(repeating: "x", count: 129)] {
             XCTAssertThrowsError(try Transport.request(.select(id), to: target))
@@ -39,6 +42,50 @@ final class AppleLANControlTransportTests: XCTestCase {
 
     private func reply(_ json: String, _ action: LANControlAction) throws -> LANControlReply {
         try Transport.decode(Data(json.utf8), for: action)
+    }
+
+    func testPrimaryPixelsAndVirtualDriverHintsAreDistinctFromResizeConfirmation() throws {
+        let primary = #"{"status":"ok","desktop":{"size":{"width":65535,"height":1},"isVirtual":false,"modes":[]}}"#
+        XCTAssertEqual(try reply(primary, .desktop), .desktop(AppleLANDesktop(
+            size: AppleVideoSize(width: 65_535, height: 1), isVirtual: false, modes: []
+        )))
+        let size = AppleVideoSize(width: 2048, height: 1536)
+        let mode = #"{"width":2048,"height":1536}"#
+        let query = #"{"status":"ok","desktop":{"size":{"width":1920,"height":1080},"isVirtual":true,"modes":[\#(mode)]}}"#
+        XCTAssertEqual(try reply(query, .desktop), .desktop(AppleLANDesktop(
+            size: AppleVideoSize(width: 1920, height: 1080), isVirtual: true, modes: [size]
+        )))
+        // A successful set need not repeat the optional driver list.
+        let ack = #"{"status":"ok","desktop":{"size":\#(mode),"isVirtual":true,"modes":[]}}"#
+        XCTAssertEqual(try reply(ack, .virtual(size)), .desktop(AppleLANDesktop(size: size, isVirtual: true, modes: [])))
+        XCTAssertEqual(try reply(#"{"status":"legacy"}"#, .desktop), .legacy)
+        XCTAssertEqual(try reply(#"{"status":"unavailable"}"#, .desktop), .unavailable(""))
+        XCTAssertEqual(try reply(#"{"status":"unavailable"}"#, .virtual(size)), .unavailable(""))
+        XCTAssertThrowsError(try reply(query, .virtual(size)))
+        XCTAssertThrowsError(try reply(ack.replacingOccurrences(of: "true", with: "false"), .virtual(size)))
+        XCTAssertThrowsError(try reply(ack, .heartbeat))
+        XCTAssertThrowsError(try reply(ack, .list))
+        XCTAssertThrowsError(try reply(#"{"status":"ok"}"#, .desktop))
+        XCTAssertThrowsError(try reply(#"{"status":"unavailable","reason":"拒绝"}"#, .desktop))
+        XCTAssertThrowsError(try reply(primary.replacingOccurrences(of: "65535", with: "65536"), .desktop))
+        XCTAssertThrowsError(try reply(primary.replacingOccurrences(of: "65535", with: "0"), .desktop))
+    }
+
+    func testVirtualDimensionsAndModeListAreBoundedBeforeAndAfterFFI() throws {
+        let size = #"{"width":1920,"height":1080}"#
+        func desktop(_ modes: String, virtual: Bool = true) -> String {
+            #"{"status":"ok","desktop":{"size":\#(size),"isVirtual":\#(virtual),"modes":[\#(modes)]}}"#
+        }
+        for (w, h) in [(62, 64), (66, 65), (4096, 2162), (4098, 64), (Int.max, Int.max), (-1, 100)] {
+            let mode = AppleVideoSize(width: w, height: h)
+            XCTAssertThrowsError(try Transport.request(.virtual(mode), to: target))
+            XCTAssertThrowsError(try reply(desktop(#"{"width":\#(w),"height":\#(h)}"#), .desktop))
+        }
+        XCTAssertNoThrow(try Transport.request(.virtual(AppleVideoSize(width: 4096, height: 2160)), to: target))
+        XCTAssertThrowsError(try reply(desktop(size, virtual: false), .desktop))
+        XCTAssertThrowsError(try reply(desktop("\(size),\(size)"), .desktop))
+        let oversized = (32...115).map { #"{"width":64,"height":\#(2 * $0)}"# }.joined(separator: ",")
+        XCTAssertThrowsError(try reply(desktop(oversized), .desktop))
     }
 
     func testPrivacyUsesHostStateAndRejectsMismatchedReplies() throws {
