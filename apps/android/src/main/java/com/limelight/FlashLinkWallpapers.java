@@ -36,6 +36,21 @@ final class FlashLinkWallpapers {
         labels = app.getSharedPreferences("paired-cover-labels", Context.MODE_PRIVATE);
     }
 
+    private static SharedPreferences identities(Context context) {
+        return context.getSharedPreferences("paired-device-identities", Context.MODE_PRIVATE);
+    }
+
+    static void rememberDevice(Context context, String id, FlashLinkCapabilities device) {
+        if (!FlashLinkCoverReply.digest(id)) return;
+        SharedPreferences prefs = identities(context);
+        String identity = device.identity();
+        if (!identity.equals(prefs.getString(id, ""))) prefs.edit().putString(id, identity).apply();
+    }
+
+    static void forgetDevice(Context context, String id) {
+        if (FlashLinkCoverReply.digest(id)) identities(context).edit().remove(id).apply();
+    }
+
     // The Moonlight database already persists the certificate, device name and
     // address as soon as pairing succeeds, including for previous app versions.
     private Map<String, ComputerDetails> paired() throws Exception {
@@ -66,14 +81,17 @@ final class FlashLinkWallpapers {
         }
     }
 
-    List<Map<String, String>> load() throws Exception {
+    List<Map<String, Object>> load() throws Exception {
         synchronized (updating) {
             Map<String, ComputerDetails> paired = paired();
             cache.retainPaired(paired.keySet());
             for (String id : labels.getAll().keySet()) {
                 if (!paired.containsKey(id)) labels.edit().remove(id).apply();
             }
-            List<Map<String, String>> result = new ArrayList<>();
+            for (String id : identities(app).getAll().keySet()) {
+                if (!paired.containsKey(id)) forgetDevice(app, id);
+            }
+            List<Map<String, Object>> result = new ArrayList<>();
             uuids.clear();
             for (Map.Entry<String, ComputerDetails> pc : paired.entrySet()) {
                 uuids.put(pc.getKey(), pc.getValue().uuid);
@@ -83,10 +101,12 @@ final class FlashLinkWallpapers {
         }
     }
 
-    private Map<String, String> row(String id, ComputerDetails pc) {
-        Map<String, String> result = new HashMap<>();
+    private Map<String, Object> row(String id, ComputerDetails pc) {
+        Map<String, Object> result = new HashMap<>();
         result.put("id", id);
         result.put("name", pc.name);
+        Map<String, Object> device = FlashLinkCapabilities.deviceInfo(identities(app).getString(id, ""));
+        if (device != null) result.put("device", device);
         result.put("host", (pc.manualAddress != null ? pc.manualAddress : pc.localAddress).toString());
         String endpoint = labels.getString(id, "");
         int split = endpoint.indexOf('\n');
@@ -100,7 +120,7 @@ final class FlashLinkWallpapers {
         return result;
     }
 
-    Map<String, String> refresh(String id, String host, String name, BooleanSupplier foreground) throws Exception {
+    Map<String, Object> refresh(String id, String host, String name, BooleanSupplier foreground) throws Exception {
         if (!FlashLinkCoverReply.digest(id) || host == null) throw new IOException("Invalid cover request");
         URI address = FlashLinkActivity.parseAddress(host);
         final ComputerDetails pc;
@@ -108,6 +128,7 @@ final class FlashLinkWallpapers {
         synchronized (updating) {
             pc = pairedById(id);
             if (pc == null) {
+                forgetDevice(app, id);
                 cache.apply(id, FlashLinkCoverReply.empty());
                 labels.edit().remove(id).apply();
                 return null;
@@ -129,12 +150,16 @@ final class FlashLinkWallpapers {
             } catch (SSLException e) {
                 // Revocation at the host can reject the TLS handshake before
                 // a DENIED reply. A local pin mismatch doesn't revoke the old pairing.
-                reply = clientCertificateRejected(e) ? FlashLinkCoverReply.empty() : null;
+                if (clientCertificateRejected(e)) {
+                    forgetDevice(app, id);
+                    reply = FlashLinkCoverReply.empty();
+                } else reply = null;
             } catch (IOException transientFailure) {
                 reply = null;
             }
             synchronized (updating) {
                 ComputerDetails current = pairedById(id);
+                if (current == null || (reply != null && reply.denied)) forgetDevice(app, id);
                 if (current == null) {
                     cache.apply(id, FlashLinkCoverReply.empty());
                     labels.edit().remove(id).apply();
@@ -172,7 +197,7 @@ final class FlashLinkWallpapers {
                 && bounds.outHeight <= 4096 && (long) bounds.outWidth * bounds.outHeight <= 4096 * 1024;
     }
 
-    private static boolean clientCertificateRejected(SSLException failure) {
+    static boolean clientCertificateRejected(SSLException failure) {
         for (Throwable t = failure; t != null; t = t.getCause()) {
             if (t instanceof CertificateException) return false;
         }

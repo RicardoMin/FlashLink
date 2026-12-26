@@ -1119,6 +1119,7 @@ impl Session {
         match msg {
             ClientMsg::Hello { .. } => {}
             ClientMsg::RequestSnapshot => {
+                self.client.refresh_capabilities();
                 self.state.mark_dirty();
                 self.next_lan_check = Instant::now();
             }
@@ -1305,6 +1306,7 @@ impl Session {
             }
             ClientMsg::WindowVisibility { visible } => {
                 if visible && !self.ui_visible {
+                    self.client.refresh_capabilities();
                     self.next_lan_check = Instant::now();
                 }
                 self.ui_visible = visible;

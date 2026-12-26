@@ -84,6 +84,9 @@ public final class FlashLinkGame extends Game {
         }
     };
     private FlashLinkPrivacyLease privacyLease;
+    private boolean capabilityRequest, homeVisible;
+    private int capabilityRevision;
+    private long capabilityReplyAt;
     // A delayed privacy reply must not stall the periodic audio/stream heartbeat.
     private final ExecutorService privacySender = Executors.newSingleThreadExecutor();
     private final Runnable privacyPoll = () -> {
@@ -310,6 +313,7 @@ public final class FlashLinkGame extends Game {
     }
 
     private void captureDisplayChanged() {
+        refreshCapabilities();
         liveBitrate.displayChanged();
         liveFps.displayChanged();
         liveSize.displayChanged();
@@ -502,9 +506,18 @@ public final class FlashLinkGame extends Game {
         });
     }
 
+    private long playbackEvent(int event, long now, boolean relayAvailable) {
+        long action = FlashLinkSession.event(requestId, attemptId, event, now, relayAvailable);
+        if (action != FlashLinkSession.IGNORED) {
+            FlashLinkActivity.publishSession(requestId, attemptId,
+                    getIntent().getStringExtra(FlashLinkActivity.ID), null);
+        }
+        return action;
+    }
+
     @Override protected void showConnectionFailure(String title, String detail) {
         if (isFinishing() || isDestroyed() || manualExit) return;
-        FlashLinkSession.event(requestId, attemptId, FlashLinkSession.FAILED, SystemClock.elapsedRealtime(), false);
+        playbackEvent(FlashLinkSession.FAILED, SystemClock.elapsedRealtime(), false);
         timer.removeCallbacks(expire);
         if (startupDiagnostic != null && !detail.contains(startupDiagnostic)) {
             detail += "\n\n" + startupDiagnostic;
@@ -518,7 +531,7 @@ public final class FlashLinkGame extends Game {
         long now = SystemClock.elapsedRealtime();
         if (now < recoveryDeadline) {
             timer.postDelayed(expire, recoveryDeadline - now);
-        } else if (FlashLinkSession.event(requestId, attemptId, FlashLinkSession.TIMEOUT, now, false)
+        } else if (playbackEvent(FlashLinkSession.TIMEOUT, now, false)
                 == FlashLinkSession.EXPIRED) {
             endWith(EXPIRED);
         }
@@ -544,7 +557,7 @@ public final class FlashLinkGame extends Game {
         runOnUiThread(() -> {
             if (isFinishing() || isDestroyed() || manualExit || stoppingPlayback || startedAt != 0) return;
             long now = SystemClock.elapsedRealtime();
-            long action = FlashLinkSession.event(requestId, attemptId, FlashLinkSession.CONNECTED, now, false);
+            long action = playbackEvent(FlashLinkSession.CONNECTED, now, false);
             if (action == FlashLinkSession.EXPIRED) {
                 endWith(EXPIRED);
                 return;
@@ -558,6 +571,7 @@ public final class FlashLinkGame extends Game {
             watchPlaybackTunnel();
             if (privacyLease == null) privacyLease = startLease(null);
             else privacyLease.connected();
+            if (presentedAt != 0) refreshCapabilities();
             if (!managedAudio() && recoveryDeadline == 0) {
                 Toast.makeText(this, "本次使用兼容音频模式，断开后的电脑音量设置不会生效。", Toast.LENGTH_LONG).show();
             }
@@ -574,7 +588,7 @@ public final class FlashLinkGame extends Game {
         if (manualExit || stoppingPlayback || isFinishing() || isDestroyed()) return;
         long renderedAt = FlashLinkSession.presentationMillis(renderTimeNanos,
                 System.nanoTime(), SystemClock.elapsedRealtimeNanos());
-        long action = FlashLinkSession.event(requestId, attemptId, FlashLinkSession.PRESENTED, renderedAt, false);
+        long action = playbackEvent(FlashLinkSession.PRESENTED, renderedAt, false);
         if (action == FlashLinkSession.EXPIRED) {
             endWith(EXPIRED);
             return;
@@ -588,6 +602,7 @@ public final class FlashLinkGame extends Game {
         timer.removeCallbacks(expire);
         FlashLinkWanRoute.firstFrame(getIntent().getStringExtra(WAN_BRIDGE), renderedAt);
         FlashLinkWanSettings.record(this, getIntent());
+        if (startedAt != 0) refreshCapabilities();
     }
 
     @Override protected void onStreamSizePresented(int width, int height) {
@@ -690,10 +705,68 @@ public final class FlashLinkGame extends Game {
     }
 
     void controlMenuChanged() {
-        privacy.menu(foreground && tools != null && tools.homeOpen());
+        boolean home = foreground && tools != null && tools.homeOpen();
+        if (home && !homeVisible) refreshCapabilities();
+        homeVisible = home;
+        privacy.menu(home);
         boolean visible = foreground && tools != null && tools.displaysOpen() && !displaySender.isShutdown();
         if (!visible) timer.removeCallbacks(displayPoll);
         displays.menu(visible);
+    }
+
+    private boolean currentPrivacySession(FlashLinkPrivacyLease lease) {
+        if (lease == null || lease != privacyLease || stoppingPlayback || manualExit
+                || isFinishing() || isDestroyed() || privacy.revoked()) return false;
+        FlashLinkSession.Snapshot view = FlashLinkSession.snapshot(requestId, attemptId);
+        return view != null && "playing".equals(view.phase);
+    }
+
+    private void revokePrivacy() {
+        String id = getIntent().getStringExtra(FlashLinkActivity.ID);
+        FlashLinkWallpapers.forgetDevice(this, id);
+        privacy.authorizationRevoked();
+        FlashLinkActivity.publishSession(requestId, attemptId, id, null);
+    }
+
+    // A burst of events invalidates the in-flight response and schedules at
+    // most one follow-up on the existing status worker.
+    private void refreshCapabilities() {
+        FlashLinkPrivacyLease lease = privacyLease;
+        if (presentedAt == 0 || !foreground || gamepadSender.isShutdown() || !currentPrivacySession(lease)) return;
+        int revision = ++capabilityRevision;
+        if (capabilityRequest) return;
+        capabilityRequest = true;
+        gamepadSender.execute(() -> {
+            FlashLinkCapabilities result = null;
+            boolean revoked = false;
+            try {
+                result = lease.capabilities();
+            } catch (javax.net.ssl.SSLException error) {
+                revoked = FlashLinkWallpapers.clientCertificateRejected(error);
+            } catch (Exception unavailable) {
+                // Legacy peers and temporary failures keep the original per-operation probes.
+            }
+            FlashLinkCapabilities current = result;
+            boolean denied = revoked;
+            timer.post(() -> {
+                capabilityRequest = false;
+                if (!currentPrivacySession(lease)) return;
+                if (denied) {
+                    revokePrivacy();
+                    return;
+                }
+                if (!foreground) return;
+                if (revision != capabilityRevision) {
+                    refreshCapabilities();
+                    return;
+                }
+                String id = getIntent().getStringExtra(FlashLinkActivity.ID);
+                capabilityReplyAt = SystemClock.elapsedRealtime();
+                if (!privacy.capabilities(current)) return;
+                if (current != null) FlashLinkWallpapers.rememberDevice(this, id, current);
+                FlashLinkActivity.publishSession(requestId, attemptId, id, current);
+            });
+        });
     }
 
     private void requestDisplays(long token, String id) {
@@ -746,15 +819,34 @@ public final class FlashLinkGame extends Game {
         if (action.leaving()) timer.postDelayed(() -> privacy.complete(action, null), 3000);
         privacySender.execute(() -> {
             FlashLinkPrivacyControl.Reply result = null;
+            boolean rejected = false;
             try {
                 if (lease != null) result = lease.privacy(action);
+            } catch (javax.net.ssl.SSLException error) {
+                rejected = FlashLinkWallpapers.clientCertificateRejected(error);
             } catch (Exception error) {
                 Log.d(LOG, "Privacy request unavailable: " + error.getClass().getSimpleName());
             }
             FlashLinkPrivacyControl.Reply reply = result;
+            boolean denied = rejected;
             timer.post(() -> {
+                if (!action.leaving() && (lease != privacyLease || stoppingPlayback || manualExit
+                        || isFinishing() || isDestroyed() || privacy.revoked())) return;
                 timer.removeCallbacks(privacyTimeout);
+                if (denied && currentPrivacySession(lease)) {
+                    revokePrivacy();
+                    return;
+                }
+                FlashLinkPrivacyControl.State previous = privacy.state();
                 privacy.complete(action, reply);
+                if (lease != privacyLease || action.leaving()) return;
+                if (action != FlashLinkPrivacyControl.Action.QUERY) {
+                    if (reply == null || reply.state == FlashLinkPrivacyControl.State.UNAVAILABLE)
+                        refreshCapabilities();
+                } else if (privacy.needsCapabilityRefresh(previous,
+                        capabilityRequest ? 0 : SystemClock.elapsedRealtime() - capabilityReplyAt)) {
+                    refreshCapabilities();
+                }
             });
         });
     }
@@ -1051,7 +1143,7 @@ public final class FlashLinkGame extends Game {
 
     private void terminalFailure() {
         stoppingPlayback = true;
-        FlashLinkSession.event(requestId, attemptId, FlashLinkSession.FAILED, SystemClock.elapsedRealtime(), false);
+        playbackEvent(FlashLinkSession.FAILED, SystemClock.elapsedRealtime(), false);
         timer.removeCallbacks(expire);
         timer.removeCallbacks(tunnelCheck);
         releaseControls();
@@ -1066,7 +1158,7 @@ public final class FlashLinkGame extends Game {
         FlashLinkWanRoute.Recovery route = FlashLinkWanRoute.playbackRecovery(room);
         if (route == FlashLinkWanRoute.Recovery.STOP) return false;
         long now = SystemClock.elapsedRealtime();
-        long action = FlashLinkSession.event(requestId, attemptId, FlashLinkSession.NETWORK, now,
+        long action = playbackEvent(FlashLinkSession.NETWORK, now,
                 getIntent().getBooleanExtra(UNUSED_RELAY, false));
         if (action == FlashLinkSession.STOP) return false;
         if (action == FlashLinkSession.IGNORED) return true;
@@ -1218,6 +1310,7 @@ public final class FlashLinkGame extends Game {
                 (lease, restricted) -> runOnUiThread(() -> {
                     if (privacyLease != lease || isFinishing() || isDestroyed()) return;
                     desktopRestricted = restricted;
+                    refreshCapabilities();
                     if (connectingScreen != null && startedAt != 0) connectingScreen.awaitFirstFrame(restricted);
                     refreshStatusOverlay();
                 }));
@@ -1466,12 +1559,12 @@ public final class FlashLinkGame extends Game {
     void leaveStream() {
         if (manualExit || privacy.leaving()) return;
         manualExit = true;
-        FlashLinkSession.event(requestId, attemptId, FlashLinkSession.CLOSED, SystemClock.elapsedRealtime(), false);
+        playbackEvent(FlashLinkSession.CLOSED, SystemClock.elapsedRealtime(), false);
         timer.removeCallbacks(expire);
         timer.removeCallbacks(tunnelCheck);
         releaseControls();
         Log.i(LOG, "MANUAL_EXIT");
-        if (startedAt != 0 && privacyLease != null && !privacySender.isShutdown()) {
+        if (startedAt != 0 && privacyLease != null && privacy.supported() && !privacySender.isShutdown()) {
             privacy.leave(lockOnPrivacyExit());
         } else {
             finishWithAudioReport();
@@ -1504,6 +1597,7 @@ public final class FlashLinkGame extends Game {
         watchPlaybackTunnel();
         privacy.foreground(true);
         controlMenuChanged();
+        if (!homeVisible) refreshCapabilities();
         refreshStatusOverlay();
         prepareSurface();
         restoreStreamFocus();
@@ -1523,6 +1617,7 @@ public final class FlashLinkGame extends Game {
     }
     @Override protected void onPause() {
         foreground = false;
+        capabilityRevision++;
         timer.removeCallbacks(tunnelCheck);
         relayHealth.reset();
         adaptiveBitrate.resetWindows();

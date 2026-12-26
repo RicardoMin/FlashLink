@@ -4,6 +4,7 @@ use super::identity::{
 };
 use aes::cipher::{generic_array::GenericArray, BlockDecrypt, BlockEncrypt, KeyInit};
 use aes::Aes128;
+use flashlink_device::DeviceInfo;
 use rustls::pki_types::ServerName;
 use rustls::{ClientConnection, StreamOwned};
 use sha2::{Digest, Sha256};
@@ -204,6 +205,28 @@ impl<'a> GameStreamClient<'a> {
 
     pub fn set_server_cert(&mut self, cert_der: Vec<u8>) {
         self.server_cert_der = Some(cert_der);
+    }
+
+    /// Use the authenticated GameStream endpoint, including the *local*
+    /// mapped base for WAN. A temporary pairing session never reaches here.
+    pub(super) fn capability_probe(
+        &self,
+    ) -> Option<impl Fn(&AtomicBool) -> Option<DeviceInfo> + Send + 'static> {
+        let host = self.host.clone();
+        let port = self.http_port.checked_sub(8)?;
+        let config = self.identity.tls_config_pinned(self.server_cert_der.clone()?, true).ok()?;
+        Some(move |cancel: &AtomicBool| {
+            let deadline = Instant::now() + Duration::from_secs(3);
+            let stream = connect_tcp(&host, port, Duration::from_secs(2)).ok()?;
+            stream.set_read_timeout(Some(Duration::from_millis(200))).ok()?;
+            stream.set_write_timeout(Some(Duration::from_secs(1))).ok()?;
+            let socket = TimedSocket { stream, cancel, deadline };
+            let tls = ClientConnection::new(config.clone(), ServerName::try_from("localhost").ok()?).ok()?;
+            let mut conn = StreamOwned::new(tls, socket);
+            conn.write_all(flashlink_device::QUERY.as_bytes()).ok()?;
+            conn.flush().ok()?;
+            read_capabilities(conn)
+        })
     }
 
     pub fn server_info_http(&self, timeout: Duration) -> Result<ServerInfo, GameStreamError> {
@@ -473,7 +496,7 @@ impl<'a> GameStreamClient<'a> {
             stream
                 .set_read_timeout(Some(Duration::from_millis(200)))
                 .map_err(|e| GameStreamError::Unreachable(e.to_string()))?;
-            let result = read_http_xml_response(PairingReader {
+            let result = read_http_xml_response(TimedSocket {
                 stream,
                 cancel,
                 deadline: Instant::now() + timeout,
@@ -577,13 +600,35 @@ fn connect_tcp(host: &str, port: u16, timeout: Duration) -> Result<TcpStream, Ga
     )))
 }
 
-struct PairingReader<'a> {
+fn read_capabilities(stream: impl Read) -> Option<DeviceInfo> {
+    let mut line = String::new();
+    BufReader::new(stream.take(256)).read_line(&mut line).ok()?;
+    if !line.ends_with('\n') {
+        return None;
+    }
+    DeviceInfo::parse(&line)
+}
+
+struct TimedSocket<'a> {
     stream: TcpStream,
     cancel: &'a AtomicBool,
     deadline: Instant,
 }
 
-impl Read for PairingReader<'_> {
+impl Write for TimedSocket<'_> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        if self.cancel.load(Ordering::Acquire) || Instant::now() >= self.deadline {
+            return Err(io::ErrorKind::TimedOut.into());
+        }
+        self.stream.write(buf)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.stream.flush()
+    }
+}
+
+impl Read for TimedSocket<'_> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         while !self.cancel.load(Ordering::Acquire) && Instant::now() < self.deadline {
             match self.stream.read(buf) {
@@ -598,7 +643,7 @@ impl Read for PairingReader<'_> {
                 result => return result,
             }
         }
-        Err(io::Error::new(io::ErrorKind::TimedOut, "配对等待已结束"))
+        Err(io::Error::new(io::ErrorKind::TimedOut, "请求等待已结束"))
     }
 }
 
@@ -883,6 +928,16 @@ mod tests {
     use super::*;
 
     #[test]
+    fn capabilities_require_a_complete_bounded_reply() {
+        let mac = DeviceInfo::macos();
+        assert_eq!(read_capabilities(mac.response().as_bytes()), Some(mac));
+        for reply in ["NO\n", "", "CAPABILITIES/1 windows host available none", "unrecognised\n"] {
+            assert_eq!(read_capabilities(reply.as_bytes()), None);
+        }
+        assert_eq!(read_capabilities(format!("CAPABILITIES/1 {}\n", "a".repeat(256)).as_bytes()), None);
+    }
+
+    #[test]
     fn rtsp_fallback_keeps_remote_port_until_the_player_maps_it() {
         let host = "127.0.0.1";
         for (local, remote) in [(47989, 47989), (51000, 47989), (51000, 56000)] {
@@ -910,7 +965,7 @@ mod tests {
         let cancel = AtomicBool::new(false);
         std::thread::scope(|scope| {
             let task = scope.spawn(|| {
-                let mut reader = PairingReader {
+                let mut reader = TimedSocket {
                     stream, cancel: &cancel, deadline: Instant::now() + Duration::from_secs(10),
                 };
                 reader.read(&mut [0; 1])

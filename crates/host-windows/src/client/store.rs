@@ -1,5 +1,6 @@
-//! Atomic persistence for paired remote Windows hosts.
+//! Atomic persistence for paired remote hosts.
 use flashlink_client::transport::Link;
+use flashlink_device::DeviceInfo;
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::io::{self, Write};
@@ -24,6 +25,8 @@ pub struct PairedHost {
     #[serde(default)]
     pub remote_address: Option<String>,
     pub cert_pem: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device: Option<DeviceInfo>,
     #[serde(default)]
     pub last_route: Option<String>,
     #[serde(default)]
@@ -32,6 +35,12 @@ pub struct PairedHost {
     pub last_transport: Option<String>,
     #[serde(default)]
     pub last_connected_unix: u64,
+}
+
+impl PairedHost {
+    pub(super) fn same_identity(&self, other: &Self) -> bool {
+        self.id == other.id && self.uuid == other.uuid && self.cert_pem == other.cert_pem
+    }
 }
 
 #[derive(Default, Serialize, Deserialize)]
@@ -55,7 +64,8 @@ impl PairedHostStore {
         self.load_locked()
     }
 
-    pub fn upsert(&self, host: PairedHost) -> io::Result<Vec<PairedHost>> {
+    pub fn upsert(&self, mut host: PairedHost) -> io::Result<Vec<PairedHost>> {
+        host.device = host.device.as_ref().map(DeviceInfo::identity);
         let _guard = STORE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let mut hosts = self.load_locked()?;
         if let Some(existing) = hosts.iter_mut().find(|h| h.id == host.id) {
@@ -63,6 +73,9 @@ impl PairedHostStore {
             // Restoring the same identity proves no new direct endpoint. Keep
             // the latest alias, address/port pair and first-frame history.
             if existing.uuid == host.uuid {
+                if existing.cert_pem != host.cert_pem {
+                    existing.device = None;
+                }
                 existing.cert_pem = host.cert_pem;
             } else {
                 *existing = host;
@@ -84,15 +97,32 @@ impl PairedHostStore {
     ) -> io::Result<Vec<PairedHost>> {
         let _guard = STORE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let mut hosts = self.load_locked()?;
-        if let Some(current) = hosts.iter_mut().find(|h| h.id == connected.id) {
-            if current.uuid == connected.uuid && current.cert_pem == connected.cert_pem {
-                current.address.clone_from(&connected.address);
-                current.port = connected.port;
-                current.remote_address.clone_from(&connected.remote_address);
-                current.last_route = Some(super::paired::label(link.path).into());
-                current.last_path = Some(link.path.name().into());
-                current.last_transport = Some(link.carrier.name().into());
-                current.last_connected_unix = timestamp;
+        if let Some(current) = hosts.iter_mut().find(|h| h.same_identity(connected)) {
+            current.address.clone_from(&connected.address);
+            current.port = connected.port;
+            current.remote_address.clone_from(&connected.remote_address);
+            current.last_route = Some(super::paired::label(link.path).into());
+            current.last_path = Some(link.path.name().into());
+            current.last_transport = Some(link.carrier.name().into());
+            current.last_connected_unix = timestamp;
+            self.save_locked(&hosts)?;
+        }
+        Ok(hosts)
+    }
+
+    /// A reply can arrive after a rename, removal or new pairing. Never copy
+    /// the old address, alias or per-session permissions into the new record.
+    pub(super) fn remember_device(
+        &self,
+        connected: &PairedHost,
+        device: &DeviceInfo,
+    ) -> io::Result<Vec<PairedHost>> {
+        let _guard = STORE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut hosts = self.load_locked()?;
+        if let Some(current) = hosts.iter_mut().find(|h| h.same_identity(connected)) {
+            let identity = device.identity();
+            if current.device.as_ref() != Some(&identity) {
+                current.device = Some(identity);
                 self.save_locked(&hosts)?;
             }
         }
@@ -137,7 +167,11 @@ impl PairedHostStore {
             Ok(bytes) => {
                 let data: StoreData = serde_json::from_slice(&bytes)
                     .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-                Ok(data.hosts)
+                let mut hosts = data.hosts;
+                for host in &mut hosts {
+                    host.device = host.device.as_ref().map(DeviceInfo::identity);
+                }
+                Ok(hosts)
             }
             Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Vec::new()),
             Err(e) => Err(e),
@@ -181,11 +215,35 @@ mod tests {
             port: 47989,
             remote_address: None,
             cert_pem: "-----BEGIN CERTIFICATE-----\nTEST\n-----END CERTIFICATE-----\n".into(),
+            device: None,
             last_route: Some("局域网直连".into()),
             last_path: None,
             last_transport: None,
             last_connected_unix: 100,
         }
+    }
+
+    #[test]
+    fn the_device_cache_serializes_identity_only_and_is_not_reused_after_repairing() {
+        let dir = std::env::temp_dir().join(format!("flashlink-device-cache-{}", std::process::id()));
+        let store = PairedHostStore::new(&dir);
+        let mut pc = sample_host('a', "A PC");
+        let legacy = serde_json::to_value(&pc).unwrap();
+        assert!(legacy.get("device").is_none());
+        assert_eq!(serde_json::from_value::<PairedHost>(legacy).unwrap(), pc);
+        store.upsert(pc.clone()).unwrap();
+        let info = DeviceInfo::macos();
+        store.remember_device(&pc, &info).unwrap();
+        let saved: serde_json::Value = serde_json::from_slice(&fs::read(&store.path).unwrap()).unwrap();
+        assert_eq!(saved["hosts"][0]["device"], serde_json::json!({
+            "platform": "macos", "roles": ["host"]
+        }));
+        let old = pc.clone();
+        pc.cert_pem = "other certificate".into();
+        store.upsert(pc.clone()).unwrap();
+        store.remember_device(&old, &info).unwrap();
+        assert_eq!(store.find(&pc.id).unwrap(), Some(pc));
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

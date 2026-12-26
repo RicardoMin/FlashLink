@@ -55,6 +55,25 @@ pub enum SessionPhase {
     Finished,
 }
 
+impl SessionPhase {
+    /// Stable presentation keys shared by the JNI and desktop adapters.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Idle => "idle",
+            Self::Preparing => "preparing",
+            Self::Authorizing => "authorizing",
+            Self::Player(Phase::Starting) => "starting",
+            Self::Player(Phase::WaitingForFrame) => "waiting_for_frame",
+            Self::Player(Phase::Playing) => "playing",
+            Self::Player(Phase::Stopping) => "stopping",
+            Self::Releasing => "releasing",
+            Self::Switching(_) => "switching",
+            Self::Backoff => "backoff",
+            Self::Finished => "finished",
+        }
+    }
+}
+
 /// A read-only view of one generation. No device names, credentials, raw
 /// platform errors or diagnostics cross this boundary. The adapter supplies
 /// the device label from the request it owns.

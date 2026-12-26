@@ -10,6 +10,7 @@ publish = false
 native-ice = ["flashlink-wan-tunnel/native-ice"]
 
 [dependencies]
+flashlink-device = { path = "../device" }
 base64 = "0.22.1"
 flashlink-wan-signaling = { path = "../wan-signaling" }
 flashlink-wan-tunnel = { path = "../wan-tunnel" }

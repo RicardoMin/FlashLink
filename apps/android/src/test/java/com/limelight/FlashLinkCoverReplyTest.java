@@ -45,6 +45,7 @@ public final class FlashLinkCoverReplyTest {
             assert cache.apply(id, parse("COVER/1 PENDING\n", p, m)).poster.equals(p);
             for (String clear : new String[]{"COVER/1 EMPTY", "COVER/1 DENIED", "NO"}) {
                 cache.apply(id, both);
+                assert parse(clear + "\n", p, m).denied == clear.endsWith("DENIED");
                 assert cache.apply(id, parse(clear + "\n", p, m)).poster.equals("-");
                 assert !new File(root, id).exists();
             }

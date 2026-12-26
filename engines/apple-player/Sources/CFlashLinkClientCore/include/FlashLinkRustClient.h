@@ -175,6 +175,12 @@ typedef struct FlClientSessionSnapshot {
 
 /* ---- Discovery, identity, pairing & routing helpers ---- */
 
+/* Authenticated capabilities reply. Returns normalized line length (including LF,
+ * no NUL) or -1 for invalid input or insufficient capacity. Allow 256 bytes. */
+int32_t fl_client_parse_capabilities(
+    const uint8_t *input, size_t len, uint8_t *out, size_t capacity
+);
+
 /* Parses and filters a LAN discovery UDP reply. Returns 1 on valid match, 0 otherwise. */
 int32_t fl_client_parse_discovery(
     const uint8_t *packet,

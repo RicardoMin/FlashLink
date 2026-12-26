@@ -10,9 +10,12 @@ import io.flutter.embedding.android.FlutterActivity;
 import io.flutter.embedding.engine.FlutterEngine;
 import io.flutter.plugin.common.MethodChannel;
 
+import java.lang.ref.WeakReference;
 import java.net.URI;
 import java.net.URISyntaxException;
 import java.util.Collections;
+import java.util.HashMap;
+import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -31,6 +34,10 @@ public final class FlashLinkActivity extends FlutterActivity {
     private static final String SAVED_ATTEMPT = "dev.flashlink.attempt";
     private static final String SAVED_PROCESS = "dev.flashlink.process";
     private static final String PROCESS_TOKEN = UUID.randomUUID().toString();
+    // The Rust seat allows one launcher. Do not retain a destroyed Flutter engine
+    // or let an old native Activity send a snapshot to the next launch.
+    private static WeakReference<FlashLinkActivity> launcher = new WeakReference<>(null);
+    private MethodChannel playerChannel;
     private MethodChannel.Result pendingLaunch;
     private long attemptId;
     private FlashLinkUpdates updates;
@@ -59,6 +66,16 @@ public final class FlashLinkActivity extends FlutterActivity {
 
     boolean playerOpen() { return attemptId != 0; }
 
+    // Called on the main thread after native lifecycle transitions, never per frame.
+    static void publishSession(long request, long generation, String hostId, FlashLinkCapabilities device) {
+        FlashLinkActivity owner = launcher.get();
+        if (owner == null || owner.attemptId != request || owner.pendingLaunch == null) return;
+        FlashLinkSession.Snapshot view = FlashLinkSession.snapshot(request, generation);
+        if (view != null) {
+            owner.playerChannel.invokeMethod("sessionSnapshot", view.message(request, generation, hostId, device));
+        }
+    }
+
     static void putRequest(Intent intent, long request) {
         intent.putExtra(SAVED_ATTEMPT, request).putExtra(SAVED_PROCESS, PROCESS_TOKEN);
     }
@@ -83,6 +100,7 @@ public final class FlashLinkActivity extends FlutterActivity {
     }
 
     @Override protected void onDestroy() {
+        if (launcher.get() == this) launcher.clear();
         updates.destroy();
         super.onDestroy();
     }
@@ -92,6 +110,7 @@ public final class FlashLinkActivity extends FlutterActivity {
         super.configureFlutterEngine(engine);
         MethodChannel channel = new MethodChannel(
                 engine.getDartExecutor().getBinaryMessenger(), "dev.flashlink/player");
+        playerChannel = channel;
         FlashLinkWallpapers wallpapers = new FlashLinkWallpapers(this);
         channel.setMethodCallHandler((call, result) -> {
             if (call.method.equals("loadPairedCovers") || call.method.equals("refreshDeviceCover")) {
@@ -167,6 +186,21 @@ public final class FlashLinkActivity extends FlutterActivity {
                 result.success(null);
                 return;
             }
+            if (call.method.equals("streamPreferences")) {
+                // Read the same saved targets as the native editor, not the encoder's live rate.
+                FlashLinkQuality quality = FlashLinkDisplaySettings.quality(this);
+                String route = FlashLinkAudio.route(this);
+                Map<String, Object> prefs = new HashMap<>();
+                prefs.put("width", quality.width);
+                prefs.put("height", quality.height);
+                prefs.put("fps", quality.fps);
+                prefs.put("bitrateKbps", quality.bitrateKbps);
+                prefs.put("autoBitrate", FlashLinkDisplaySettings.autoBitrate(this));
+                prefs.put("audioRoute", route);
+                prefs.put("audioEnabled", !FlashLinkAudio.HOST.equals(route));
+                result.success(prefs);
+                return;
+            }
             if (call.method.equals("settings")) {
                 if (attemptId != 0) {
                     result.error("busy", "Close the player before changing settings.", null);
@@ -208,6 +242,7 @@ public final class FlashLinkActivity extends FlutterActivity {
                     result.error("launch_failed", e.getMessage(), null);
                     return;
                 }
+                launcher = new WeakReference<>(this);
                 channel.invokeMethod("opened", Collections.singletonMap("attemptId", attempt));
                 return;
             }
@@ -250,6 +285,7 @@ public final class FlashLinkActivity extends FlutterActivity {
                 result.error("launch_failed", e.getMessage(), null);
                 return;
             }
+            launcher = new WeakReference<>(this);
             channel.invokeMethod("opened", Collections.singletonMap("attemptId", attempt));
         });
     }
@@ -285,6 +321,7 @@ public final class FlashLinkActivity extends FlutterActivity {
         }
         long returnedAttempt = attemptId;
         MethodChannel.Result result = pendingLaunch;
+        if (launcher.get() == this) launcher.clear();
         attemptId = 0;
         pendingLaunch = null;
         if (result != null) {

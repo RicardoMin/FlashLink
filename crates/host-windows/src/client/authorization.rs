@@ -122,6 +122,7 @@ impl Authorization<'_> {
             port: self.bridge.map_or(self.port, |b| b.remote_base),
             remote_address: info.external_ip.clone(),
             cert_pem: String::from_utf8(encode_cert_pem(cert)).expect("PEM is ASCII"),
+            device: None,
             last_route: None,
             last_path: None,
             last_transport: None,

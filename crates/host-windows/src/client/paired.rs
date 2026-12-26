@@ -23,6 +23,8 @@ pub(super) fn label(path: NetworkPath) -> &'static str {
 }
 
 pub(super) fn clear_link(session: &mut ClientSessionInfo) {
+    session.device = None;
+    session.attempt_id = None;
     session.route = None;
     session.actual_path = None;
     session.transport = None;

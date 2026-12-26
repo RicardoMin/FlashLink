@@ -134,6 +134,7 @@ fn accepts_only_complete_v3_live_reports() {
         "FLASHLINK_STREAM/2 42 1 live controller sync 40 0\n",
         "FLASHLINK_STREAM/3 42 1 live controller sync 101 0\n",
         "FLASHLINK_AUDIO_CAPS/2\n",
+        "FLASHLINK_CAPABILITIES/1 query\n",
         "FLASHLINK_PAIR/1 281202ee7c001f0281202ee7c001f02a 0123 Smartphone\n",
     ] {
         assert!(!allowed(command.as_bytes()));

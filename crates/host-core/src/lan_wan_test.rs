@@ -295,11 +295,34 @@ fn direct_control_authenticates_paired_clients_and_refuses_remote_enrollment() {
     let local = Ipv4Addr::LOCALHOST.into();
     let external = Ipv6Addr::LOCALHOST.into();
     let caps = "FLASHLINK_AUDIO_CAPS/2\n";
+    let query = "FLASHLINK_CAPABILITIES/1 query\n";
     let pair = "FLASHLINK_PAIR/1 281202ee7c001f0281202ee7c001f02a 0123 Smartphone\n";
     let phone: Option<(&Path, &Path)> = Some((&paired, &paired_key));
     assert_eq!(request(local, None, pair).unwrap(), "OK\n");
     assert_eq!(request(external, phone, caps).unwrap(), "OK\n");
+    assert_eq!(request(local, None, query).unwrap(), "NO\n");
+    assert!(request(external, None, query).is_err());
+    let paired_owner: [u8; 32] =
+        Sha256::digest(CertificateDer::from_pem_file(&paired).unwrap().as_ref()).into();
     for address in [local, external] {
+        assert!(request(address, Some((&unknown, &unknown_key)), query).is_err());
+        thread::scope(|scope| {
+            let response = scope.spawn(|| request(address, phone, query));
+            let control = nearby
+                .controls
+                .recv_timeout(Duration::from_secs(5))
+                .unwrap();
+            assert_eq!(control.owner, paired_owner);
+            assert_eq!(control.op, StreamOp::Capabilities);
+            control.reply.send(DeviceInfo::macos().response()).unwrap();
+            assert_eq!(
+                response.join().unwrap().unwrap(),
+                "CAPABILITIES/1 macos host unsupported unsupported\n"
+            );
+        });
+        if address == local {
+            assert!(nearby.heartbeat(&paired_owner).is_none());
+        }
         assert_eq!(
             request(address, phone, "FLASHLINK_STREAM/3\n").unwrap(),
             "READY OK\n"
@@ -308,7 +331,17 @@ fn direct_control_authenticates_paired_clients_and_refuses_remote_enrollment() {
     assert_eq!(request(external, phone, pair).unwrap(), "NO\n");
     assert!(request(external, None, caps).is_err());
     assert!(request(external, Some((&unknown, &unknown_key)), caps).is_err());
-    set_enabled(false);
+    thread::scope(|scope| {
+        let response = scope.spawn(|| request(local, phone, query));
+        let control = nearby
+            .controls
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap();
+        set_enabled(false);
+        control.reply.send(DeviceInfo::macos().response()).unwrap();
+        assert!(response.join().unwrap().is_err());
+    });
+    assert!(request(local, phone, query).is_err());
     assert!(request(external, phone, caps).is_err());
     drop(nearby);
     fs::remove_dir_all(dir).unwrap();

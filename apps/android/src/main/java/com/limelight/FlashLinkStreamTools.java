@@ -450,13 +450,19 @@ final class FlashLinkStreamTools {
             privacyBanner.setVisibility(View.GONE);
         } else {
             if (!notice.message.contentEquals(privacyMessage.getText())) privacyMessage.setText(notice.message);
-            reenablePrivacy.setVisibility(notice.retry ? View.VISIBLE : View.GONE);
+            reenablePrivacy.setVisibility(control.canReenable() ? View.VISIBLE : View.GONE);
             if (privacyBanner.getVisibility() != View.VISIBLE) {
                 privacyBanner.setVisibility(View.VISIBLE);
                 privacyBanner.requestApplyInsets();
             }
         }
         if (privacySwitch == null) return;
+        privacySwitch.setVisibility(control.supported() ? View.VISIBLE : View.GONE);
+        if (!control.supported()) {
+            privacyReason.setVisibility(View.GONE);
+            lockOnExit.setVisibility(View.GONE);
+            return;
+        }
         boolean on = control.state() == FlashLinkPrivacyControl.State.ON;
         privacySwitch.setOnCheckedChangeListener(null);
         privacySwitch.setChecked(on);

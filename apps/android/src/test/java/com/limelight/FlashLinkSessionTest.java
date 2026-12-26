@@ -2,6 +2,8 @@
 package com.limelight;
 
 import static com.limelight.FlashLinkSession.*;
+import java.util.List;
+import java.util.Map;
 
 /** Host JVM exercising the Android JNI adapter and Dart's seat in one Rust library. */
 public final class FlashLinkSessionTest {
@@ -105,6 +107,11 @@ public final class FlashLinkSessionTest {
         long request = begin();
         long direct = start(request, PUBLIC, 0);
         assert event(request, direct, CONNECTED, 10, false) == ACCEPTED;
+        Map<String, Object> waiting = snapshot(request, direct).message(request, direct, "host-id", null);
+        assert waiting.get("phase").equals("waiting_for_frame") && !waiting.containsKey("device");
+        assert waiting.get("attemptId").equals(request) && waiting.get("generation").equals(direct);
+        assert waiting.get("actualPath").equals("public") && waiting.get("failureCategory").equals("");
+        assert waiting.get("hostId").equals("host-id") && !waiting.containsKey("pairCode");
         assert event(request, direct, NETWORK, 20, false) == TRY_BRIDGE;
         // A stop hint is not permission to open another tunnel or player.
         assert prepare(request, direct, NEXT, 21) == IGNORED;
@@ -113,6 +120,7 @@ public final class FlashLinkSessionTest {
 
         long preparing = next(request, direct, 40);
         long bridge = prepare(request, preparing, RECREATE, 41);
+        assert snapshot(request, direct) == null && snapshot(request, preparing) == null;
         assert bridge > preparing && !authorizing(request, bridge);
         assert open(request, preparing, BRIDGE, 42) == IGNORED;
         assert open(request, bridge, BRIDGE, 43) == ACCEPTED;
@@ -169,6 +177,12 @@ public final class FlashLinkSessionTest {
     private static long interrupt(long request, int route, boolean immediate) {
         long player = start(request, route, 0);
         assert event(request, player, PRESENTED, 100, false) == ACCEPTED;
+        FlashLinkCapabilities info = FlashLinkCapabilities.parse("CAPABILITIES/1 windows host,client available none");
+        Map<String, Object> presented = snapshot(request, player).message(request, player, "host-id", info);
+        assert presented.get("phase").equals("playing") && presented.get("device").equals(Map.of(
+                "platform", "windows", "roles", List.of("host", "client"), "privacy", "available", "reason", "none"));
+        Map<String, Object> cleared = snapshot(request, player).message(request, player, "host-id", null);
+        assert cleared.containsKey("device") && cleared.get("device") == null;
         assert event(request, player, PRESENTED, 200, false) == IGNORED;
         long limit = route == BRIDGE ? 66_000 : 16_000;
         assert event(request, player, NETWORK, 1_000, false) == limit;

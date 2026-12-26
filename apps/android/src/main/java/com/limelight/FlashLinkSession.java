@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-only
 package com.limelight;
 
+import java.util.HashMap;
+import java.util.Map;
+
 /** The Dart request spans the connection screen and its retries. Each attempt
  * owns one preparation and at most one player. All times use elapsedRealtime. */
 final class FlashLinkSession {
@@ -82,8 +85,27 @@ final class FlashLinkSession {
         long retryIn(long now) {
             return now < 0 || retryAt < 0 || now >= deadline ? -1 : Math.max(0, retryAt - now);
         }
+
+        Map<String, Object> message(long request, long generation, String hostId, FlashLinkCapabilities device) {
+            Map<String, Object> row = new HashMap<>();
+            row.put("attemptId", request);
+            row.put("generation", generation);
+            row.put("phase", phase);
+            row.put("actualPath", path);
+            row.put("transport", transport);
+            row.put("failureCategory", failure);
+            row.put("retryCount", retryCount);
+            row.put("canRetry", canRetry);
+            row.put("canCancel", canCancel);
+            row.put("needsPairCode", needsPairCode);
+            if (hostId != null && !hostId.isEmpty()) row.put("hostId", hostId);
+            // Explicit null discards a prior grant if a refresh failed in this generation.
+            if ("playing".equals(phase)) row.put("device", device == null ? null : device.sessionInfo());
+            return row;
+        }
     }
 
+    static native String[] parseCapabilities(String response);
     static native int peerStatus(boolean sameDevice, boolean paired);
     static native DiscoveredHost parseDiscovery(byte[] packet, int length, String nonce, byte[] sourceIpv4, String expectedId);
     static native String certificateFingerprint(byte[] der);
