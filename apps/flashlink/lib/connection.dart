@@ -4,10 +4,64 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 
 import 'player.dart';
+import 'remote.dart';
 import 'session.dart';
 
 final class ConnectionController extends ChangeNotifier {
-  ConnectionController(this._loadCore, this._player);
+  ConnectionController(this._loadCore, this._player) {
+    final player = _player;
+    if (player is PlayerUpdates) {
+      (player as PlayerUpdates).onSession = _snapshot;
+    }
+  }
+
+  RemoteSession session = const RemoteSession();
+  PlaybackPreferences? preferences;
+  int? _launchId;
+  int _preferenceRead = 0;
+
+  void _snapshot(Map<Object?, Object?> data) {
+    if (_disposed || _launchId == null || data['attemptId'] != _launchId) return;
+    final next = session.applyMobile(data);
+    if (identical(next, session)) return;
+    session = next;
+    activeDevice = next.hostId;
+    _refresh();
+  }
+
+  void _start(int id, String? deviceId, SessionCore core) {
+    _launchId = id;
+    activeDevice = deviceId;
+    session = RemoteSession(hostId: deviceId, phase: ClientSessionPhase.connecting);
+    phase = core.phase;
+    _coverRead++;
+    _refresh();
+  }
+
+  void _finish(SessionCore core) {
+    _launchId = null;
+    session = const RemoteSession();
+    phase = core.phase;
+    activeDevice = null;
+    _refresh();
+    unawaited(_syncCovers(_discovery ?? Future<void>.value()));
+  }
+
+  Future<void> loadPreferences() async {
+    final player = _player;
+    if (_disposed || player is! PlayerUpdates) return;
+    final read = ++_preferenceRead;
+    try {
+      final result = await (player as PlayerUpdates).readPreferences();
+      if (_disposed || read != _preferenceRead) return;
+      preferences = result;
+      _refresh();
+    } on MissingPluginException {
+      // An older editor can still open without a preview.
+    } on PlatformException {
+      // Keep the last saved preview on a transient native error.
+    }
+  }
 
   final SessionCore Function() _loadCore;
   final Player _player;
@@ -22,7 +76,7 @@ final class ConnectionController extends ChangeNotifier {
   bool get scanning => _discovery != null;
   bool scanned = false;
   bool _disposed = false;
-  bool _loadingCovers = false;
+  int _coverRead = 0;
   bool _devicesPageActive = true;
   bool _locating = false;
   bool get locating => _locating;
@@ -32,18 +86,10 @@ final class ConnectionController extends ChangeNotifier {
   bool isPaired(String id) => _paired.containsKey(id);
   bool isOnlineOnLan(String id) => _visible.contains(id);
 
-  List<NearbyDevice> get pairedDevices => [
-        for (final entry in _paired.entries)
-          if (_visible.contains(entry.key))
-            _known[entry.key] ?? entry.value.device,
-        for (final entry in _paired.entries)
-          if (!_visible.contains(entry.key))
-            _known[entry.key] ?? entry.value.device,
-      ];
-
-  List<NearbyDevice> get nearbyUnpaired => _known.values
-      .where((d) => _visible.contains(d.id) && !_paired.containsKey(d.id))
-      .toList();
+  DeviceGroups<NearbyDevice, NearbyDevice> get groups => DeviceGroups(
+      saved: _paired.values.map((record) => record.device),
+      visible: (d) => _visible.contains(d.id),
+      discovered: nearby);
 
   List<NearbyDevice> get previouslySeenUnpaired => _known.values
       .where((d) => !_visible.contains(d.id) && !_paired.containsKey(d.id))
@@ -76,31 +122,29 @@ final class ConnectionController extends ChangeNotifier {
   // Restore paired records immediately, even while discovery is still waiting
   // for a LAN response. A cover request never holds up the list or a launch.
   Future<void> _syncCovers(Future<void> discovery) async {
-    if (_loadingCovers || !canPlayCover || _disposed) return;
-    _loadingCovers = true;
+    if (!canPlayCover || _disposed) return;
+    final read = ++_coverRead;
     try {
       final records = await _player.loadPairedCovers();
-      if (_disposed) return;
+      if (_disposed || read != _coverRead) return;
       _paired
         ..clear()
         ..addEntries(records.map((r) => MapEntry(r.device.id, r)));
       _refresh();
       await discovery;
-      if (_disposed || !canPlayCover) return;
+      if (_disposed || !canPlayCover || read != _coverRead) return;
       await Future.wait(nearby
           .where((device) => _paired.containsKey(device.id))
-          .map(_updateCover));
+          .map((d) => _updateCover(d, read)));
     } catch (_) {
       // Discovery and local display remain available with an older bridge.
-    } finally {
-      _loadingCovers = false;
     }
   }
 
-  Future<void> _updateCover(NearbyDevice device) async {
+  Future<void> _updateCover(NearbyDevice device, int read) async {
     try {
       final result = await _player.refreshDeviceCover(device);
-      if (_disposed) return;
+      if (_disposed || read != _coverRead) return;
       if (result == null) {
         _paired.remove(device.id);
       } else if (result.device.id == device.id) {
@@ -185,9 +229,7 @@ final class ConnectionController extends ChangeNotifier {
     if (attemptId <= 0) {
       return attemptId == -2 ? '已有连接正在进行，请先返回设备页。' : '暂时无法发起跨网配对，请稍后重试。';
     }
-    activeDevice = null;
-    phase = core.phase;
-    _refresh();
+    _start(attemptId, null, core);
     try {
       await _player.launchPairCode(code, attemptId, () {
         if (core.event(attemptId, PlayerEvent.opened)) {
@@ -205,11 +247,7 @@ final class ConnectionController extends ChangeNotifier {
       core.event(attemptId, PlayerEvent.launchFailed);
       return '跨网配对未能开始，请重试。';
     } finally {
-      phase = core.phase;
-      activeDevice = null;
-      _refresh();
-      // Pairing may have committed a new host in the native activity that just returned.
-      unawaited(_syncCovers(_discovery ?? Future<void>.value()));
+      _finish(core);
     }
     return null;
   }
@@ -255,9 +293,7 @@ final class ConnectionController extends ChangeNotifier {
     if (attemptId <= 0) {
       return attemptId == -2 ? '已有连接正在进行，请先返回设备页。' : '暂时无法连接这台电脑，请刷新设备列表。';
     }
-    activeDevice = target.id;
-    phase = core.phase;
-    _refresh();
+    _start(attemptId, target.id, core);
     try {
       await _player.launch(
           core.target(attemptId), target.name, target.id, attemptId, () {
@@ -276,11 +312,7 @@ final class ConnectionController extends ChangeNotifier {
       core.event(attemptId, PlayerEvent.launchFailed);
       return '连接未能开始，请重试。';
     } finally {
-      phase = core.phase;
-      activeDevice = null;
-      _refresh();
-      // Pairing may have been completed in the activity that just returned.
-      unawaited(_syncCovers(_discovery ?? Future<void>.value()));
+      _finish(core);
     }
     return null;
   }
@@ -292,6 +324,8 @@ final class ConnectionController extends ChangeNotifier {
   @override
   void dispose() {
     _disposed = true;
+    final player = _player;
+    if (player is PlayerUpdates) (player as PlayerUpdates).onSession = null;
     super.dispose();
   }
 }

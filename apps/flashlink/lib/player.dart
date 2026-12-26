@@ -1,9 +1,13 @@
 import 'package:flutter/services.dart';
 
-final class NearbyDevice {
+import 'remote.dart';
+
+final class NearbyDevice implements RemoteDevice {
   const NearbyDevice(
       {required this.id, required this.name, required this.host});
+  @override
   final String id;
+  @override
   final String name;
   final String host;
 
@@ -25,12 +29,14 @@ final class NearbyDevice {
 
 /// Files in Android's private cache, owned by the native pairing record.
 final class PairedDeviceCover {
-  const PairedDeviceCover(this.device, {this.posterPath, this.motionPath});
+  const PairedDeviceCover(this.device, {this.posterPath, this.motionPath, this.info = const RemoteDeviceInfo()});
   final NearbyDevice device;
+  final RemoteDeviceInfo info;
   final String? posterPath, motionPath;
 
   factory PairedDeviceCover.fromMap(Map<dynamic, dynamic> row) =>
       PairedDeviceCover(NearbyDevice.fromMap(row),
+          info: RemoteDeviceInfo.read(row['device']),
           posterPath: row['posterPath'] as String?,
           motionPath: row['motionPath'] as String?);
 }
@@ -47,10 +53,32 @@ abstract interface class Player {
   Future<void> openWanSettings(String deviceId);
 }
 
+/// Optional extensions keep older player bridges usable.
+abstract interface class PlayerUpdates {
+  set onSession(void Function(Map<Object?, Object?>)? callback);
+  Future<PlaybackPreferences?> readPreferences();
+}
+
 /// The native launch result completes when the embedded activity returns.
-final class AndroidPlayer implements Player {
+final class AndroidPlayer implements Player, PlayerUpdates {
   AndroidPlayer([this.channel = const MethodChannel('dev.flashlink/player')]);
   final MethodChannel channel;
+
+  @override
+  void Function(Map<Object?, Object?>)? onSession;
+
+  @override
+  Future<PlaybackPreferences?> readPreferences() async =>
+      PlaybackPreferences.mobile(await channel.invokeMapMethod<Object?, Object?>('streamPreferences'));
+
+  void _listen(int attemptId, VoidCallback onOpened) {
+    channel.setMethodCallHandler((call) async {
+      final arguments = call.arguments;
+      if (arguments is! Map || arguments['attemptId'] != attemptId) return;
+      if (call.method == 'opened') onOpened();
+      if (call.method == 'sessionSnapshot') onSession?.call(arguments);
+    });
+  }
 
   @override
   Future<List<NearbyDevice>> discover({String? address}) async {
@@ -85,14 +113,7 @@ final class AndroidPlayer implements Player {
   @override
   Future<void> launch(String host, String name, String deviceId, int attemptId,
       VoidCallback onOpened) async {
-    channel.setMethodCallHandler((call) async {
-      final arguments = call.arguments;
-      if (call.method == 'opened' &&
-          arguments is Map &&
-          arguments['attemptId'] == attemptId) {
-        onOpened();
-      }
-    });
+    _listen(attemptId, onOpened);
     try {
       await channel.invokeMethod<void>('launch',
           {'host': host, 'name': name, 'id': deviceId, 'attemptId': attemptId});
@@ -104,14 +125,7 @@ final class AndroidPlayer implements Player {
   @override
   Future<void> launchPairCode(
       String pairCode, int attemptId, VoidCallback onOpened) async {
-    channel.setMethodCallHandler((call) async {
-      final arguments = call.arguments;
-      if (call.method == 'opened' &&
-          arguments is Map &&
-          arguments['attemptId'] == attemptId) {
-        onOpened();
-      }
-    });
+    _listen(attemptId, onOpened);
     try {
       await channel.invokeMethod<void>(
           'launchPairCode', {'pairCode': pairCode, 'attemptId': attemptId});

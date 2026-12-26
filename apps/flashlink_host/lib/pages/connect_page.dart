@@ -3,6 +3,7 @@ import 'dart:math' as math;
 
 import 'package:flashlink/design.dart';
 import 'package:flashlink/device_cover.dart';
+import 'package:flashlink/remote_widgets.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
@@ -209,27 +210,22 @@ class _ConnectPageState extends State<ConnectPage> {
   }
 
   Widget _buildBody(BuildContext context, ClientSnapshot client) {
-    final busy = client.session.phase == ClientSessionPhase.connecting ||
-        client.session.phase == ClientSessionPhase.pairing ||
-        client.session.phase == ClientSessionPhase.streaming;
-    final pairedIds = client.paired.map((h) => h.id).toSet();
-    final unpairedLan = client.discovered
-        .where((h) => !h.paired && !pairedIds.contains(h.id))
-        .toList(growable: false);
+    final busy = client.session.busy;
+    final groups = client.groups;
+    final unpairedLan = groups.nearby;
     final visiblePaired = _filter == _HostFilter.onlineLan
-        ? client.paired.where((h) => h.onlineLan).toList(growable: false)
-        : client.paired;
-    final onlineLanCount = client.paired.where((h) => h.onlineLan).length;
+        ? groups.online : groups.paired;
+    final onlineLanCount = groups.online.length;
 
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
-        if (client.paired.isNotEmpty) ...[
+        if (groups.paired.isNotEmpty) ...[
           FlEntrance(
             index: 1,
             child: _ActionToolbar(
               filter: _filter,
-              totalCount: client.paired.length,
+              totalCount: groups.paired.length,
               onlineCount: onlineLanCount,
               turn: client.turn,
               busy: busy,
@@ -338,7 +334,7 @@ class _FirstConnection extends StatelessWidget {
                     Text('连接第一台电脑',
                         style: Theme.of(context).textTheme.titleLarge),
                     const SizedBox(height: 8),
-                    Text('使用配对码即可跨网络连接另一台 Windows 电脑。\n在同一局域网内，也可以从下方列表选择电脑。',
+                    Text('使用配对码即可跨网络连接支持远程配对的电脑。\n在同一局域网内，也可以从下方列表选择电脑。',
                         style: TextStyle(color: palette.muted, height: 1.6)),
                     const SizedBox(height: 20),
                     Wrap(spacing: 10, runSpacing: 8, children: [
@@ -461,18 +457,7 @@ class _PairedHostsSection extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     if (hosts.isEmpty && filter == _HostFilter.onlineLan) {
-      return FlEmptyState(
-        icon: Icons.lan_outlined,
-        title: '局域网内未发现已配对的电脑',
-        message: '切换到「全部电脑」即可尝试跨网连接。',
-        action: Padding(
-          padding: const EdgeInsets.only(top: 8),
-          child: TextButton(
-            onPressed: onResetFilter,
-            child: const Text('查看全部已配对电脑'),
-          ),
-        ),
-      );
+      return NoLanPairings(onShowAll: onResetFilter);
     }
 
     return LayoutBuilder(
@@ -594,11 +579,9 @@ class _PairedHostCard extends StatelessWidget {
 
   Widget _buildStatusBadge(FlPalette palette) {
     return _CoverBadge(
-      label: isStreamingThis
-          ? '正在控制'
-          : host.onlineLan
-              ? '局域网在线'
-              : '已配对',
+      label: remoteStatusLabel(
+        online: host.onlineLan, paired: true, streaming: isStreamingThis,
+      )!,
       dotColor: isStreamingThis || host.onlineLan ? palette.online : null,
       icon: !isStreamingThis && !host.onlineLan ? Icons.link_rounded : null,
     );
@@ -625,13 +608,17 @@ class _PairedHostCard extends StatelessWidget {
   Widget build(BuildContext context) {
     final palette = FlPalette.of(context);
     final dark = Theme.of(context).brightness == Brightness.dark;
-    final subtitle = isStreamingThis
+    final connection = isStreamingThis
         ? '当前连接 · ${route ?? "正在串流"}'
         : host.onlineLan && host.address.isNotEmpty
             ? '${host.address}:${host.port}'
             : host.lastRoute == null
                 ? '尚无连接记录'
                 : '上次连接 · ${host.lastRoute}';
+
+    final subtitle = host.device.roles.isEmpty
+        ? connection
+        : '${host.device.platform.label} · $connection';
 
     if (compact) {
       return FlPressable(
@@ -663,28 +650,10 @@ class _PairedHostCard extends StatelessWidget {
                           runSpacing: 4,
                           crossAxisAlignment: WrapCrossAlignment.center,
                           children: [
-                            Row(
-                              mainAxisSize: MainAxisSize.min,
-                              children: [
-                                Icon(
-                                  Icons.desktop_windows_rounded,
-                                  size: 16,
-                                  color: host.onlineLan || isStreamingThis
-                                      ? palette.pink
-                                      : palette.muted,
-                                ),
-                                const SizedBox(width: 6),
-                                Flexible(
-                                  child: Text(
-                                    host.name,
-                                    maxLines: 1,
-                                    overflow: TextOverflow.ellipsis,
-                                    style:
-                                        Theme.of(context).textTheme.titleMedium,
-                                  ),
-                                ),
-                              ],
-                            ),
+                            RemoteDeviceTitle(host.name, host.device,
+                                color: host.onlineLan || isStreamingThis
+                                    ? palette.pink
+                                    : palette.muted),
                             _buildStatusBadge(palette),
                           ],
                         ),
@@ -756,26 +725,10 @@ class _PairedHostCard extends StatelessWidget {
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.stretch,
                 children: [
-                  Row(
-                    children: [
-                      Icon(
-                        Icons.desktop_windows_rounded,
-                        size: 17,
-                        color: host.onlineLan || isStreamingThis
-                            ? palette.pink
-                            : palette.muted,
-                      ),
-                      const SizedBox(width: 7),
-                      Expanded(
-                        child: Text(
-                          host.name,
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                          style: Theme.of(context).textTheme.titleMedium,
-                        ),
-                      ),
-                    ],
-                  ),
+                  RemoteDeviceTitle(host.name, host.device,
+                      color: host.onlineLan || isStreamingThis
+                          ? palette.pink
+                          : palette.muted),
                   const SizedBox(height: 4),
                   Text(
                     subtitle,
@@ -984,19 +937,6 @@ class _SessionStatusCard extends StatelessWidget {
   final HostUiController controller;
   final ClientSessionInfo session;
 
-  String _failureBadge(FailureCategory category) => switch (category) {
-        FailureCategory.hostOffline => '无法联系被控电脑',
-        FailureCategory.authRevoked => '设备身份验证失败',
-        FailureCategory.connectionSetupFailed => '连接准备失败',
-        FailureCategory.directConnectFailed => '无法建立直连',
-        FailureCategory.relayFailed => '个人中继连接失败',
-        FailureCategory.streamConnectionFailed => '串流连接失败',
-        FailureCategory.signalingUnavailable => '信令请求失败',
-        FailureCategory.pairingFailed => '配对未完成',
-        FailureCategory.playerFailed => '播放器异常',
-        FailureCategory.none => '连接异常',
-      };
-
   // Only display and copy known metrics. The selection comes from the active
   // session, never a transport preference or a previous attempt in the trace.
   String? _liveDiagnostic() {
@@ -1077,8 +1017,7 @@ class _SessionStatusCard extends StatelessWidget {
                   border: Border.all(color: accent.withValues(alpha: .35)),
                 ),
                 child: isStreaming
-                    ? Icon(Icons.desktop_windows_rounded,
-                        color: accent, size: 22)
+                    ? RemoteDeviceIcon(session.device, color: accent, size: 22)
                     : isError
                         ? Icon(Icons.error_outline_rounded,
                             color: accent, size: 22)
@@ -1101,13 +1040,9 @@ class _SessionStatusCard extends StatelessWidget {
                       crossAxisAlignment: WrapCrossAlignment.center,
                       children: [
                         Text(
-                          isPairing
-                              ? '请在被控电脑核对确认码'
-                              : isStreaming
-                                  ? '正在控制 ${session.hostName ?? "远程电脑"}'
-                                  : isError
-                                      ? _failureBadge(session.failureCategory)
-                                      : '正在连接 ${session.hostName ?? "远程电脑"}',
+                          isError || isPairing
+                              ? session.progress
+                              : '${session.progress} ${session.hostName ?? "远程电脑"}',
                           style: Theme.of(context).textTheme.titleMedium,
                         ),
                         if ((isError || isPairing) &&
@@ -1135,6 +1070,8 @@ class _SessionStatusCard extends StatelessWidget {
                           : session.stage,
                       style: TextStyle(color: palette.muted, height: 1.5),
                     ),
+                    if (isStreaming)
+                      RemoteSessionDetails(session, showLink: diagnostic == null),
                     if (isError && session.needsPairCode)
                       Text('配对码只能使用一次。如已使用或过期，请在被控电脑上重新生成。',
                           style: TextStyle(color: palette.muted, height: 1.5)),
@@ -1208,7 +1145,7 @@ class _SessionStatusCard extends StatelessWidget {
                   )),
                   HostCopyButton(
                     text: isError
-                        ? '${_failureBadge(session.failureCategory)}\n${session.errorMessage ?? ""}\n$diagnostic'
+                        ? '${session.progress}\n${session.errorMessage ?? ""}\n$diagnostic'
                         : diagnostic,
                     tooltip: '复制诊断信息',
                   ),
@@ -1234,7 +1171,7 @@ class _SessionStatusCard extends StatelessWidget {
                   icon: const Icon(Icons.key_rounded, size: 18),
                   label: const Text('重新输入配对码'),
                 )
-              else if (isError && session.canRetry)
+              else if (session.retryAllowed)
                 FilledButton.icon(
                   onPressed: () => unawaited(controller.clientRetrySession(
                     StreamResolutions.forView(View.of(context)),
@@ -1250,7 +1187,9 @@ class _SessionStatusCard extends StatelessWidget {
                   label: Text(turn.configured ? '检查个人中继' : '配置个人中继'),
                 ),
               TextButton.icon(
-                onPressed: () => unawaited(controller.clientCancelSession()),
+                onPressed: isError || session.canCancel
+                    ? () => unawaited(controller.clientCancelSession())
+                    : null,
                 icon: Icon(
                   isStreaming
                       ? Icons.stop_rounded

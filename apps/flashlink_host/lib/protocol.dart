@@ -6,7 +6,11 @@ library;
 
 import 'dart:convert';
 
+import 'package:flashlink/remote.dart';
+
 import 'stream_resolution.dart';
+
+export 'package:flashlink/remote.dart' show ClientSessionPhase, FailureCategory;
 
 /// The protocol version this UI speaks.
 const int hostProtocolVersion = 1;
@@ -361,7 +365,7 @@ class WanPairInfo {
   final String status;
 }
 
-class DiscoveredHostInfo {
+class DiscoveredHostInfo implements RemoteDevice {
   const DiscoveredHostInfo({
     required this.id,
     required this.name,
@@ -379,14 +383,16 @@ class DiscoveredHostInfo {
         paired: _bool(data['paired']),
       );
 
+  @override
   final String id;
+  @override
   final String name;
   final String address;
   final int port;
   final bool paired;
 }
 
-class PairedHostInfo {
+class PairedHostInfo implements RemoteDevice {
   const PairedHostInfo({
     required this.id,
     required this.name,
@@ -394,6 +400,7 @@ class PairedHostInfo {
     required this.port,
     this.lastRoute,
     required this.onlineLan,
+    this.device = const RemoteDeviceInfo(),
   });
 
   factory PairedHostInfo.fromJson(Map<String, Object?> data) => PairedHostInfo(
@@ -404,80 +411,53 @@ class PairedHostInfo {
         lastRoute: _string(data['last_route']).isEmpty
             ? null
             : _string(data['last_route']),
+        device: RemoteDeviceInfo.read(data['device']),
         onlineLan: _bool(data['online_lan']),
       );
 
+  @override
   final String id;
+  @override
   final String name;
   final String address;
   final int port;
   final String? lastRoute;
   final bool onlineLan;
+  final RemoteDeviceInfo device;
 }
 
-enum ClientSessionPhase {
-  idle,
-  connecting,
-  pairing,
-  streaming,
-  failed;
-
-  static ClientSessionPhase parse(Object? value) => switch (value) {
-        'connecting' => connecting,
-        'pairing' => pairing,
-        'streaming' => streaming,
-        'failed' => failed,
-        _ => idle,
-      };
-}
-
-enum FailureCategory {
-  none,
-  hostOffline,
-  authRevoked,
-  connectionSetupFailed,
-  directConnectFailed,
-  relayFailed,
-  streamConnectionFailed,
-  signalingUnavailable,
-  pairingFailed,
-  playerFailed;
-
-  static FailureCategory parse(Object? value) => switch (value) {
-        'host_offline' => hostOffline,
-        'auth_revoked' => authRevoked,
-        'connection_setup_failed' => connectionSetupFailed,
-        'direct_connect_failed' => directConnectFailed,
-        'relay_failed' => relayFailed,
-        'stream_connection_failed' => streamConnectionFailed,
-        'signaling_unavailable' => signalingUnavailable,
-        'pairing_failed' => pairingFailed,
-        'player_failed' => playerFailed,
-        _ => none,
-      };
-}
-
-class ClientSessionInfo {
+class ClientSessionInfo extends RemoteSession {
   const ClientSessionInfo({
-    this.phase = ClientSessionPhase.idle,
-    this.hostId,
+    super.phase,
+    super.hostId,
+    super.device,
+    super.attemptId,
+    super.step,
+    super.retryCount,
+    super.canCancel,
     this.hostName,
     this.route,
-    this.actualPath,
-    this.transport,
+    super.actualPath,
+    super.transport,
     this.stage = '',
     this.pairingCode,
-    this.failureCategory = FailureCategory.none,
+    super.failureCategory,
     this.errorMessage,
     this.diagnostic,
-    this.canRetry = false,
-    this.needsPairCode = false,
+    super.canRetry,
+    super.needsPairCode,
   });
 
   factory ClientSessionInfo.fromJson(Map<String, Object?>? data) {
     final map = data ?? const <String, Object?>{};
+    final phase = ClientSessionPhase.parse(map['phase']);
     return ClientSessionInfo(
-      phase: ClientSessionPhase.parse(map['phase']),
+      phase: phase,
+      attemptId: _intOrNull(map['attempt_id']),
+      step: _string(map['step']),
+      retryCount: _intOrNull(map['retry_count']) ?? 0,
+      canCancel: map.containsKey('can_cancel') ? _bool(map['can_cancel']) : null,
+      device: RemoteDeviceInfo.read(map['device'], live: phase == ClientSessionPhase.streaming),
       hostId: _string(map['host_id']).isEmpty ? null : _string(map['host_id']),
       hostName:
           _string(map['host_name']).isEmpty ? null : _string(map['host_name']),
@@ -503,19 +483,12 @@ class ClientSessionInfo {
     );
   }
 
-  final ClientSessionPhase phase;
-  final String? hostId;
   final String? hostName;
   final String? route;
-  final String? actualPath;
-  final String? transport;
   final String stage;
   final String? pairingCode;
-  final FailureCategory failureCategory;
   final String? errorMessage;
   final String? diagnostic;
-  final bool canRetry;
-  final bool needsPairCode;
 }
 
 class ClientTurnInfo {
@@ -669,6 +642,13 @@ class ClientSnapshot {
           ClientStreamSettings.fromJson(_map(data['stream_settings'])),
     );
   }
+
+  DeviceGroups<PairedHostInfo, DiscoveredHostInfo> get groups => DeviceGroups(
+        saved: paired,
+        discovered: discovered,
+        visible: (h) => h.onlineLan,
+        alreadyPaired: (h) => h.paired,
+      );
 
   final String deviceName;
   final bool scanning;

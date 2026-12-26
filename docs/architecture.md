@@ -1,8 +1,10 @@
 # FlashLink 当前架构
 
-FlashLink 在同一 IPv4 局域网内，把已登录、已解锁的 Windows 10/11 x64 桌面串流到 Android arm64 手机或平板。Windows 主机管理基于 Sunshine 定制的 FlashLink 串流引擎和首次授权，Android 应用发现主机并启动内嵌的 Moonlight 播放器。两端保存配对身份，后续连接可以直接进入桌面。
+FlashLink 支持局域网和跨网串流。Windows 可作为被控端或控制端，Android 手机和平板作为控制端。主机管理串流引擎与授权，控制端负责发现、连接和播放。两端通过配对身份识别设备。macOS 主机与 Apple 播放器的接入进度分别由 [#96](https://github.com/RicardoMin/FlashLink/issues/96) 和 [#147](https://github.com/RicardoMin/FlashLink/issues/147) 跟踪。
 
 ## 运行时与代码入口
+
+下图以 Android 连接 Windows 主机为例。
 
 ```mermaid
 flowchart LR
@@ -35,6 +37,36 @@ flowchart LR
 | Windows 媒体引擎 | Sunshine 采集 Windows 桌面及系统声音，选择可用编码器，发送加密串流并执行回传输入。专用配置只发布名为 `Desktop` 的桌面入口。 | [引擎配置](../crates/host-core/src/profile.rs) |
 | Android 界面与状态 | Flutter 展示附近设备、处理刷新和播放设置。Dart 调用 Rust 的 C ABI 校验目标并分配连接编号；同时只允许一个活动的播放器打开请求，重复点击和旧回调按编号处理。 | [Flutter 控制器](../apps/flashlink/lib/connection.dart)、[Rust C ABI](../crates/client/include/flashlink_client.h) |
 | Android 原生串流 | Java 适配器通过平台通道接收设备选择，负责发现、初次确认、查找已配对主机及启动桌面。FlashLink 播放器与客户端公共核心完成协议握手、视频解码、声音播放和输入回传。媒体帧直接进入原生管线。 | [Android 宿主](../apps/android/src/main/java/com/limelight/FlashLinkActivity.java)、[会话入口](../apps/android/src/main/java/com/limelight/FlashLinkSessionActivity.java)、[Android 播放器](../engines/android-player/README.md) |
+
+## 设备身份与会话能力
+
+局域网发现沿用 `FLASHLINK_HOST/1`，末尾整段仍是电脑名。设备页按稳定 ID 合并扫描与配对记录，优先显示配对名称。同名、同 IP 都不能证明是同一台设备。未确认平台时使用通用图标。
+
+控制端通过基准端口减 8 的双向认证 TLS 控制通道单独查询。Android 和 Windows 在首帧后异步请求。旧主机返回 `NO`、超时或回复未知版本时，基础串流和原有单项探测仍可继续。[共享协议与解析](../crates/device/src/lib.rs) · [授权校验](../crates/host-core/src/lan.rs)
+
+```text
+FLASHLINK_CAPABILITIES/1 query
+CAPABILITIES/1 windows host,client unavailable heartbeat_required
+```
+
+前一行是请求，后一行是回复示例。回复依次给出平台、角色、防窥可用性和原因。配对记录只缓存平台和角色。可用性绑定当前播放尝试，断开、换路或撤销授权时失效。主机执行操作时再次核对权限与系统状态。
+
+| 防窥状态 | 界面行为 |
+| --- | --- |
+| `available` | 可以发起操作。只有实际状态回执才能确认开关位置。 |
+| `unavailable` | 解释当前缺少的条件，例如等待会话心跳、解锁或结束显示切换。条件变化后刷新。 |
+| `unsupported` | 隐藏操作入口。macOS 主机目前返回此状态。 |
+| `unknown` | 沿用旧版探测。缺字段和未识别的状态不能授予操作权限。 |
+
+[Windows 主机判定](../crates/host-windows/src/service_privacy.rs) · [Android 防窥控制](../apps/android/src/main/java/com/limelight/FlashLinkPrivacyControl.java) · [Windows 控制端刷新](../crates/host-windows/src/client/capabilities.rs) · [Apple 播放器的可选查询接口](../engines/apple-player/Sources/FlashLinkApplePlayer/AppleDeviceCapabilities.swift)
+
+## 控制端共享界面
+
+Android 通过 [MethodChannel](../apps/flashlink/lib/player.dart) 上报 Rust 会话快照，Windows 通过[本机 NDJSON](../apps/flashlink_host/lib/protocol.dart) 传递外连会话。两端复用 [Dart 状态模型](../apps/flashlink/lib/remote.dart)和[设备组件](../apps/flashlink/lib/remote_widgets.dart)。
+
+- 已配对和本轮局域网可见分别记录。扫描遗漏的配对设备保留跨网连接入口。
+- Rust 管理换路与重试。界面根据当前尝试显示进度、实际链路和错误。打开播放器、连接本机服务都不能代替首帧事件。
+- 画质、声音与网络偏好只展示各端已保存的字段，临时协商结果不会覆盖设置。编辑、输入、视频表面、托盘和本机被控服务仍归各自平台管理。
 
 ## 从发现到直连
 
@@ -166,7 +198,7 @@ ViGEmBus 是已归档的第三方项目，仓库不内置其二进制。主机�
 
 ## 构建
 
-[仓内主机引擎](../engines/host/README.md) 提供 Windows 和 macOS 的独立构建入口。两端共享 C++ 会话与媒体实现，平台目录负责采集和输入适配。CI 同时编译主机和客户端的协议实现，检查报文布局、RTSP 解析和纠错互通。此构建用于迁移验证，尚未接入以下发布流程。
+[仓内主机引擎](../engines/host/README.md) 提供 Windows 和 macOS 的独立构建入口。两端共享 C++ 会话与媒体实现，平台目录负责采集和输入适配。CI 同时编译主机和客户端的协议实现，检查报文布局、RTSP 解析和纠错互通。
 
 Windows 直接从 `engines/host` 编译主机引擎和服务，共享由源码、依赖、工具链、版本与构建选项计算出的构建 ID。引擎嵌入 UTF-8 清单，通过 Windows 宽字符命令行读取路径，文件操作保留 Unicode。主机在普通引擎就绪前持续读取标准输出和标准错误，提前退出时提取本次启动的错误摘要。打包工具校验官方资源包和引擎构建记录，将引擎及归档的 SHA-256 编入 Rust 主程序，再生成单文件 EXE 和便携 ZIP。两种发行格式都内置同一套 Flutter 控制面板。[引擎构建](../crates/host-windows/build-engine.sh) · [产物校验](../crates/host-windows/engine_manifest.py) · [启动日志](../crates/host-windows/src/engine_log.rs) · [Windows 打包](../crates/host-windows/bundle.py) · [迁移验证与性能基线](windows-host-engine-validation.md)
 
