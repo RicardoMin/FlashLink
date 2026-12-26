@@ -48,6 +48,7 @@ public enum AppleLANConnector {
     public static func prepare(
         host: AppleDiscoveredHost, requestID: Int64, attempt: Int64, pairing: Bool,
         settings: AppleLANStreamSettings = .init(), wan: Bool = false, justPaired: Bool = false,
+        forceRelay: Bool = false,
         onCode: @escaping @Sendable (String?) -> Void
     ) async throws -> AppleLANLaunch {
         try Task.checkCancellation()
@@ -56,7 +57,7 @@ public enum AppleLANConnector {
         let device = await deviceName()
         let operation = LANPreparation(
             host: host, request: requestID, attempt: attempt, pairing: pairing,
-            settings: settings, wan: wan, justPaired: justPaired, onCode: onCode
+            settings: settings, wan: wan, justPaired: justPaired, forceRelay: forceRelay, onCode: onCode
         )
         // Blocking GameStream I/O must not occupy the main actor or a cooperative executor.
         let launch: AppleLANLaunch = try await withTaskCancellationHandler {
@@ -80,9 +81,12 @@ public enum AppleLANConnector {
 
     static func requestData(
         host: AppleDiscoveredHost, pairing: Bool, device: String, settings: AppleLANStreamSettings,
-        wan: Bool = false, justPaired: Bool = false
+        wan: Bool = false, justPaired: Bool = false, network: AppleWANSettings = .init(), forceRelay: Bool = false
     ) throws -> Data {
         try validate(host, pairing: pairing, wan: wan, justPaired: justPaired)
+        guard !forceRelay || (wan && !justPaired && network.mode != .direct) else {
+            throw LANFailure.wanRelaySetup
+        }
         struct Request: Encodable {
             let id: String
             let address: String
@@ -92,10 +96,14 @@ public enum AppleLANConnector {
             let settings: AppleLANStreamSettings
             let wan: Bool?
             let just_paired: Bool?
+            let network: AppleWANSettings.Transport?
+            let force_relay: Bool?
         }
+        let transport = wan ? try network.transport() : nil
         return try JSONEncoder().encode(Request(
             id: host.id, address: host.address, port: host.port, pairing: pairing,
-            device_name: device, settings: settings, wan: wan ? true : nil, just_paired: justPaired ? true : nil
+            device_name: device, settings: settings, wan: wan ? true : nil, just_paired: justPaired ? true : nil,
+            network: transport, force_relay: forceRelay ? true : nil
         ))
     }
 
@@ -114,6 +122,7 @@ enum LANFailure: LocalizedError, Equatable {
     case invalid, identity, revoked, network, authorization, keychain, corruptRecord
     case missingRecord, alreadyPaired, desktop, busy, protocolError
     case wanUnavailable, wanDirect, wanOffline, invalidPairCode
+    case wanRelay, wanRelaySetup, wanBackup, wanSignalNetwork
 
     var errorDescription: String? {
         switch self {
@@ -121,8 +130,11 @@ enum LANFailure: LocalizedError, Equatable {
         case .identity: return "电脑身份与记录不符，已停止连接。请在电脑上核对身份。"
         case .revoked: return "电脑已撤销授权，请忘记本机记录后重新配对。"
         case .network: return "无法连接电脑，请检查本地网络和 Windows 被控端。"
-        case .wanUnavailable: return "跨网服务不可用，请检查两端系统时间，并确认 Windows 被控端使用默认信令服务。"
-        case .wanDirect: return "跨网直连失败，暂不支持中继。请检查网络后重试。"
+        case .wanUnavailable: return "跨网服务不可用，请检查两端系统时间和信令服务器设置是否一致。"
+        case .wanDirect, .wanBackup: return "跨网直连失败，请检查网络或在跨网设置中配置个人中继。"
+        case .wanRelay: return "个人中继连接失败，请检查网络和 TURN 服务器后重试。"
+        case .wanRelaySetup: return "无法使用个人中继，请检查中继设置及两端版本。"
+        case .wanSignalNetwork: return "无法连接信令服务器，请检查网络和所选的信令服务。"
         case .wanOffline: return "暂时找不到这台电脑。若刚完成配对，请稍后重试，或检查 Windows 被控端的网络和信令设置。"
         case .invalidPairCode: return "配对码无效、已使用或已过期，请在 Windows 上生成新的配对码。"
         case .authorization: return "电脑拒绝了请求或确认超时，请重新发起配对。"
@@ -152,12 +164,23 @@ enum LANFailure: LocalizedError, Equatable {
         case -13: return LANFailure.wanOffline
         case -14: return LANFailure.invalidPairCode
         case -15: return LANFailure.alreadyPaired
+        case -16: return LANFailure.wanRelay
+        case -17: return WANSettingsError.profile
+        case -18: return WANSettingsError.relay
+        case -19: return LANFailure.wanBackup
+        case -20: return LANFailure.wanRelaySetup
+        case -21: return LANFailure.wanSignalNetwork
         default: return LANFailure.protocolError
         }
     }
 }
 
 struct LANKeychain {
+    // Serialize settings read/modify/write with forget and fresh grants across
+    // windows so stale credential bytes cannot replace a newly paired identity.
+    private static let mutation = NSLock()
+    private static let maxItemBytes = 72 * 1024
+
     // Tests inject an isolated store. They never read or modify the user's Keychain.
     var copyItem: ([String: Any]) -> (OSStatus, Any?) = { request in
         var result: CFTypeRef?
@@ -174,6 +197,23 @@ struct LANKeychain {
     struct Credentials: Codable, CustomStringConvertible, CustomReflectable {
         let identity: Data
         let record: Data
+        let wan: AppleWANSettings
+
+        init(identity: Data, record: Data, wan: AppleWANSettings = .init()) {
+            self.identity = identity
+            self.record = record
+            self.wan = wan
+        }
+
+        init(from decoder: Decoder) throws {
+            let c = try decoder.container(keyedBy: CodingKeys.self)
+            identity = try c.decode(Data.self, forKey: .identity)
+            record = try c.decode(Data.self, forKey: .record)
+            // Only legacy grants lack this key. Never silently switch a
+            // damaged custom profile or relay-only grant to default direct.
+            wan = c.contains(.wan) ? try c.decode(AppleWANSettings.self, forKey: .wan) : .init()
+        }
+
         var description: String { "Credentials(<redacted>)" }
         var customMirror: Mirror { Mirror(self, unlabeledChildren: EmptyCollection<Any>()) }
     }
@@ -282,7 +322,7 @@ struct LANKeychain {
     func credentials(id: String, pairing: Bool) throws -> Credentials {
         if let data = try read(id: id) {
             guard !pairing else { throw LANFailure.alreadyPaired }
-            guard data.count <= 33_792,
+            guard data.count <= Self.maxItemBytes,
                   let pair = try? PropertyListDecoder().decode(Credentials.self, from: data),
                   (1...16_384).contains(pair.identity.count), (1...16_384).contains(pair.record.count)
             else { throw LANFailure.corruptRecord }
@@ -294,31 +334,54 @@ struct LANKeychain {
         return Credentials(identity: try generate(), record: Data())
     }
 
-    func save(host: AppleDiscoveredHost, identity: Data, record: Data) throws {
-        guard (1...16_384).contains(identity.count), (1...16_384).contains(record.count) else {
+    private func encoded(_ credentials: Credentials) throws -> Data {
+        guard (1...16_384).contains(credentials.identity.count), (1...16_384).contains(credentials.record.count) else {
             throw LANFailure.corruptRecord
         }
         let encoder = PropertyListEncoder()
         encoder.outputFormat = .binary
-        guard let data = try? encoder.encode(Credentials(identity: identity, record: record)) else {
+        guard let data = try? encoder.encode(credentials), data.count <= Self.maxItemBytes else {
             throw LANFailure.keychain
         }
+        return data
+    }
+
+    func save(host: AppleDiscoveredHost, identity: Data, record: Data, settings: AppleWANSettings = .init()) throws {
+        try settings.validate()
+        let data = try encoded(Credentials(identity: identity, record: record, wan: settings))
         var request = query(id: host.id)
         request[kSecAttrAccessible as String] = kSecAttrAccessibleWhenUnlockedThisDeviceOnly
         request[kSecAttrGeneric as String] = try encodeHint(host, allowWANOnly: true)
         request[kSecValueData as String] = data
         // One insertion commits the entire pair. Never overwrite another grant.
-        switch addItem(request) {
+        switch Self.mutation.withLock({ addItem(request) }) {
         case errSecSuccess: return
         case errSecDuplicateItem: throw LANFailure.alreadyPaired
         default: throw LANFailure.keychain
         }
     }
 
+    func updateWAN(id: String, settings: AppleWANSettings) throws {
+        try settings.validate()
+        try Self.mutation.withLock {
+            let pair = try credentials(id: id, pairing: false)
+            let data = try encoded(Credentials(identity: pair.identity, record: pair.record, wan: settings))
+            // Never replace the public hint, create a missing item, or delete
+            // an existing grant if a locked Keychain refuses the update.
+            switch updateItem(query(id: id), [kSecValueData as String: data]) {
+            case errSecSuccess: return
+            case errSecItemNotFound: throw LANFailure.missingRecord
+            default: throw LANFailure.keychain
+            }
+        }
+    }
+
     func forget(id: String) throws {
-        guard try contains(id: id) else { return }
-        let status = deleteItem(query(id: id))
-        guard status == errSecSuccess || status == errSecItemNotFound else { throw LANFailure.keychain }
+        try Self.mutation.withLock {
+            guard try contains(id: id) else { return }
+            let status = deleteItem(query(id: id))
+            guard status == errSecSuccess || status == errSecItemNotFound else { throw LANFailure.keychain }
+        }
     }
 }
 
@@ -332,6 +395,7 @@ private final class LANPreparation: @unchecked Sendable {
     let settings: AppleLANStreamSettings
     let wan: Bool
     let justPaired: Bool
+    let forceRelay: Bool
     let onCode: @Sendable (String?) -> Void
     private let store = LANKeychain()
     private let lock = NSLock()
@@ -340,7 +404,7 @@ private final class LANPreparation: @unchecked Sendable {
     private var pendingIdentity: Data?
 
     init(host: AppleDiscoveredHost, request: Int64, attempt: Int64, pairing: Bool,
-         settings: AppleLANStreamSettings, wan: Bool, justPaired: Bool,
+         settings: AppleLANStreamSettings, wan: Bool, justPaired: Bool, forceRelay: Bool,
          onCode: @escaping @Sendable (String?) -> Void) {
         self.host = host
         self.request = request
@@ -349,6 +413,7 @@ private final class LANPreparation: @unchecked Sendable {
         self.settings = settings
         self.wan = wan
         self.justPaired = justPaired
+        self.forceRelay = forceRelay
         self.onCode = onCode
     }
 
@@ -366,9 +431,11 @@ private final class LANPreparation: @unchecked Sendable {
         let credentials = try store.credentials(id: host.id, pairing: pairing)
         if pairing { pendingIdentity = credentials.identity }
         defer { pendingIdentity = nil }
-        let input = try AppleLANConnector.requestData(
-            host: host, pairing: pairing, device: device, settings: settings, wan: wan, justPaired: justPaired
+        var input = try AppleLANConnector.requestData(
+            host: host, pairing: pairing, device: device, settings: settings, wan: wan, justPaired: justPaired,
+            network: credentials.wan, forceRelay: forceRelay
         )
+        defer { input.resetBytes(in: 0..<input.count) }
         try checkCancellation()
         var output = Data(count: 8192)
         defer { output.resetBytes(in: 0..<8192) }
@@ -392,9 +459,13 @@ private final class LANPreparation: @unchecked Sendable {
         try checkCancellation()
         guard size > 0 else { throw LANFailure.from(size, wan: wan) }
         guard Int(size) <= output.count else { throw LANFailure.protocolError }
-        return try AppleLANConnector.verifiedLaunch(
+        let launch = try AppleLANConnector.verifiedLaunch(
             data: output.prefix(Int(size)), host: host, settings: settings, wan: wan
         )
+        if wan {
+            try launch.validateRoute(mode: credentials.wan.mode, forceRelay: forceRelay)
+        }
+        return launch
     }
 
     private func notify(_ kind: Int32, _ data: Data) -> Int32 {

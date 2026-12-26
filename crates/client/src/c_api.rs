@@ -314,6 +314,10 @@ pub(crate) fn session_open_link(
         _ => return IGNORED,
     };
     timed(request, attempt, now, |seat, now| {
+        #[cfg(feature = "apple-wan")]
+        if seat.lan.as_ref().is_some_and(|pending| !pending.matches_path(selected)) {
+            return IGNORED;
+        }
         let s = &mut seat.session;
         match s.open(s.id(), route, Link { path, carrier }, now) {
             Action::StartPlayer => ACCEPTED,

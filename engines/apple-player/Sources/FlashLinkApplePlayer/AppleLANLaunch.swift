@@ -7,6 +7,8 @@ import Foundation
 public struct AppleLANLaunch: Sendable, CustomStringConvertible, CustomReflectable {
     public let address: String
     let isWAN: Bool
+    let isRelay: Bool
+    let relayAvailable: Bool
     private let template: AppleStreamLaunchParameters
 
     public var description: String { "AppleLANLaunch(<redacted>)" }
@@ -24,7 +26,9 @@ public struct AppleLANLaunch: Sendable, CustomStringConvertible, CustomReflectab
             throw InvalidLaunch.json
         }
         // Only an explicit paired WAN request may consume a loopback handoff.
-        guard (payload.wan ?? false) == wan, payload.watch_direct != true else {
+        guard (payload.wan ?? false) == wan, payload.watch_direct != true,
+              wan || (payload.relay == nil && payload.relay_available == nil),
+              !(payload.relay == true && payload.relay_available == true) else {
             throw InvalidLaunch.address
         }
         let sessionURL: String
@@ -87,6 +91,8 @@ public struct AppleLANLaunch: Sendable, CustomStringConvertible, CustomReflectab
         }
         address = payload.address
         isWAN = wan
+        isRelay = payload.relay == true
+        relayAvailable = payload.relay_available == true
         template = AppleStreamLaunchParameters(
             attemptId: 1, address: payload.address, appVersion: appVersion, gfeVersion: gfeVersion,
             rtspSessionURL: sessionURL, serverCodecModeSupport: codecs, portOffset: payload.port_offset ?? 0,
@@ -94,6 +100,11 @@ public struct AppleLANLaunch: Sendable, CustomStringConvertible, CustomReflectab
             codec: .h264, remoteInputAesKey: key,
             remoteInputAesIv: AppleStreamLaunchParameters.makeAesIv(rikeyId: payload.aes_iv_u32)
         )
+    }
+
+    func validateRoute(mode: AppleWANSettings.Mode, forceRelay: Bool) throws {
+        guard isWAN, mode != .direct || (!isRelay && !relayAvailable),
+              !(forceRelay || mode == .relay) || isRelay else { throw LANFailure.protocolError }
     }
 
     /// Use only the attempt ID allocated by ApplePlayerSessionAdapter.
@@ -110,6 +121,8 @@ public struct AppleLANLaunch: Sendable, CustomStringConvertible, CustomReflectab
         let aes_key_hex: String
         let aes_iv_u32: UInt32
         let wan: Bool?
+        let relay: Bool?
+        let relay_available: Bool?
         let local_base: UInt16?
         let remote_base: UInt16?
         let port_offset: Int32?

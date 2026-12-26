@@ -84,6 +84,8 @@ fn run(
     #[serde(deny_unknown_fields)]
     struct Input {
         device_name: String,
+        #[serde(default)]
+        network: wan::Settings,
     }
     if input.iter().find(|b| !b.is_ascii_whitespace()) != Some(&b'{') {
         return Err(INVALID);
@@ -93,12 +95,17 @@ fn run(
         return Err(INVALID);
     }
     let pending = reserve(request, attempt, "pair.invalid")?;
+    input.network.validate()?;
     pending.check().map_err(status)?;
     let code = c_api::session_take_pair_code(request, attempt).ok_or(PAIR_CODE)?;
     let client = ClientIdentity::from_saved(identity).map_err(|_| IDENTITY)?;
-    let result = wan::open_pair(&client, code, &pending.worker, &|id| {
-        pending.check().is_ok() && notify(3, id.as_bytes())
-    });
+    let result = wan::open_pair(
+        &client,
+        code,
+        &pending.worker,
+        &|id| pending.check().is_ok() && notify(3, id.as_bytes()),
+        &input.network,
+    );
     pending.check().map_err(status)?;
     let pair = result.map_err(|failure| match failure {
         Failure::Busy => ALREADY_PAIRED,
@@ -124,7 +131,7 @@ pub unsafe extern "C" fn fl_client_wan_pair(
 ) -> i32 {
     let Some(notify) = notify else { return INVALID };
     if input.is_null()
-        || !(1..=1024).contains(&input_len)
+        || !(1..=MAX_INPUT).contains(&input_len)
         || identity.is_null()
         || !(1..=16384).contains(&identity_len)
     {

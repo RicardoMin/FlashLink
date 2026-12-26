@@ -13,6 +13,8 @@ private struct HomeFixture: View {
     @State private var guide = false
     @State private var connecting: AppleDiscoveredHost?
     @State private var wan = false
+    @State private var configuring = false
+    @State private var network = AppleWANSettings()
     let empty: Bool
     var remoteOnly = false
     private let desktop = AppleDiscoveredHost(
@@ -34,6 +36,7 @@ private struct HomeFixture: View {
                 addWAN: { wan = true; connecting = desktop },
                 connect: { wan = false; connecting = $0 },
                 connectWAN: { wan = true; connecting = $0 },
+                configureWAN: { _ in configuring = true },
                 forget: { _ in }, refresh: {}, guide: { guide = true }
             ).disabled(connecting != nil)
             if let connecting {
@@ -43,6 +46,7 @@ private struct HomeFixture: View {
             }
         }
         .sheet(isPresented: $guide) { OperationGuide() }
+        .sheet(isPresented: $configuring) { WANSettingsSheet(source: .pairing($network)) }
     }
 }
 
@@ -101,7 +105,8 @@ struct DevicePreviews: PreviewProvider {
                     Picker("查找方式", selection: .constant(AddMethod.pairCode)) {
                         ForEach(AddMethod.allCases) { Text($0.rawValue).tag($0) }
                     }.pickerStyle(.segmented)
-                    WANPairCodeSection(code: .constant("ABCD-EFGH"), active: true, submit: {})
+                    WANPairCodeSection(code: .constant("ABCD-EFGH"), network: .constant(.init()),
+                                       active: true, submit: {})
                 }
                 .navigationTitle("添加电脑").navigationBarTitleDisplayMode(.inline)
             }
@@ -114,6 +119,28 @@ struct DevicePreviews: PreviewProvider {
                          cancelling: false, cancel: {})
                 .previewDisplayName("跨网确认码")
         }
+    }
+}
+
+struct WANSettingsPreviews: PreviewProvider {
+    static var previews: some View {
+        Group {
+            WANSettingsSheet(source: .pairing(.constant(sample)))
+                .previewLayout(.fixed(width: 540, height: 840))
+                .previewDisplayName("iPad · 直连优先")
+            WANSettingsSheet(source: .pairing(.constant(.init())))
+                .preferredColorScheme(.dark)
+                .previewLayout(.fixed(width: 320, height: 640))
+                .previewDisplayName("iPhone · 内置信令")
+        }
+    }
+
+    private static var sample: AppleWANSettings {
+        var value = AppleWANSettings()
+        value.mode = .auto
+        value.address = "turn.example.org:3478"
+        value.username = "demo"
+        return value
     }
 }
 #endif

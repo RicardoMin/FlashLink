@@ -400,12 +400,18 @@ int32_t fl_client_session_snapshot(
  * still identify the saved LAN endpoint for launch and control. For a WAN-only
  * grant use "" for address and "wan.invalid" for the seat. just_paired:true
  * allows bounded registration retries only for the first WAN launch. Only the core
- * selects the bridge. A WAN result adds wan:true, local_base, remote_base and
+ * selects the bridge. Optional network is the validated object below. Only a
+ * relay handoff or recovery may set force_relay:true (never with just_paired).
+ * A WAN result adds wan:true, relay, relay_available, local_base, remote_base and
  * signed port_offset = local_base - remote_base. Its RTSP URL is loopback in
  * remote port space. Translate the RTSP port exactly once before playback.
  * Errors: -1 invalid, -2 identity, -3 revoked, -4 transport, -5 authorization,
  * -6 storage, -7 missing Desktop, -8 busy, -9 cancelled, -10 protocol,
- * -11 WAN setup, -12 direct path unavailable, -13 host offline. */
+ * -11 WAN setup, -12 direct path unavailable, -13 host offline,
+ * -16 relay network, -17 invalid signaling profile, -18 invalid TURN,
+ * -19 direct launch transport lost with unused relay (ask session policy
+ * before retrying), -20 relay setup, -21 signaling network failure.
+ * Launch and pair input max 65536 bytes. */
 int32_t fl_client_lan_identity(uint8_t *out, size_t capacity);
 typedef int32_t (*FlLanNotify)(void *context, int32_t kind, const uint8_t *data, size_t len);
 int32_t fl_client_lan_launch(
@@ -415,8 +421,15 @@ int32_t fl_client_lan_launch(
 );
 void fl_client_lan_cancel(int64_t request, int64_t attempt);
 
+/* Offline validation of a per-host network JSON object, max 65536 bytes.
+ * mode: direct | auto | relay, profile?: pinned signaling JSON string,
+ * address, username, password: TURN/UDP strings. Never log these inputs.
+ * Returns 1 on success or a negative error as above. */
+int32_t fl_client_wan_validate(const uint8_t *input, size_t input_len);
+
 /* Single-use WAN pairing, never a stream. Begin with the logical seat
- * "pair.invalid", stage the code, then prepare. Input is {device_name} only.
+ * "pair.invalid", stage the code, then prepare. Input is {device_name,network?}.
+ * Auto pairs directly without replay. Only explicit relay mode pairs via TURN.
  * Supply a new client identity. The staged code is consumed inside Rust.
  * Synchronous notify returns 1 to accept, 0 to refuse. Kind 3 receives the
  * host fingerprint before the offer (refuse existing grants). Kind 1 shows

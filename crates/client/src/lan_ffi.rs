@@ -35,6 +35,12 @@ const WAN_OFFLINE: i32 = -13;
 const PAIR_CODE: i32 = -14;
 #[cfg(feature = "apple-wan")]
 const ALREADY_PAIRED: i32 = -15;
+const WAN_RELAY: i32 = -16;
+#[cfg(feature = "apple-wan")]
+const WAN_BACKUP: i32 = -19;
+const WAN_RELAY_SETUP: i32 = -20;
+const WAN_SIGNAL_NETWORK: i32 = -21;
+const MAX_INPUT: usize = 64 * 1024;
 const TIMEOUT: Duration = Duration::from_secs(6);
 
 fn status(err: Failure) -> i32 {
@@ -43,10 +49,12 @@ fn status(err: Failure) -> i32 {
         Failure::Channel(error) => match error.kind {
             Channel::HostOffline => WAN_OFFLINE,
             Channel::AuthRevoked => REVOKED,
-            Channel::Network | Channel::DirectConnectFailed => WAN_DIRECT,
+            Channel::Network => WAN_SIGNAL_NETWORK,
+            Channel::DirectConnectFailed => WAN_DIRECT,
             Channel::ConnectionSetupFailed if error.transient() => WAN_DIRECT,
             Channel::ConnectionSetupFailed | Channel::SignalingUnavailable => WAN_SETUP,
-            Channel::RelayFailed => PROTOCOL,
+            Channel::RelayFailed if error.transient() => WAN_RELAY,
+            Channel::RelayFailed => WAN_RELAY_SETUP,
             Channel::PairCodeInvalid => PAIR_CODE,
         },
         Failure::RecoveryExpired => WAN_DIRECT,
@@ -135,8 +143,47 @@ struct Target {
     wan: bool,
     #[serde(default)]
     just_paired: bool,
+    #[cfg(feature = "apple-wan")]
+    #[serde(default, deserialize_with = "network_settings")]
+    network: Option<wan::Settings>,
+    #[cfg(feature = "apple-wan")]
+    #[serde(default)]
+    force_relay: bool,
     #[serde(default)]
     settings: StreamSettings,
+}
+
+// Omission supports the original direct-only ABI. An explicit null, malformed
+// profile or invalid credentials must never silently select the built-in route.
+#[cfg(feature = "apple-wan")]
+fn network_settings<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<wan::Settings>, D::Error> {
+    wan::Settings::deserialize(deserializer).map(Some)
+}
+
+/// Validate the same wire settings used by both pairing and launch, without
+/// creating a seat, resolving names or making any network request.
+/// # Safety
+/// The input must remain readable for input_len bytes throughout the call.
+#[no_mangle]
+pub unsafe extern "C" fn fl_client_wan_validate(input: *const u8, input_len: usize) -> i32 {
+    if input.is_null() || !(1..=MAX_INPUT).contains(&input_len) {
+        return INVALID;
+    }
+    #[cfg(feature = "apple-wan")]
+    {
+        let bytes = unsafe { std::slice::from_raw_parts(input, input_len) };
+        if bytes.iter().find(|b| !b.is_ascii_whitespace()) != Some(&b'{') {
+            return INVALID;
+        }
+        let Ok(settings) = serde_json::from_slice::<wan::Settings>(bytes) else {
+            return INVALID;
+        };
+        settings.validate().err().unwrap_or(1)
+    }
+    #[cfg(not(feature = "apple-wan"))]
+    WAN_SETUP
 }
 
 // The seat needs a nonempty logical key. No placeholder is ever used for DNS,
@@ -180,6 +227,18 @@ impl Target {
         }
         if t.wan && !cfg!(feature = "apple-wan") {
             return Err(WAN_SETUP);
+        }
+        #[cfg(feature = "apple-wan")]
+        {
+            if !t.wan && t.network.is_some()
+                || t.force_relay
+                    && (t.just_paired || t.network.as_ref().is_none_or(wan::Settings::is_direct))
+            {
+                return Err(INVALID);
+            }
+            if let Some(network) = &t.network {
+                network.validate()?;
+            }
         }
         Ok(t)
     }
@@ -233,10 +292,24 @@ impl PendingLaunch {
 
     #[cfg(feature = "apple-wan")]
     pub(super) fn channel_result(&self) -> Result<(), Failure> {
-        match self.bridge.get().and_then(|b| b.tunnel.close_reason()) {
-            Some(error) => Err(crate::quic_tunnel::failure_from_tunnel(error, false)),
-            None => Ok(()),
+        if let Some(bridge) = self.bridge.get() {
+            if let Some(error) = bridge.tunnel.close_reason() {
+                return Err(crate::quic_tunnel::failure_from_tunnel(error, bridge.relay));
+            }
         }
+        Ok(())
+    }
+
+    #[cfg(feature = "apple-wan")]
+    pub(super) fn matches_path(&self, selected: &str) -> bool {
+        self.bridge.get().is_none_or(|bridge| {
+            selected
+                == if bridge.relay {
+                    "personal_turn"
+                } else {
+                    "ice_direct"
+                }
+        })
     }
 
     // A session may be released or re-prepared during blocking GameStream I/O
@@ -487,6 +560,8 @@ fn prepare(
             &saved.certificate,
             &pending.worker,
             target.just_paired,
+            target.network.as_ref().unwrap_or(&wan::Settings::default()),
+            target.force_relay,
         )?;
         pending.check()?;
         pending.bridge.set(bridge).map_err(|_| Failure::Busy)?;
@@ -568,6 +643,12 @@ fn launch(
             return Err(Failure::Protocol("bridge RTSP endpoint".into()));
         }
         metadata["wan"] = true.into();
+        #[cfg(feature = "apple-wan")]
+        {
+            let bridge = pending.bridge.get().ok_or(Failure::Cancelled)?;
+            metadata["relay"] = bridge.relay.into();
+            metadata["relay_available"] = bridge.backup.into();
+        }
         metadata["local_base"] = local.into();
         metadata["remote_base"] = remote.into();
         metadata["port_offset"] = offset.into();
@@ -630,7 +711,7 @@ pub unsafe extern "C" fn fl_client_lan_launch(
 ) -> i32 {
     let Some(notify) = notify else { return INVALID };
     if input.is_null()
-        || !(1..=1024).contains(&input_len)
+        || !(1..=MAX_INPUT).contains(&input_len)
         || identity.is_null()
         || !(1..=16384).contains(&identity_len)
         || record_len > 16384
@@ -669,7 +750,18 @@ pub unsafe extern "C" fn fl_client_lan_launch(
     }
     match result {
         Ok(bytes) => unsafe { write(&bytes, out, capacity) },
-        Err(error) => status(error),
+        Err(error) => {
+            let code = status(error);
+            #[cfg(feature = "apple-wan")]
+            if let Some(bridge) = pending.bridge.get() {
+                return match code {
+                    NETWORK | WAN_DIRECT if bridge.backup => WAN_BACKUP,
+                    NETWORK if bridge.relay => WAN_RELAY,
+                    _ => code,
+                };
+            }
+            code
+        }
     }
 }
 
