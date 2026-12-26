@@ -1,8 +1,12 @@
 // SPDX-License-Identifier: GPL-3.0-only
 //! Exercise the same blocking ABI as Swift, with no files or external network.
 use super::*;
+use crate::c_api::{
+    fl_client_session_cancel, fl_client_session_event, fl_client_session_finished,
+    fl_client_session_open_link, fl_client_session_prepare, ACCEPTED, IGNORED, STOP,
+};
 use crate::identity::cert_fingerprint;
-use crate::{c_api::fl_client_session_prepare, fl_client_begin, fl_client_event};
+use crate::{fl_client_begin, fl_client_event};
 use rustls::pki_types::{CertificateDer, PrivatePkcs8KeyDer};
 use rustls::server::WebPkiClientVerifier;
 use rustls::{RootCertStore, ServerConfig, ServerConnection, StreamOwned};
@@ -87,10 +91,6 @@ fn invoke(
     cancel: bool,
     events: &mut Notifications,
 ) -> Result<Value, i32> {
-    let input = serde_json::to_vec(target).unwrap();
-    let record = saved
-        .map(|s| serde_json::to_vec(s).unwrap())
-        .unwrap_or_default();
     let req = unsafe { fl_client_begin(ADDRESS.as_ptr(), ADDRESS.len()) };
     assert!(req > 0);
     let attempt = fl_client_session_prepare(req, 0, 1, 0);
@@ -98,6 +98,23 @@ fn invoke(
     if cancel {
         fl_client_lan_cancel(req, attempt);
     }
+    let result = invoke_attempt(req, attempt, identity, target, saved, events);
+    assert_eq!(fl_client_event(req, 2), 1);
+    result
+}
+
+fn invoke_attempt(
+    req: i64,
+    attempt: i64,
+    identity: &[u8],
+    target: &Value,
+    saved: Option<&Value>,
+    events: &mut Notifications,
+) -> Result<Value, i32> {
+    let input = serde_json::to_vec(target).unwrap();
+    let record = saved
+        .map(|s| serde_json::to_vec(s).unwrap())
+        .unwrap_or_default();
     let mut output = [0u8; 8192];
     // SAFETY: all buffers and callback state live until the blocking call returns.
     let n = unsafe {
@@ -116,12 +133,34 @@ fn invoke(
             output.len(),
         )
     };
-    assert_eq!(fl_client_event(req, 2), 1);
     if n <= 0 {
         assert!(output.iter().all(|&b| b == 0));
         return Err(n);
     }
     Ok(serde_json::from_slice(&output[..n as usize]).unwrap())
+}
+
+fn open_direct(req: i64, attempt: i64, now: i64) -> i64 {
+    // SAFETY: selected is a static UTF-8 string of exactly three bytes.
+    unsafe { fl_client_session_open_link(req, attempt, 1, now, b"lan".as_ptr(), 3) }
+}
+
+fn retry_after_frame_loss(req: i64, attempt: i64) -> i64 {
+    assert_eq!(open_direct(req, attempt, 100), ACCEPTED);
+    assert_eq!(fl_client_event(req, 1), 1);
+    assert_eq!(fl_client_session_event(req, attempt, 1, 150, 0), ACCEPTED);
+    assert_eq!(fl_client_session_event(req, attempt, 2, 200, 0), ACCEPTED);
+    assert_eq!(fl_client_session_event(req, attempt, 3, 1_000, 0), 16_000);
+    // The retry clock starts at release. Do not launch over a draining player.
+    assert_eq!(fl_client_session_prepare(req, attempt, 3, 1_010), IGNORED);
+    assert_eq!(
+        fl_client_session_finished(req, attempt, 1_050, 1, 0),
+        16_000
+    );
+    assert_eq!(fl_client_session_prepare(req, attempt, 3, 1_799), IGNORED);
+    let next = fl_client_session_prepare(req, attempt, 3, 1_800);
+    assert!(next > attempt);
+    next
 }
 
 fn deny_pairing(
@@ -305,7 +344,7 @@ fn lan_pairing_denial_and_verified_desktop_launch_or_resume() {
     assert_eq!(launch(&input, &foreign, false).err(), Some(IDENTITY));
     assert_idle();
 
-    let reply = |path, body: &str| {
+    let reply = |path: &str, body: &str| {
         let mut conn = StreamOwned::new(
             ServerConnection::new(tls.clone()).unwrap(),
             accept(&listener, path),
@@ -325,6 +364,16 @@ fn lan_pairing_denial_and_verified_desktop_launch_or_resume() {
         assert_idle();
     }
 
+    let desktop = |running: i32| {
+        let info = format!(
+            "<uniqueid>{UUID}</uniqueid><PairStatus>1</PairStatus><currentgame>{running}</currentgame>"
+        );
+        reply("/serverinfo", &info);
+        reply(
+            "/applist",
+            "<App><ID>42</ID><AppTitle>Desktop</AppTitle></App>",
+        );
+    };
     // Older native callers omit settings entirely. Explicit profiles must reach
     // both the GameStream request and the player handoff on launch and resume.
     for (quality, audio, width, height, fps, bitrate) in [
@@ -337,27 +386,41 @@ fn lan_pairing_denial_and_verified_desktop_launch_or_resume() {
         if let Some(quality) = quality {
             target["settings"] = json!({"quality":quality, "play_local_audio":audio});
         }
+        let req = unsafe { fl_client_begin(ADDRESS.as_ptr(), ADDRESS.len()) };
+        assert!(req > 0);
+        let first = fl_client_session_prepare(req, 0, 1, 0);
+        assert!(first > 0);
+        let run = |attempt| {
+            let mut events = Notifications::new();
+            let result =
+                invoke_attempt(req, attempt, &identity, &target, Some(&record), &mut events);
+            assert!(
+                events.is_empty(),
+                "recovery must not request consent or save a record"
+            );
+            result
+        };
+        let mut attempt = first;
+        let mut first_key = None;
         for (running, verb, tag) in [(0, "/launch", "gamesession"), (42, "/resume", "resume")] {
-            let info = format!(
-            "<uniqueid>{UUID}</uniqueid><PairStatus>1</PairStatus><currentgame>{running}</currentgame>"
-        );
+            let session_url = format!("{url}/{attempt}");
             let (payload, query) = thread::scope(|scope| {
                 let server = scope.spawn(|| {
-                    reply("/serverinfo", &info);
-                    reply(
-                        "/applist",
-                        "<App><ID>42</ID><AppTitle>Desktop</AppTitle></App>",
-                    );
+                    desktop(running);
+                    if attempt != first {
+                        // A delayed cancellation during the new mTLS exchange is harmless.
+                        fl_client_lan_cancel(req, first);
+                    }
                     reply(
                         verb,
-                        &format!("<{tag}>1</{tag}><sessionUrl0>{url}</sessionUrl0>"),
+                        &format!("<{tag}>1</{tag}><sessionUrl0>{session_url}</sessionUrl0>"),
                     )
                 });
-                let payload = launch(&target, &record, false);
+                let payload = run(attempt);
                 (payload.unwrap(), server.join().unwrap())
             });
             assert_eq!(payload["address"], ADDRESS);
-            assert_eq!(payload["rtsp_url"], url);
+            assert_eq!(payload["rtsp_url"], session_url);
             assert_eq!(payload["width"], width);
             assert_eq!(payload["height"], height);
             assert_eq!(payload["fps"], fps);
@@ -375,6 +438,60 @@ fn lan_pairing_denial_and_verified_desktop_launch_or_resume() {
             assert_eq!(param("rikey=").len(), 32);
             assert!(payload["aes_key_hex"] == param("rikey="));
             assert!(payload["aes_iv_u32"] == param("rikeyid=").parse::<u32>().unwrap());
+            assert_eq!(run(attempt).err(), Some(BUSY));
+            if attempt == first {
+                first_key = Some(param("rikey=").to_owned());
+                attempt = retry_after_frame_loss(req, first);
+                fl_client_lan_cancel(req, first);
+                assert_eq!(run(first).err(), Some(INVALID));
+                assert_eq!(open_direct(req, first, 1_801), IGNORED);
+                assert_eq!(fl_client_session_cancel(req, first, 1_802), IGNORED);
+                assert_idle();
+            } else {
+                assert!(first_key.as_deref() != Some(param("rikey=")));
+                assert_eq!(open_direct(req, attempt, 1_900), ACCEPTED);
+                assert_eq!(fl_client_session_event(req, attempt, 2, 1_950, 0), ACCEPTED);
+                assert_eq!(fl_client_session_event(req, attempt, 5, 2_000, 0), ACCEPTED);
+                assert_eq!(fl_client_session_finished(req, attempt, 2_010, 0, 0), STOP);
+            }
         }
+        assert_eq!(fl_client_event(req, 2), 1);
+        assert_idle();
     }
+
+    // A stale response must not give Swift usable launch material after the
+    // lifecycle has already replaced its generation during a blocking read.
+    let req = unsafe { fl_client_begin(ADDRESS.as_ptr(), ADDRESS.len()) };
+    let first = fl_client_session_prepare(req, 0, 1, 0);
+    let mut events = Notifications::new();
+    let next = thread::scope(|scope| {
+        let server = scope.spawn(|| {
+            desktop(42);
+            let mut conn = StreamOwned::new(
+                ServerConnection::new(tls.clone()).unwrap(),
+                accept(&listener, "/resume"),
+            );
+            let next = fl_client_session_prepare(req, first, 4, 100);
+            assert!(next > first);
+            respond(
+                &mut conn,
+                &client,
+                "/resume",
+                &format!("<resume>1</resume><sessionUrl0>{url}</sessionUrl0>"),
+            );
+            next
+        });
+        let result = invoke_attempt(req, first, &identity, &input, Some(&record), &mut events);
+        assert_eq!(result.err(), Some(CANCELLED));
+        server.join().unwrap()
+    });
+    fl_client_lan_cancel(req, next);
+    assert_eq!(
+        invoke_attempt(req, next, &identity, &input, Some(&record), &mut events).err(),
+        Some(CANCELLED)
+    );
+    assert!(events.is_empty());
+    assert_idle();
+    assert_eq!(fl_client_session_cancel(req, next, 110), STOP);
+    assert_eq!(fl_client_event(req, 2), 1);
 }

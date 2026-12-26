@@ -20,7 +20,7 @@ struct StreamView: View {
     @State private var heightFraction: CGFloat = 0.35
 
     private var allowsInput: Bool {
-        playback.phase == .playing && scenePhase == .active && !controlsOpen
+        playback.desktopReady && scenePhase == .active && !controlsOpen
     }
 
     var body: some View {
@@ -44,7 +44,15 @@ struct StreamView: View {
 
             if scenePhase != .active {
                 Color.black.ignoresSafeArea()
-            } else if playback.phase != .playing {
+            } else if let recovery = playback.recovery,
+                      playback.phase != .stopping && playback.phase != .idle && playback.phase != .suspended {
+                // Keep covering the old desktop through reconnect and first-frame wait.
+                StreamRecoveryView(stage: recovery.stage, attempt: recovery.attempt,
+                                   remainingSeconds: recovery.remainingSeconds) {
+                    playback.stop()
+                }
+                .transition(.identity)
+            } else if !playback.desktopReady {
                 waitingOverlay
             } else if controlsOpen {
                 Color.black.opacity(0.35).ignoresSafeArea()
@@ -65,8 +73,8 @@ struct StreamView: View {
         .onChange(of: scenePhase) { phase in
             if phase != .active { suspendInput() }
         }
-        .onChange(of: playback.phase) { phase in
-            if phase != .playing { suspendInput() }
+        .onChange(of: playback.desktopReady) { ready in
+            if !ready { suspendInput() }
         }
     }
 
@@ -88,6 +96,7 @@ struct StreamView: View {
     private var status: String {
         switch playback.phase {
         case .connecting: return "正在连接电脑"
+        case .recovering: return "正在尝试重新连接"
         case .waitingForFrame: return "正在等待桌面画面"
         case .suspended: return "串流已暂停"
         case .resuming: return "正在恢复桌面画面"
@@ -138,8 +147,14 @@ struct StreamView: View {
                     }
                     .font(.subheadline)
                     .buttonStyle(.bordered)
-                    Toggle("仅本机静音", isOn: $muted)
-                        .onChange(of: muted) { playback.player.setAudioMuted($0) }
+                    // Apply the change even if a disconnect removes the menu this turn.
+                    Toggle("仅本机静音", isOn: Binding(
+                        get: { muted },
+                        set: { value in
+                            playback.player.setAudioMuted(value)
+                            muted = value
+                        }
+                    ))
                     Divider()
                     DisclosureGroup("串流诊断", isExpanded: $showDiagnostics) {
                         TimelineView(.periodic(from: .now, by: 1)) { _ in

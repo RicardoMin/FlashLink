@@ -144,9 +144,31 @@ impl Record {
     }
 }
 
+struct PendingLaunch {
+    request: i64,
+    attempt: i64,
+    worker: Arc<Request>,
+}
+
+impl PendingLaunch {
+    // A session may be released or re-prepared during blocking GameStream I/O
+    // without cancelling the old worker. Never publish a retired generation.
+    fn check(&self) -> Result<(), Failure> {
+        self.worker.check()?;
+        match c_api::session_snapshot_raw(self.request, self.attempt) {
+            Some((s, _))
+                if matches!(s.phase, SessionPhase::Preparing | SessionPhase::Authorizing) =>
+            {
+                Ok(())
+            }
+            _ => Err(Failure::Cancelled),
+        }
+    }
+}
+
 // Keep the cancellation flag in the same seat as the session. A cancellation
 // arriving before the worker registers must prevent even the first packet.
-fn reserve(request: i64, attempt: i64, address: &str) -> Result<Arc<Request>, i32> {
+fn reserve(request: i64, attempt: i64, address: &str) -> Result<PendingLaunch, i32> {
     let mut client = CLIENT.lock().map_err(|_| BUSY)?;
     let seat = client
         .active
@@ -167,7 +189,11 @@ fn reserve(request: i64, attempt: i64, address: &str) -> Result<Arc<Request>, i3
     }
     let pending = Arc::new(Request::default());
     seat.lan = Some((attempt, pending.clone()));
-    Ok(pending)
+    Ok(PendingLaunch {
+        request,
+        attempt,
+        worker: pending,
+    })
 }
 
 #[no_mangle]
@@ -208,7 +234,7 @@ type Notify = unsafe extern "C" fn(*mut c_void, i32, *const u8, usize) -> i32;
 struct Authorization<'a> {
     target: &'a Target,
     client: &'a ClientIdentity,
-    request: &'a Request,
+    pending: &'a PendingLaunch,
     gs: GameStreamClient<'a>,
     notify: &'a dyn Fn(i32, &[u8]) -> bool,
     token: String,
@@ -254,24 +280,26 @@ impl pairing::Platform for Authorization<'_> {
     }
 
     fn waiting(&mut self, confirmation: String) {
-        if !(self.notify)(1, confirmation.as_bytes()) {
-            self.request.cancel();
+        if self.pending.check().is_err() || !(self.notify)(1, confirmation.as_bytes()) {
+            self.pending.worker.cancel();
         }
     }
 
     fn authorize(&mut self, certificate: &[u8]) -> Result<Record, Failure> {
+        self.pending.check()?;
         let record = Record {
             uuid: self.gs.server_info_http(TIMEOUT)?.unique_id,
             certificate: certificate.to_vec(),
             client_id: self.client.fingerprint().into(),
         };
         record.validate(self.target, self.client)?;
+        self.pending.check()?;
         self.gs
             .authorize(
                 &self.pin,
                 &self.token,
                 certificate,
-                self.request.cancel_flag(),
+                self.pending.worker.cancel_flag(),
             )
             .map_err(auth_error)?;
         Ok(record)
@@ -287,12 +315,13 @@ impl pairing::Platform for Authorization<'_> {
     }
 
     fn confirm_lan(&mut self) -> Result<(), Failure> {
+        self.pending.check()?;
         self.gs.confirm_pairing(&self.token).map_err(auth_error)
     }
 }
 
 fn prepare(
-    pending: &Request,
+    pending: &PendingLaunch,
     target: &Target,
     client: &ClientIdentity,
     record: &[u8],
@@ -303,15 +332,20 @@ fn prepare(
         let mut auth = Authorization {
             target,
             client,
-            request: pending,
+            pending,
             notify,
             gs: GameStreamClient::new(client, &target.address, target.port, None)
-                .with_request(pending),
+                .with_request(&pending.worker),
             token: String::new(),
             pin: String::new(),
             saved: None,
         };
-        pairing::pair(pending, &target.id, pairing::Channel::Lan, &mut auth)?;
+        pairing::pair(
+            &pending.worker,
+            &target.id,
+            pairing::Channel::Lan,
+            &mut auth,
+        )?;
         auth.saved.ok_or(Failure::MissingPairing)?
     } else {
         serde_json::from_slice(record).map_err(|_| Failure::Identity)?
@@ -323,10 +357,11 @@ fn prepare(
         target.port,
         Some(saved.certificate),
     )
-    .with_request(pending);
+    .with_request(&pending.worker);
     pending.check()?;
     let info = gs.server_info_https(TIMEOUT)?;
     pairing::verify_peer(&saved.uuid, &info.unique_id, info.paired)?;
+    pending.check()?;
     let apps = gs.app_list()?;
     let (id, resume) = match session::desktop(
         info.running_game_id,

@@ -5,7 +5,7 @@ import Combine
 import CoreMedia
 import CoreVideo
 import Darwin
-import FlashLinkApplePlayer
+@testable import FlashLinkApplePlayer
 import Foundation
 import XCTest
 
@@ -609,6 +609,296 @@ final class AppleClientCoreSessionTests: XCTestCase {
         XCTAssertEqual(AppleClientSession.currentSeatPhase, .idle)
     }
 
+
+    // Run the same connect -> adapter -> Rust lifecycle as the app. Only the
+    // network/keychain handshake and media devices are replaced by test doubles.
+    private var recoveryHost: AppleDiscoveredHost {
+        AppleDiscoveredHost(id: String(repeating: "a", count: 64), name: "PC", address: "192.168.1.8", port: 47989)
+    }
+
+    @MainActor
+    private func interruptLAN(_ playback: AppleLANPlayback, fixture f: LANFixture) async throws {
+        await awaitPhase(.waitingForFrame, on: playback)
+        try f.submit(1)
+        f.presenter.triggerPresent()
+        await awaitPhase(.playing, on: playback)
+        let (token, callbacks) = try f.connection()
+        callbacks.onConnectionTerminated(token, ECONNRESET, true)
+        await awaitPhase(.recovering, on: playback)
+        XCTAssertFalse(f.player.inputController.isInputEnabled)
+        XCTAssertNil(f.gate.currentAttemptId)
+        XCTAssertEqual(playback.recovery?.stage, .waiting)
+    }
+
+    @MainActor
+    private func awaitRetry(_ attempt: Int, on playback: AppleLANPlayback) async {
+        let pending = expectation(description: "Scheduled next attempt")
+        let listener = playback.$recovery.first(where: {
+            $0?.attempt == attempt && $0?.stage == .waiting
+        }).sink { _ in pending.fulfill() }
+        defer { listener.cancel() }
+        await fulfillment(of: [pending], timeout: 2)
+    }
+
+    @MainActor
+    func testLANRetriesOnlyAfterTeardownWithNewGenerationAndSavedIdentity() async throws {
+        let f = LANFixture()
+        let settings = AppleLANStreamSettings(quality: .balanced, playLocalAudio: false)
+        var requests: [Int64] = []
+        var generations: [Int64] = []
+        var presentations = 0
+        let playback = AppleLANPlayback(player: f.player, clock: f.clock) { target, request, attempt, pairing, _ in
+            XCTAssertEqual(target.host, self.recoveryHost)
+            XCTAssertEqual(target.settings, settings)
+            XCTAssertEqual(pairing, requests.isEmpty)
+            XCTAssertNil(f.gate.currentAttemptId)
+            requests.append(request)
+            generations.append(attempt)
+            return try f.launch()
+        }
+        try await playback.connect(to: recoveryHost, pairing: true, settings: settings) { presentations += 1 }
+        defer { playback.stop() }
+        f.player.setAudioMuted(true)
+        try await interruptLAN(playback, fixture: f)
+        let (oldToken, oldCallbacks) = try f.connection()
+        XCTAssertEqual(playback.recovery?.remainingSeconds, 15)
+        XCTAssertEqual(playback.recovery?.attempt, 1)
+        XCTAssertEqual(AppleClientSession.currentSeatPhase, .player)
+        f.clock.advance(ms: 749)
+        playback.updateRecovery()
+        XCTAssertEqual(requests.count, 1)
+        XCTAssertEqual(playback.recovery?.stage, .waiting)
+        f.clock.advance(ms: 1)
+        playback.updateRecovery()
+        playback.updateRecovery()
+        await awaitPhase(.waitingForFrame, on: playback)
+        XCTAssertEqual(playback.recovery?.stage, .waitingForFrame)
+        XCTAssertEqual(requests.count, 2)
+        XCTAssertEqual(Set(requests).count, 1)
+        XCTAssertEqual(Set(generations).count, 2)
+        XCTAssertEqual(generations, generations.sorted())
+        XCTAssertNotEqual(try f.connection().0, oldToken)
+        oldCallbacks.onConnectionTerminated(oldToken, ECONNRESET, true)
+        try f.submit(2)
+        XCTAssertEqual(playback.recoveredConnections, 0)
+        XCTAssertFalse(playback.desktopReady)
+        f.presenter.triggerPresent()
+        await awaitPhase(.playing, on: playback)
+        XCTAssertTrue(playback.desktopReady)
+        XCTAssertTrue(f.player.inputController.isInputEnabled)
+        XCTAssertNil(playback.recovery)
+        XCTAssertNil(playback.lastFailure)
+        XCTAssertTrue(f.player.isAudioMuted)
+        XCTAssertEqual(playback.recoveredConnections, 1)
+        XCTAssertEqual(presentations, 1)
+        // A brief return of video cannot reset the original deadline or retry count.
+        f.clock.advance(ms: 250)
+        let (token, callbacks) = try f.connection()
+        callbacks.onConnectionTerminated(token, ECONNRESET, true)
+        await awaitPhase(.recovering, on: playback)
+        XCTAssertEqual(playback.recovery?.remainingSeconds, 14)
+        XCTAssertEqual(playback.recovery?.attempt, 2)
+        playback.stop()
+        XCTAssertEqual(playback.phase, .idle)
+        XCTAssertNil(playback.lastFailure)
+        XCTAssertNil(playback.recoveryError)
+        XCTAssertEqual(AppleClientSession.currentSeatPhase, .idle)
+    }
+
+    @MainActor
+    func testLANRetryTransientThenRevokedDoesNotAskToPairAgain() async throws {
+        let f = LANFixture()
+        var attempts = 0
+        let playback = AppleLANPlayback(player: f.player, clock: f.clock) { _, _, _, pairing, _ in
+            XCTAssertFalse(pairing)
+            attempts += 1
+            if attempts == 2 { throw LANFailure.network }
+            if attempts == 3 { throw LANFailure.revoked }
+            return try f.launch()
+        }
+        try await playback.connect(to: recoveryHost, pairing: false)
+        defer { playback.stop() }
+        try await interruptLAN(playback, fixture: f)
+        f.clock.advance(ms: 750)
+        playback.updateRecovery()
+        await awaitRetry(2, on: playback)
+        f.clock.advance(ms: 1499)
+        playback.updateRecovery()
+        XCTAssertEqual(playback.recovery?.stage, .waiting)
+        f.clock.advance(ms: 1)
+        playback.updateRecovery()
+        await awaitPhase(.idle, on: playback)
+        XCTAssertEqual(attempts, 3)
+        XCTAssertNil(playback.recovery)
+        XCTAssertEqual(playback.recoveryError, LANFailure.revoked.errorDescription)
+        XCTAssertEqual(AppleClientSession.currentSeatPhase, .idle)
+    }
+
+    @MainActor
+    func testLANRecoveryBudgetIncludesTimeInBackground() async throws {
+        let f = LANFixture()
+        var calls = 0
+        let playback = AppleLANPlayback(player: f.player, clock: f.clock) { _, _, _, _, _ in
+            calls += 1
+            return try f.launch()
+        }
+        try await playback.connect(to: recoveryHost, pairing: false)
+        defer { playback.stop() }
+        try await interruptLAN(playback, fixture: f)
+        playback.enterBackground()
+        f.clock.advance(ms: 1000)
+        playback.updateRecovery()
+        XCTAssertEqual(playback.recovery?.stage, .waiting)
+        f.clock.advance(ms: 14_000)
+        playback.enterForeground()
+        XCTAssertEqual(playback.phase, .idle)
+        XCTAssertEqual(calls, 1)
+        XCTAssertNotNil(playback.recoveryError)
+        XCTAssertEqual(AppleClientSession.currentSeatPhase, .idle)
+    }
+
+    @MainActor
+    func testLANExitDuringRetryWaitsForWorkerAndDropsLateLaunch() async throws {
+        let f = LANFixture()
+        let started = expectation(description: "Retry in progress")
+        var pending: CheckedContinuation<Void, Never>?
+        var calls = 0
+        let playback = AppleLANPlayback(player: f.player, clock: f.clock) { _, _, _, _, _ in
+            calls += 1
+            if calls > 1 {
+                await withCheckedContinuation { continuation in
+                    pending = continuation
+                    started.fulfill()
+                }
+                XCTAssertTrue(Task.isCancelled)
+            }
+            return try f.launch()
+        }
+        try await playback.connect(to: recoveryHost, pairing: false)
+        defer { playback.stop() }
+        try await interruptLAN(playback, fixture: f)
+        f.clock.advance(ms: 750)
+        playback.updateRecovery()
+        await fulfillment(of: [started], timeout: 2)
+        playback.stop()
+        playback.stop()
+        XCTAssertEqual(playback.phase, .stopping)
+        XCTAssertEqual(AppleClientSession.currentSeatPhase, .player)
+        pending?.resume()
+        await awaitPhase(.idle, on: playback)
+        XCTAssertEqual(calls, 2)
+        XCTAssertNil(f.gate.currentAttemptId)
+        XCTAssertNil(playback.recoveryError)
+        XCTAssertEqual(AppleClientSession.currentSeatPhase, .idle)
+    }
+
+    @MainActor
+    func testLANRetryPreparationTimesOutWhileWaitingForNetwork() async throws {
+        let f = LANFixture()
+        let started = expectation(description: "Retry waiting for the host")
+        var calls = 0
+        let playback = AppleLANPlayback(player: f.player, clock: f.clock) { _, _, _, _, _ in
+            calls += 1
+            if calls == 2 {
+                started.fulfill()
+                try await Task.sleep(nanoseconds: 60_000_000_000)
+                XCTFail("Deadline must interrupt preparation")
+            }
+            return try f.launch()
+        }
+        try await playback.connect(to: recoveryHost, pairing: false)
+        defer { playback.stop() }
+        try await interruptLAN(playback, fixture: f)
+        f.clock.advance(ms: 750)
+        playback.updateRecovery()
+        await fulfillment(of: [started], timeout: 2)
+        XCTAssertEqual(playback.recovery?.stage, .preparing)
+        f.clock.advance(ms: 14_250)
+        playback.updateRecovery()
+        await awaitPhase(.idle, on: playback)
+        XCTAssertNotNil(playback.recoveryError)
+        XCTAssertNil(f.gate.currentAttemptId)
+        XCTAssertEqual(AppleClientSession.currentSeatPhase, .idle)
+    }
+
+    @MainActor
+    func testLANBackgroundDuringHandshakeWaitsForFreshForegroundAttempt() async throws {
+        let f = LANFixture()
+        let started = expectation(description: "Retry interrupted by backgrounding")
+        var calls = 0
+        let playback = AppleLANPlayback(player: f.player, clock: f.clock) { _, _, _, _, _ in
+            calls += 1
+            if calls == 2 {
+                started.fulfill()
+                try await Task.sleep(nanoseconds: 60_000_000_000)
+                XCTFail("Backgrounding must cancel preparation")
+            }
+            return try f.launch()
+        }
+        try await playback.connect(to: recoveryHost, pairing: false)
+        defer { playback.stop() }
+        try await interruptLAN(playback, fixture: f)
+        f.clock.advance(ms: 750)
+        playback.updateRecovery()
+        await fulfillment(of: [started], timeout: 2)
+        playback.enterBackground()
+        await awaitRetry(2, on: playback)
+        f.clock.advance(ms: 3_250)
+        playback.updateRecovery()
+        XCTAssertEqual(playback.recovery?.stage, .waiting)
+        XCTAssertEqual(calls, 2)
+        playback.enterForeground()
+        await awaitPhase(.waitingForFrame, on: playback)
+        XCTAssertEqual(playback.recovery?.remainingSeconds, 11)
+        XCTAssertEqual(calls, 3)
+        try f.submit(2)
+        f.presenter.triggerPresent()
+        await awaitPhase(.playing, on: playback)
+        XCTAssertTrue(playback.desktopReady)
+        playback.stop()
+        await awaitPhase(.idle, on: playback)
+        XCTAssertEqual(AppleClientSession.currentSeatPhase, .idle)
+    }
+
+    @MainActor
+    func testLANRetryFirstFrameSharesOriginalDeadline() async throws {
+        let f = LANFixture()
+        let playback = AppleLANPlayback(player: f.player, clock: f.clock) { _, _, _, _, _ in try f.launch() }
+        try await playback.connect(to: recoveryHost, pairing: false)
+        defer { playback.stop() }
+        try await interruptLAN(playback, fixture: f)
+        f.clock.advance(ms: 750)
+        playback.updateRecovery()
+        await awaitPhase(.waitingForFrame, on: playback)
+        try f.submit(2)
+        f.clock.advance(ms: 14_250)
+        playback.updateRecovery()
+        await awaitPhase(.idle, on: playback)
+        XCTAssertNotNil(playback.recoveryError)
+        XCTAssertEqual(playback.recoveredConnections, 0)
+        XCTAssertNil(f.gate.currentAttemptId)
+        XCTAssertEqual(AppleClientSession.currentSeatPhase, .idle)
+    }
+
+    @MainActor
+    func testLANInitialVideoNeverPresentedDoesNotReconnect() async throws {
+        let f = LANFixture()
+        var calls = 0
+        let playback = AppleLANPlayback(player: f.player, clock: f.clock) { _, _, _, _, _ in
+            calls += 1
+            return try f.launch()
+        }
+        try await playback.connect(to: recoveryHost, pairing: false)
+        defer { playback.stop() }
+        await awaitPhase(.waitingForFrame, on: playback)
+        let (token, callbacks) = try f.connection()
+        callbacks.onConnectionTerminated(token, ECONNRESET, true)
+        await awaitPhase(.idle, on: playback)
+        XCTAssertNil(playback.recovery)
+        XCTAssertEqual(calls, 1)
+        XCTAssertEqual(AppleClientSession.currentSeatPhase, .idle)
+    }
+
     // MARK: - AppleStreamPlayer <-> Rust lifecycle::Session adapter tests
 
     func testPlayerAdapterCommitsRouteOnlyOnFirstFramePresented() throws {
@@ -1022,5 +1312,87 @@ final class AppleClientCoreSessionTests: XCTestCase {
             ApplePlayerSessionAdapter.classifyFailure(PlayerFailure(category: .streamInterrupted(errorCode: FL_ML_ERROR_UNEXPECTED_EARLY_TERM, controlStreamLost: false), message: "")),
             .playerError
         )
+    }
+
+    func testLANConnectionStartedAtRecoveryDeadlineStopsOnlyTheExpiredPlayer() throws {
+        let f = LANFixture()
+        let launch = try f.launch()
+        let session = try AppleClientSession(host: launch.address)
+        let adapter = ApplePlayerSessionAdapter(player: f.player, clock: f.clock)
+        defer {
+            adapter.stopActivePlaybackAndWait()
+            session.releaseSeat()
+        }
+        guard case let .prepared(first) = session.prepare(mode: .connect, nowMs: f.clock.nowMs) else {
+            return XCTFail("expected initial LAN attempt")
+        }
+        let connected = expectation(description: "initial player connected")
+        let presented = expectation(description: "initial frame presented")
+        let lost = expectation(description: "network loss entered backoff")
+        adapter.setUpdateHandler { update in
+            switch update {
+            case .playerConnected: connected.fulfill()
+            case .routeCommitted: presented.fulfill()
+            case let .attemptFinished(_, _, _, snapshot):
+                XCTAssertEqual(snapshot?.phase, .backoff)
+                lost.fulfill()
+            default: break
+            }
+        }
+        let oldPlayer = try adapter.startPlayback(session: session, attempt: first, route: .direct, selectedPath: "lan") {
+            launch.parameters(attemptId: $0)
+        }
+        wait(for: [connected], timeout: 2)
+        try f.submit(1)
+        f.presenter.triggerPresent()
+        wait(for: [presented], timeout: 2)
+        let (firstToken, initial) = try f.connection()
+        initial.onConnectionTerminated(firstToken, ECONNRESET, true)
+        wait(for: [lost], timeout: 2)
+
+        let backoff = try XCTUnwrap(session.snapshot(attempt: first))
+        f.clock.set(ms: try XCTUnwrap(UInt64(exactly: backoff.retryAtMs)))
+        guard case let .prepared(retry) = session.prepare(
+            previousAttempt: first, mode: .retryDue, nowMs: f.clock.nowMs
+        ) else { return XCTFail("expected scheduled retry") }
+
+        // Deliver Connected manually, before the new timer fires, exactly at the deadline.
+        let ready = expectation(description: "retry backend ready")
+        let expired = expectation(description: "Connected expired the retry")
+        let finished = expectation(description: "expired player stopped")
+        f.backend.startHandler = { _, _, _ in
+            ready.fulfill()
+            return 0
+        }
+        adapter.setUpdateHandler { update in
+            switch update {
+            case .playerConnected, .routeCommitted: XCTFail("expired connection was accepted")
+            case let .recoveryExpiredInPlayer(attempt, snapshot):
+                XCTAssertEqual(attempt, retry)
+                XCTAssertEqual(snapshot?.phase, .stopping)
+                expired.fulfill()
+            case let .attemptFinished(attempt, action, _, snapshot):
+                XCTAssertEqual(attempt, retry)
+                XCTAssertEqual(action, .expired)
+                XCTAssertEqual(snapshot?.phase, .finished)
+                XCTAssertEqual(snapshot?.failure, .expired)
+                finished.fulfill()
+            default: break
+            }
+        }
+        let player = try adapter.startPlayback(session: session, attempt: retry, route: .direct, selectedPath: "lan") {
+            self.makeParams(attemptId: $0, address: launch.address)
+        }
+        wait(for: [ready], timeout: 2)
+        f.clock.set(ms: try XCTUnwrap(UInt64(exactly: backoff.deadlineMs)))
+        XCTAssertEqual(adapter.notifyPlayerRecoveryTimeout(for: oldPlayer), .ignored)
+        XCTAssertEqual(adapter.boundAttempt?.playerAttemptId, player)
+        XCTAssertEqual(session.snapshot(attempt: retry)?.phase, .starting)
+        let (retryToken, callbacks) = try f.connection()
+        callbacks.onConnectionStarted(retryToken)
+        wait(for: [expired, finished], timeout: 2, enforceOrder: true)
+        XCTAssertNil(adapter.boundAttempt)
+        XCTAssertEqual(adapter.notifyPlayerRecoveryTimeout(for: player), .ignored)
+        XCTAssertEqual(f.backend.lock.withLock { f.backend.stopCalls }, 2)
     }
 }

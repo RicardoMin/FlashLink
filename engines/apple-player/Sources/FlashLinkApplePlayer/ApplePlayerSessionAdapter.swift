@@ -305,8 +305,16 @@ public final class ApplePlayerSessionAdapter: @unchecked Sendable {
     /// Triggers `player.stop()` when Rust returns `.expired`.
     @discardableResult
     public func notifyPlayerRecoveryTimeout(nowMs: Int64? = nil) -> AppleSessionAction {
+        guard let token = boundAttempt?.playerAttemptId else { return .ignored }
+        return notifyPlayerRecoveryTimeout(for: token, nowMs: nowMs)
+    }
+
+    /// Timers must retain the token returned by startPlayback so an old timer
+    /// cannot expire a later generation, even on the same Rust seat.
+    @discardableResult
+    public func notifyPlayerRecoveryTimeout(for playerAttemptId: UInt64, nowMs: Int64? = nil) -> AppleSessionAction {
         lock.lock()
-        guard let binding = activeBinding else {
+        guard let binding = activeBinding, binding.playerAttemptId == playerAttemptId else {
             lock.unlock()
             return .ignored
         }
@@ -321,17 +329,33 @@ public final class ApplePlayerSessionAdapter: @unchecked Sendable {
             relayAvailable: false
         )
         if action == .expired {
-            lock.lock()
-            if activeBinding?.playerAttemptId == binding.playerAttemptId {
-                activeBinding?.recordedTerminalEvent = true
-                activeBinding?.lastFailureWasNetwork = false
-            }
-            lock.unlock()
-            let snap = binding.session.snapshot(attempt: binding.attempt)
-            handler?(.recoveryExpiredInPlayer(attempt: binding.attempt, snapshot: snap))
-            player.stop()
+            stopExpiredPlayback(binding, handler: handler)
         }
         return action
+    }
+
+    // Any of Connected, FirstFrame or the timer can win the race to expire.
+    // Rust is already stopping, so subsequent expiry events will be ignored.
+    private func stopExpiredPlayback(
+        _ binding: ActiveBinding, handler: (@Sendable (ApplePlayerSessionUpdate) -> Void)?
+    ) {
+        lock.lock()
+        guard activeBinding?.playerAttemptId == binding.playerAttemptId else {
+            lock.unlock()
+            return
+        }
+        activeBinding?.recordedTerminalEvent = true
+        activeBinding?.lastFailureWasNetwork = false
+        let snapshot = binding.session.snapshot(attempt: binding.attempt)
+        lock.unlock()
+        handler?(.recoveryExpiredInPlayer(attempt: binding.attempt, snapshot: snapshot))
+
+        // The observer can re-enter the adapter. Serialize the tokenless,
+        // asynchronous stop with unbinding and admitting the next player.
+        lock.lock()
+        defer { lock.unlock() }
+        guard activeBinding?.playerAttemptId == binding.playerAttemptId else { return }
+        player.stop()
     }
 
     /// Maps an `AppleStreamPlayer` failure into the unified `#146` player event taxonomy,
@@ -382,6 +406,8 @@ public final class ApplePlayerSessionAdapter: @unchecked Sendable {
                 let snap = binding.session.snapshot(attempt: binding.attempt)
                 refreshCapabilities(for: binding.playerAttemptId)
                 updateObserver?(.playerConnected(attempt: binding.attempt, snapshot: snap))
+            } else if action == .expired {
+                stopExpiredPlayback(binding, handler: updateObserver)
             }
 
         case let .firstFramePresented(_, _, _, _, timestampNs):
@@ -393,18 +419,11 @@ public final class ApplePlayerSessionAdapter: @unchecked Sendable {
                 nowMs: nowMs,
                 relayAvailable: false
             )
-            let snap = binding.session.snapshot(attempt: binding.attempt)
             if action == .accepted {
+                let snap = binding.session.snapshot(attempt: binding.attempt)
                 updateObserver?(.routeCommitted(attempt: binding.attempt, snapshot: snap))
             } else if action == .expired {
-                lock.lock()
-                if activeBinding?.playerAttemptId == binding.playerAttemptId {
-                    activeBinding?.recordedTerminalEvent = true
-                    activeBinding?.lastFailureWasNetwork = false
-                }
-                lock.unlock()
-                updateObserver?(.recoveryExpiredInPlayer(attempt: binding.attempt, snapshot: snap))
-                player.stop()
+                stopExpiredPlayback(binding, handler: updateObserver)
             }
 
         case let .failed(_, failure, timestampNs):

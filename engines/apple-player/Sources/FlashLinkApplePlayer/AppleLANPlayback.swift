@@ -8,7 +8,7 @@ import Foundation
 @MainActor
 public final class AppleLANPlayback: ObservableObject {
     public enum Phase: Equatable {
-        case idle, connecting, waitingForFrame, playing, suspended, resuming, stopping
+        case idle, connecting, waitingForFrame, playing, suspended, resuming, recovering, stopping
     }
 
     @Published public private(set) var phase = Phase.idle
@@ -18,6 +18,13 @@ public final class AppleLANPlayback: ObservableObject {
     @Published public private(set) var lastRelease: PlayerResourceDiagnostics?
     @Published public private(set) var confirmationCode: String?
     @Published public private(set) var pairingSaved = false
+    @Published public private(set) var recovery: AppleLANRecoveryProgress?
+    @Published public private(set) var recoveryError: String?
+    @Published public private(set) var recoveredConnections = 0
+
+    /// The core may already be connected during startup. The LAN view must
+    /// keep all controls gated until the new desktop has been presented.
+    public var desktopReady: Bool { phase == .playing && recovery == nil }
 
     public let player: AppleStreamPlayer
     private let adapter: ApplePlayerSessionAdapter
@@ -30,8 +37,25 @@ public final class AppleLANPlayback: ObservableObject {
     private var isInactive = false
     private var pendingResumes = 0
     private var firstFrameHandler: (@MainActor () -> Void)?
+    private let prepare: LANPrepare
+    private var target: LANPlaybackTarget?
+    private var generation: Int64 = 0
+    private var recoveryPlan: LANRecoveryPlan?
+    private var recoveryTimer: Task<Void, Never>?
+    private var userStopped = false
+    private var nowMs: Int64 { Int64(clock.nowNanoseconds() / 1_000_000) }
 
-    public init(player: AppleStreamPlayer, clock: MonotonicClock = SystemMonotonicClock()) {
+    public convenience init(player: AppleStreamPlayer, clock: MonotonicClock = SystemMonotonicClock()) {
+        self.init(player: player, clock: clock) { target, request, generation, pairing, onCode in
+            try await AppleLANConnector.prepare(
+                host: target.host, requestID: request, attempt: generation, pairing: pairing,
+                settings: target.settings, onCode: onCode
+            )
+        }
+    }
+
+    init(player: AppleStreamPlayer, clock: MonotonicClock, prepare: @escaping LANPrepare) {
+        self.prepare = prepare
         self.player = player
         self.clock = clock
         adapter = ApplePlayerSessionAdapter(player: player, clock: clock)
@@ -64,10 +88,9 @@ public final class AppleLANPlayback: ObservableObject {
             confirmationCode = nil
             pairingSaved = false
         }
+        let target = LANPlaybackTarget(host: host, settings: settings)
         let operation = Task {
-            try await AppleLANConnector.prepare(
-                host: host, requestID: request, attempt: generation, pairing: pairing, settings: settings
-            ) { [weak self] code in
+            try await prepare(target, request, generation, pairing) { [weak self] code in
                 DispatchQueue.main.async { [weak self] in
                     guard let self, self.preparingRequest == request else { return }
                     self.confirmationCode = code
@@ -84,7 +107,7 @@ public final class AppleLANPlayback: ObservableObject {
             }
             try Task.checkCancellation()
             guard !operation.isCancelled else { throw CancellationError() }
-            try start(launch, session: next, generation: generation, onFirstFrame: onFirstFrame)
+            try start(launch, session: next, generation: generation, target: target, onFirstFrame: onFirstFrame)
         } catch {
             next.cancel(attempt: generation, nowMs: Int64(clock.nowNanoseconds() / 1_000_000))
             next.releaseSeat(failed: true)
@@ -95,7 +118,7 @@ public final class AppleLANPlayback: ObservableObject {
     public func start(_ launch: AppleLANLaunch, onFirstFrame: (@MainActor () -> Void)? = nil) throws {
         let (next, generation) = try begin(host: launch.address)
         do {
-            try start(launch, session: next, generation: generation, onFirstFrame: onFirstFrame)
+            try start(launch, session: next, generation: generation, target: nil, onFirstFrame: onFirstFrame)
         } catch {
             next.releaseSeat(failed: true)
             throw error
@@ -104,7 +127,7 @@ public final class AppleLANPlayback: ObservableObject {
 
     private func start(
         _ launch: AppleLANLaunch, session next: AppleClientSession, generation: Int64,
-        onFirstFrame: (@MainActor () -> Void)?
+        target: LANPlaybackTarget?, onFirstFrame: (@MainActor () -> Void)?
     ) throws {
         let request = next.requestId
 
@@ -113,7 +136,7 @@ public final class AppleLANPlayback: ObservableObject {
         // (final counters) immediately before attemptFinished (seat release).
         adapter.setUpdateHandler { [weak self] update in
             DispatchQueue.main.async { [weak self] in
-                guard let self, self.session?.requestId == request else { return }
+                guard let self, self.session?.requestId == request, self.generation == generation else { return }
                 self.handle(update)
             }
         }
@@ -121,7 +144,7 @@ public final class AppleLANPlayback: ObservableObject {
             switch event {
             case .foregroundResumed, .foregroundFirstFramePresented, .stopped:
                 DispatchQueue.main.async { [weak self] in
-                    guard let self, self.session?.requestId == request else { return }
+                    guard let self, self.session?.requestId == request, self.generation == generation else { return }
                     self.handle(event)
                 }
             default:
@@ -129,27 +152,49 @@ public final class AppleLANPlayback: ObservableObject {
             }
         }
         try adapter.startPlayback(
-            session: next, attempt: generation, route: .once, selectedPath: "lan"
+            session: next, attempt: generation, route: target == nil ? .once : .direct, selectedPath: "lan"
         ) { launch.parameters(attemptId: $0) }
         _ = player.inputController.coordinateMapper.resetZoom()
+        self.generation = generation
+        self.target = target
         session = next
         // Bind success to this session even if the device view is covered by
         // the player. Foreground resumes must not repeat the address update.
-        firstFrameHandler = onFirstFrame
-        lastTimeline = nil
-        lastFailure = nil
-        timedOut = false
-        lastRelease = nil
-        isInBackground = false
+        if recoveryPlan == nil {
+            firstFrameHandler = onFirstFrame
+            userStopped = false
+            lastTimeline = nil
+            lastFailure = nil
+            timedOut = false
+            lastRelease = nil
+            recoveryError = nil
+            recoveredConnections = 0
+        }
         pendingResumes = 0
         phase = .connecting
-        armFrameTimeout()
+        if recoveryPlan == nil {
+            armFrameTimeout()
+        } else {
+            updateRecovery()
+        }
     }
 
     public func stop() {
         preparation?.cancel()
-        guard session != nil, phase != .stopping else { return }
+        guard let session else { return }
+        userStopped = true
+        recoveryTimer?.cancel()
         waitTask?.cancel()
+        if phase == .recovering {
+            // Keep the seat until the worker has acknowledged cancellation.
+            phase = .stopping
+            if preparation == nil {
+                session.cancel(attempt: generation, nowMs: nowMs)
+                finishSession()
+            }
+            return
+        }
+        guard phase != .stopping else { return }
         phase = .stopping
         player.handleFocusLost()
         adapter.stopActivePlayback()
@@ -160,14 +205,16 @@ public final class AppleLANPlayback: ObservableObject {
     public func enterInactive() {
         isInactive = true
         waitTask?.cancel()
+        recoveryTimer?.cancel()
         player.handleFocusLost()
     }
 
     public func enterBackground() {
+        enterInactive()
         preparation?.cancel()
-        guard session != nil, !isInBackground, phase != .stopping else { return }
-        waitTask?.cancel()
+        guard !isInBackground else { return }
         isInBackground = true
+        guard session != nil, phase != .recovering, phase != .stopping else { return }
         phase = .suspended
         player.handleDidEnterBackground()
     }
@@ -175,11 +222,17 @@ public final class AppleLANPlayback: ObservableObject {
     public func enterForeground() {
         let wasInactive = isInactive
         isInactive = false
-        if wasInactive && !isInBackground && [.connecting, .waitingForFrame, .resuming].contains(phase) {
+        let wasBackground = isInBackground
+        isInBackground = false
+        guard session != nil, phase != .stopping else { return }
+        if recoveryPlan != nil {
+            updateRecovery()
+            guard phase != .stopping, phase != .idle, phase != .recovering else { return }
+        }
+        if wasInactive && !wasBackground && [.connecting, .waitingForFrame, .resuming].contains(phase) {
             armFrameTimeout()
         }
-        guard session != nil, isInBackground, phase != .stopping else { return }
-        isInBackground = false
+        guard wasBackground, phase == .suspended else { return }
         pendingResumes += 1
         phase = .resuming
         armFrameTimeout()
@@ -188,7 +241,7 @@ public final class AppleLANPlayback: ObservableObject {
 
     private func armFrameTimeout() {
         waitTask?.cancel()
-        guard !isInactive else { return }
+        guard !isInactive, recoveryPlan == nil else { return }
         waitTask = Task { [weak self] in
             do { try await Task.sleep(nanoseconds: 25_000_000_000) } catch { return }
             guard !Task.isCancelled, let self else { return }
@@ -225,25 +278,203 @@ public final class AppleLANPlayback: ObservableObject {
         case .playerConnected:
             if phase == .connecting { phase = .waitingForFrame }
         case .routeCommitted:
+            if recoveryPlan != nil {
+                clearRecovery()
+                recoveredConnections += 1
+                lastFailure = nil
+                // The presentation may have been queued just before suspension.
+                // A foreground resume then still needs its own frame watchdog.
+                if phase == .resuming && pendingResumes > 0 { armFrameTimeout() }
+            }
             showFrame()
-        case .playerFailureRecorded, .recoveryExpiredInPlayer:
+        case .playerFailureRecorded:
+            waitTask?.cancel()
+            recoveryTimer?.cancel()
+            phase = .stopping
+        case .recoveryExpiredInPlayer:
+            recoveryError = Self.expiredMessage
+            recoveryTimer?.cancel()
             waitTask?.cancel()
             phase = .stopping
-        case let .attemptFinished(_, _, reason, _):
-            firstFrameHandler = nil
+        case let .attemptFinished(attempt, action, reason, snapshot):
+            guard attempt == generation, let session else { return }
             waitTask?.cancel()
             waitTask = nil
+            if userStopped {
+                if snapshot?.phase == .backoff { session.cancel(attempt: attempt, nowMs: nowMs) }
+                finishSession()
+                return
+            }
             switch reason {
             case .failed(let failure): lastFailure = failure.category
             case .remoteClosed: lastFailure = .remoteGracefulTermination
             case .userClosed, .cancelledDuringStartup: break
             }
-            session?.releaseSeat(failed: lastFailure != nil || timedOut)
-            session = nil
-            lastRelease = player.resourceDiagnostics
-            phase = .idle
+            if scheduleRecovery(action, snapshot) { return }
+            if action == .expired || snapshot?.failure == .expired { recoveryError = Self.expiredMessage }
+            finishSession()
         case .capabilitiesChanged:
             break
         }
+    }
+
+    private static let expiredMessage = "自动重连超时，请检查电脑和局域网后重新进入桌面。"
+
+    private func clearRecovery() {
+        recoveryTimer?.cancel()
+        recoveryTimer = nil
+        recoveryPlan = nil
+        recovery = nil
+    }
+
+    private func finishSession() {
+        clearRecovery()
+        firstFrameHandler = nil
+        target = nil
+        if userStopped && !timedOut {
+            lastFailure = nil
+            recoveryError = nil
+        }
+        session?.releaseSeat(failed: lastFailure != nil || timedOut || recoveryError != nil)
+        session = nil
+        lastRelease = player.resourceDiagnostics
+        phase = .idle
+    }
+}
+
+// MARK: - Reconnect a verified local desktop after the previous player drains
+
+extension AppleLANPlayback {
+    private func scheduleRecovery(_ action: AppleSessionAction, _ snapshot: AppleSessionSnapshot?) -> Bool {
+        guard target != nil, !userStopped, let plan = LANRecoveryPlan(action: action, snapshot: snapshot) else {
+            return false
+        }
+        recoveryPlan = plan
+        phase = .recovering
+        updateRecovery()
+        return true
+    }
+
+    /// Called when the countdown wakes and when a scene becomes active. Always
+    /// use absolute Rust times, never resume a suspended relative delay.
+    func updateRecovery() {
+        recoveryTimer?.cancel()
+        guard let session, let plan = recoveryPlan, !userStopped, phase != .stopping else { return }
+        let now = nowMs
+        let progress = plan.progress(at: now)
+        if recovery != progress { recovery = progress }
+        guard !isInactive, !isInBackground else { return }
+        if now >= plan.deadlineMs {
+            expireRecovery(session, stage: plan.stage)
+            return
+        }
+        let delay = plan.nextWakeMs(at: now)
+        if delay == 0 {
+            beginRetry(session)
+            return
+        }
+        let request = session.requestId
+        let attempt = generation
+        recoveryTimer = Task { [weak self] in
+            do { try await Task.sleep(nanoseconds: UInt64(delay) * 1_000_000) } catch { return }
+            guard !Task.isCancelled, let self, self.session?.requestId == request,
+                  self.generation == attempt else { return }
+            self.updateRecovery()
+        }
+    }
+
+    private func expireRecovery(_ current: AppleClientSession, stage: AppleLANRecoveryProgress.Stage) {
+        if stage == .waitingForFrame {
+            // The player can already have committed a frame or stopped on its
+            // serial queue. In that case its pending update owns the transition.
+            if let bound = adapter.boundAttempt, bound.requestId == current.requestId,
+               bound.attempt == generation,
+               adapter.notifyPlayerRecoveryTimeout(for: bound.playerAttemptId, nowMs: nowMs) == .expired {
+                recoveryError = Self.expiredMessage
+                phase = .stopping
+            }
+            return
+        }
+        // Cancel LAN I/O while Rust still recognizes this preparing generation.
+        preparation?.cancel()
+        _ = current.recordEvent(attempt: generation, kind: .expireRecovery, nowMs: nowMs)
+        recoveryError = Self.expiredMessage
+        phase = .stopping
+        if preparation == nil {
+            current.cancel(attempt: generation, nowMs: nowMs)
+            finishSession()
+        }
+    }
+
+    private func beginRetry(_ current: AppleClientSession) {
+        guard let target, phase == .recovering, preparation == nil else { return }
+        let result = current.prepare(previousAttempt: generation, mode: .retryDue, nowMs: nowMs)
+        guard case let .prepared(attempt) = result else {
+            recoveryError = result == .expired ? Self.expiredMessage : LANFailure.protocolError.errorDescription
+            current.cancel(attempt: generation, nowMs: nowMs)
+            finishSession()
+            return
+        }
+        generation = attempt
+        recoveryPlan?.stage = .preparing
+        let request = current.requestId
+        let operation = Task { [prepare] in
+            try Task.checkCancellation()
+            return try await prepare(target, request, attempt, false) { _ in }
+        }
+        preparation = operation
+        Task { [weak self] in
+            let outcome = await operation.result
+            guard let self, self.session?.requestId == request, self.generation == attempt else { return }
+            self.preparation = nil
+            self.finishRetry(outcome, interrupted: operation.isCancelled)
+        }
+        updateRecovery()
+    }
+
+    private func finishRetry(_ result: Result<AppleLANLaunch, Error>, interrupted: Bool) {
+        guard let session, let target, let plan = recoveryPlan else { return }
+        if userStopped || recoveryError != nil {
+            session.cancel(attempt: generation, nowMs: nowMs)
+            finishSession()
+            return
+        }
+        // Preserve terminal identity/authorization errors even if the scene
+        // was deactivated while the worker delivered its result.
+        if case let .failure(error) = result, !(error is CancellationError) {
+            let failure = error as? LANFailure ?? .protocolError
+            retryFailed(failure, session: session)
+            return
+        }
+        if nowMs >= plan.deadlineMs {
+            expireRecovery(session, stage: .preparing)
+            return
+        }
+        if interrupted || isInactive || isInBackground {
+            // Never play parameters received while inactive. Ask Rust for the
+            // next eligible attempt without resetting its deadline.
+            retryFailed(.network, session: session)
+            return
+        }
+        guard case let .success(launch) = result else {
+            session.cancel(attempt: generation, nowMs: nowMs)
+            finishSession()
+            return
+        }
+        recoveryPlan?.stage = .waitingForFrame
+        do {
+            try start(launch, session: session, generation: generation, target: target, onFirstFrame: nil)
+        } catch {
+            session.cancel(attempt: generation, nowMs: nowMs)
+            recoveryError = nowMs >= plan.deadlineMs ? Self.expiredMessage : "未能重新启动播放器，请重新进入桌面。"
+            finishSession()
+        }
+    }
+
+    private func retryFailed(_ failure: LANFailure, session: AppleClientSession) {
+        let action = session.preparationFailed(attempt: generation, nowMs: nowMs, kind: failure.recoveryKind)
+        if scheduleRecovery(action, session.snapshot(attempt: generation)) { return }
+        recoveryError = action == .expired ? Self.expiredMessage : failure.errorDescription
+        finishSession()
     }
 }
