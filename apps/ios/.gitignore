@@ -6,3 +6,6 @@ DerivedData/
 *.xcresult/
 *.ipa
 *.mobileprovision
+*.p8
+*.provisionprofile
+*.xcconfig.local
