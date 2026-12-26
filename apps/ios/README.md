@@ -19,7 +19,32 @@ xcodebuild build -project apps/ios/FlashLink.xcodeproj -scheme FlashLink \
   -configuration Release -destination 'generic/platform=iOS' CODE_SIGNING_ALLOWED=NO
 ```
 
-以上两次 xcodebuild 只验证编译链接。真机安装时打开 [FlashLink.xcodeproj](FlashLink.xcodeproj)，选中 FlashLink target，在 Signing & Capabilities 中选择团队并配置可用的 Bundle ID，选择设备后运行。工程默认使用 `io.github.ricardomin.flashlink`，没有写入团队、证书或描述文件。更换应用标识可能使测试设备无法读取原有钥匙串项目。正式分发前还需准备无透明通道的商店图标、签名和 TestFlight 配置。
+以上两次 xcodebuild 只验证编译链接。运行模拟器时请使用 Xcode 的本机签名，保留模拟器的应用标识权限。直接安装无签名包可能导致首页无法访问钥匙串。
+
+Debug 和 Release 默认使用 `com.ricardomin.flashlink` 和自动签名。真机安装时在 [FlashLink.xcodeproj](FlashLink.xcodeproj) 的 Signing & Capabilities 中选择自己的团队和可用的应用标识。更换应用标识可能使测试设备无法读取旧的钥匙串项目。请勿提交本机团队设置、证书或描述文件。
+
+### TestFlight 内部测试
+
+使用满足 [Apple 上传要求](https://developer.apple.com/support/upcoming-requirements/) 的正式版 Xcode 和 iOS SDK，保留 iOS 16 部署目标。在 App Store Connect 核对 iOS 版本和已上传的构建号。以下命令从仓库根目录执行，团队和构建号通过本地环境变量传入。自动签名可能创建证书和描述文件，执行前请确认团队和权限。
+
+```bash
+xcodebuild archive -project apps/ios/FlashLink.xcodeproj -scheme FlashLink \
+  -configuration Release -destination 'generic/platform=iOS' \
+  -archivePath "$PWD/target/FlashLink.xcarchive" \
+  DEVELOPMENT_TEAM="${DEVELOPMENT_TEAM:?}" CURRENT_PROJECT_VERSION="${BUILD_NUMBER:?}" \
+  -allowProvisioningUpdates
+```
+
+如果团队尚未登记真机，自动签名可能无法生成开发描述文件。仅发布内测时，可为现有 App ID 和本机 Apple Distribution 证书[创建 App Store Connect 描述文件](https://developer.apple.com/help/account/provisioning-profiles/create-an-app-store-provisioning-profile/)并安装。将上面命令的最后一行替换为以下参数，`PROFILE_NAME` 取已安装的描述文件名称。
+
+```bash
+  CODE_SIGN_STYLE=Manual CODE_SIGN_IDENTITY="Apple Distribution" \
+  PROVISIONING_PROFILE_SPECIFIER="${PROFILE_NAME:?}"
+```
+
+在 Organizer 检查归档的签名、版本和构建号，执行 Validate App。仅供内部使用的构建选择 **TestFlight Internal Only**。应用包含独立于系统的加密实现，需按 [Apple 的出口合规问题](https://developer.apple.com/help/app-store-connect/test-a-beta-version/provide-export-compliance-information-for-beta-builds/) 核实申报。等待处理完成后，在 TestFlight 检查内部组能否安装该构建。
+
+商店图标使用 [满幅背景](../../design/icon/flashlink-adaptive-background.svg) 和 [彩色字形](../../design/icon/flashlink-glyph-color.svg)，导出为 1024×1024 的 RGB PNG，由系统应用圆角。更新依赖后复核归档内的 [隐私清单](FlashLink/PrivacyInfo.xcprivacy)，包括应用偏好、手势计时和 Rust 运行时的文件元数据访问。
 
 ### 在 Xcode 预览界面
 
