@@ -16,7 +16,7 @@ public final class FlashLinkAudioOutputTest {
         }, () -> {
             assert extra == -6 && !atLimit;
             return false;
-        });
+        }, () -> 0);
         output.play(block, atLimit ? 40 : 35);
         assert calls[0] == 2; // No spinning on a full or dead track.
         String summary = output.summary();
@@ -70,6 +70,66 @@ public final class FlashLinkAudioOutputTest {
         closing[0].play(block, 0);
         closing[0].play(block, 0);
         assert calls[0] == 3 && closing[0].summary().endsWith("audio_unwritten_frames=0");
+    }
+
+    private static void fallingBacklog(int channels, int ms) {
+        int[] calls = {0};
+        int frames = 48 * ms;
+        short[] block = new short[frames * channels]; // Same JNI buffer, new contents on each callback.
+        FlashLinkAudioOutput output = new FlashLinkAudioOutput(channels, (pcm, offset, length, blocking) -> {
+            assert pcm == block && offset == 0 && length == block.length;
+            assert pcm[0] == (calls[0] == 1 ? 40 - ms : 40);
+            assert blocking == (calls[0] == 1);
+            calls[0]++;
+            return length;
+        }, () -> { throw new AssertionError(); });
+        // Overshooting must neither use up the first write at 40 ms nor rearm it.
+        for (int pending : new int[]{40 + 2 * ms, 40 + ms, 40, 40 + ms, 40, 40, 40 - ms, 40 + ms, 40}) {
+            block[0] = (short) pending;
+            output.play(block, pending);
+        }
+        assert calls[0] == 3;
+        assert output.summary().contains("audio_backlog_skips=6 audio_boundary_saved=2");
+        assert output.summary().endsWith("audio_unwritten_frames=" + 6 * frames);
+    }
+
+    private static void busyBoundary(int result) {
+        short[] block = new short[480];
+        int[] calls = {0}, attempts = {0};
+        FlashLinkAudioOutput output = new FlashLinkAudioOutput(2, (pcm, offset, length, blocking) -> {
+            calls[0]++;
+            if (pcm[0] == 1) {
+                assert blocking == (result != -6);
+                return length;
+            }
+            assert !blocking;
+            if (offset != 0) assert offset == 240 && length == 240;
+            return offset == 0 ? result : 0;
+        }, () -> ++attempts[0] == 1, () -> 0);
+        for (int pending : new int[]{45, 40, 40, 45, 40}) output.play(block, pending);
+        assert calls[0] == (result > 0 ? 2 : 1) && attempts[0] == 0;
+        block[0] = 1;
+        output.play(block, 35);
+        assert attempts[0] == (result == -6 ? 1 : 0);
+        assert calls[0] == (result > 0 ? 3 : 2);
+        assert output.summary().endsWith("audio_unwritten_frames=" + (1200 - Math.max(0, result) / 2));
+    }
+
+    private static void tailDeadline(long elapsedNs, boolean expired) {
+        long[] now = {0};
+        int[] calls = {0};
+        FlashLinkAudioOutput output = new FlashLinkAudioOutput(2, (pcm, offset, length, blocking) -> {
+            calls[0]++;
+            if (blocking) {
+                now[0] += elapsedNs;
+                return 240;
+            }
+            assert offset == 240 && length == 240;
+            return length;
+        }, () -> { throw new AssertionError(); }, () -> now[0]);
+        output.play(new short[480], 35);
+        assert calls[0] == (expired ? 1 : 2);
+        assert output.summary().endsWith("audio_unwritten_frames=" + (expired ? 120 : 0));
     }
 
     private static void deadTrack(int channels, int frames, boolean partial) {
@@ -183,6 +243,8 @@ public final class FlashLinkAudioOutputTest {
 
     public static void main(String[] args) {
         for (int channels : new int[]{2, 4, 6, 8}) {
+            fallingBacklog(channels, 5);
+            fallingBacklog(channels, 10);
             for (int frames : new int[]{240, 480}) {
                 deadTrack(channels, frames, false);
                 deadTrack(channels, frames, true);
@@ -193,6 +255,9 @@ public final class FlashLinkAudioOutputTest {
             }
         }
         backlog();
+        for (int result : new int[]{0, 240, -2, -6}) busyBoundary(result);
+        tailDeadline(4_999_999L, false);
+        tailDeadline(5_000_000L, true);
         failedAndInterruptedWrites();
         failedRebuildAndCooldown();
         backlogAndSlowRebuild();
