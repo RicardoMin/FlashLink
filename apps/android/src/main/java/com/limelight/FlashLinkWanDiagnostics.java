@@ -5,24 +5,11 @@ import android.content.Context;
 import android.content.SharedPreferences;
 import android.os.SystemClock;
 
-import org.json.JSONException;
-import org.json.JSONObject;
-
-import java.util.Arrays;
 import java.util.HashSet;
-import java.util.Locale;
 import java.util.Set;
 
-/** One local, copyable report. Only protocol milestones and candidate classes leave this class. */
+/** One local, copyable report. Only bounded status and protocol metrics are recorded. */
 final class FlashLinkWanDiagnostics {
-    private static final Set<String> NATIVE_STAGES = new HashSet<>(Arrays.asList(
-            "remote_applying", "remote_applied", "remote_rejected", "local_published",
-            "ice_checking", "ice_connected", "ice_completed", "ice_failed", "ice_disconnected", "ice_closed",
-            "peer_connecting", "peer_connected", "peer_failed", "peer_disconnected", "peer_closed",
-            "channels_open", "negotiation_timeout", "selected_pair_missing", "direct_rejected",
-            "ice_peer_request_received", "ice_pair_response_received", "ice_pair_check_failed",
-            "ice_peer_check_sent", "ice_peer_check_send_failed", "stun_primary_observed",
-            "stun_alternate_observed", "stun_mapping_same", "stun_mapping_changed"));
     private final SharedPreferences prefs;
     private final String key, header;
     private final long started = SystemClock.elapsedRealtime();
@@ -75,10 +62,6 @@ final class FlashLinkWanDiagnostics {
                 "FlashLink android\npath=" + path + " transport=native fallback=none\n").apply();
     }
 
-    synchronized String failureMessage() {
-        return FlashLinkWanProbe.failureMessage(seen);
-    }
-
     // Java callers pass fixed stage names or bounded protocol status codes.
     synchronized void mark(String event) {
         if (seen.size() >= 80 || !seen.add(event)) return;
@@ -98,40 +81,5 @@ final class FlashLinkWanDiagnostics {
             // A stopped reader from an older attempt can finish after the user taps Retry.
             if (prefs.getString(key, "").startsWith(header)) prefs.edit().putString(key, report + live).apply();
         }
-    }
-
-    private static String type(String raw) {
-        switch (raw) {
-            case "host": case "srflx": case "prflx": case "relay": return raw;
-            default: return "unknown";
-        }
-    }
-
-    private static String family(String raw) {
-        switch (raw.toLowerCase(Locale.ROOT)) {
-            case "ipv4": return "ipv4";
-            case "ipv6": return "ipv6";
-            default: return "unknown";
-        }
-    }
-
-    private static String candidate(JSONObject item, String typeKey, String familyKey) {
-        return type(item.optString(typeKey)) + "/" + family(item.optString(familyKey));
-    }
-
-    void nativeEvent(String line) {
-        if (line.length() > 512 || !line.startsWith("{")) return;
-        try {
-            JSONObject item = new JSONObject(line);
-            if ("wan_trace".equals(item.optString("event"))) {
-                String stage = item.optString("stage");
-                if (NATIVE_STAGES.contains(stage)) mark(stage);
-                else if ("local_candidate".equals(stage) || "remote_candidate".equals(stage))
-                    mark(stage + " " + candidate(item, "type", "family"));
-            } else if ("connected".equals(item.optString("event"))) {
-                mark("selected local=" + candidate(item, "local_candidate", "local_family")
-                        + " remote=" + candidate(item, "remote_candidate", "remote_family"));
-            }
-        } catch (JSONException ignored) { }
     }
 }

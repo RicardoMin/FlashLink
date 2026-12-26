@@ -674,11 +674,6 @@ pub fn http_status(error: &io::Error) -> Option<u16> {
         .map(|s| s.0)
 }
 
-pub fn legacy_poll_required(error: &io::Error) -> bool {
-    // Never interpret an authentication failure as an unsupported operation.
-    http_status(error) == Some(400)
-}
-
 /// Safe to display or copy. Never forward a transport error's raw text,
 /// which can include the server address or certificate information.
 pub fn failure_category(error: &io::Error) -> String {
@@ -961,15 +956,6 @@ mod tests {
             let response = read_response(wire.as_bytes()).unwrap().unwrap();
             assert_eq!(response.offer().session, "session-1");
         }
-    }
-
-    #[test]
-    fn only_bad_request_can_trigger_a_legacy_poll() {
-        assert!(legacy_poll_required(&io::Error::other(HttpStatus(400))));
-        for status in [401, 403, 429, 500] {
-            assert!(!legacy_poll_required(&io::Error::other(HttpStatus(status))));
-        }
-        assert!(!legacy_poll_required(&io::Error::other("TLS error")));
     }
 
     #[test]

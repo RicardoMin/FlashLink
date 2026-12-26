@@ -1,0 +1,10 @@
+--- a/crates/host-core/examples/quic_probe.rs
++++ b/crates/host-core/examples/quic_probe.rs
+@@ -45,4 +45,7 @@
+     }
+     for port in [base + 9, base + 10, base + 11] {
++        if port != base + 11 && env::var_os("FLASHLINK_TEST_VIDEO").is_some() {
++            continue;
++        }
+         let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, port))?;
+         thread::spawn(move || {

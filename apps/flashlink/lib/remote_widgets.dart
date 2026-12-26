@@ -113,7 +113,6 @@ class RemoteSessionDetails extends StatelessWidget {
     };
     final carrier = switch (session.transport) {
       'quic-v2' => 'QUIC v2',
-      'bridge-v1' => '兼容桥',
       'native' => '原生直连',
       _ => null,
     };

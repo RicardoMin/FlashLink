@@ -33,6 +33,8 @@ def check_android_player(build):
     main = build["PLAYER"] / "app/src/main"
     check_backup_rules(main)
     for source in (main, build["ANDROID"] / "src/main"):
+        if any(source.rglob("libwan_bridge.so")):
+            raise ValueError(f"Retired WAN executable in Android source set: {source}")
         icons = sorted(path for path in (source / "res").rglob("*")
                        if path.is_file() and path.stem in build["MOONLIGHT_BRAND_RESOURCES"])
         if icons:

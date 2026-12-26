@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-3.0-only
-"""Replay identical *offered* frame loads through the bridge and two QUIC builds."""
+"""Replay identical *offered* frame loads through two QUIC builds."""
 
 import argparse
 import csv
@@ -18,17 +18,16 @@ VIDEO = ("dropped_queue_full", "dropped_expired", "dropped_congestion",
          "dropped_oversize", "peak_queued_packets", "max_queue_wait_us")
 
 
-def compare(baseline, candidate, bridge, output, rounds, seconds):
+def compare(baseline, candidate, output, rounds, seconds):
     writer = None
     for i in range(rounds):
         for profile, (delay, jitter, loss, limit, burst) in PROFILES.items():
             target = "paired-quic" if profile == "local" else "wan-tunnel"
-            builds = [("baseline", baseline, target), ("candidate", candidate, target),
-                      ("bridge", candidate, "legacy-bridge")]
+            builds = [("baseline", baseline), ("candidate", candidate)]
             offset = i % len(builds)
-            for build, exe, mode in builds[offset:] + builds[:offset]:
+            for build, exe in builds[offset:] + builds[:offset]:
                 print(i + 1, profile, build, flush=True)
-                command = [str(exe), "--target", mode, "--bridge-bin", str(bridge),
+                command = [str(exe), "--target", target,
                            "--seconds", str(seconds), "--packet-bytes", "1152",
                            "--video-mbps", "40.93", "--burst-factor", str(burst),
                            "--frame-deadline-ms", "50", "--seed", str(120 + i)]
@@ -37,7 +36,7 @@ def compare(baseline, candidate, bridge, output, rounds, seconds):
                                     "--loss-pct", str(loss), "--bandwidth-kbps", str(limit)])
                 result = json.loads(subprocess.check_output(command, timeout=seconds + 60))
                 expected = 60 * seconds
-                if (result["target"] != mode or result["seed"] != 120 + i
+                if (result["target"] != target or result["seed"] != 120 + i
                         or result["burst_factor"] != burst or result["video_expected_frames"] != expected
                         or result["video_expected_packets"] != 74 * expected
                         or not 0 <= result["video_ontime_frames"] <= result["video_complete_frames"] <= expected
@@ -45,10 +44,10 @@ def compare(baseline, candidate, bridge, output, rounds, seconds):
                         <= result["video_sent_packets"] <= 74 * expected):
                     raise ValueError("Inconsistent benchmark result")
                 video = result.pop("host_video")
-                if (video is None) != (build == "bridge"):
+                if video is None:
                     raise ValueError("Unexpected transport counters")
                 row = {"round": i + 1, "profile": profile, "build": build, **result}
-                row.update({"host_video_" + key: (video or {}).get(key) for key in VIDEO})
+                row.update({"host_video_" + key: video[key] for key in VIDEO})
                 if writer is None:
                     writer = csv.DictWriter(output, fieldnames=row, lineterminator="\n")
                     writer.writeheader()
@@ -58,7 +57,7 @@ def compare(baseline, candidate, bridge, output, rounds, seconds):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    for name in ("baseline", "candidate", "bridge", "output"):
+    for name in ("baseline", "candidate", "output"):
         parser.add_argument(name, type=Path)
     parser.add_argument("--rounds", type=int, default=3)
     parser.add_argument("--seconds", type=int, default=5)
@@ -67,4 +66,4 @@ if __name__ == "__main__":
         parser.error("Use positive rounds and seconds")
     with args.output.open("x", encoding="utf-8", newline="") as stream:
         compare(args.baseline.resolve(strict=True), args.candidate.resolve(strict=True),
-                args.bridge.resolve(strict=True), stream, args.rounds, args.seconds)
+                stream, args.rounds, args.seconds)

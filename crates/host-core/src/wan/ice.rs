@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 //! Gathering cannot stall the roster supervisor and
 //! the signing identity never leaves that supervisor.
-use super::{direct, Backend, BridgePurpose, Session, SessionControls, Trace};
+use super::{direct, BridgePurpose, Session, SessionControls, Trace};
 use flashlink_wan_signaling::{fingerprint, ice, Envelope, Operation};
 use flashlink_wan_tunnel::{
     ice_agent::Agent, parse_fingerprint, HostBridge, HostBridgeConfig, Identity, NetworkIce,
@@ -300,9 +300,7 @@ impl Endpoint {
             purpose,
             drain_until: None,
             listener,
-            backend: Backend::Quic(Box::new(direct::Bridge::gathering(
-                runtime, permit, pending, mode,
-            ))),
+            tunnel: direct::Bridge::gathering(runtime, permit, pending, mode),
             answered: false,
             posting: false,
             next_post: started,

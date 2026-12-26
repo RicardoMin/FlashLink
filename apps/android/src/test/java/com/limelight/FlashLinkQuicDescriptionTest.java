@@ -26,71 +26,69 @@ public final class FlashLinkQuicDescriptionTest {
 
     private static void quicOnlyHost() {
         HashMap<String, Object> fields = new HashMap<>();
-        assert !FlashLinkQuicDescription.hostQuicOnly(fields::get);
+        FlashLinkQuicDescription.validateHost(fields::get);
         fields.put("pairedQuicOnlyV1", false);
-        assert !FlashLinkQuicDescription.hostQuicOnly(fields::get);
+        FlashLinkQuicDescription.validateHost(fields::get);
         fields.put("pairedQuicOnlyV1", true);
-        rejects(() -> FlashLinkQuicDescription.hostQuicOnly(fields::get));
+        rejects(() -> FlashLinkQuicDescription.validateHost(fields::get));
         String[] required = {"pairedQuicIceV1", "pairedQuicIceTurnV1", "clientTurnSupported", "relaySupported"};
         for (String key : required) fields.put(key, true);
-        assert FlashLinkQuicDescription.hostQuicOnly(fields::get);
+        FlashLinkQuicDescription.validateHost(fields::get);
         for (String key : required) {
             fields.remove(key);
-            rejects(() -> FlashLinkQuicDescription.hostQuicOnly(fields::get));
+            rejects(() -> FlashLinkQuicDescription.validateHost(fields::get));
             for (Object bad : new Object[]{false, "true", 1, new Object()}) {
                 fields.put(key, bad);
-                rejects(() -> FlashLinkQuicDescription.hostQuicOnly(fields::get));
+                rejects(() -> FlashLinkQuicDescription.validateHost(fields::get));
             }
             fields.put(key, true);
         }
         fields.put("pairedQuicOnlyV1", "true");
-        rejects(() -> FlashLinkQuicDescription.hostQuicOnly(fields::get));
+        rejects(() -> FlashLinkQuicDescription.validateHost(fields::get));
         fields.remove("pairedQuicOnlyV1");
-        assert !FlashLinkQuicDescription.hostQuicOnly(fields::get);
+        FlashLinkQuicDescription.validateHost(fields::get);
         fields.put("pairedQuicAudioV1", "true");
-        rejects(() -> FlashLinkQuicDescription.hostQuicOnly(fields::get));
+        rejects(() -> FlashLinkQuicDescription.validateHost(fields::get));
         fields.put("pairedQuicAudioV1", true);
-        assert !FlashLinkQuicDescription.hostQuicOnly(fields::get);
+        FlashLinkQuicDescription.validateHost(fields::get);
         for (String key : required) {
             fields.remove(key);
-            rejects(() -> FlashLinkQuicDescription.hostQuicOnly(fields::get));
+            rejects(() -> FlashLinkQuicDescription.validateHost(fields::get));
             fields.put(key, true);
         }
         fields.put("relaySupported", "false");
-        rejects(() -> FlashLinkQuicDescription.hostQuicOnly(fields::get));
+        rejects(() -> FlashLinkQuicDescription.validateHost(fields::get));
+        fields.clear();
+        fields.put(Wire.ICE.flag, true);
+        FlashLinkQuicDescription.validateHost(fields::get);
+        for (String key : new String[]{Wire.DIRECT.flag, Wire.TURN.flag, "clientTurnSupported", "relaySupported"}) {
+            fields.put(key, "false");
+            rejects(() -> FlashLinkQuicDescription.validateHost(fields::get));
+            fields.remove(key);
+        }
     }
 
     private static void pairing() {
         HashMap<String, Object> fields = new HashMap<>();
-        for (boolean bridge : new boolean[] {true, false}) {
-            fields.clear();
-            assert FlashLinkQuicDescription.pairing(fields::get, true, bridge, false)
-                    == (bridge ? FlashLinkQuicDescription.PairTransport.BRIDGE
-                               : FlashLinkQuicDescription.PairTransport.UNAVAILABLE);
-            fields.put("pairQuicOnlyV1", true);
-            String[] flags = {"pairQuicV1", "clientTurnSupported", "relaySupported"};
-            for (String key : flags) {
-                rejects(() -> FlashLinkQuicDescription.pairing(fields::get, true, bridge, false));
-                fields.put(key, true);
-            }
-            assert FlashLinkQuicDescription.pairing(fields::get, true, bridge, false)
-                    == FlashLinkQuicDescription.PairTransport.QUIC;
-            assert FlashLinkQuicDescription.pairing(fields::get, false, bridge, false)
-                    == FlashLinkQuicDescription.PairTransport.UNAVAILABLE;
-            assert FlashLinkQuicDescription.pairing(fields::get, true, bridge, true)
-                    == FlashLinkQuicDescription.PairTransport.UNAVAILABLE;
-            fields.remove("pairQuicOnlyV1");
-            assert FlashLinkQuicDescription.pairing(fields::get, true, bridge, false)
-                    == FlashLinkQuicDescription.PairTransport.QUIC;
-            assert FlashLinkQuicDescription.pairing(fields::get, true, bridge, true)
-                    == (bridge ? FlashLinkQuicDescription.PairTransport.BRIDGE
-                               : FlashLinkQuicDescription.PairTransport.UNAVAILABLE);
-            for (String key : new String[]{"pairQuicOnlyV1", "pairQuicV1", "clientTurnSupported", "relaySupported"}) {
-                fields.put(key, "true");
-                rejects(() -> FlashLinkQuicDescription.pairing(fields::get, true, bridge, true));
-                fields.put(key, true);
-            }
+        assert !FlashLinkQuicDescription.supportsPairing(fields::get);
+        fields.put("pairQuicOnlyV1", true);
+        for (String key : new String[]{"pairQuicV1", "clientTurnSupported", "relaySupported"}) {
+            rejects(() -> FlashLinkQuicDescription.supportsPairing(fields::get));
+            fields.put(key, true);
         }
+        assert FlashLinkQuicDescription.supportsPairing(fields::get);
+        fields.remove("pairQuicOnlyV1");
+        assert FlashLinkQuicDescription.supportsPairing(fields::get);
+        for (String key : new String[]{"pairQuicOnlyV1", "pairQuicV1", "clientTurnSupported", "relaySupported"}) {
+            fields.put(key, "true");
+            rejects(() -> FlashLinkQuicDescription.supportsPairing(fields::get));
+            fields.put(key, true);
+        }
+        assert FlashLinkQuicDescription.answerPauseMillis(1) == 150;
+        assert FlashLinkQuicDescription.answerPauseMillis(2) == 350;
+        assert FlashLinkQuicDescription.answerPauseMillis(3) == 650;
+        assert FlashLinkQuicDescription.answerPauseMillis(4) == 1150;
+        assert FlashLinkQuicDescription.answerPauseMillis(50) == 1150;
         for (Wire wire : new Wire[]{Wire.ICE, Wire.TURN}) {
             String token = wire == Wire.TURN ? "ice-turn-udp" : "ice-udp";
             String answer = "FlashLink-QUIC/1 answer quic-v2 " + token + " " + HASH + " 47989\r\nICE";

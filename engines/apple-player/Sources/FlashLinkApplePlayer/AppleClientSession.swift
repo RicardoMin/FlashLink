@@ -81,7 +81,6 @@ public enum AppleSessionLinkPath: Sendable, Equatable {
 
 public enum AppleSessionCarrier: Sendable, Equatable {
     case native
-    case bridgeV1
     case quicV2
 }
 
@@ -221,7 +220,6 @@ public struct AppleSessionSnapshot: Sendable, Equatable {
         let decodedCarrier: AppleSessionCarrier
         switch carrier {
         case FL_CLIENT_CARRIER_NATIVE: decodedCarrier = .native
-        case FL_CLIENT_CARRIER_BRIDGE_V1: decodedCarrier = .bridgeV1
         case FL_CLIENT_CARRIER_QUIC_V2: decodedCarrier = .quicV2
         default: return nil
         }

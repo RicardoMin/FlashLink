@@ -293,13 +293,11 @@ final class PlaybackPreferences {
     this.relayBitrateKbps,
     this.autoBitrate = false,
     this.audioRoute,
-    this.compatibilityMode,
   });
   final int width, height, fps, bitrateKbps;
   final bool autoBitrate;
   final int? relayBitrateKbps;
   final String? audioRoute;
-  final bool? compatibilityMode;
 
   static PlaybackPreferences? mobile(Map? row) {
     if (row == null) return null;
@@ -333,6 +331,5 @@ final class PlaybackPreferences {
         if (audioRoute == 'controller') '本机播放',
         if (audioRoute == 'both') '两端播放',
         if (audioRoute == 'host') '被控端播放',
-        if (compatibilityMode != null) compatibilityMode! ? '兼容模式' : '自动选路',
       ].join(' · ');
 }

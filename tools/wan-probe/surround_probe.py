@@ -151,7 +151,6 @@ def main():
     parser.add_argument("--legacy-peer", choices=("host", "client"),
                         help="supply the matching old probe binary and assert no audio fragmentation")
     args = parser.parse_args()
-    args.quic_only = True
     ip = ipaddress.IPv4Address(args.ip)
     if not ip.is_private or ip.is_loopback or ip.is_unspecified:
         parser.error("expected a private interface on this machine")

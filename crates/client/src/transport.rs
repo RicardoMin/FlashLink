@@ -18,7 +18,6 @@ pub enum Path {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Carrier {
     Native,
-    BridgeV1,
     QuicV2,
 }
 
@@ -26,7 +25,6 @@ impl Carrier {
     pub fn name(self) -> &'static str {
         match self {
             Self::Native => "native",
-            Self::BridgeV1 => "bridge-v1",
             Self::QuicV2 => "quic-v2",
         }
     }

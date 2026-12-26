@@ -3,21 +3,10 @@ package com.limelight;
 
 import java.net.URI;
 import java.security.cert.CertificateException;
-import java.util.Set;
 import javax.net.ssl.SSLException;
 
 final class FlashLinkWanProbe {
     private FlashLinkWanProbe() {}
-
-    static String routeLabel(String route) {
-        switch (route) {
-            case "relay": return "自建 TURN 中继";
-            case "ipv6": return "IPv6 直连";
-            case "ipv4": return "IPv4 直连";
-            case "direct": return "P2P 直连";
-            default: return "跨网连接";
-        }
-    }
 
     static boolean tryKnownAddresses(boolean retryWithIce, FlashLinkTurn turn) {
         return FlashLinkSession.tryAddresses(retryWithIce, turn != null && turn.relayOnly);
@@ -95,25 +84,7 @@ final class FlashLinkWanProbe {
         return direct && (turn == null || !turn.relayOnly);
     }
 
-    static String offer(String sdp, boolean usingPersonalTurn) {
-        if (!usingPersonalTurn) return sdp;
-        return sdp + (sdp.endsWith("\n") ? "" : "\r\n") + "a=x-flashlink-relay:1\r\na=x-flashlink-client-turn:1\r\n";
-    }
-
-    // Only the phone has a personal TURN allocation. An answer containing a relay
-    // address would let a legacy host send traffic through its own relay.
-    static boolean hasRelayCandidate(String sdp) {
-        String prefix = "a=candidate:";
-        for (String raw : sdp.split("\n")) {
-            String line = raw.trim();
-            if (!line.regionMatches(true, 0, prefix, 0, prefix.length())) continue;
-            String[] fields = line.split("\\s+", 9);
-            if (fields.length >= 8 && "relay".equalsIgnoreCase(fields[7])) return true;
-        }
-        return false;
-    }
-
-    /** Only an explicitly configured STUN destination can be passed to the bridge. */
+    /** Only an explicitly configured STUN destination can be passed to ICE. */
     static String checkedAlternate(String primary, String value) {
         if (value.isEmpty()) return "";
         URI first = stunUri(primary), second = stunUri(value);
@@ -134,32 +105,5 @@ final class FlashLinkWanProbe {
             throw new IllegalArgumentException("Invalid STUN endpoint");
         }
         return uri;
-    }
-
-    /** Describe only the milestones observed on this phone in this signed session. */
-    static String failureMessage(Set<String> events) {
-        if (events.contains("relay_required") && !(events.contains("ice_connected") || events.contains("ice_completed"))
-                && (!events.contains("offer_collected") || events.contains("ice_failed") || events.contains("peer_failed")
-                    || events.contains("negotiation_timeout") || events.contains("CHANNEL_timeout"))) {
-            return "已设为始终使用自建中继，此次未能通过它连接。请检查 TURN 地址、凭据、UDP 监听端口和中继端口段。";
-        }
-        if (!events.contains("offer_collected") && events.contains("host_online") && events.contains("relay_custom_configured"))
-            return "手机未能收集连接地址。请检查自建 TURN 的地址、凭据和 UDP 网络。";
-        if (events.contains("remote_rejected"))
-            return "电脑应答已通过验签，但手机的连接引擎无法应用其中的连接信息。";
-        if (!events.contains("remote_applied") || !(events.contains("ice_failed")
-                || events.contains("negotiation_timeout") || events.contains("CHANNEL_timeout"))) return null;
-        if (events.contains("ice_connected") || events.contains("ice_completed"))
-            return "两端已找到可用的网络路径，但串流通道未能打开。请重试或复制最近跨网诊断。";
-        if (events.contains("relay_custom_configured"))
-            return "未能建立跨网通道。请检查自建 TURN 的地址、用户名和密码，并确认服务器已放行 UDP 监听端口和中继端口段。";
-        if (events.contains("relay_custom_unsupported"))
-            return "直连未成功。请更新电脑端和协调服务，以使用已配置的自建 TURN 中继。";
-        String next = "可更换网络重试，或在「高级连接设置」配置「自建 TURN 中继」。";
-        if (events.contains("ice_peer_request_received") || events.contains("ice_pair_response_received"))
-            return "手机收到了电脑的探测回应，但未能建立直连。" + next;
-        if (events.contains("ice_peer_check_send_failed") && !events.contains("ice_peer_check_sent"))
-            return "手机发送直连探测时发生网络错误。" + next;
-        return "未能建立 P2P 直连，手机没有收到电脑的有效探测或回应。" + next;
     }
 }

@@ -464,6 +464,9 @@ fn c_abi_lifecycle_switches_recovery_and_stale_attempt_isolation() {
         assert!(a2 > a1);
         assert_eq!(fl_client_session_authorizing(req, a2), 0); // No re-auth during switch
         assert_eq!(fl_client_session_snapshot(req, a1, &mut snap), 0); // Stale snapshot rejected
+        // Retired transport tags cannot report a live connection. The same
+        // attempt may report its actual authenticated QUIC path afterwards.
+        assert_eq!(fl_client_session_open_link(req, a2, 3, 45, b"relay".as_ptr(), 5), 0);
         assert_eq!(fl_client_session_open_link(req, a2, 3, 45, b"ice_direct".as_ptr(), 10), -1);
         assert_eq!(fl_client_session_event(req, a2, 2, 100, 0), -1); // FirstFrame commits route
         assert_eq!(fl_client_session_snapshot(req, a2, &mut snap), 1);

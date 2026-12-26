@@ -35,45 +35,26 @@ RELEASE_FILES = {
 
 
 class RuntimeAssets(unittest.TestCase):
-    def test_bridge_free_package_needs_a_separate_output(self):
-        argv = ["bundle.py", "--engine-dir", ".", "--no-legacy-bridge"]
-        with mock.patch("sys.argv", argv), mock.patch("sys.stderr", new_callable=io.StringIO) as errors:
-            with self.assertRaises(SystemExit):
-                bundle.main()
-        self.assertIn("requires an explicit --output", errors.getvalue())
-
-    def test_native_ice_only_build_ignores_leftover_bridge_and_licenses(self):
+    def test_native_ice_build_includes_matching_notices(self):
         with tempfile.TemporaryDirectory() as folder, mock.patch.object(subprocess, "run") as run, \
                 mock.patch.object(bundle, "ROOT", Path(folder)):
             # The lightweight Windows job checks out no WAN sources. Model both
             # CMake output and source notices in the same disposable fixture.
             source = bundle.ROOT / "tools/wan-probe/native"
             source.mkdir(parents=True)
-            for name in ("libplum-session-leases", "libjuice-stun-observer", "libdatachannel-stun-observer"):
+            for name in ("libplum-session-leases", "libjuice-stun-observer"):
                 (source / f"{name}.patch").write_text(name)
             build = bundle.ROOT / "build"
             (build / "wan-licenses").mkdir(parents=True)
-            for lib in ("libjuice", "libplum", "libdatachannel", "mbedtls", "nlohmann-json", "plog", "usrsctp"):
+            for lib in ("libjuice", "libplum"):
                 (build / "wan-licenses" / f"{lib}.txt").write_text(lib)
-            stale = build / "wan_bridge.exe"
-            stale.write_bytes(b"leftover")
-            bridge, licenses = bundle.build_wan_native(build, legacy_bridge=False)
-            self.assertIsNone(bridge)
-            self.assertIn("-DFLASHLINK_LEGACY_BRIDGE=OFF", run.call_args_list[0].args[0])
+            licenses = bundle.build_wan_native(build)
             self.assertIn("ice_lab", run.call_args.args[0])
-            self.assertNotIn("wan_bridge", run.call_args.args[0])
             self.assertEqual({p.name for p in licenses}, {"libjuice.txt", "libplum.txt",
                              "libjuice-stun-observer.patch", "libplum-session-leases.patch"})
-            run.reset_mock()
-            self.assertEqual(bundle.build_wan_native(build)[0], stale)
-            self.assertIn("-DFLASHLINK_LEGACY_BRIDGE=ON", run.call_args_list[0].args[0])
-            self.assertIn("wan_bridge", run.call_args.args[0])
-            stale.unlink()
-            with self.assertRaisesRegex(ValueError, "did not produce"):
-                bundle.build_wan_native(build)
             (source / "libplum-session-leases.patch").write_bytes(b"")
             with self.assertRaisesRegex(ValueError, "libplum-session-leases"):
-                bundle.build_wan_native(build, legacy_bridge=False)
+                bundle.build_wan_native(build)
 
     def test_host_links_the_packaged_ice_runtime_without_losing_existing_flags(self):
         for key, separator in [("RUSTFLAGS", " "), ("CARGO_ENCODED_RUSTFLAGS", "\x1f")]:
@@ -86,7 +67,7 @@ class RuntimeAssets(unittest.TestCase):
 
     def setUp(self):
         binaries = {"sunshine.exe": b"engine", "sunshinesvc.exe": b"runner"}
-        self.files = runtime_assets.collect(bundle.ROOT, {"id": "fixture"}, binaries, b"wan", b"player")
+        self.files = runtime_assets.collect(bundle.ROOT, {"id": "fixture"}, binaries, b"player")
 
     def test_only_tracked_shader_set_and_managed_desktop(self):
         base = bundle.ROOT / "engines/host/src_assets/windows/assets/shaders/directx"
@@ -131,21 +112,12 @@ class RuntimeAssets(unittest.TestCase):
             for bad in (missing, {**self.files, name: b""}):
                 with self.subTest(name=name), self.assertRaises(ValueError):
                     bundle.runtime_archive(bad)
-        for name in ("zlib1.dll", "tools/Extra.DLL", "assets/web/index.html", "Assets/Box.png",
+        for name in ("extra.exe", "zlib1.dll", "tools/Extra.DLL", "assets/web/index.html", "Assets/Box.png",
                      "assets/aux.dll", "../external.dll", "assets/.. /external.dll", "flashlink-config/state.json"):
             with self.subTest(name=name), self.assertRaises(ValueError):
                 bundle.runtime_archive({**self.files, name: b"unexpected"})
             with self.subTest(msi=name), self.assertRaisesRegex(ValueError, "service runtime member"):
                 service_runtime.build_msi({**service_runtime.service_files(self.files), name: b"bad"}, "1.0.1")
-
-    def test_ice_only_archive_rejects_extra_bridge_and_still_requires_every_other_member(self):
-        self.files[runtime_assets.MSI] = b"msi"
-        with self.assertRaises(ValueError):
-            bundle.runtime_archive(self.files, legacy_bridge=False)
-        del self.files["wan_bridge.exe"]
-        for name in self.files:
-            with self.subTest(name=name), self.assertRaises(ValueError):
-                bundle.runtime_archive({k: v for k, v in self.files.items() if k != name}, legacy_bridge=False)
 
     def test_rejects_missing_or_empty_asset(self):
         with tempfile.TemporaryDirectory() as root:
@@ -210,49 +182,42 @@ class EngineBuild(unittest.TestCase):
         record, binaries = engine_manifest.verify(self.root, self.engine)
         # A later file swap cannot substitute different bytes in the archive.
         (self.engine / "sunshine.exe").write_bytes(b"replaced")
-        files = runtime_assets.collect(bundle.ROOT, record, binaries, b"wan", b"player")
+        files = runtime_assets.collect(bundle.ROOT, record, binaries, b"player")
         data = bundle.runtime_archive({**files, runtime_assets.MSI: b"msi"})
         with zipfile.ZipFile(io.BytesIO(data)) as package:
             self.assertNotIn(bundle.LEGACY_MEMBER, package.namelist())
             self.assertFalse(any(name.endswith(".patch") for name in package.namelist()))
             self.assertEqual(json.loads(package.read("Sunshine/flashlink-engine.json")), self.record)
-            self.assertEqual(package.read("Sunshine/wan_bridge.exe"), b"wan")
             self.assertEqual(package.read("Sunshine/flashlink-player.exe"), b"player")
         files = service_runtime.service_files(files)
         self.assertEqual(files["sunshine.exe"], self.binaries["sunshine.exe"])
         self.assertEqual(files["tools/sunshinesvc.exe"], self.binaries["sunshinesvc.exe"])
         self.assertEqual(json.loads(files["flashlink-engine.json"]), self.record)
 
-    def test_host_pins_only_the_bridge_in_its_own_archive(self):
-        bridge = self.root / "wan_bridge.exe"
-        bridge.write_bytes(b"bridge")
+    def test_host_links_native_ice_and_pins_player(self):
         player = self.root / "player.exe"
         player.write_bytes(b"player")
-        pin = "FLASHLINK_WAN_EXE_SHA256"
         ui = hashlib.sha256(b"ui").hexdigest()
-        for enabled in (False, True):
-            def cargo(command, *, env, **kwargs):
-                self.assertEqual(command[command.index("--features") + 1],
-                                 "native-ice" if enabled else "no-legacy-bridge")
-                if enabled:
-                    self.assertEqual(env[pin], hashlib.sha256(b"bridge").hexdigest())
-                else:
-                    self.assertNotIn(pin, env)
-                host = self.root / "host.exe"
-                host.write_bytes(self.release.read_bytes() + b"".join(
-                    value.encode() for key, value in env.items()
-                    if key.endswith("_SHA256") or key == "FLASHLINK_ENGINE_ASSET_MANIFEST"))
-                return "\n".join(json.dumps({"target": {"name": name}, "executable": str(path)})
-                                 for name, path in (("flashlink-host", host), ("portable-launcher", player)))
 
-            with self.subTest(enabled=enabled), mock.patch.object(os, "environ", {**os.environ, pin: "stale"}), \
-                    mock.patch.object(service_runtime, "build_msi", return_value=b"msi"), \
-                    mock.patch.object(subprocess, "check_output", side_effect=cargo):
-                data, _, _, inventory = bundle.build_host((self.record, self.binaries), "x86_64-pc-windows-msvc",
-                                                          ui, bridge if enabled else None, player, self.release, self.root)
-                self.assertEqual("wan_bridge.exe" in json.loads(inventory)["Sunshine/"], enabled)
-                with zipfile.ZipFile(io.BytesIO(data)) as archive:
-                    self.assertEqual("Sunshine/wan_bridge.exe" in archive.namelist(), enabled)
+        def cargo(command, *, env, **kwargs):
+            self.assertEqual(command[command.index("--features") + 1], "native-ice")
+            self.assertEqual(env["FLASHLINK_PLAYER_EXE_SHA256"], hashlib.sha256(b"player").hexdigest())
+            host = self.root / "host.exe"
+            host.write_bytes(self.release.read_bytes() + b"".join(
+                value.encode() for key, value in env.items()
+                if key.endswith("_SHA256") or key == "FLASHLINK_ENGINE_ASSET_MANIFEST"))
+            return "\n".join(json.dumps({"target": {"name": name}, "executable": str(path)})
+                             for name, path in (("flashlink-host", host), ("portable-launcher", player)))
+
+        with mock.patch.object(service_runtime, "build_msi", return_value=b"msi"), \
+                mock.patch.object(subprocess, "check_output", side_effect=cargo):
+            data, _, _, inventory = bundle.build_host((self.record, self.binaries), "x86_64-pc-windows-msvc",
+                                                      ui, player, self.release, self.root)
+            self.assertEqual(set(json.loads(inventory)["Sunshine/"]), set(runtime_assets.SOURCES))
+            with zipfile.ZipFile(io.BytesIO(data)) as archive:
+                self.assertEqual({p for p in archive.namelist() if p.endswith(".exe")},
+                                 {"Sunshine/FlashLinkStream.exe", "Sunshine/flashlink-player.exe",
+                                  "Sunshine/tools/sunshinesvc.exe"})
 
     def test_rejects_stale_source_lock_icon_and_release(self):
         for path in (self.source, self.lock, self.root / engine_manifest.BUILD_FILES[0], self.release):
@@ -325,7 +290,7 @@ class ServiceRuntime(unittest.TestCase):
     def test_runner_resolves_the_engine_without_packaging_the_ui_or_user_profile(self):
         files = runtime_assets.collect(bundle.ROOT, {"id": "fixture"},
                                        {"sunshine.exe": b"managed engine", "sunshinesvc.exe": b"service"},
-                                       b"user WAN bridge", b"client")
+                                       b"client")
         files.update({"sunshine.exe": b"portable launcher", "assets/web/index.html": b"legacy",
                       "flashlink-config/sunshine.conf": b"user config", "machine-stream.conf": b"prep_cmd = unwanted"})
         image = service_runtime.service_files(files)
@@ -374,14 +339,10 @@ class UiStaging(unittest.TestCase):
         for name, path in staged.items():
             self.assertTrue(path.is_file(), name)
 
-    def test_ice_only_package_rejects_stale_bridge_in_the_ui_overlay(self):
-        self.populate({"data/WAN_BRIDGE.exe": b"old"})
-        argv = ["bundle.py", "--engine-dir", ".", "--no-legacy-bridge",
-                "--ui-dir", str(self.release), "--output", str(self.root / "test.zip")]
-        with mock.patch("sys.argv", argv), mock.patch("sys.stderr", new_callable=io.StringIO) as errors:
-            with self.assertRaises(SystemExit):
-                bundle.main()
-        self.assertIn("Remove wan_bridge.exe", errors.getvalue())
+    def test_ui_overlay_rejects_stale_executables(self):
+        self.populate({"data/stale.EXE": b"old"})
+        with self.assertRaisesRegex(ValueError, "Unexpected executable"):
+            bundle.ui_files(self.release)
 
     def test_gui_overlay_has_valid_bounds_digest_and_files(self):
         staged = bundle.ui_files(self.release)

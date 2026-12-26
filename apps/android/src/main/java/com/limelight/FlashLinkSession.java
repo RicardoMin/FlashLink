@@ -10,6 +10,7 @@ final class FlashLinkSession {
     static { System.loadLibrary("flashlink_client"); }
     private FlashLinkSession() {}
 
+    // BRIDGE is the shared session ABI for a loopback route, independent of its carrier.
     static final int ADDRESS = 1, PUBLIC = 2, BRIDGE = 3;
     static final int FIRST = 1, MANUAL = 2, NEXT = 3, RECREATE = 4;
     static final int IDENTITY_ERROR = 0, VERIFIED = 1, REVOKED = 2;

@@ -2,8 +2,8 @@
 //! Entry point for tools/wan-probe/test_windows_pair_quic.py.
 use super::*;
 use crate::client::identity::parse_cert_pem;
-use std::env;
 use std::io::Write;
+use std::{env, fs, path::PathBuf, thread};
 
 fn command() -> String {
     let mut line = String::new();
@@ -40,31 +40,14 @@ fn windows_pair_code_probe() {
         .then(|| serde_json::from_slice::<PersonalTurnConfig>(&read("turn.json")).unwrap());
     let code = command();
     let cancel = Request::default();
-    let legacy = matches!(case.as_str(), "legacy" | "legacy_signal" | "compat");
     let start = Instant::now();
-    let result = open_pairing_session(
-        &dir,
-        &dir,
-        || {
-            assert!(legacy, "attempted an unauthorized fallback to the bridge");
-            Ok(PathBuf::from(env::var_os("FLASHLINK_TEST_BRIDGE").unwrap()))
-        },
-        &identity,
-        &code,
-        turn.as_ref(),
-        matches!(case.as_str(), "compat" | "compat_only"),
-        &cancel,
-        &|_| {
-            // The direct gather callback runs after locate, before any offer.
-            if case == "cancel" {
-                cancel.cancel();
-            }
-        },
-    );
-    if matches!(
-        case.as_str(),
-        "badpin" | "badturn" | "badcode" | "cancel" | "compat_only" | "no_common"
-    ) {
+    let result = open_pairing_session(&dir, &identity, &code, turn.as_ref(), &cancel, &|_| {
+        // The direct gather callback runs after locate, before any offer.
+        if case == "cancel" {
+            cancel.cancel();
+        }
+    });
+    if matches!(case.as_str(), "badpin" | "badturn" | "badcode" | "cancel") {
         let Err(error) = result else {
             panic!("unexpected pairing")
         };
@@ -83,7 +66,7 @@ fn windows_pair_code_probe() {
             "badcode" => assert!(
                 matches!(error, Failure::Channel(e) if e.kind == WanErrorKind::PairCodeInvalid)
             ),
-            _ => assert!(matches!(error, Failure::Setup(_))),
+            _ => unreachable!(),
         }
         println!("pair_probe rejected");
         return;
@@ -94,14 +77,7 @@ fn windows_pair_code_probe() {
         host.host_cert_der,
         parse_cert_pem(&read("host.pem")).unwrap()
     );
-    assert_eq!(
-        tunnel.link.carrier,
-        if legacy {
-            Carrier::BridgeV1
-        } else {
-            Carrier::QuicV2
-        }
-    );
+    assert_eq!(tunnel.link.carrier, Carrier::QuicV2);
     assert_eq!(tunnel.link.path == NetworkPath::Relay, case == "relay");
     assert!(!tunnel.diagnostic_summary().contains(&code));
     // A new nonce cannot locate the host with an already claimed code.
@@ -122,7 +98,7 @@ fn windows_pair_code_probe() {
         .unwrap();
         assert_eq!(certificate, host.host_cert_der);
     }
-    if !legacy {
+    {
         // A temporary client cannot expose listeners for RTSP or UDP.
         TcpListener::bind((Ipv4Addr::LOCALHOST, local + 21)).unwrap();
         for off in [9, 10, 11] {
@@ -137,9 +113,7 @@ fn windows_pair_code_probe() {
     io::stdout().flush().unwrap();
     match command().as_str() {
         "closed" => {
-            let Backend::Quic(quic) = &tunnel.backend else {
-                panic!("expected QUIC")
-            };
+            let quic = &tunnel.tunnel;
             let end = Instant::now() + Duration::from_secs(if case == "revoke" { 2 } else { 10 });
             while quic.close_reason().is_none() && Instant::now() < end {
                 thread::sleep(Duration::from_millis(20));
@@ -156,19 +130,16 @@ fn windows_pair_code_probe() {
         "authorize" => {
             drop(tunnel);
             let request = PairedRequest {
-                state_dir: &dir,
                 signal_config_dir: &dir,
                 identity: &identity,
                 host_id: &host.host_id,
                 host_cert_der: &host.host_cert_der,
                 turn: turn.as_ref(),
-                compatibility: false,
                 wait_for_registration: true,
                 cancel: &cancel,
                 progress: &|_| {},
             };
-            let paired =
-                open_paired_session(request, || panic!("unexpected bridge fallback")).unwrap();
+            let paired = open_paired_session(request).unwrap();
             assert_eq!(paired.link.carrier, Carrier::QuicV2);
             println!("pair_probe paired {}", paired.handle.local_base);
             io::stdout().flush().unwrap();

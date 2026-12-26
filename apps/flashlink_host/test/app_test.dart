@@ -755,7 +755,7 @@ void main() {
     await tester.pump();
     expect(copied, summary);
 
-    for (final transport in ['bridge-v1', null]) {
+    for (final transport in ['unknown', null]) {
       bridge.emit(SnapshotMessage(
         snapshot: live(transport, 'ice_direct', 'rtt_us=5 lost=1'),
       ));
@@ -918,7 +918,7 @@ void main() {
     await tester.pumpWidget(const SizedBox());
   });
 
-  testWidgets('WAN compatibility mode is independent of the relay policy',
+  testWidgets('WAN transport has no legacy toggle and leaves relay policy alone',
       (tester) async {
     const turn = ClientTurnInfo(configured: true, enabled: true, relayOnly: true);
     final (_, bridge) = await _pumpConnected(
@@ -929,27 +929,9 @@ void main() {
     await tester.pumpAndSettle();
     await tester.tap(find.text('远控设置'));
     await tester.pumpAndSettle();
-    expect(find.textContaining('优先使用 QUIC'), findsOneWidget);
-    await tester.ensureVisible(find.text('兼容模式'));
-    await tester.tap(find.text('兼容模式'));
-    await tester.pumpAndSettle();
-    final saved = bridge.commands.last;
-    expect(saved.type, 'client_save_stream_settings');
-    expect(saved.args['compatibility_mode'], isTrue);
-    bridge.emit(SnapshotMessage(
-      snapshot: sampleSnapshot(
-        client: ClientSnapshot(
-          turn: turn,
-          streamSettings: ClientStreamSettings.fromJson(saved.args),
-        ),
-      ),
-    ));
-    await tester.pumpAndSettle();
-    expect(find.textContaining('使用旧版通道'), findsOneWidget);
-    await tester.ensureVisible(find.text('自动（推荐）'));
-    await tester.tap(find.text('自动（推荐）'));
-    await tester.pumpAndSettle();
-    expect(bridge.commands.last.args['compatibility_mode'], isFalse);
+    expect(find.textContaining('跨网隧道使用 QUIC'), findsOneWidget);
+    expect(find.text('兼容模式'), findsNothing);
+    expect(bridge.commands.where((c) => c.type == 'client_save_stream_settings'), isEmpty);
     expect(bridge.commands.where((c) => c.type.contains('personal_turn')), isEmpty);
     await tester.pumpWidget(const SizedBox());
   });

@@ -1,4 +1,4 @@
-//! macOS state directory, managed engine discovery, and `wan_bridge` location resolution.
+//! macOS state directory and managed engine discovery.
 use flashlink_host_core::profile::Options;
 use std::path::{Path, PathBuf};
 use std::{env, io};
@@ -144,37 +144,6 @@ pub fn resolve_engine(explicit: Option<&Path>) -> Result<Engine, String> {
     }
     let exe = env::current_exe().map_err(|e| e.to_string())?;
     discover_engine(exe.parent().ok_or("主程序目录无效")?)
-}
-
-pub fn resolve_wan_bridge(engine: &Path) -> io::Result<PathBuf> {
-    if let Some(custom) = env::var_os("FLASHLINK_WAN_BRIDGE") {
-        let path = PathBuf::from(custom);
-        if is_executable_file(&path) {
-            return std::path::absolute(path);
-        }
-    }
-    let mut candidates = Vec::new();
-    if let Some(dir) = engine.parent() {
-        candidates.push(dir.join("wan_bridge"));
-    }
-    if let Ok(exe) = env::current_exe() {
-        if let Some(dir) = exe.parent() {
-            if let Some(contents) = dir.parent() {
-                candidates.push(contents.join("Helpers").join("wan_bridge"));
-            }
-            candidates.push(dir.join("wan_bridge"));
-        }
-    }
-    candidates.push(PathBuf::from("target/wan-probe-macos/wan_bridge"));
-    for candidate in candidates {
-        if is_executable_file(&candidate) {
-            return std::path::absolute(candidate);
-        }
-    }
-    Err(io::Error::new(
-        io::ErrorKind::NotFound,
-        "未找到 macOS 跨网桥接组件 wan_bridge（局域网串流不受影响）。",
-    ))
 }
 
 #[cfg(test)]

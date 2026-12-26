@@ -33,7 +33,7 @@ STAGES = ("locate_ms", "capabilities_ms", "gather_ms", "offer_ms", "answer_ms",
 
 def stage_times(fields, ready_ms, silent):
     """Only successful paired QUIC rooms expose ICE and handshake timings."""
-    expected = set(STAGES[:-1]) if fields["transport"] == "quic-v2" else {"locate_ms"}
+    expected = set(STAGES[:-1])
     if silent:
         expected.add("direct_attempt_ms")
     elapsed = int(fields["tunnel_ready_ms"])
@@ -111,6 +111,17 @@ def ipv6_turn_listener(ip, port):
                 worker.result()
 
 
+def client_env(case, folder, port, stun, server, peer):
+    profile = folder / "client-profile.json"
+    profile.write_text(json.dumps({
+        "url": f"https://127.0.0.1:{port}", "stun": f"stun:127.0.0.1:{stun}",
+        "certSha256": peer.host[0] if case == "badpin" else server,
+        "caPem": (folder / ("host.pem" if case == "badpin" else "server.pem")).read_text(),
+    }))
+    return dict(os.environ, FLASHLINK_TEST_CASE=case, FLASHLINK_TEST_DIR=str(folder),
+               FLASHLINK_WAN_CONFIG=str(profile))
+
+
 def trial(args, case, folder, media=None):
     server = wire.identity(folder, "server")[0]
     peer = wire.Exchange(folder, 0)
@@ -122,18 +133,21 @@ def trial(args, case, folder, media=None):
         port = int(next(logs).rsplit(":", 1)[1])
         stun = rooms.enter_context(local_stun())
         host_cmd = [args.host, folder, str(port), f"127.0.0.1:{endpoint}", str(base)]
-        if args.quic_only:
-            host_cmd.extend(["--ice", str(stun)])
-        else:
-            host_cmd.extend([args.bridge, str(stun), "legacy" if case == "legacy" else "compat"])
+        host_cmd.extend(["--ice", str(stun)])
 
-        if case == "legacy_signal" and args.quic_only:
-            # Simulate replacing a dual-carrier host while the old coordinator
-            # still remembers its roster. This check has no client tunnel.
+        if case == "legacy_signal":
+            # A pre-QUIC service can still hold an old registration. The new
+            # client must report the missing capability before the new host
+            # withdraws that roster.
             peer.port, peer.now = port, int(time.time()) - 3
             peer.roster = f"{base}\n{peer.client[0]}"
             peer.poll("poll")
             peer.post(peer.signed("locate", "", secrets.token_hex(16)), 200)
+            env = client_env("no_common", folder, port, stun, server, peer)
+            client, lines = rooms.enter_context(process(
+                [args.client, "windows_paired_probe", "--ignored", "--nocapture"], env=env))
+            if not any("win_probe rejected" in line for line in lines) or client.wait(timeout=12):
+                raise AssertionError("client did not report missing QUIC support")
             host, events = rooms.enter_context(process(host_cmd))
             if next(events) != "listening" or next(events) != "unavailable":
                 raise AssertionError("a legacy-only coordinator has no common carrier")
@@ -161,10 +175,10 @@ def trial(args, case, folder, media=None):
             sink.bind((args.ip, 0))
             peer.port, peer.now = port, int(time.time()) - 3
             peer.roster = f"{base}\n{peer.client[0]}"
-            peer.poll(wire.POLL_ONLY if args.quic_only else wire.POLL_RELAY)
+            peer.poll(wire.POLL_ONLY)
         else:
             host = start_host()
-        forced = case in ("relay", "compat_relay", "badturn")
+        forced = case in ("relay", "badturn")
         if forced or case in ("backup", "badcert", "badpin", "silent_relay"):
             turn, lines = rooms.enter_context(process([args.turn, args.ip]))
             password = secrets.token_hex(32)
@@ -182,26 +196,14 @@ def trial(args, case, folder, media=None):
             forbidden = rooms.enter_context(socket.socket(socket.AF_INET, socket.SOCK_DGRAM))
             forbidden.bind(("127.0.0.1", 0))
             stun = forbidden.getsockname()[1]
-        profile = folder / "client-profile.json"
-        profile.write_text(json.dumps({
-            "url": f"https://127.0.0.1:{port}", "stun": f"stun:127.0.0.1:{stun}",
-            "certSha256": peer.host[0] if case == "badpin" else server,
-            "caPem": (folder / ("host.pem" if case == "badpin" else "server.pem")).read_text(),
-        }))
-        env = dict(os.environ, FLASHLINK_TEST_CASE=case, FLASHLINK_TEST_DIR=str(folder),
-                   FLASHLINK_WAN_CONFIG=str(profile))
-        if args.quic_only:
-            env.pop("FLASHLINK_TEST_BRIDGE", None)
-        else:
-            env["FLASHLINK_TEST_BRIDGE"] = str(args.bridge.resolve())
+        env = client_env(case, folder, port, stun, server, peer)
         child, lines = rooms.enter_context(process(
             [args.client, "windows_paired_probe", "--ignored", "--nocapture"], env=env))
         if silent:
             silent_answer(wire, peer, sink, base)
             host = start_host()
         message = next((line.split("win_probe ", 1)[1] for line in lines if "win_probe " in line), "")
-        reject = (case in ("badpin", "badcert", "badturn")
-                  or args.quic_only and case in ("compat", "compat_relay", "silent"))
+        reject = case in ("badpin", "badcert", "badturn", "silent")
         if reject:
             if message != "rejected":
                 raise AssertionError((case, message))
@@ -209,10 +211,7 @@ def trial(args, case, folder, media=None):
             status, ready, local, offset, *selection = message.split()
             local = int(local)
             fields = dict(item.split("=", 1) for item in selection)
-            reason = {"compat": "compatibility", "compat_relay": "compatibility",
-                      "legacy": "quic_description_host_unavailable",
-                      "legacy_signal": "quic_description_host_unavailable",
-                      "silent": "ice_no_response", "silent_relay": "ice_no_response"}.get(case, "none")
+            reason = "ice_no_response" if case == "silent_relay" else "none"
             if status != "ready" or local != base + int(offset) or fields["fallback"] != reason:
                 raise AssertionError((case, message))
             echo(local - 5, True, 64, 1)
@@ -221,16 +220,13 @@ def trial(args, case, folder, media=None):
             control = echo(local + 10, False, 80, 100)
             audio = echo(local + 11, False, 80, 100)
             loaded = media.run(local) if media else []
-            if fields["transport"] == "quic-v2":
-                send(host, "revoke")
-                send(child, "revoked")
-            else:
-                send(child, "close")
+            send(host, "revoke")
+            send(child, "revoked")
         if child.wait(timeout=20):
             raise AssertionError(f"client failed in {case}")
         if forced and select.select([forbidden], [], [], 0)[0]:
             raise AssertionError("forced TURN unexpectedly used STUN")
-        allocated = not reject and case in ("relay", "compat_relay", "silent_relay")
+        allocated = not reject and case in ("relay", "silent_relay")
         if case == "badturn" and not counts["requests"]:
             raise AssertionError("bad password case did not reach TURN")
         if counts["allocations"] != int(allocated) or (not allocated and case != "badturn" and counts["requests"]):
@@ -247,27 +243,20 @@ def trial(args, case, folder, media=None):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    for name in ("client", "coordinator", "host", "bridge", "turn"):
+    for name in ("client", "coordinator", "host", "turn"):
         parser.add_argument(name, type=Path)
     parser.add_argument("ip", help="local private IPv4 for the disposable TURN server")
     parser.add_argument("--rounds", type=int, default=3)
-    parser.add_argument("--quic-only", action="store_true",
-                        help="pass - for bridge and require a host without a legacy backend")
     parser.add_argument("--ipv6-turn", action="store_true",
                         help="connect to TURN through a local IPv6 listener with an IPv4 relay")
     parser.add_argument("--media-seconds", type=int, default=0,
                         help="also replay synthetic H.264, Opus and control concurrently (requires PyAV)")
-    cases = ["direct", "compat", "legacy", "backup", "relay", "compat_relay",
-             "silent", "silent_relay", "badpin", "badcert", "badturn"]
+    cases = ["direct", "backup", "relay", "silent", "silent_relay", "badpin", "badcert", "badturn"]
     # Pass a v1.3 coordinator as the regular coordinator argument for legacy_signal.
     parser.add_argument("--cases", nargs="+", choices=[*cases, "legacy_signal"])
     args = parser.parse_args()
-    if args.quic_only:
-        cases.remove("legacy")
-        if args.bridge != Path("-") or "legacy" in (args.cases or []):
-            parser.error("--quic-only requires - for bridge and no legacy host")
-        if "legacy_signal" in (args.cases or []) and (len(args.cases) != 1 or args.media_seconds):
-            parser.error("the standalone legacy_signal check only verifies roster withdrawal")
+    if "legacy_signal" in (args.cases or []) and (len(args.cases) != 1 or args.media_seconds):
+        parser.error("legacy_signal is a standalone capability and roster withdrawal check")
     args.cases = args.cases or cases
     ip = ipaddress.IPv4Address(args.ip)
     if not ip.is_private or ip.is_loopback or ip.is_unspecified:

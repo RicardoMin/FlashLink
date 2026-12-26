@@ -12,7 +12,6 @@
 #include <arpa/inet.h>
 #include <cerrno>
 #include <fcntl.h>
-#include <netinet/tcp.h>
 #include <sys/socket.h>
 #include <unistd.h>
 #endif
@@ -28,7 +27,6 @@ constexpr auto invalid = INVALID_SOCKET;
 inline int error() { return WSAGetLastError(); }
 inline bool pending(int code) { return code == WSAEWOULDBLOCK || code == WSAEINPROGRESS; }
 inline void close_socket(Handle s) { closesocket(s); }
-constexpr int shut_write = SD_SEND;
 #else
 using Handle = int;
 using Length = socklen_t;
@@ -36,7 +34,6 @@ constexpr auto invalid = -1;
 inline int error() { return errno; }
 inline bool pending(int code) { return code == EAGAIN || code == EWOULDBLOCK || code == EINPROGRESS || code == EINTR; }
 inline void close_socket(Handle s) { ::close(s); }
-constexpr int shut_write = SHUT_WR;
 #endif
 
 struct Runtime {
@@ -55,10 +52,10 @@ struct Runtime {
     }
 };
 
-inline sockaddr_in loopback(int port, bool host_source = false) {
+inline sockaddr_in loopback(int port) {
     sockaddr_in addr{};
     addr.sin_family = AF_INET;
-    addr.sin_addr.s_addr = htonl(host_source ? 0x7f000002 : INADDR_LOOPBACK);
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
     addr.sin_port = htons(static_cast<unsigned short>(port));
     return addr;
 }
@@ -90,8 +87,8 @@ inline Socket create(int type) {
     return s;
 }
 
-inline void bind_local(const Socket &s, int port, bool host_source = false) {
-    auto address = loopback(port, host_source);
+inline void bind_local(const Socket &s, int port) {
+    auto address = loopback(port);
 #ifdef _WIN32
     BOOL exclusive = TRUE;
     if (setsockopt(s.get(), SOL_SOCKET, SO_EXCLUSIVEADDRUSE, reinterpret_cast<char *>(&exclusive),
@@ -101,16 +98,4 @@ inline void bind_local(const Socket &s, int port, bool host_source = false) {
         throw std::runtime_error("could not bind loopback port " + std::to_string(port));
 }
 
-inline void tcp_options(const Socket &s) {
-    int one = 1;
-    setsockopt(s.get(), IPPROTO_TCP, TCP_NODELAY, reinterpret_cast<const char *>(&one), sizeof(one));
-}
-
-inline int send_stream(Handle s, const char *bytes, size_t count) {
-#ifdef _WIN32
-    return send(s, bytes, static_cast<int>(count), 0);
-#else
-    return send(s, bytes, count, MSG_NOSIGNAL);
-#endif
-}
 } // namespace net

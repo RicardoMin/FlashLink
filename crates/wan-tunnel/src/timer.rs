@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-only
-//! Bound the Windows timer request to active media work, like the native bridge.
+//! Bound the Windows timer request to active media work.
 //! A 15.6 ms tick can otherwise stall QUIC pacing or batch the simulator's sends.
 
 pub(crate) struct TimerPeriod;

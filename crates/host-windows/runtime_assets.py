@@ -64,13 +64,11 @@ RUNNER = "tools/sunshinesvc.exe"
 MSI = "tools/flashlink-stream-runtime.msi"
 MANIFEST = "flashlink-engine.json"
 LEGACY = "sunshine.exe"
-BRIDGE = "wan_bridge.exe"
 SOURCES = {
     **ASSETS,
     ENGINE: Source("engines/host/src", "Host engine", "licenses/host/UPSTREAM.md"),
     RUNNER: Source("engines/host/tools", "Windows service", "licenses/host/UPSTREAM.md"),
     MANIFEST: Source("crates/host-windows/engine_manifest.py", "Native build identity"),
-    BRIDGE: Source("tools/wan-probe/native", "WAN transport", "licenses/wan/"),
     "flashlink-player.exe": Source("tools/win-player", "Windows client", "licenses/player/"),
     MSI: Source("crates/host-windows/service_runtime.py", "Private machine runtime"),
 }
@@ -83,7 +81,7 @@ def read_asset(root, name):
     return path.read_bytes()
 
 
-def collect(root, record, binaries, wan, player):
+def collect(root, record, binaries, player):
     """Use the bytes verified by engine_manifest, not a second read of the executables."""
     files = {name: read_asset(root, source.path) for name, source in ASSETS.items()}
     files.update({
@@ -92,8 +90,6 @@ def collect(root, record, binaries, wan, player):
         MANIFEST: (json.dumps(record, indent=2, sort_keys=True) + "\n").encode(),
         "flashlink-player.exe": player,
     })
-    if wan is not None:
-        files[BRIDGE] = wan
     return files
 
 

@@ -665,7 +665,6 @@ fn run_engine(
     let start_wan = || {
         super::wan::Host::start(
             dir,
-            &engine.path,
             base,
             name.clone(),
             nearby.session_controls.clone(),

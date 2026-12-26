@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
 //! Local emulator fixture. Real host supervisor and sidecar, loopback echo
-//! endpoints in place of Sunshine. Allow the old bridge only for fallback tests.
+//! endpoints in place of Sunshine.
 use flashlink_host_core::{lan::Nearby, wan};
 use flashlink_wan_signaling::fingerprint;
 use flashlink_wan_tunnel::validate_base_port;
@@ -9,19 +9,7 @@ use serde_json::json;
 use std::io::{self, BufRead};
 use std::net::{Ipv4Addr, SocketAddr, TcpListener, UdpSocket};
 use std::path::PathBuf;
-use std::process::{Child, Command};
 use std::{env, fs, sync::Arc, thread};
-
-struct TestBridge(bool);
-
-impl wan::BridgeSpawner for TestBridge {
-    fn spawn(&self, command: &mut Command) -> io::Result<(Child, Box<dyn Send>)> {
-        if !self.0 {
-            return Err(io::Error::other("unexpected legacy bridge launch"));
-        }
-        Ok((command.spawn()?, Box::new(())))
-    }
-}
 
 fn echo(base: u16, pairing: bool) -> io::Result<()> {
     for port in [base - 5, base + 21]
@@ -44,6 +32,10 @@ fn echo(base: u16, pairing: bool) -> io::Result<()> {
         });
     }
     for port in [base + 9, base + 10, base + 11] {
+        // The Android playback fixture owns the video and control endpoints.
+        if port != base + 11 && env::var_os("FLASHLINK_TEST_VIDEO").is_some() {
+            continue;
+        }
         let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, port))?;
         thread::spawn(move || {
             let mut data = [0; 16384];
@@ -59,19 +51,14 @@ fn echo(base: u16, pairing: bool) -> io::Result<()> {
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<_> = env::args().skip(1).collect();
-    let [folder, port, endpoint, base, bridge @ ..] = args.as_slice() else {
+    let [folder, port, endpoint, base, options @ ..] = args.as_slice() else {
         return Err(
-            "expected <temporary folder> <HTTPS port> <loopback IP:port> <base> [wan_bridge stun_port fallback|legacy|compat | --ice stun_port [alternate_port]]"
+            "expected <temporary folder> <HTTPS port> <loopback IP:port> <base> [--ice|--pair-ice stun_port [alternate_port]]"
                 .into(),
         );
     };
-    // Keep the legacy fixture incapable of ICE even in a native-ice build.
-    env::set_var("FLASHLINK_QUIC_ICE", "0");
-    let pairing = bridge
-        .iter()
-        .any(|s| matches!(s.as_str(), "--pair-ice" | "pair-legacy" | "pair-compat"));
-    let (bridge, stun, direct, alternate) = match bridge {
-        [] => (None, 3478, true, None),
+    let (stun, direct, pairing, alternate) = match options {
+        [] => (3478, true, false, None),
         [mode, stun, extra @ ..]
             if matches!(mode.as_str(), "--ice" | "--pair-ice")
                 && cfg!(feature = "native-ice")
@@ -79,31 +66,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         {
             env::remove_var("FLASHLINK_QUIC_ICE");
             (
-                None,
                 stun.parse::<u16>()?,
                 false,
+                mode == "--pair-ice",
                 extra.first().map(|s| s.parse::<u16>()).transpose()?,
             )
         }
-        // The compatibility preference must also work on a dual-capable host.
-        [path, stun, mode]
-            if matches!(mode.as_str(), "compat" | "pair-compat")
-                && cfg!(feature = "native-ice") =>
-        {
-            env::remove_var("FLASHLINK_QUIC_ICE");
-            (
-                Some(fs::canonicalize(path)?),
-                stun.parse::<u16>()?,
-                false,
-                None,
-            )
-        }
-        [path, stun, mode] if matches!(mode.as_str(), "fallback" | "legacy" | "pair-legacy") => (
-            Some(fs::canonicalize(path)?),
-            stun.parse::<u16>()?,
-            mode == "fallback",
-            None,
-        ),
         _ => return Err("unexpected arguments".into()),
     };
     let folder = PathBuf::from(folder);
@@ -154,13 +122,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let (pair_tx, pair_rx) = std::sync::mpsc::channel();
     let host = wan::Host::start_with_pairing(
         &dir,
-        bridge
-            .clone()
-            .ok_or_else(|| io::Error::from(io::ErrorKind::NotFound)),
         base,
         "probe".into(),
         nearby.session_controls.clone(),
-        TestBridge(bridge.is_some()),
         |s| {
             if s.registration == wan::Registration::Registered {
                 println!("registered");

@@ -869,9 +869,9 @@ public final class FlashLinkSessionActivity extends Activity {
                 }
                 stage = "使用配对码查找电脑";
                 setStage(id, stage);
-                FlashLinkWanRoute pairingBridge = newPairingRoute(identity);
-                attempt = pairingBridge;
-                FlashLinkWanRoute.LocatedPair located = pairingBridge.openPairing(
+                FlashLinkWanRoute pairingRoute = newPairingRoute(identity);
+                attempt = pairingRoute;
+                FlashLinkWanRoute.LocatedPair located = pairingRoute.openPairing(
                         oneTimeCode, pairSignal, message -> setProgressDetail(id, message));
                 oneTimeCode = null;
                 digest = located.hostId;
@@ -1093,7 +1093,7 @@ public final class FlashLinkSessionActivity extends Activity {
             ComputerDetails.AddressTuple address = new ComputerDetails.AddressTuple(host, port);
             NvHTTP http = null;
             ComputerDetails details = null;
-            boolean bridged = false;
+            boolean tunneled = false;
             boolean rememberAddress = true;
             String route = "局域网直连";
             String directPath = "lan";
@@ -1184,15 +1184,14 @@ public final class FlashLinkSessionActivity extends Activity {
                     if (justPairedOverWan) first.expectNewRegistration();
                     attempt = first;
                     // Use the verified settings above unchanged for future recoveries.
-                    // A legacy bridge has no QUIC recovery hint. Keep its
-                    // temporary relay requirement until the user disconnects.
+                    // A direct launch can request a personal relay before the first frame.
                     boolean relay = startupRelay && recovery.relayReason() == null;
                     if (relay) {
                         if (turn == null || turn.relayOnly || forcedTest)
                             throw new UserVisibleError("中继设置已变更，请重新连接。");
-                        experiment = experiment != null && experiment.mixed(turn)
-                                ? experiment.personalRelay(turn) : null;
                         turn = new FlashLinkTurn(turn.host, turn.port, turn.username, turn.password, true);
+                        experiment = FlashLinkQuicExperiment.choose(getFilesDir(), false, digest, turn,
+                                FlashLinkQuicExperiment.DISCOVER);
                     }
                     String path = relay ? "path_fallback=direct_lost" : forcedTest ? "path_fallback=none"
                             : FlashLinkWanProbe.pathFallback(useIce, turn);
@@ -1209,7 +1208,7 @@ public final class FlashLinkSessionActivity extends Activity {
                                     peerDigest, uuid, scope, prior));
                     attempt = opened.route;
                     address = opened.address;
-                    bridged = true;
+                    tunneled = true;
                     activeRoute = null;
                     route = attempt.selectedRoute();
                     rememberAddress = false;
@@ -1225,12 +1224,11 @@ public final class FlashLinkSessionActivity extends Activity {
                     pendingRegistration = false;
                     getIntent().removeExtra(EXPECT_NEW_REGISTRATION);
                 }
-                if (bridged) {
+                if (tunneled) {
                     synchronized (this) {
                         if (wan != null) wan.diagnostic.mark("host_tls_verified");
                     }
-                    Log.i(FlashLinkGame.LOG, attempt.usingQuic()
-                            ? "WAN_QUIC_VERIFIED" : "WAN_BRIDGE_VERIFIED");
+                    Log.i(FlashLinkGame.LOG, "WAN_QUIC_VERIFIED");
                 }
             }
             host = address.address;
@@ -1301,7 +1299,7 @@ public final class FlashLinkSessionActivity extends Activity {
                         signal, turn, configuredAddress, experiment);
             }
             details.activeAddress = address;
-            if (!bridged) details.manualAddress = address;
+            if (!tunneled) details.manualAddress = address;
             if (displayName != null && !displayName.trim().isEmpty()) details.name = displayName;
             if (stopped) return;
             // Commit a newly approved identity now, even if playback fails.
@@ -1353,11 +1351,11 @@ public final class FlashLinkSessionActivity extends Activity {
             game.putExtra(FlashLinkActivity.ID, digest);
             game.putExtra(FlashLinkWanSettings.ROUTE, route);
             game.putExtra(FlashLinkGame.PUBLIC_DIRECT, verifiedCapability >= 0);
-            if (!bridged) game.putExtra(DIRECT_PATH, directPath);
+            if (!tunneled) game.putExtra(DIRECT_PATH, directPath);
             game.putExtra(FlashLinkGame.UNUSED_RELAY, !forcedTest && saved != null
-                    && (bridged ? attempt.hasUnusedRelay() : turn != null && !turn.relayOnly));
+                    && (tunneled ? attempt.hasUnusedRelay() : turn != null && !turn.relayOnly));
             game.putExtra(Game.EXTRA_HTTPS_PORT, port - 5);
-            if (!bridged && activeRoute != null) {
+            if (!tunneled && activeRoute != null) {
                 game.putExtra(FlashLinkActivity.ROUTE_INTERFACE, activeRoute.interfaceName);
                 game.putExtra(FlashLinkActivity.ROUTE_LOCAL, activeRoute.localAddress);
                 game.putExtra(FlashLinkActivity.ROUTE_HOTSPOT, activeRoute.hotspot);
@@ -1467,7 +1465,7 @@ public final class FlashLinkSessionActivity extends Activity {
             if (wan != null) {
                 playbackId = FlashLinkWanRoute.beginPlayback(wan);
                 ready.putExtra(FlashLinkGame.WAN_BRIDGE, playbackId);
-                wan = null; // The Game now owns the bridge until playback ends.
+                wan = null; // The Game now owns the tunnel until playback ends.
             }
             startActivityForResult(ready, playerRequestCode());
         } catch (RuntimeException unavailable) {

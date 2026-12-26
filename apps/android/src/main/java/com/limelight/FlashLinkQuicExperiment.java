@@ -7,12 +7,11 @@ import java.io.IOException;
 import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.nio.charset.StandardCharsets;
-import java.util.LinkedHashMap;
 
 /** Per-pair local policy. Only debug builds accept a forced comparison. */
 final class FlashLinkQuicExperiment {
     static final String DISCOVER = "auto";
-    private enum Mode { DIRECT, BRIDGE, ICE, TURN, FALLBACK_TURN }
+    private enum Mode { DIRECT, ICE, TURN, FALLBACK_TURN }
 
     final InetSocketAddress endpoint; // only direct UDP uses a preconfigured destination
     final boolean automatic;
@@ -45,16 +44,16 @@ final class FlashLinkQuicExperiment {
                                           FlashLinkTurn turn, String saved) throws IOException {
         if (pairedPin == null || !pairedPin.matches("[0-9a-f]{64}")) return null;
         FlashLinkQuicExperiment forced = load(files, debug, pairedPin, turn);
-        if (forced != null || saved.isEmpty()) return forced;
-        if (saved.equals(DISCOVER))
-            return new FlashLinkQuicExperiment(turn != null && turn.relayOnly ? Mode.TURN : Mode.ICE, null, true);
-        if (!FlashLinkWanProbe.allowsRoute("direct", turn)) return null;
+        if (forced != null) return forced;
+        // A forced relay always wins, even when a numeric destination was saved earlier.
+        if (turn != null && turn.relayOnly) return new FlashLinkQuicExperiment(Mode.TURN, null, true);
+        if (saved.isEmpty() || saved.equals(DISCOVER)) return new FlashLinkQuicExperiment(Mode.ICE, null, true);
         return new FlashLinkQuicExperiment(Mode.DIRECT, parse(saved, debug), true);
     }
 
     // Describes the effective request, never the negotiated transport.
     static String preference(FlashLinkQuicExperiment policy) {
-        if (policy == null) return "compatibility";
+        if (policy == null) return "unavailable";
         if (!policy.automatic) return "debug";
         return policy.ice ? "auto" : "fixed";
     }
@@ -81,7 +80,6 @@ final class FlashLinkQuicExperiment {
             if (turn == null || !turn.relayOnly) throw new IOException("QUIC TURN test requires relay-only mode");
             return new FlashLinkQuicExperiment(Mode.TURN, null);
         }
-        if (line.equals("bridge-v1")) return new FlashLinkQuicExperiment(Mode.BRIDGE, null);
         if (!FlashLinkWanProbe.allowsRoute("direct", turn)) return null;
         if (line.equals("quic-ice-v1")) {
             if (turn != null) throw new IOException("QUIC ICE test requires no personal TURN");
@@ -113,7 +111,6 @@ final class FlashLinkQuicExperiment {
             String kind = wire == FlashLinkQuicDescription.Wire.TURN ? "quic-ice-turn-v1" : "quic-ice-v1";
             return automatic ? "auto " + kind : kind;
         }
-        if (endpoint == null) return "bridge-v1";
         return (automatic ? "auto " : "quic-v2 ") + FlashLinkQuicDescription.endpoint(endpoint);
     }
 
@@ -121,6 +118,16 @@ final class FlashLinkQuicExperiment {
     // TURN room. Debug overrides and fixed endpoints keep their own policy.
     boolean mixed(FlashLinkTurn turn) {
         return automatic && wire == FlashLinkQuicDescription.Wire.ICE && turn != null && !turn.relayOnly;
+    }
+
+    enum RelayPlan { NONE, BACKUP, REQUIRED, UNAVAILABLE }
+
+    RelayPlan relayPlan(FlashLinkTurn turn, boolean hostRelay, boolean serviceRelay) {
+        boolean available = turn != null && hostRelay && serviceRelay;
+        if (wire == FlashLinkQuicDescription.Wire.TURN)
+            return available ? RelayPlan.REQUIRED : RelayPlan.UNAVAILABLE;
+        if (turn != null && turn.relayOnly) return RelayPlan.UNAVAILABLE;
+        return available && mixed(turn) ? RelayPlan.BACKUP : RelayPlan.NONE;
     }
 
     FlashLinkQuicExperiment personalRelay(FlashLinkTurn turn) {
@@ -134,10 +141,9 @@ final class FlashLinkQuicExperiment {
         return fallbackTurn || mixed(turn);
     }
 
-    // A verified silent checklist permits a fresh signed bridge room without
-    // a TURN setting, or a fresh personal TURN room when one was configured.
+    // Only verified ICE silence with an optional TURN authorizes another room.
     boolean mayRetrySilentIce(String error, FlashLinkTurn turn, boolean closed, long now, long deadline) {
-        return automaticDirectIce(turn) && "ice_no_response".equals(error) && !closed && now < deadline;
+        return mixed(turn) && "ice_no_response".equals(error) && !closed && now < deadline;
     }
 
     static String pairFailureMessage(String error, FlashLinkTurn turn, int nominationMillis) {
@@ -149,60 +155,21 @@ final class FlashLinkQuicExperiment {
         return "无法建立本次 QUIC 配对通道。请检查网络和配对授权后重新获取配对码。";
     }
 
-    String bridgeReason(boolean nativeIce, int channels, boolean audioFragments) {
+    String unavailableReason(boolean nativeIce, int channels, boolean audioFragments) {
         if (channels > 6 && !(automatic && ice && audioFragments)) return "quic_audio_limit";
         return ice && !nativeIce ? "quic_ice_unavailable" : null;
     }
 
-    static String withoutBridgeMessage(String reason) {
+    static String unavailableMessage(String reason) {
         if ("quic_audio_limit".equals(reason))
-            return "当前连接不支持 7.1 声道分包。请更新电脑和信令服务，或改用立体声、5.1 声道。";
+            return "当前连接不支持 7.1 声道分包。请更新电脑端和信令服务并使用自动模式，或改用立体声、5.1 声道。";
         if ("quic_ice_unavailable".equals(reason))
             return "此版本缺少 QUIC 跨网组件，请更新手机端。";
         if ("quic_description_host_unavailable".equals(reason))
-            return "电脑端未提供所需的 QUIC 连接方式。请检查电脑端版本和跨网设置。";
+            return "电脑端未提供所需的 QUIC 连接方式。请更新电脑端和信令服务并检查跨网设置。";
         if ("quic_description_service_unavailable".equals(reason))
             return "信令服务不支持所需的 QUIC 连接方式。请更新或更换信令服务。";
-        return "此版本没有兼容通道。请在高级连接设置中将跨网传输改为自动模式。";
-    }
-
-    // Never enable the silent-check shortcut or retry local gathering
-    // on TURN. A gathering failure there can be an authentication error.
-    boolean automaticDirectIce(FlashLinkTurn turn) {
-        return automatic && wire == FlashLinkQuicDescription.Wire.ICE && (turn == null || mixed(turn));
-    }
-
-    // Only the native initial-flight observer can authorize a second signed
-    // room. In particular a generic timeout might hide a failed TLS exchange.
-    boolean maySwitch(String error, boolean closed, long now, long deadline) {
-        return automatic && !ice && "no_response".equals(error) && !closed && now < deadline;
-    }
-
-    // Keep failures in memory only. A new network, paired device or endpoint
-    // gets a new chance immediately, as does an explicit settings change.
-    static final class Cooldown {
-        private final LinkedHashMap<String, Long> until = new LinkedHashMap<>();
-
-        synchronized void missed(String key, long now) {
-            until.remove(key);
-            if (until.size() >= 8) until.remove(until.keySet().iterator().next());
-            until.put(key, now + 120_000);
-        }
-
-        synchronized boolean active(String key, long now) {
-            Long end = until.get(key);
-            return end != null && now < end;
-        }
-
-        synchronized void reset(String host) {
-            until.keySet().removeIf(key -> key.startsWith(host + "/"));
-        }
-    }
-
-    static final Cooldown cooldown = new Cooldown();
-
-    String key(String host, long network) {
-        return host + "/" + network + "/" + selection();
+        return "当前连接需要 QUIC。请更新电脑端和信令服务。";
     }
 
     // Stay within the 1200-byte path floor. Use the legacy size if the
@@ -219,12 +186,11 @@ final class FlashLinkQuicExperiment {
                 ? raw : "state=unknown";
     }
 
-    static String readyPath(String status, String legacyPath) {
+    static String readyPath(String status) {
         if (status.endsWith(" path=personal_turn transport=quic-v2")) return "personal_turn";
         if (status.endsWith(" path=ice_direct transport=quic-v2")) return "ice_direct";
         if (status.endsWith(" path=direct_udp transport=quic-v2")) return "direct_udp";
-        // A library from before path reporting only returned the counters.
-        return legacyPath;
+        return null;
     }
 
     static String safeMetrics(String raw) {

@@ -530,7 +530,6 @@ class ClientStreamSettings {
     this.startFullscreen = false,
     this.showStatsHud = false,
     this.scaleMode = 'fit',
-    this.compatibilityMode = false,
   });
 
   factory ClientStreamSettings.fromJson(Map<String, Object?>? data) {
@@ -559,7 +558,6 @@ class ClientStreamSettings {
       startFullscreen: _bool(map['start_fullscreen']),
       showStatsHud: _bool(map['show_stats_hud']),
       scaleMode: scaleMode,
-      compatibilityMode: _bool(map['compatibility_mode']),
     );
   }
 
@@ -573,7 +571,6 @@ class ClientStreamSettings {
   final bool startFullscreen;
   final bool showStatsHud;
   final String scaleMode;
-  final bool compatibilityMode;
 
   ClientStreamSettings copyWith({
     StreamResolutionMode? resolutionMode,
@@ -586,7 +583,6 @@ class ClientStreamSettings {
     bool? startFullscreen,
     bool? showStatsHud,
     String? scaleMode,
-    bool? compatibilityMode,
   }) =>
       ClientStreamSettings(
         resolutionMode: resolutionMode ?? this.resolutionMode,
@@ -599,7 +595,6 @@ class ClientStreamSettings {
         startFullscreen: startFullscreen ?? this.startFullscreen,
         showStatsHud: showStatsHud ?? this.showStatsHud,
         scaleMode: scaleMode ?? this.scaleMode,
-        compatibilityMode: compatibilityMode ?? this.compatibilityMode,
       );
 }
 
@@ -1118,7 +1113,6 @@ class HostCommand {
         'start_fullscreen': s.startFullscreen,
         'show_stats_hud': s.showStatsHud,
         'scale_mode': s.scaleMode,
-        'compatibility_mode': s.compatibilityMode,
       });
   static const HostCommand quitHost = HostCommand('quit_host');
 

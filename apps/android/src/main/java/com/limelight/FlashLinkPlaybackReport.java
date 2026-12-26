@@ -38,7 +38,7 @@ final class FlashLinkPlaybackReport {
             default: route = "unknown";
         }
         switch (transport == null ? "" : transport) {
-            case "native": case "bridge-v1": case "quic-v2": break;
+            case "native": case "quic-v2": break;
             default: transport = "unknown";
         }
         path = "path=" + route + " transport=" + transport;

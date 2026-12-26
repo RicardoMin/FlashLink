@@ -1,5 +1,7 @@
 # Windows 与 Android 的 QUIC 自动发现、心跳和视频调度
 
+> 本文记录退役前的实现和测试。涉及旧桥的命令需要对应版本的源码，最后一个双协议版本可用 `f7e4fdc`。当前行为见[跨网升级说明](wan-quic-retirement.md)。
+
 本文保留 [#172](https://github.com/RicardoMin/FlashLink/pull/172) 时期的开关和实测数据。当前默认选路见[跨网使用说明](usage.md)和[传输规范](wan-tunnel-spec.md#paired-auto)。
 
 ## 用户怎么选

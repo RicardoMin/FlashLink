@@ -26,7 +26,6 @@ struct Fake {
     on_link: bool,
     undiscovered: bool,
     return_transport: bool,
-    ice: bool,
     no_backup: bool,
     silent_direct: Cell<bool>,
 }
@@ -456,12 +455,10 @@ impl Transport for Fake {
             link: Link {
                 path: if relay {
                     Path::Relay
-                } else if self.ice {
-                    Path::IceDirect
                 } else {
-                    Path::Ipv6
+                    Path::IceDirect
                 },
-                carrier: if self.ice { Carrier::QuicV2 } else { Carrier::BridgeV1 },
+                carrier: Carrier::QuicV2,
             },
             unused_relay: !relay && !self.no_backup,
         })
@@ -527,7 +524,7 @@ fn direct_bridge_loss_before_video_releases_then_forces_relay_once() {
     assert!(!opens[0].relay_only && opens[0].wait_for_registration);
     assert!(opens[1].relay_only && !opens[1].wait_for_registration);
     assert_eq!(fake.links.borrow()[0].path, Path::Relay);
-    assert_eq!(fake.links.borrow()[0].carrier, Carrier::BridgeV1);
+    assert_eq!(fake.links.borrow()[0].carrier, Carrier::QuicV2);
 }
 
 #[test]
@@ -618,7 +615,7 @@ fn recovery_retries_gather_timeout_but_not_an_invalid_relay() {
 
 #[test]
 fn lost_handshake_during_recovery_keeps_automatic_routing_and_backoff() {
-    let fake = Fake::default();
+    let fake = Fake { no_backup: true, ..Fake::default() };
     fake.scripts.borrow_mut().extend([
         vec![Event::FirstFrame, Event::NetworkError("lost".into())],
         vec![Event::NetworkError("RTSP".into())],
@@ -651,7 +648,7 @@ fn failed_tls_after_direct_keeps_trace_and_original_error() {
 
 #[test]
 fn verified_ice_loss_uses_the_backup_only_during_this_run() {
-    let fake = Fake { ice: true, ..Fake::default() };
+    let fake = Fake::default();
     fake.scripts.borrow_mut().extend([
         vec![Event::FirstFrame, Event::NetworkError("lost".into())],
         vec![Event::FirstFrame, Event::NetworkError("relay interrupted".into())],
@@ -669,7 +666,6 @@ fn verified_ice_loss_uses_the_backup_only_during_this_run() {
 #[test]
 fn already_relayed_quic_reopens_only_the_relay_after_video_loss() {
     let fake = Fake {
-        ice: true,
         silent_direct: Cell::new(true),
         ..Fake::default()
     };
@@ -687,7 +683,7 @@ fn already_relayed_quic_reopens_only_the_relay_after_video_loss() {
 
 #[test]
 fn recovering_ice_without_a_backup_retries_direct_and_rechecks_grant() {
-    let fake = Fake { ice: true, no_backup: true, ..Fake::default() };
+    let fake = Fake { no_backup: true, ..Fake::default() };
     fake.scripts.borrow_mut().push_back(vec![
         Event::FirstFrame, Event::NetworkError("lost".into()),
     ]);
@@ -701,7 +697,7 @@ fn recovering_ice_without_a_backup_retries_direct_and_rechecks_grant() {
 }
 
 #[test]
-fn startup_relay_fallback_is_only_for_one_attempt() {
+fn startup_relay_keeps_recovery_on_that_relay_until_the_next_manual_run() {
     let fake = Fake::default();
     fake.scripts.borrow_mut().extend([
         vec![Event::NetworkError("RTSP".into())],
@@ -710,5 +706,8 @@ fn startup_relay_fallback_is_only_for_one_attempt() {
     ]);
     bridge(&Request::default(), &fake, false).unwrap();
     let forced: Vec<_> = fake.opens.borrow().iter().map(|o| o.relay_only).collect();
-    assert_eq!(forced, [false, true, false]);
+    assert_eq!(forced, [false, true, true]);
+    fake.scripts.borrow_mut().push_back(vec![Event::FirstFrame, Event::UserClosed]);
+    bridge(&Request::default(), &fake, false).unwrap();
+    assert!(!fake.opens.borrow().last().unwrap().relay_only);
 }

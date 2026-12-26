@@ -97,7 +97,6 @@ const PATH_UNKNOWN: i32 = 9;
 
 const CARRIER_NONE: i32 = 0;
 const CARRIER_NATIVE: i32 = 1;
-const CARRIER_BRIDGE_V1: i32 = 2;
 const CARRIER_QUIC_V2: i32 = 3;
 
 const FAILURE_NONE: i32 = 0;
@@ -281,10 +280,6 @@ pub(crate) fn session_open_link(
             Path::Address(Route::Ip),
             Carrier::Native,
         ),
-        (3, "relay") => (PlaybackRoute::Bridge, Path::Relay, Carrier::BridgeV1),
-        (3, "direct") => (PlaybackRoute::Bridge, Path::IceDirect, Carrier::BridgeV1),
-        (3, "ipv4") => (PlaybackRoute::Bridge, Path::Ipv4, Carrier::BridgeV1),
-        (3, "ipv6") => (PlaybackRoute::Bridge, Path::Ipv6, Carrier::BridgeV1),
         (3, "direct_udp") => (PlaybackRoute::Bridge, Path::DirectUdp, Carrier::QuicV2),
         (3, "ice_direct") => (PlaybackRoute::Bridge, Path::IceDirect, Carrier::QuicV2),
         (3, "personal_turn") => (PlaybackRoute::Bridge, Path::Relay, Carrier::QuicV2),
@@ -1184,7 +1179,6 @@ pub unsafe extern "C" fn fl_client_session_snapshot(
             },
             match link.carrier {
                 Carrier::Native => CARRIER_NATIVE,
-                Carrier::BridgeV1 => CARRIER_BRIDGE_V1,
                 Carrier::QuicV2 => CARRIER_QUIC_V2,
             },
         ),
