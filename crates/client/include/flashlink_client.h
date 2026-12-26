@@ -397,7 +397,9 @@ int32_t fl_client_session_snapshot(
  * Provide 16384 bytes for identity, 8192 for launch. A new pairing requires a
  * zero-length record. A reconnect requires the stored record and its identity.
  * Optional input wan:true requires apple-wan and a paired record. address/port
- * still identify the saved LAN endpoint for launch and control. Only the core
+ * still identify the saved LAN endpoint for launch and control. For a WAN-only
+ * grant use "" for address and "wan.invalid" for the seat. just_paired:true
+ * allows bounded registration retries only for the first WAN launch. Only the core
  * selects the bridge. A WAN result adds wan:true, local_base, remote_base and
  * signed port_offset = local_base - remote_base. Its RTSP URL is loopback in
  * remote port space. Translate the RTSP port exactly once before playback.
@@ -412,6 +414,21 @@ int32_t fl_client_lan_launch(
     void *context, FlLanNotify notify, uint8_t *out, size_t capacity
 );
 void fl_client_lan_cancel(int64_t request, int64_t attempt);
+
+/* Single-use WAN pairing, never a stream. Begin with the logical seat
+ * "pair.invalid", stage the code, then prepare. Input is {device_name} only.
+ * Supply a new client identity. The staged code is consumed inside Rust.
+ * Synchronous notify returns 1 to accept, 0 to refuse. Kind 3 receives the
+ * host fingerprint before the offer (refuse existing grants). Kind 1 shows
+ * the confirmation code. Kind 2 commits {id,name,port,record} as JSON with
+ * the identity, even after late cancellation. Do not retain borrowed bytes.
+ * Cancel via fl_client_lan_cancel. After return release this seat before
+ * opening a new paired connection. 1 = saved, negative errors as above,
+ * -14 invalid/expired code, -15 already paired. */
+int32_t fl_client_wan_pair(
+    int64_t request, int64_t attempt, const uint8_t *input, size_t input_len,
+    const uint8_t *identity, size_t identity_len, void *context, FlLanNotify notify
+);
 
 /* One blocking control exchange for this launch's playing attempt. Supply the
  * same protected identity and record used to launch, and 32768 output bytes.

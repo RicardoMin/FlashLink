@@ -4,6 +4,14 @@ import FlashLinkApplePlayer
 import SwiftUI
 import UIKit
 
+enum AddMethod: String, CaseIterable, Identifiable {
+    case nearby = "附近电脑"
+    case manual = "手动输入"
+    case pairCode = "跨网配对"
+
+    var id: Self { self }
+}
+
 @MainActor
 struct AddComputerView: View {
     let saved: [AppleDiscoveredHost]
@@ -11,7 +19,12 @@ struct AddComputerView: View {
     @Environment(\.dismiss) private var dismiss
     @Environment(\.openURL) private var openURL
     @Environment(\.scenePhase) private var scenePhase
-    @State private var manual = false
+    @State private var method: AddMethod
+    @State private var pairCode = ""
+    @State private var confirmationCode: String?
+    @State private var pairTask: Task<Void, Never>?
+    @State private var pairingID: UUID?
+    @State private var cancelling = false
     @State private var address = ""
     @State private var nearby: [AppleDiscoveredHost]?
     @State private var result: AppleDiscoveredHost?
@@ -22,21 +35,31 @@ struct AddComputerView: View {
     @State private var resumeSearch = false
     @FocusState private var focused: Bool
 
+    init(saved: [AppleDiscoveredHost], initial: AddMethod, join: @escaping (AppleDiscoveredHost, Bool) -> Void) {
+        self.saved = saved
+        self.join = join
+        _method = State(initialValue: initial)
+    }
+
     var body: some View {
         NavigationStack {
             Form {
-                Picker("查找方式", selection: $manual) {
-                    Text("附近电脑").tag(false)
-                    Text("手动输入").tag(true)
+                Picker("查找方式", selection: $method) {
+                    ForEach(AddMethod.allCases) { Text($0.rawValue).tag($0) }
                 }
                 .pickerStyle(.segmented)
                 .listRowInsets(EdgeInsets())
                 .listRowBackground(Color.clear)
 
-                if manual { manualSearch }
+                if method == .manual { manualSearch }
+                if method == .pairCode {
+                    WANPairCodeSection(
+                        code: $pairCode, active: scenePhase == .active, submit: startPairing
+                    )
+                }
                 if let result {
                     confirmation(result)
-                } else if !manual {
+                } else if method == .nearby {
                     NearbyComputers(
                         hosts: nearby, saved: saved, searching: lookup != nil,
                         retry: searchNearby, cancel: reset, select: select
@@ -51,28 +74,49 @@ struct AddComputerView: View {
                     }
                 }
             }
+            .disabled(pairTask != nil)
+            .accessibilityHidden(pairTask != nil)
             .navigationTitle("添加电脑")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
-                    Button("取消") { reset(); dismiss() }
+                    if pairTask == nil {
+                        Button("取消") { reset(); dismiss() }
+                    }
+                }
+            }
+        }
+        .interactiveDismissDisabled(pairTask != nil)
+        .overlay {
+            if pairTask != nil {
+                ZStack {
+                    Color.black.opacity(0.35).ignoresSafeArea()
+                    JoinProgress(
+                        name: "跨网配对", pairing: true, wan: true,
+                        code: scenePhase == .active && !cancelling ? confirmationCode : nil,
+                        cancelling: cancelling, cancel: cancelPairing
+                    )
                 }
             }
         }
         .onAppear {
-            if !manual && nearby == nil && lookup == nil { searchNearby() }
+            if method == .nearby && nearby == nil && lookup == nil { searchNearby() }
         }
-        .onDisappear { reset() }
-        .onChange(of: manual) { manual in
+        .onDisappear {
+            cancelPairing()
             reset()
-            focused = manual
-            if !manual { searchNearby() }
+        }
+        .onChange(of: method) { next in
+            reset()
+            focused = next == .manual
+            if next == .nearby { searchNearby() }
         }
         .onChange(of: scenePhase) { phase in
             // A permission prompt may make the scene inactive without backgrounding it.
             if phase == .background {
                 reset()
-                resumeSearch = !manual
+                cancelPairing()
+                resumeSearch = method == .nearby
             } else if phase == .active && resumeSearch {
                 resumeSearch = false
                 searchNearby()
@@ -109,7 +153,11 @@ struct AddComputerView: View {
             Label(host.name, systemImage: "desktopcomputer").font(.headline)
             LabeledContent("地址", value: host.endpoint)
             if known, let previous = saved.first(where: { $0.id == host.id }), previous.address != host.address {
-                LabeledContent("上次地址", value: previous.address)
+                if previous.isWANOnly {
+                    Label("已通过跨网配对", systemImage: "globe")
+                } else {
+                    LabeledContent("上次地址", value: previous.address)
+                }
                 Text("核验电脑身份并显示桌面后，才会保存新地址。").font(.footnote).foregroundStyle(.secondary)
             } else if !known && saved.contains(where: { $0.address == host.address && $0.id != host.id }) {
                 Label("此地址曾用于另一台电脑，请核对电脑身份和确认码。", systemImage: "exclamationmark.triangle")
@@ -118,7 +166,7 @@ struct AddComputerView: View {
             Button { join(host, !known) } label: {
                 Label(known ? "进入桌面" : "配对并连接", systemImage: known ? "play.fill" : "lock.open")
             }
-            if !manual {
+            if method == .nearby {
                 Button("返回附近电脑") { result = nil }
             }
         } footer: {
@@ -126,7 +174,48 @@ struct AddComputerView: View {
         }
     }
 
+    private func startPairing() {
+        guard method == .pairCode, scenePhase == .active, pairTask == nil,
+              let code = AppleRustClientCore.normalizePairCode(pairCode) else { return }
+        reset()
+        cancelling = false
+        let id = UUID()
+        pairingID = id
+        pairTask = Task {
+            defer {
+                pairingID = nil
+                confirmationCode = nil
+                pairTask = nil
+                cancelling = false
+            }
+            do {
+                let host = try await AppleLANConnector.pairWAN(code: code) { confirmation in
+                    DispatchQueue.main.async {
+                        guard pairingID == id, !cancelling else { return }
+                        confirmationCode = confirmation
+                    }
+                }
+                try Task.checkCancellation()
+                guard scenePhase == .active else { dismiss(); return }
+                join(host, false)
+            } catch is CancellationError {
+                dismiss()
+            } catch {
+                if Task.isCancelled { dismiss() }
+                else { report(error) }
+            }
+        }
+    }
+
+    private func cancelPairing() {
+        guard let pairTask else { return }
+        cancelling = true
+        confirmationCode = nil
+        pairTask.cancel()
+    }
+
     private func reset() {
+        pairCode = ""
         lookup?.cancel()
         lookup = nil
         result = nil
@@ -136,7 +225,7 @@ struct AddComputerView: View {
     }
 
     private func searchNearby() {
-        guard !manual, scenePhase != .background, lookup == nil else { return }
+        guard method == .nearby, scenePhase != .background, lookup == nil else { return }
         reset()
         lookup = Task {
             defer { if !Task.isCancelled { lookup = nil } }
@@ -149,7 +238,7 @@ struct AddComputerView: View {
     }
 
     private func find() {
-        guard manual, lookup == nil else { return }
+        guard method == .manual, lookup == nil else { return }
         focused = false
         reset()
         let ip = address
@@ -163,7 +252,7 @@ struct AddComputerView: View {
     }
 
     private func select(_ host: AppleDiscoveredHost) {
-        guard !manual, lookup == nil else { return }
+        guard method == .nearby, lookup == nil else { return }
         errorMessage = nil
         lookup = Task {
             defer { if !Task.isCancelled { lookup = nil } }
@@ -185,6 +274,54 @@ struct AddComputerView: View {
         guard !Task.isCancelled else { return }
         if case AppleLANDiscoveryError.denied = error { denied = true }
         errorMessage = error.localizedDescription
+    }
+}
+
+struct WANPairCodeSection: View {
+    @Binding var code: String
+    let active: Bool
+    let submit: () -> Void
+
+    private var valid: Bool {
+        AppleRustClientCore.normalizePairCode(code) != nil
+    }
+
+    var body: some View {
+        Section {
+            Label("在 Windows 上生成配对码", systemImage: "desktopcomputer")
+                .font(.headline)
+            Text("打开「本机被控」，允许其他设备连接本机，点「生成配对码」。两端需使用相同的默认信令服务。")
+                .font(.subheadline).foregroundStyle(.secondary)
+        }
+        Section {
+            TextField("XXXX-XXXX", text: $code)
+                .font(.title2.monospaced().weight(.semibold))
+                .keyboardType(.asciiCapable)
+                .textInputAutocapitalization(.characters)
+                .autocorrectionDisabled()
+                .submitLabel(.go)
+                .onSubmit(submit)
+                .onChange(of: code) { raw in
+                    if raw.utf8.count > 64 { code = "" }
+                }
+                .privacySensitive()
+                .opacity(active ? 1 : 0)
+                .accessibilityHidden(!active)
+                .accessibilityLabel("8 位跨网配对码")
+            if active && !valid && code.filter({ !$0.isWhitespace && $0 != "-" }).count >= 8 {
+                Label("请核对 8 位配对码，不含 0、1、I 或 O。", systemImage: "exclamationmark.circle")
+                    .font(.footnote).foregroundStyle(.secondary)
+            }
+            Button(action: submit) {
+                Label("配对并连接", systemImage: "globe")
+                    .frame(maxWidth: .infinity, minHeight: 36)
+            }
+            .disabled(!active || !valid)
+        } header: {
+            Text("8 位一次性配对码")
+        } footer: {
+            Text("可以直接粘贴，字母不分大小写。配对时请核对两端的确认码。若配对失败，请在电脑上生成新码。跨网直连可能消耗蜂窝数据。")
+        }
     }
 }
 
@@ -214,7 +351,7 @@ struct NearbyComputers: View {
                                     .lineLimit(2).truncationMode(.middle)
                                 Text(host.address).font(.subheadline.monospacedDigit()).foregroundStyle(.secondary)
                                 if let paired = saved.first(where: { $0.id == host.id }) {
-                                    Text(paired.address == host.address ? "已配对" : "已配对 · 地址已变化")
+                                    Text(paired.isWANOnly ? "已配对 · 可添加局域网地址" : paired.address == host.address ? "已配对" : "已配对 · 地址已变化")
                                         .font(.footnote)
                                 }
                             }
@@ -270,17 +407,18 @@ struct JoinProgress: View {
             Image("FlashLinkMark").resizable().scaledToFit().frame(width: 42, height: 42)
                 .accessibilityHidden(true)
             Text(name).font(.title3.bold()).lineLimit(2).truncationMode(.middle)
-            if wan {
-                ProgressView(cancelling ? "正在取消…" : "正在跨网直连…").font(.headline)
-                Text("请让电脑保持唤醒，并确认 Windows 端使用默认信令服务。")
-                    .font(.subheadline).foregroundStyle(.secondary).multilineTextAlignment(.center)
-            } else if let code {
+            if let code {
                 Text("请核对确认码").font(.headline)
                 Text(code).font(.title3.monospaced().bold()).privacySensitive()
                     .multilineTextAlignment(.center).fixedSize(horizontal: false, vertical: true)
                     .frame(maxWidth: .infinity).padding(.vertical, 14)
                     .background(Color.accentColor.opacity(0.12), in: RoundedRectangle(cornerRadius: 12))
                 Text("确认两端的代码完全一致后，在电脑上选择「允许连接」。")
+                    .font(.subheadline).foregroundStyle(.secondary).multilineTextAlignment(.center)
+            } else if wan {
+                ProgressView(cancelling ? "正在取消…" : pairing ? "正在建立配对通道…" : "正在跨网直连…")
+                    .font(.headline)
+                Text("请让电脑保持唤醒，并确认 Windows 端使用默认信令服务。")
                     .font(.subheadline).foregroundStyle(.secondary).multilineTextAlignment(.center)
             } else {
                 ProgressView(cancelling ? "正在取消…" : pairing ? "正在请求配对…" : "正在验证电脑并启动桌面…")
@@ -332,7 +470,8 @@ struct OperationGuide: View {
                 Section("连接电脑") {
                     Text("点加号自动查找附近电脑。Windows 端需要支持附近发现并使用专用网络。找不到时，选「手动输入」填写电脑的 IPv4 地址。")
                     Text("下拉刷新只检查已配对的电脑。未响应时仍可直接连接。地址变化后点加号，选择标有「地址已变化」的电脑。")
-                    Label("先在同一局域网内配对。外出时，选择已配对的电脑，点「跨网直连」。", systemImage: "globe")
+                    Label("不在同一网络时，点加号选择「跨网配对」，输入 Windows 端生成的 8 位配对码。已配对的电脑可以直接点「跨网直连」。", systemImage: "globe")
+                    Text("只有跨网配对的电脑，可以在同一局域网内通过「附近电脑」添加本地地址。")
                     Text("电脑需允许其他设备连接本机，并使用默认信令服务。直连失败时不会切换到中继。使用蜂窝网络时建议选择「流畅」。")
                     Text("画质和电脑声音偏好用于下次连接。电脑上还有其他串流时，恢复桌面可能沿用原声音设置。")
                 }

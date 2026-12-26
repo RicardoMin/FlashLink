@@ -14,6 +14,7 @@ private struct HomeFixture: View {
     @State private var connecting: AppleDiscoveredHost?
     @State private var wan = false
     let empty: Bool
+    var remoteOnly = false
     private let desktop = AppleDiscoveredHost(
         id: String(repeating: "1", count: 64), name: "书房电脑", address: "192.168.1.8", port: 47989
     )
@@ -24,10 +25,13 @@ private struct HomeFixture: View {
     var body: some View {
         ZStack {
             DeviceHome(
-                hosts: empty ? [] : [desktop, notebook],
-                statuses: [desktop.id: .responded, notebook.id: .noResponse],
+                hosts: empty ? [] : remoteOnly ? [
+                    AppleDiscoveredHost(id: desktop.id, name: desktop.name, address: "", port: desktop.port)
+                ] : [desktop, notebook],
+                statuses: remoteOnly ? [:] : [desktop.id: .responded, notebook.id: .noResponse],
                 refreshing: false, loading: false, feedback: nil, previous: nil, release: nil, outcome: nil,
                 selection: $selection, settings: $settings, add: { wan = false; connecting = desktop },
+                addWAN: { wan = true; connecting = desktop },
                 connect: { wan = false; connecting = $0 },
                 connectWAN: { wan = true; connecting = $0 },
                 forget: { _ in }, refresh: {}, guide: { guide = true }
@@ -53,9 +57,8 @@ private struct NearbyFixture: View {
     var body: some View {
         NavigationStack {
             Form {
-                Picker("查找方式", selection: .constant(false)) {
-                    Text("附近电脑").tag(false)
-                    Text("手动输入").tag(true)
+                Picker("查找方式", selection: .constant(AddMethod.nearby)) {
+                    ForEach(AddMethod.allCases) { Text($0.rawValue).tag($0) }
                 }
                 .pickerStyle(.segmented)
                 .listRowInsets(EdgeInsets())
@@ -93,6 +96,23 @@ struct DevicePreviews: PreviewProvider {
             NearbyFixture()
                 .previewLayout(.fixed(width: 390, height: 740))
                 .previewDisplayName("附近电脑")
+            NavigationStack {
+                Form {
+                    Picker("查找方式", selection: .constant(AddMethod.pairCode)) {
+                        ForEach(AddMethod.allCases) { Text($0.rawValue).tag($0) }
+                    }.pickerStyle(.segmented)
+                    WANPairCodeSection(code: .constant("ABCD-EFGH"), active: true, submit: {})
+                }
+                .navigationTitle("添加电脑").navigationBarTitleDisplayMode(.inline)
+            }
+            .previewLayout(.fixed(width: 390, height: 740))
+            .previewDisplayName("跨网配对")
+            HomeFixture(empty: false, remoteOnly: true)
+                .previewLayout(.fixed(width: 1194, height: 834))
+                .previewDisplayName("iPad · 仅跨网")
+            JoinProgress(name: "跨网配对", pairing: true, wan: true, code: "DEMO DEMO DEMO 0000",
+                         cancelling: false, cancel: {})
+                .previewDisplayName("跨网确认码")
         }
     }
 }

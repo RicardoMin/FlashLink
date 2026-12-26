@@ -245,7 +245,8 @@ jobs:
         run: |
           if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ]] || ! git diff --quiet HEAD^1 HEAD -- \
               apps/ios/FlashLink.xcodeproj engines/apple-player/{Package.swift,cmake,scripts} \
-              crates/client/Cargo.toml crates/wan-tunnel/build.rs tools/wan-probe/native; then
+              crates/client/Cargo.toml crates/client/include/flashlink_client.h \
+              crates/wan-tunnel/build.rs tools/wan-probe/native; then
             echo "link=true" >> "$GITHUB_OUTPUT"
           fi
 
