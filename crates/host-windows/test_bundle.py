@@ -43,9 +43,16 @@ class RuntimeAssets(unittest.TestCase):
         self.assertIn("requires an explicit --output", errors.getvalue())
 
     def test_native_ice_only_build_ignores_leftover_bridge_and_licenses(self):
-        with tempfile.TemporaryDirectory() as folder, mock.patch.object(subprocess, "run") as run:
-            build = Path(folder)
-            (build / "wan-licenses").mkdir()
+        with tempfile.TemporaryDirectory() as folder, mock.patch.object(subprocess, "run") as run, \
+                mock.patch.object(bundle, "ROOT", Path(folder)):
+            # The lightweight Windows job checks out no WAN sources. Model both
+            # CMake output and source notices in the same disposable fixture.
+            source = bundle.ROOT / "tools/wan-probe/native"
+            source.mkdir(parents=True)
+            for name in ("libplum-session-leases", "libjuice-stun-observer", "libdatachannel-stun-observer"):
+                (source / f"{name}.patch").write_text(name)
+            build = bundle.ROOT / "build"
+            (build / "wan-licenses").mkdir(parents=True)
             for lib in ("libjuice", "libplum", "libdatachannel", "mbedtls", "nlohmann-json", "plog", "usrsctp"):
                 (build / "wan-licenses" / f"{lib}.txt").write_text(lib)
             stale = build / "wan_bridge.exe"
@@ -64,6 +71,9 @@ class RuntimeAssets(unittest.TestCase):
             stale.unlink()
             with self.assertRaisesRegex(ValueError, "did not produce"):
                 bundle.build_wan_native(build)
+            (source / "libplum-session-leases.patch").write_bytes(b"")
+            with self.assertRaisesRegex(ValueError, "libplum-session-leases"):
+                bundle.build_wan_native(build, legacy_bridge=False)
 
     def test_host_links_the_packaged_ice_runtime_without_losing_existing_flags(self):
         for key, separator in [("RUSTFLAGS", " "), ("CARGO_ENCODED_RUSTFLAGS", "\x1f")]:
