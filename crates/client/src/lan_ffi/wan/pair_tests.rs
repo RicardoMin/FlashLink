@@ -192,7 +192,14 @@ async fn temporary_ice_bridge_authenticates_both_peers_and_forwards_control() {
                             sidecar_port,
                             bind_addr: path.local_addr().unwrap(),
                             expected_client_fingerprint: client.fingerprint().into(),
-                            tuning: TransportTuning::paired_streaming(),
+                            // Match BridgePurpose::Pair in host-core/wan/ice.rs.
+                            // The paired-stream source (127.0.0.2) is neither
+                            // the pairing source nor available on every Mac.
+                            tuning: TransportTuning {
+                                host_loopback_source: Ipv4Addr::LOCALHOST,
+                                require_host_loopback_source: true,
+                                ..TransportTuning::paired_streaming()
+                            },
                         };
                         HostBridge::start_ice(&identity, config, path, session, permit)
                             .await
@@ -220,7 +227,8 @@ async fn temporary_ice_bridge_authenticates_both_peers_and_forwards_control() {
                 .await
                 .unwrap();
         sender.write_all(b"test").await.unwrap();
-        let (mut receiver, _) = sidecar.accept().await.unwrap();
+        let (mut receiver, peer) = sidecar.accept().await.unwrap();
+        assert_eq!(peer.ip(), Ipv4Addr::LOCALHOST);
         let mut bytes = [0; 4];
         receiver.read_exact(&mut bytes).await.unwrap();
         assert_eq!(bytes, *b"test");
