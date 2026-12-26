@@ -310,6 +310,11 @@ struct OperationGuide: View {
                     Label("轻点浮动闪电切换触控模式或复位视图。拖动闪电可调整位置。", systemImage: "bolt")
                     Label("连接鼠标或触控板后，可用指针移动、点击、右键、拖动和滚动。", systemImage: "computermouse")
                 }
+                Section("显示器与防窥") {
+                    Label("点浮动闪电，选择「显示器与防窥」。轻点其他显示器，等对勾移动后再操作。", systemImage: "display.2")
+                    Text("在 Windows 端准备好防窥组件后即可开启。请等到「已开启」再处理敏感内容。防窥期间不能切换实体显示器。")
+                    Text("退出时可请求锁定电脑，或选择恢复实体屏。只有最后一位观看者离开时才生效。")
+                }
                 Section("键盘和中文输入") {
                     Label("三指轻点可切换文字输入。也可点浮动闪电，选择「输入文字」，用本机输入法选字。", systemImage: "keyboard")
                     Text("外接键盘默认控制电脑。⌘ 对应 Win，⌥ 对应 Alt，Ctrl 对应 Ctrl。系统保留的快捷键可能由本机处理。")

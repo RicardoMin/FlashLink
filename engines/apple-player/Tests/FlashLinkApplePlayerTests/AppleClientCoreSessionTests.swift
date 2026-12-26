@@ -641,6 +641,139 @@ final class AppleClientCoreSessionTests: XCTestCase {
     }
 
     @MainActor
+    private func awaitDesktopControls(_ controls: AppleLANDesktopControls) async {
+        let ready = expectation(description: "Host confirmed heartbeat and privacy")
+        let listener = controls.$privacy.combineLatest(controls.$hasHeartbeat)
+            .first(where: { $0.0 == .on && $0.1 })
+            .sink { _ in ready.fulfill() }
+        defer { listener.cancel() }
+        await fulfillment(of: [ready], timeout: 2)
+    }
+
+    @MainActor
+    func testLANControlsStartOnPresentationAndRequeryAfterInactivityAndRecovery() async throws {
+        let f = LANFixture()
+        var launches: [LANControlTarget] = []
+        var queries: [LANControlTarget] = []
+        var heartbeats: [LANControlTarget] = []
+        let controls = AppleLANDesktopControls { action, target in
+            switch action {
+            case .heartbeat:
+                heartbeats.append(target)
+                return .heartbeat
+            case .query:
+                queries.append(target)
+                return .on
+            default:
+                XCTFail("Covering or losing the desktop must not send \(action)")
+                return .legacy
+            }
+        }
+        let playback = AppleLANPlayback(player: f.player, clock: f.clock, controls: controls) {
+            target, request, attempt, _, _ in
+            launches.append(LANControlTarget(host: target.host, request: request, attempt: attempt))
+            return try f.launch()
+        }
+        try await playback.connect(to: recoveryHost, pairing: false)
+        defer { playback.stop() }
+        await awaitPhase(.waitingForFrame, on: playback)
+        try f.submit(1)
+        XCTAssertTrue(heartbeats.isEmpty)
+        XCTAssertTrue(queries.isEmpty)
+        f.presenter.triggerPresent()
+        await awaitPhase(.playing, on: playback)
+        await awaitDesktopControls(controls)
+        let first = try XCTUnwrap(launches.first)
+        XCTAssertEqual(heartbeats.last, first)
+        XCTAssertEqual(queries.last, first)
+
+        playback.enterInactive()
+        XCTAssertFalse(controls.hasHeartbeat)
+        XCTAssertEqual(controls.privacy, .checking)
+        XCTAssertNotNil(controls.warning)
+        let queryCount = queries.count
+        playback.enterForeground()
+        await awaitDesktopControls(controls)
+        XCTAssertGreaterThan(queries.count, queryCount)
+        XCTAssertEqual(queries.last, first)
+        XCTAssertNil(controls.warning)
+
+        let (token, callbacks) = try f.connection()
+        callbacks.onConnectionTerminated(token, ECONNRESET, true)
+        await awaitPhase(.recovering, on: playback)
+        XCTAssertFalse(controls.hasHeartbeat)
+        XCTAssertEqual(controls.privacy, .checking)
+        f.clock.advance(ms: 750)
+        playback.updateRecovery()
+        await awaitPhase(.waitingForFrame, on: playback)
+        let retry = try XCTUnwrap(launches.last)
+        XCTAssertEqual(retry.request, first.request)
+        XCTAssertNotEqual(retry.attempt, first.attempt)
+        try f.submit(2)
+        XCTAssertEqual(heartbeats.last, first)
+        XCTAssertEqual(queries.last, first)
+        f.presenter.triggerPresent()
+        await awaitPhase(.playing, on: playback)
+        await awaitDesktopControls(controls)
+        XCTAssertEqual(heartbeats.last, retry)
+        XCTAssertEqual(queries.last, retry)
+        playback.stop()
+        await awaitPhase(.idle, on: playback)
+        XCTAssertFalse(controls.needsExitConfirmation)
+    }
+
+    @MainActor
+    func testLANLeaveDesktopWaitsForHostBeforeTeardownAndReportsMissingConfirmation() async throws {
+        let f = LANFixture()
+        var sent: XCTestExpectation?
+        var pending: CheckedContinuation<LANControlReply, Never>?
+        let controls = AppleLANDesktopControls { action, _ in
+            switch action {
+            case .heartbeat: return .heartbeat
+            case .query: return .on
+            case .leaveLock:
+                return await withCheckedContinuation {
+                    pending = $0
+                    sent?.fulfill()
+                }
+            default:
+                XCTFail("Unexpected desktop command \(action)")
+                return .legacy
+            }
+        }
+        let playback = AppleLANPlayback(player: f.player, clock: f.clock, controls: controls) {
+            _, _, _, _, _ in try f.launch()
+        }
+        defer {
+            playback.stop()
+            pending?.resume(returning: .legacy)
+        }
+        for reply in [LANControlReply.unavailable("拒绝退出设置"), .leaving] {
+            try await playback.connect(to: recoveryHost, pairing: false)
+            await awaitPhase(.waitingForFrame, on: playback)
+            try f.submit(1)
+            f.presenter.triggerPresent()
+            await awaitPhase(.playing, on: playback)
+            await awaitDesktopControls(controls)
+            XCTAssertNil(playback.controlExitWarning)
+            let requested = expectation(description: "Lock requested while the session is still active")
+            sent = requested
+            playback.leaveDesktop(lock: true)
+            await fulfillment(of: [requested], timeout: 2)
+            XCTAssertTrue(controls.isLeaving)
+            XCTAssertEqual(AppleClientSession.currentSeatPhase, .player)
+            XCTAssertNotNil(f.gate.currentAttemptId)
+            pending?.resume(returning: reply)
+            pending = nil
+            await awaitPhase(.idle, on: playback)
+            XCTAssertEqual(playback.controlExitWarning == nil, reply == .leaving)
+            XCTAssertEqual(playback.lastRelease?.isCleanlyReleased, true)
+            XCTAssertEqual(AppleClientSession.currentSeatPhase, .idle)
+            XCTAssertNil(f.gate.currentAttemptId)
+        }
+    }
+
+    @MainActor
     func testLANRetriesOnlyAfterTeardownWithNewGenerationAndSavedIdentity() async throws {
         let f = LANFixture()
         let settings = AppleLANStreamSettings(quality: .balanced, playLocalAudio: false)

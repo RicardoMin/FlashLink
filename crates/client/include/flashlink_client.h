@@ -407,6 +407,20 @@ int32_t fl_client_lan_launch(
 );
 void fl_client_lan_cancel(int64_t request, int64_t attempt);
 
+/* One blocking control exchange for this launch's playing attempt. Supply the
+ * same protected identity and record used to launch, and 32768 output bytes.
+ * The required synchronous callback returns nonzero to cancel. No callback or
+ * buffer is retained. Returns JSON bytes written or a negative LAN error.
+ * Input: {id,address,port,action,display_id?}. Only select takes display_id.
+ * Actions: heartbeat, query, on, off, leave_restore, leave_lock, list, select.
+ * Output: {status,reason?,current?,displays?:[{id,name}]}. */
+typedef int32_t (*FlLanCancelled)(void *context);
+int32_t fl_client_lan_control(
+    int64_t request, int64_t attempt, const uint8_t *input, size_t input_len,
+    const uint8_t *identity, size_t identity_len, const uint8_t *record, size_t record_len,
+    void *context, FlLanCancelled cancelled, uint8_t *out, size_t capacity
+);
+
 #ifdef __cplusplus
 }
 #endif

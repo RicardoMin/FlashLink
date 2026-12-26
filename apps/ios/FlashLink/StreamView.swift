@@ -9,6 +9,16 @@ struct StreamView: View {
     @ObservedObject var playback: AppleLANPlayback
     let presenter: AVSampleBufferDisplayLayerPresenter
 
+    @ObservedObject private var desktop: AppleLANDesktopControls
+    @State private var desktopPage = false
+    @State private var confirmExit = false
+
+    init(playback: AppleLANPlayback, presenter: AVSampleBufferDisplayLayerPresenter) {
+        self.playback = playback
+        self.presenter = presenter
+        desktop = playback.desktopControls
+    }
+
     @Environment(\.scenePhase) private var scenePhase
     @AppStorage("flashlink.mobile.pointerMode") private var mode = ApplePointerInteractionMode.directTouch
     @AppStorage("flashlink.mobile.trackpadSensitivityTenths") private var speed = 10
@@ -23,7 +33,8 @@ struct StreamView: View {
     @State private var heightFraction: CGFloat = 0.35
 
     private var allowsInput: Bool {
-        playback.desktopReady && scenePhase == .active && !controlsOpen
+        playback.desktopReady && scenePhase == .active && !controlsOpen && !desktop.isLeaving
+            && desktop.switchingDisplay == nil && !desktop.changingPrivacy
     }
 
     private var speedTenths: Int { max(3, min(60, speed)) }
@@ -62,6 +73,11 @@ struct StreamView: View {
                 .transition(.identity)
             } else if !playback.desktopReady {
                 waitingOverlay
+            } else if desktop.isLeaving {
+                ProgressView("正在退出串流")
+                    .tint(.white).foregroundStyle(.white)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .background(Color.black.ignoresSafeArea())
             } else if controlsOpen {
                 Color.black.opacity(0.35).ignoresSafeArea()
                     .onTapGesture { closeControls() }
@@ -69,10 +85,20 @@ struct StreamView: View {
                 controls
             } else {
                 StreamControlButton(rightEdge: $rightEdge, heightFraction: $heightFraction) {
-                    keyboardVisible = false
-                    playback.player.handleFocusLost()
-                    muted = playback.player.isAudioMuted
-                    controlsOpen = true
+                    openControls()
+                }
+                if let warning = desktop.warning {
+                    Button { openControls(showDesktop: true) } label: {
+                        Label(warning, systemImage: "exclamationmark.triangle.fill")
+                            .font(.footnote.bold())
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 16)
+                            .frame(minHeight: 44)
+                            .background(.black.opacity(0.85), in: RoundedRectangle(cornerRadius: 14))
+                    }
+                    .padding(.horizontal, 12)
+                    .padding(.top, keyboardVisible && keyboardHeight < 100 ? 56 : 6)
+                    .frame(maxHeight: .infinity, alignment: .top)
                 }
                 // iPad can keep the IME active without a visible software keyboard or dismiss key.
                 if keyboardVisible && keyboardHeight < 100 {
@@ -91,6 +117,8 @@ struct StreamView: View {
         }
         .ignoresSafeArea(.keyboard)
         .statusBarHidden()
+        .onChange(of: desktopPage) { desktop.setPanelVisible($0) }
+        .onChange(of: desktop.viewportRevision) { _ in resetTrigger &+= 1 }
         .onChange(of: scenePhase) { phase in
             if phase != .active { suspendInput() }
         }
@@ -129,10 +157,24 @@ struct StreamView: View {
     private var controls: some View {
         VStack(spacing: 0) {
             HStack {
-                Image("FlashLinkMark").resizable().scaledToFit()
-                    .frame(width: 23, height: 23).accessibilityHidden(true)
-                Text("串流控制").font(.headline)
-                Spacer()
+                if desktopPage {
+                    Button { desktopPage = false } label: {
+                        Image(systemName: "chevron.left").frame(width: 44, height: 44)
+                    }
+                    .accessibilityLabel("返回串流控制")
+                    Text("显示器与防窥").font(.headline)
+                    Spacer()
+                    Button(action: desktop.refresh) {
+                        Image(systemName: "arrow.clockwise").frame(width: 44, height: 44)
+                    }
+                    .accessibilityLabel("刷新显示器和防窥状态")
+                    .disabled(desktop.changingPrivacy || desktop.switchingDisplay != nil)
+                } else {
+                    Image("FlashLinkMark").resizable().scaledToFit()
+                        .frame(width: 23, height: 23).accessibilityHidden(true)
+                    Text("串流控制").font(.headline)
+                    Spacer()
+                }
                 Button(action: closeControls) {
                     Image(systemName: "xmark.circle.fill")
                         .font(.title2)
@@ -143,67 +185,115 @@ struct StreamView: View {
             }
 
             ScrollView {
-                VStack(spacing: 14) {
-                    Picker("触控模式", selection: $mode) {
-                        Text("直接触控").tag(ApplePointerInteractionMode.directTouch)
-                        Text("触控板").tag(ApplePointerInteractionMode.trackpad)
-                    }
-                    .pickerStyle(.segmented)
-
-                    if mode == .trackpad {
-                        trackpadSpeed
-                    }
-
-                    HStack(spacing: 10) {
-                        Button {
-                            closeControls()
-                            keyboardVisible = true
-                        } label: {
-                            Label("输入文字", systemImage: "keyboard")
-                                .frame(maxWidth: .infinity, minHeight: 30)
-                        }
-                        Button {
-                            resetTrigger &+= 1
-                            closeControls()
-                        } label: {
-                            Label("复位视图", systemImage: "arrow.up.left.and.arrow.down.right")
-                                .frame(maxWidth: .infinity, minHeight: 30)
-                        }
-                    }
-                    .font(.subheadline)
-                    .buttonStyle(.bordered)
-                    Toggle("外接键盘控制电脑", isOn: $forwardHardwareKeyboard)
-                    // Apply the change even if a disconnect removes the menu this turn.
-                    Toggle("仅本机静音", isOn: Binding(
-                        get: { muted },
-                        set: { value in
-                            playback.player.setAudioMuted(value)
-                            muted = value
-                        }
-                    ))
-                    Divider()
-                    DisclosureGroup("串流诊断", isExpanded: $showDiagnostics) {
-                        TimelineView(.periodic(from: .now, by: 1)) { _ in
-                            diagnostics
-                        }
-                        .padding(.top, 10)
-                    }
+                if desktopPage {
+                    DesktopControlsPanel(
+                        privacy: desktop.privacy, connected: desktop.hasHeartbeat,
+                        canToggle: desktop.canTogglePrivacy, warning: desktop.warning,
+                        displays: desktop.displays, switching: desktop.switchingDisplay,
+                        notice: desktop.displayNotice, changePrivacy: desktop.setPrivacy,
+                        acknowledge: desktop.acknowledgePrivacyOff, select: desktop.selectDisplay
+                    )
+                } else {
+                    inputOptions
                 }
-                .padding(.vertical, 8)
             }
 
             Divider()
-            Button(role: .destructive) { playback.stop() } label: {
-                Label("退出串流", systemImage: "rectangle.portrait.and.arrow.right")
-                    .frame(maxWidth: .infinity, minHeight: 48)
-            }
+            exitButton
         }
         .padding(.horizontal, 18)
         .padding(.top, 6)
-        .frame(maxWidth: 366, maxHeight: showDiagnostics ? 570 : (mode == .trackpad ? 446 : 356))
+        .frame(maxWidth: 366, maxHeight: panelHeight)
         .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 22, style: .continuous))
         .padding(12)
         .accessibilityAddTraits(.isModal)
+    }
+
+    private var panelHeight: CGFloat {
+        if desktopPage { return 445 }
+        return showDiagnostics ? 628 : (mode == .trackpad ? 504 : 414)
+    }
+
+    private var exitButton: some View {
+        Button(role: .destructive) {
+            if desktop.needsExitConfirmation { confirmExit = true } else { playback.leaveDesktop() }
+        } label: {
+            Label("退出串流", systemImage: "rectangle.portrait.and.arrow.right")
+                .frame(maxWidth: .infinity, minHeight: 48)
+        }
+        .disabled(desktop.changingPrivacy || desktop.switchingDisplay != nil)
+        .confirmationDialog("退出时如何处理防窥？", isPresented: $confirmExit, titleVisibility: .visible) {
+            Button("请求锁定电脑并退出") { playback.leaveDesktop() }
+            if desktop.canRestoreOnExit {
+                Button("恢复实体屏并退出", role: .destructive) { playback.leaveDesktop(lock: false) }
+            }
+            Button("取消", role: .cancel) {}
+        } message: {
+            Text("仅在防窥开启且你是最后一位观看者时生效。恢复实体屏会让旁人看到桌面。")
+        }
+    }
+
+    private var inputOptions: some View {
+        VStack(spacing: 14) {
+            Picker("触控模式", selection: $mode) {
+                Text("直接触控").tag(ApplePointerInteractionMode.directTouch)
+                Text("触控板").tag(ApplePointerInteractionMode.trackpad)
+            }
+            .pickerStyle(.segmented)
+
+            if mode == .trackpad {
+                trackpadSpeed
+            }
+
+            HStack(spacing: 10) {
+                Button {
+                    closeControls()
+                    keyboardVisible = true
+                } label: {
+                    Label("输入文字", systemImage: "keyboard")
+                        .frame(maxWidth: .infinity, minHeight: 30)
+                }
+                Button {
+                    resetTrigger &+= 1
+                    closeControls()
+                } label: {
+                    Label("复位视图", systemImage: "arrow.up.left.and.arrow.down.right")
+                        .frame(maxWidth: .infinity, minHeight: 30)
+                }
+            }
+            .font(.subheadline)
+            .buttonStyle(.bordered)
+            Button { desktopPage = true } label: {
+                HStack {
+                    Label("显示器与防窥", systemImage: "display.2")
+                    Spacer()
+                    Text(desktop.privacy.label(connected: desktop.hasHeartbeat))
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                    Image(systemName: "chevron.right").font(.footnote).foregroundStyle(.secondary)
+                }
+                .frame(minHeight: 44)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            Toggle("外接键盘控制电脑", isOn: $forwardHardwareKeyboard)
+            // Apply the change even if a disconnect removes the menu this turn.
+            Toggle("仅本机静音", isOn: Binding(
+                get: { muted },
+                set: { value in
+                    playback.player.setAudioMuted(value)
+                    muted = value
+                }
+            ))
+            Divider()
+            DisclosureGroup("串流诊断", isExpanded: $showDiagnostics) {
+                TimelineView(.periodic(from: .now, by: 1)) { _ in
+                    diagnostics
+                }
+                .padding(.top, 10)
+            }
+        }
+        .padding(.vertical, 8)
     }
 
     private var trackpadSpeed: some View {
@@ -243,7 +333,17 @@ struct StreamView: View {
         .font(.footnote.monospacedDigit())
     }
 
+    private func openControls(showDesktop: Bool = false) {
+        keyboardVisible = false
+        playback.player.handleFocusLost()
+        muted = playback.player.isAudioMuted
+        desktopPage = showDesktop
+        controlsOpen = true
+    }
+
     private func closeControls() {
+        desktopPage = false
+        confirmExit = false
         controlsOpen = false
         showDiagnostics = false
     }

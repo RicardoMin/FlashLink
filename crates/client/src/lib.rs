@@ -47,7 +47,7 @@ struct Attempt {
     session: lifecycle::Session,
     pairing: c_api::PairingState,
     #[cfg(feature = "gamestream")]
-    lan: Option<(i64, std::sync::Arc<session::Request>)>,
+    lan: Option<std::sync::Arc<lan_ffi::PendingLaunch>>,
 }
 
 #[derive(Default)]
