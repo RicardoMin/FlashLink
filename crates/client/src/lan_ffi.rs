@@ -15,6 +15,7 @@ use std::{
 };
 
 mod control;
+mod pair;
 #[cfg(feature = "apple-wan")]
 mod wan;
 
@@ -31,6 +32,9 @@ const PROTOCOL: i32 = -10;
 const WAN_SETUP: i32 = -11;
 const WAN_DIRECT: i32 = -12;
 const WAN_OFFLINE: i32 = -13;
+const PAIR_CODE: i32 = -14;
+#[cfg(feature = "apple-wan")]
+const ALREADY_PAIRED: i32 = -15;
 const TIMEOUT: Duration = Duration::from_secs(6);
 
 fn status(err: Failure) -> i32 {
@@ -42,7 +46,8 @@ fn status(err: Failure) -> i32 {
             Channel::Network | Channel::DirectConnectFailed => WAN_DIRECT,
             Channel::ConnectionSetupFailed if error.transient() => WAN_DIRECT,
             Channel::ConnectionSetupFailed | Channel::SignalingUnavailable => WAN_SETUP,
-            Channel::RelayFailed | Channel::PairCodeInvalid => PROTOCOL,
+            Channel::RelayFailed => PROTOCOL,
+            Channel::PairCodeInvalid => PAIR_CODE,
         },
         Failure::RecoveryExpired => WAN_DIRECT,
         Failure::Identity | Failure::MissingPairing => IDENTITY,
@@ -129,18 +134,33 @@ struct Target {
     #[serde(default)]
     wan: bool,
     #[serde(default)]
+    just_paired: bool,
+    #[serde(default)]
     settings: StreamSettings,
 }
 
-fn endpoint(id: &str, address: &str, port: u16) -> Result<Ipv4Addr, i32> {
-    let ip: Ipv4Addr = address.parse().map_err(|_| INVALID)?;
-    if !(ip.is_private() || cfg!(test) && ip == Ipv4Addr::LOCALHOST)
-        || !(1032..=65514).contains(&port)
-        || pairing::confirmation_code(id, "0000").is_none()
-    {
+// The seat needs a nonempty logical key. No placeholder is ever used for DNS,
+// packet delivery or persistence when there is no verified LAN address.
+fn seat_host(address: &str) -> &str {
+    if address.is_empty() {
+        "wan.invalid"
+    } else {
+        address
+    }
+}
+
+fn endpoint(id: &str, address: &str, port: u16) -> Result<Option<Ipv4Addr>, i32> {
+    if !(1032..=65514).contains(&port) || pairing::confirmation_code(id, "0000").is_none() {
         return Err(INVALID);
     }
-    Ok(ip)
+    if address.is_empty() && cfg!(feature = "apple-wan") {
+        return Ok(None);
+    }
+    let ip: Ipv4Addr = address.parse().map_err(|_| INVALID)?;
+    if !(ip.is_private() || cfg!(test) && ip == Ipv4Addr::LOCALHOST) {
+        return Err(INVALID);
+    }
+    Ok(Some(ip))
 }
 
 impl Target {
@@ -149,11 +169,12 @@ impl Target {
             return Err(INVALID);
         }
         let t: Target = serde_json::from_slice(bytes).map_err(|_| INVALID)?;
-        endpoint(&t.id, &t.address, t.port)?;
+        let ip = endpoint(&t.id, &t.address, t.port)?;
         if t.device_name.trim().is_empty()
             || t.device_name.len() > 128
             || t.pairing == has_record
             || (t.wan && !has_record)
+            || (!t.wan && (ip.is_none() || t.just_paired))
         {
             return Err(INVALID);
         }
@@ -309,7 +330,10 @@ pub extern "C" fn fl_client_lan_cancel(request: i64, attempt: i64) {
 type Notify = unsafe extern "C" fn(*mut c_void, i32, *const u8, usize) -> i32;
 
 struct Authorization<'a> {
-    target: &'a Target,
+    id: &'a str,
+    device: &'a str,
+    #[cfg(feature = "apple-wan")]
+    temporary: Option<&'a wan::PairOpen>,
     client: &'a ClientIdentity,
     pending: &'a PendingLaunch,
     gs: GameStreamClient<'a>,
@@ -317,6 +341,17 @@ struct Authorization<'a> {
     token: String,
     pin: String,
     saved: Option<Record>,
+}
+
+impl Authorization<'_> {
+    fn check_grant(&self) -> Result<(), Failure> {
+        self.pending.check()?;
+        #[cfg(feature = "apple-wan")]
+        if let Some(reason) = self.temporary.and_then(|t| t.bridge.tunnel.close_reason()) {
+            return Err(crate::quic_tunnel::failure_from_tunnel(reason, false));
+        }
+        Ok(())
+    }
 }
 
 fn auth_error(err: GameStreamError) -> Failure {
@@ -331,24 +366,32 @@ fn auth_error(err: GameStreamError) -> Failure {
 impl pairing::Platform for Authorization<'_> {
     type Record = Record;
 
-    fn probe(&mut self, _: &[u8], _: Duration) -> Result<Status<Record>, Failure> {
-        // A restore probe belongs to a temporary WAN bridge only.
-        Err(Failure::MissingPairing)
+    fn probe(&mut self, certificate: &[u8], timeout: Duration) -> Result<Status<Record>, Failure> {
+        self.check_grant()?;
+        let info = self.gs.server_info_https(timeout)?;
+        self.check_grant()?;
+        let handle = Record {
+            uuid: info.unique_id.clone(),
+            certificate: certificate.to_vec(),
+            client_id: self.client.fingerprint().into(),
+        };
+        handle.validate(self.id, self.client)?;
+        Ok(Status {
+            handle,
+            uuid: info.unique_id,
+            paired: info.paired,
+        })
     }
 
     fn consent(&mut self) -> Result<Consent, Failure> {
+        self.check_grant()?;
         let mut bytes = [0; 2];
         getrandom::fill(&mut bytes).map_err(|_| Failure::Identity)?;
         self.pin = format!("{:04}", u16::from_le_bytes(bytes) % 10000);
         self.token = gamestream::random_hex(16).map_err(|_| Failure::Identity)?;
         let certificate = self
             .gs
-            .send_consent_request(
-                &self.target.id,
-                &self.token,
-                &self.pin,
-                &self.target.device_name,
-            )
+            .send_consent_request(self.id, &self.token, &self.pin, self.device)
             .map_err(auth_error)?;
         Ok(Consent {
             certificate,
@@ -363,14 +406,14 @@ impl pairing::Platform for Authorization<'_> {
     }
 
     fn authorize(&mut self, certificate: &[u8]) -> Result<Record, Failure> {
-        self.pending.check()?;
+        self.check_grant()?;
         let record = Record {
             uuid: self.gs.server_info_http(TIMEOUT)?.unique_id,
             certificate: certificate.to_vec(),
             client_id: self.client.fingerprint().into(),
         };
-        record.validate(&self.target.id, self.client)?;
-        self.pending.check()?;
+        record.validate(self.id, self.client)?;
+        self.check_grant()?;
         self.gs
             .authorize(
                 &self.pin,
@@ -383,6 +426,10 @@ impl pairing::Platform for Authorization<'_> {
     }
 
     fn save(&mut self, record: Record) -> Result<(), Failure> {
+        #[cfg(feature = "apple-wan")]
+        if let Some(pair) = self.temporary {
+            return pair::save(pair, self.pending, &record, self.notify);
+        }
         let bytes = serde_json::to_vec(&record).map_err(|_| Failure::Identity)?;
         if !(self.notify)(2, &bytes) {
             return Err(Failure::Setup("pairing storage".into()));
@@ -407,7 +454,10 @@ fn prepare(
     pending.check()?;
     let saved: Record = if target.pairing {
         let mut auth = Authorization {
-            target,
+            id: &target.id,
+            device: &target.device_name,
+            #[cfg(feature = "apple-wan")]
+            temporary: None,
             client,
             pending,
             notify,
@@ -431,7 +481,13 @@ fn prepare(
     #[cfg(feature = "apple-wan")]
     if target.wan {
         pending.check()?;
-        let bridge = wan::open(client, &target.id, &saved.certificate, &pending.worker)?;
+        let bridge = wan::open(
+            client,
+            &target.id,
+            &saved.certificate,
+            &pending.worker,
+            target.just_paired,
+        )?;
         pending.check()?;
         pending.bridge.set(bridge).map_err(|_| Failure::Busy)?;
     }
@@ -589,7 +645,7 @@ pub unsafe extern "C" fn fl_client_lan_launch(
         Ok(target) => target,
         Err(err) => return err,
     };
-    let pending = match reserve(request, attempt, &target.address) {
+    let pending = match reserve(request, attempt, seat_host(&target.address)) {
         Ok(pending) => pending,
         Err(err) => return err,
     };

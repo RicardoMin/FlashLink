@@ -483,6 +483,10 @@ pub(crate) fn session_stage_pair_code(request: i64, raw: &str) -> bool {
 }
 
 pub(crate) fn session_redeem_pair_code(request: i64, attempt: i64) -> Option<String> {
+    session_take_pair_code(request, attempt)?.redeem(|value| Some(value.to_owned()))
+}
+
+pub(crate) fn session_take_pair_code(request: i64, attempt: i64) -> Option<OneTimeCode> {
     let mut client = CLIENT.lock().ok()?;
     let seat = client.active.as_mut().filter(|seat| seat.id == request)?;
     if u64::try_from(attempt) != Ok(seat.session.id().generation()) {
@@ -491,10 +495,7 @@ pub(crate) fn session_redeem_pair_code(request: i64, attempt: i64) -> Option<Str
     if seat.session.phase() != SessionPhase::Preparing {
         return None;
     }
-    seat.pairing
-        .code
-        .take()?
-        .redeem(|value| Some(value.to_owned()))
+    seat.pairing.code.take()
 }
 
 pub(crate) fn session_commit_pairing(

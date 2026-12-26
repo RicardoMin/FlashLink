@@ -3,16 +3,18 @@
 import CFlashLinkClientCore
 import Foundation
 
-/// Parsed LAN discovery reply returned by Rust `crates/client/src/discovery.rs`.
-/// Discovery replies are address hints only, never proof of host identity.
+/// A discovered or saved host. Addresses are hints, never proof of identity.
 public struct AppleDiscoveredHost: Sendable, Equatable {
     public let id: String
     public let name: String
     public let address: String
     public let port: UInt16
 
+    /// A WAN pairing has no known LAN address until verified LAN playback.
+    public var isWANOnly: Bool { address.isEmpty }
+
     public var endpoint: String {
-        "\(address):\(port)"
+        isWANOnly ? "" : "\(address):\(port)"
     }
 
     public init(id: String, name: String, address: String, port: UInt16) {

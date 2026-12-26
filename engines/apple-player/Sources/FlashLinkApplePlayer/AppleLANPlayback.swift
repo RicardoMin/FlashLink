@@ -55,7 +55,7 @@ public final class AppleLANPlayback: ObservableObject {
         self.init(player: player, clock: clock, controls: controls) { target, request, generation, pairing, onCode in
             try await AppleLANConnector.prepare(
                 host: target.host, requestID: request, attempt: generation, pairing: pairing,
-                settings: target.settings, wan: target.wan, onCode: onCode
+                settings: target.settings, wan: target.wan, justPaired: target.justPaired, onCode: onCode
             )
         }
     }
@@ -87,11 +87,11 @@ public final class AppleLANPlayback: ObservableObject {
     /// LAN-only, and automatic recovery keeps the original connection mode.
     public func connect(
         to host: AppleDiscoveredHost, pairing: Bool, settings: AppleLANStreamSettings = .init(),
-        wan: Bool = false, onFirstFrame: (@MainActor () -> Void)? = nil
+        wan: Bool = false, justPaired: Bool = false, onFirstFrame: (@MainActor () -> Void)? = nil
     ) async throws {
         try Task.checkCancellation()
-        guard !(wan && pairing) else { throw LANFailure.invalid }
-        let (next, generation) = try begin(host: host.address)
+        try AppleLANConnector.validate(host, pairing: pairing, wan: wan, justPaired: justPaired)
+        let (next, generation) = try begin(host: host.isWANOnly ? "wan.invalid" : host.address)
         let request = next.requestId
         preparingRequest = request
         defer {
@@ -100,7 +100,7 @@ public final class AppleLANPlayback: ObservableObject {
             confirmationCode = nil
             pairingSaved = false
         }
-        let target = LANPlaybackTarget(host: host, settings: settings, wan: wan)
+        let target = LANPlaybackTarget(host: host, settings: settings, wan: wan, justPaired: justPaired)
         let operation = Task {
             try await prepare(target, request, generation, pairing) { [weak self] code in
                 guard pairing else { return }
@@ -181,6 +181,8 @@ public final class AppleLANPlayback: ObservableObject {
         _ = player.inputController.coordinateMapper.resetZoom()
         self.generation = generation
         self.target = target
+        // The host registration grace period applies only to the first launch.
+        self.target?.justPaired = false
         session = next
         isWAN = launch.isWAN
         // Bind success to this session even if the device view is covered by

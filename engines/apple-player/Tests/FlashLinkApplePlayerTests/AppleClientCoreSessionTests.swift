@@ -835,6 +835,17 @@ final class AppleClientCoreSessionTests: XCTestCase {
 
     @MainActor
     func testWANPlaybackBindsControlsAndRetryToThePairedHostAndDirectTunnel() async throws {
+        try await exerciseWANPlayback(host: recoveryHost, justPaired: false)
+    }
+
+    @MainActor
+    func testWANOnlyHostWaitsForRegistrationOnInitialLaunchButNotRecovery() async throws {
+        let host = AppleDiscoveredHost(id: recoveryHost.id, name: recoveryHost.name, address: "", port: recoveryHost.port)
+        try await exerciseWANPlayback(host: host, justPaired: true)
+    }
+
+    @MainActor
+    private func exerciseWANPlayback(host: AppleDiscoveredHost, justPaired: Bool) async throws {
         let f = LANFixture()
         var attempts: [LANControlTarget] = []
         var heartbeat: LANControlTarget?
@@ -851,11 +862,20 @@ final class AppleClientCoreSessionTests: XCTestCase {
             target, request, attempt, pairing, _ in
             XCTAssertTrue(target.wan)
             XCTAssertFalse(pairing)
-            XCTAssertEqual(target.host, self.recoveryHost)
+            XCTAssertEqual(target.host, host)
+            XCTAssertEqual(target.justPaired, justPaired && attempts.isEmpty)
             attempts.append(LANControlTarget(host: target.host, request: request, attempt: attempt))
             return try f.wanLaunch(local: 47000 + attempts.count)
         }
-        try await playback.connect(to: recoveryHost, pairing: false, wan: true) {
+        if host.isWANOnly {
+            do {
+                try await playback.connect(to: host, pairing: false)
+                XCTFail("The missing LAN address cannot be used as a destination")
+            } catch LANFailure.invalid {}
+            XCTAssertTrue(attempts.isEmpty)
+            XCTAssertEqual(AppleClientSession.currentSeatPhase, .idle)
+        }
+        try await playback.connect(to: host, pairing: false, wan: true, justPaired: justPaired) {
             XCTFail("A WAN presentation must never update the saved LAN address")
         }
         defer { playback.stop() }

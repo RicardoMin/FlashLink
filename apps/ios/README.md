@@ -23,11 +23,13 @@ xcodebuild build -project apps/ios/FlashLink.xcodeproj -scheme FlashLink \
 
 ### 在 Xcode 预览界面
 
-构建原生库后，在 Xcode 选择 FlashLink 的 Debug 配置和 iOS 模拟器，打开 [DevicePreviews.swift](FlashLink/DevicePreviews.swift) 的 Canvas。可查看 iPhone 已配对、iPad 双栏、iPad 深色窄窗、首次连接和附近电脑。预览使用模拟设备和确认码，不读钥匙串、不访问网络。发现、配对、音视频和输入仍需真机验证。
+构建原生库后，在 Xcode 选择 FlashLink 的 Debug 配置和 iOS 模拟器，打开 [DevicePreviews.swift](FlashLink/DevicePreviews.swift) 的 Canvas。可查看 iPhone 已配对、iPad 双栏、iPad 深色窄窗、首次连接、附近电脑、跨网配对码、确认码和仅跨网的电脑。预览使用模拟设备和确认码，不读钥匙串、不访问网络。发现、配对、音视频和输入仍需真机验证。
 
 另可打开 [DesktopControlsPanel.swift](FlashLink/DesktopControlsPanel.swift) 查看双显示器和防窥已开启的 SwiftUI 预览。[LiveQualityPanel.swift](FlashLink/LiveQualityPanel.swift) 提供 iPad 串流画质与虚拟屏同步预览。
 
 ## 添加和连接 Windows 电脑
+
+### 在同一局域网内连接
 
 1. 在 Windows 电脑上启动 FlashLink 被控端。两端接入彼此可访问的局域网。首次使用时允许 FlashLink 访问本地网络。
 2. 点「添加电脑」或右上角的加号。「附近电脑」会查找同一局域网中支持 Bonjour 的 FlashLink 被控端。选择电脑，核对名称和地址。如果没有看到目标电脑，选「手动输入」，填写电脑的私网 IPv4 地址并点「查找电脑」。
@@ -35,12 +37,20 @@ xcodebuild build -project apps/ios/FlashLink.xcodeproj -scheme FlashLink \
 4. 下次在「我的设备」选择电脑，点「进入桌面」，也可点设备行右侧的播放按钮。宽窗口左侧选设备、右侧查看详情。窄窗或辅助功能大字号下使用单栏。
 5. 电脑换 IP 后，从卡片的更多菜单选「使用新地址查找」，选择「已配对 · 地址已变化」的电脑或手动输入新 IP。同一电脑通过身份核验并首次上屏后，卡片才更新地址。若 Windows 撤销了授权，请先选「忘记这台电脑」，再重新配对。忘记可离线操作，只删除本机对应记录和私钥。Windows 上的授权项由电脑端管理。
 
+### 第一次从外网添加电脑
+
+1. 在 Windows 端打开「本机被控」，开启「允许其他设备连接本机」，点「生成配对码」。Windows 端与 iOS 构建需使用相同的默认信令服务。
+2. iPhone 或 iPad 首次使用可直接点「跨网配对」，也可以点右上角的加号，选择「跨网配对」。输入或粘贴电脑上的 8 位一次性配对码。允许大小写、分隔空格和连字符，不含易混淆的 0、1、I、O。
+3. 点「配对并连接」。将 iPhone 或 iPad 上接下来出现的**四组确认码**与 Windows 授权窗口逐组核对。只有完全相同时才在电脑上允许连接。配对中可取消，切到后台也会取消。不要将配对码或确认码发给他人。
+4. Windows 授权成功后，设备先保存身份，再自动尝试「跨网直连」。初次连接会短暂等待主机发布授权。若未能进入桌面，请先查看「我的设备」，已有卡片时点「跨网直连」重试。若授权前失败且未保存，请重新生成配对码。已有同一电脑的配对不能用新码覆盖。
+5. 仅跨网配对的卡片没有局域网地址。回到同一网络后可选卡片菜单的「添加局域网地址」，通过附近发现或手动输入选中同一台电脑。核验身份并收到首帧才更新地址，不用再次配对。
+
 ### 外出时连接已配对的电脑
 
-1. 先在局域网内完成一次配对。Windows 端保持唤醒，开启「允许其他设备连接本机」，使用与 iOS 构建相同的默认信令服务。此版本没有自定义服务器入口，也不支持输入跨网配对码。
-2. 从外部 Wi-Fi 或蜂窝网络打开「我的设备」，选中电脑，点「跨网直连」。卡片状态只反映局域网响应，不代表电脑跨网是否在线。打开列表、刷新、点「进入桌面」及设备行的播放按钮均不会发起跨网连接。使用蜂窝网络时建议先选择「流畅」。
+1. 通过局域网或一次性配对码完成配对。Windows 端需保持唤醒并允许被控。此版本没有自定义信令服务器入口。
+2. 从外部 Wi-Fi 或蜂窝网络打开「我的设备」，选中电脑，点「跨网直连」。卡片状态只反映局域网响应，不代表电脑跨网是否在线。打开列表、刷新、点「进入桌面」及局域网设备行的播放按钮均不会发起跨网连接。仅跨网配对的设备行提供地球按钮，用于直接发起跨网连接。使用蜂窝网络时建议先选择「流畅」。
 3. 连接中可随时取消。进入桌面后，点浮动闪电可看到「跨网直连」，诊断中显示 QUIC。操作手势、键鼠、画质、显示器与防窥沿用局域网体验。退出后仍保留原局域网地址。
-4. 如遇电脑离线，先检查 Windows 被控状态、网络和信令配置。若两端网络无法打通 UDP 直连，请换网络后重试。本阶段不启用 TURN 中继。若已撤销授权，请回到局域网重新核对配对。
+4. 如遇电脑离线，先检查 Windows 被控状态、网络和信令配置。若两端网络无法打通 UDP 直连，请换网络后重试。本阶段不启用 TURN 中继。若 Windows 已撤销授权，请先忘记本机配对，再用新码或局域网重新配对。
 
 ### 附近电脑与手动输入
 
@@ -127,6 +137,7 @@ iPad 外接鼠标或触控板使用系统指针，独立于手指的「触控板
 - [Windows 服务发布](../../crates/host-windows/src/bonjour.rs)提供候选入口。[附近电脑](../../engines/apple-player/Sources/FlashLinkApplePlayer/AppleLANNearby.swift)通过 NWBrowser 浏览指定的 Bonjour 服务，在 UDP 连接就绪后检查地址、端口及[原网卡子网](../../engines/apple-player/Sources/FlashLinkApplePlayer/AppleLANLocalLink.swift)。[单播发现](../../engines/apple-player/Sources/FlashLinkApplePlayer/AppleLANDiscovery.swift)将带随机数的回复交给 Rust 解析。权限边界见 [Apple TN3179](https://developer.apple.com/documentation/technotes/tn3179-understanding-local-network-privacy)。
 - [钥匙串适配](../../engines/apple-player/Sources/FlashLinkApplePlayer/AppleLANConnector.swift)为每台电脑独立生成客户端身份，把私钥材料和对应记录原子写入仅本机、解锁后可用的 Keychain 项。新配对需要用户主动发起。已配对连接不会自动替换凭据。列表仅查询属性。
 - [Rust 入口](../../crates/client/src/lan_ffi.rs) 在后台线程调用与 Windows 共用的 [GameStream](../../crates/client/src/gamestream.rs) 和 [配对状态机](../../crates/client/src/pairing.rs)。授权提交后先保存，再做最终确认。重连核验固定主机证书、电脑 UUID 和授权状态，仅启动或恢复 Desktop。其他应用占用时返回忙碌。
+- [跨网首次配对](../../engines/apple-player/Sources/FlashLinkApplePlayer/AppleWANPairing.swift)只向 [Rust 配对入口](../../crates/client/src/lan_ffi/pair.rs)提交一次暂存码。临时隧道仅开放授权和 GameStream 配对端口，不启动播放器。Windows 已提交后即使收到取消也会尝试保存，钥匙串写入失败会报错。首连遇到授权尚未发布的 404，按共享策略最多等待 30 秒。再次连接和断线恢复均不持有配对码。
 - [播放器协调](../../engines/apple-player/Sources/FlashLinkApplePlayer/AppleLANPlayback.swift)对局域网使用 `.direct` 和 `lan`，对[跨网直连](../../crates/client/src/lan_ffi/wan.rs)使用 `.bridge` 和 `ice_direct`。旧播放器完全停止后才按 Rust 返回的重试时间调度。整个会话保持同一请求，每次重连获取新的尝试编号，拒绝过期回调。仅提供启动参数的 `start` 入口仍使用 `.once`，不会重复使用一次性凭据。媒体管线见 [共享 Apple 播放器](../../engines/apple-player/README.md)。
 - [桌面控制](../../engines/apple-player/Sources/FlashLinkApplePlayer/AppleLANDesktopControls.swift)从首帧上屏开始独立发送心跳。每个请求通过[控制桥](../../crates/client/src/lan_ffi/control.rs)验证当前播放尝试与配对身份，使用固定证书的双向 TLS。查询防窥和显示器不会阻塞心跳。失焦和重连时取消请求并丢弃晚到的响应。
 - [实时画质](../../engines/apple-player/Sources/FlashLinkApplePlayer/AppleLANVideoControls.swift)在首帧后通过已有的串流控制通道请求编码设置，按会话和请求编号隔离回执，尺寸匹配还需播放器上屏回调。读取和更改防窥虚拟屏则经本次连接的配对控制接口，独立于编码器设置。
@@ -172,6 +183,9 @@ cargo test --locked -p flashlink-client --features apple-wan
 | 短时断网后恢复，验证静音、画质和地址保持，旧画面不可操作，新首帧后恢复输入 | 待测 | 待测 |
 | 局域网恢复中退出、撤销授权、切后台超过 15 秒，确认停止重试、无配对弹窗，可再次手动连接 | 待测 | 待测 |
 | 恢复后短时间再次断网，剩余时限不重置。稳定播放 15 秒后再断网，获得完整时限 | 待测 | 待测 |
+| 跨网首次配对，粘贴分组码、核对两端确认码、Windows 允许后自动进入桌面，重启后再直连 | 待测 | 待测 |
+| 错码、过期、试图覆盖已有配对、被拒、切后台及提交时取消，验证确认码清除与授权保存边界 | 待测 | 待测 |
+| 跨网配对后暂时无法串流，保留配对可重试。仅跨网设备跳过局域网刷新，回家同一电脑首帧后补齐地址 | 待测 | 待测 |
 | 局域网配对后改用外部网络，跨网首帧、音频、键鼠、心跳、显示器、防窥与退出恢复，回家后原地址仍可用 | 待测 | 待测 |
 | 分别在蜂窝网络、双栈 Wi-Fi 与仅 IPv6 的 NAT64 环境检查信令和 ICE 可达性，记录失败阶段 | 待测 | 待测 |
 | 跨网取消、主机离线、阻断 UDP、撤销授权，确认无重新配对、局域网回退或中继，用户能再次发起连接 | 待测 | 待测 |

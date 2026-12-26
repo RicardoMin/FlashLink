@@ -39,7 +39,7 @@
 
 日常 PR 在 [`macOS host` 任务](../../.github/workflows/development.yml) 中复用主机 ICE 产物运行 `cargo test --locked -p flashlink-client --features apple-wan`，检查构建脚本、Rust C 头文件同步和 Swift 包清单。改动 iOS 应用、播放器、Rust 控制端、共享核心或 WAN 依赖时，还会编译本机切片、运行 C 和 Swift 测试，并以 iOS 16 为最低部署版本对播放器与应用进行 Swift 类型检查。
 
-改动 Xcode 工程、Apple 包清单或原生构建脚本、Rust 客户端依赖清单、隧道构建脚本或原生 ICE 代码的 PR 还会运行 `Apple player`，验证 XCFramework 打包、iOS 真机与模拟器的无签名链接和离线 H.264 自检。也可以在 GitHub Actions 中选择 `PR checks`，点击 `Run workflow` 并选择待测分支。
+改动 Xcode 工程、Apple 包清单或原生构建脚本、Rust 客户端依赖清单或 C 接口头文件、隧道构建脚本或原生 ICE 代码的 PR 还会运行 `Apple player`，验证 XCFramework 打包、iOS 真机与模拟器的无签名链接和离线 H.264 自检。也可以在 GitHub Actions 中选择 `PR checks`，点击 `Run workflow` 并选择待测分支。
 
 ### 1. 编译 `engines/client-core` 与打包 XCFramework（并运行 C 核心测试）
 

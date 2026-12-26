@@ -19,6 +19,7 @@ struct DeviceHome: View {
     @Binding var selection: String?
     @Binding var settings: AppleLANStreamSettings
     let add: () -> Void
+    let addWAN: () -> Void
     let connect: (AppleDiscoveredHost) -> Void
     let connectWAN: (AppleDiscoveredHost) -> Void
     let forget: (AppleDiscoveredHost) -> Void
@@ -45,7 +46,7 @@ struct DeviceHome: View {
                                 devicesTitle
                                 rows(hosts, wide: true)
                                 if hosts.isEmpty && !loading {
-                                    Text("添加同一局域网内的 Windows 电脑。")
+                                    Text("查找附近电脑，或使用 Windows 端的跨网配对码。")
                                         .font(.subheadline).foregroundStyle(.secondary)
                                 }
                                 networkFeedback
@@ -108,7 +109,7 @@ struct DeviceHome: View {
         HStack {
             Text("我的设备").font(.title.bold())
             Spacer()
-            if !hosts.isEmpty {
+            if hosts.contains(where: { !$0.isWANOnly }) {
                 Button { Task { await refresh() } } label: {
                     HStack(spacing: 6) {
                         if refreshing { ProgressView().controlSize(.small) }
@@ -137,13 +138,17 @@ struct DeviceHome: View {
                                 .accessibilityHidden(true)
                             VStack(alignment: .leading, spacing: 5) {
                                 Text(host.name).font(.body.weight(.semibold)).lineLimit(1)
-                                ViewThatFits(in: .horizontal) {
-                                    HStack(spacing: 6) {
+                                if host.isWANOnly {
+                                    Label("跨网配对", systemImage: "globe").font(.caption).foregroundStyle(.secondary)
+                                } else {
+                                    ViewThatFits(in: .horizontal) {
+                                        HStack(spacing: 6) {
+                                            HostStatus(value: status)
+                                            Text(host.address).monospacedDigit().foregroundStyle(.secondary)
+                                        }
                                         HostStatus(value: status)
-                                        Text(host.address).monospacedDigit().foregroundStyle(.secondary)
-                                    }
-                                    HostStatus(value: status)
-                                }.font(.caption)
+                                    }.font(.caption)
+                                }
                             }
                             Spacer(minLength: 0)
                         }
@@ -153,11 +158,11 @@ struct DeviceHome: View {
                     .buttonStyle(.plain)
                     .accessibilityHint("切换到这台电脑")
                     .accessibilityAddTraits(selected ? .isSelected : [])
-                    Button { connect(host) } label: {
-                        Image(systemName: "play.fill").frame(width: 44, height: 44)
+                    Button { host.isWANOnly ? connectWAN(host) : connect(host) } label: {
+                        Image(systemName: host.isWANOnly ? "globe" : "play.fill").frame(width: 44, height: 44)
                     }
                     .disabled(status == .differentHost)
-                    .accessibilityLabel("连接\(host.name)")
+                    .accessibilityLabel(host.isWANOnly ? "跨网直连\(host.name)" : "连接\(host.name)")
                 }
                 .padding(.leading, 14).padding(.trailing, 4).padding(.vertical, 12)
                 .background(Color(uiColor: .secondarySystemGroupedBackground),
@@ -190,20 +195,23 @@ struct DeviceHome: View {
                     VStack(alignment: .leading, spacing: 6) {
                         Text(current?.name ?? "连接你的电脑")
                             .font(.title2.bold()).lineLimit(2).truncationMode(.middle)
-                        if let current {
+                        if let current, current.isWANOnly {
+                            Label("跨网配对", systemImage: "globe")
+                                .font(.subheadline.weight(.medium))
+                        } else if let current {
                             Text(current.address).font(.subheadline.monospacedDigit())
                             HostStatus(value: status).font(.caption.weight(.medium))
                                 .padding(.horizontal, 10).padding(.vertical, 5)
                                 .background(Color(uiColor: .systemBackground).opacity(0.86), in: Capsule())
                         } else {
-                            Text("在同一局域网中打开 Windows 端 FlashLink。")
+                            Text("在 Windows 端打开 FlashLink，查找附近电脑或生成跨网配对码。")
                                 .font(.subheadline).frame(maxWidth: 214, alignment: .leading)
                         }
                     }
                     Spacer()
                     if let current {
                         Menu {
-                            Button("使用新地址查找", action: add)
+                            Button(current.isWANOnly ? "添加局域网地址" : "使用新地址查找", action: add)
                             Button("忘记这台电脑", role: .destructive) { forget(current) }
                         } label: {
                             Image(systemName: "ellipsis").font(.headline)
@@ -238,6 +246,24 @@ struct DeviceHome: View {
 
     @ViewBuilder
     private func actions(status: AppleLANReachability?) -> some View {
+        if current?.isWANOnly != true {
+            localAction(status: status)
+        }
+        Button {
+            if let current { connectWAN(current) }
+            else { addWAN() }
+        } label: {
+            Label(current == nil ? "跨网配对" : "跨网直连", systemImage: "globe")
+                .font(.body.weight(.semibold))
+                .foregroundStyle(.white)
+                .padding(.horizontal, 16).frame(minHeight: 48)
+                .background(Color(red: 0.12, green: 0.18, blue: 0.40).opacity(0.88), in: Capsule())
+        }
+        .buttonStyle(.plain)
+        .accessibilityHint(current == nil ? "输入 Windows 端生成的配对码" : "使用默认信令服务直连已配对的电脑，可能消耗蜂窝数据")
+    }
+
+    private func localAction(status: AppleLANReachability?) -> some View {
         Button {
             if let current, status != .differentHost { connect(current) }
             else { add() }
@@ -260,17 +286,6 @@ struct DeviceHome: View {
             .background(.white, in: Capsule())
         }
         .buttonStyle(.plain)
-        if let current {
-            Button { connectWAN(current) } label: {
-                Label("跨网直连", systemImage: "globe")
-                    .font(.body.weight(.semibold))
-                    .foregroundStyle(.white)
-                    .padding(.horizontal, 16).frame(minHeight: 48)
-                    .background(Color(red: 0.12, green: 0.18, blue: 0.40).opacity(0.88), in: Capsule())
-            }
-            .buttonStyle(.plain)
-            .accessibilityHint("使用默认信令服务直连已配对的电脑，可能消耗蜂窝数据")
-        }
     }
 
     private var preferences: some View {

@@ -234,7 +234,7 @@ fn playing(
     attempt: i64,
     address: &str,
     peer: &Peer,
-    ip: Ipv4Addr,
+    ip: Option<Ipv4Addr>,
 ) -> Result<SocketAddr, i32> {
     let client = CLIENT.lock().map_err(|_| BUSY)?;
     let seat = client
@@ -253,7 +253,7 @@ fn playing(
         .filter(|p| p.attempt == attempt)
         .ok_or(CANCELLED)?;
     pending.worker.check().map_err(status)?;
-    if seat.host != address || pending.peer.get() != Some(peer) {
+    if seat.host != seat_host(address) || pending.peer.get() != Some(peer) {
         return Err(IDENTITY);
     }
     #[cfg(feature = "apple-wan")]
@@ -261,7 +261,7 @@ fn playing(
         pending.channel_result().map_err(status)?;
         return Ok((Ipv4Addr::LOCALHOST, bridge.local_base - 8).into());
     }
-    Ok((ip, peer.port - 8).into())
+    Ok((ip.ok_or(INVALID)?, peer.port - 8).into())
 }
 
 fn exchange(

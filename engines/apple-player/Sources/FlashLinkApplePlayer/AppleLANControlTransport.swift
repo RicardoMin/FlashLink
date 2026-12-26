@@ -129,7 +129,9 @@ enum AppleLANControlTransport {
         }
 
         let host = target.host
-        guard target.request > 0, target.attempt > 0, LANKeychain.validHint(host) else { throw LANFailure.invalid }
+        guard target.request > 0, target.attempt > 0, LANKeychain.validHint(host, allowWANOnly: true) else {
+            throw LANFailure.invalid
+        }
         let verb: String
         var displayID: String?
         var size: AppleVideoSize?

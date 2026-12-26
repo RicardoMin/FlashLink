@@ -619,6 +619,12 @@ fn lan_pairing_denial_and_verified_desktop_launch_or_resume() {
     assert_eq!(launch(&input, &foreign, false).err(), Some(IDENTITY));
     let mut wan_input = input.clone();
     wan_input["wan"] = json!(true);
+    let mut registration = input.clone();
+    registration["just_paired"] = json!(true);
+    assert_eq!(launch(&registration, &record, false), Err(INVALID));
+    registration["address"] = json!("");
+    registration["just_paired"] = json!(false);
+    assert_eq!(launch(&registration, &record, false), Err(INVALID));
     let mut wan_first = first.clone();
     wan_first["wan"] = json!(true);
     assert_eq!(
@@ -760,24 +766,153 @@ fn lan_pairing_denial_and_verified_desktop_launch_or_resume() {
         assert_idle();
     }
 
+    // The pair API accepts only a code staged once on a dedicated seat.
+    // None of these malformed or cancelled calls may reach signaling.
+    let pair_seat = "pair.invalid";
+    for stage in [false, true] {
+        let req = unsafe { fl_client_begin(pair_seat.as_ptr(), pair_seat.len()) };
+        if stage {
+            assert!(c_api::session_stage_pair_code(req, "abcd-efgh"));
+        }
+        let attempt = fl_client_session_prepare(req, 0, 1, 0);
+        let invoke_pair = |input: &[u8]| {
+            let mut events = Notifications::new();
+            let code = unsafe {
+                pair::fl_client_wan_pair(
+                    req,
+                    attempt,
+                    input.as_ptr(),
+                    input.len(),
+                    identity.as_ptr(),
+                    identity.len(),
+                    (&mut events as *mut Notifications).cast(),
+                    Some(notify),
+                )
+            };
+            assert!(events.is_empty());
+            code
+        };
+        if cfg!(feature = "apple-wan") {
+            assert_eq!(
+                invoke_pair(br#"{"device_name":"iPad","code":"ABCDEFGH"}"#),
+                INVALID
+            );
+            assert_eq!(invoke_pair(br#"["iPhone"]"#), INVALID);
+            if stage {
+                fl_client_lan_cancel(req, attempt);
+            }
+            assert_eq!(
+                invoke_pair(br#"{"device_name":"iPad"}"#),
+                if stage { CANCELLED } else { PAIR_CODE }
+            );
+        } else {
+            assert_eq!(invoke_pair(br#"{"device_name":"iPad"}"#), WAN_SETUP);
+        }
+        assert_eq!(fl_client_session_cancel(req, attempt, 1), STOP);
+        assert_eq!(fl_client_event(req, 2), 1);
+        assert_idle();
+    }
+
+    #[cfg(feature = "apple-wan")]
+    for mode in ["denied", "restore", "storage", "cancel-at-save"] {
+        // Simulate the local endpoints supplied by the temporary QUIC bridge.
+        // A restore must save without desktop launch or LAN pairchallenge.
+        let req = unsafe { fl_client_begin(pair_seat.as_ptr(), pair_seat.len()) };
+        assert!(c_api::session_stage_pair_code(req, "abcd efgh"));
+        let attempt = fl_client_session_prepare(req, 0, 1, 0);
+        let pending = reserve(req, attempt, pair_seat).unwrap();
+        c_api::session_take_pair_code(req, attempt)
+            .unwrap()
+            .redeem(|c| assert_eq!(c, "ABCDEFGH"));
+        assert!(c_api::session_take_pair_code(req, attempt).is_none());
+        let id = input["id"].as_str().unwrap();
+        let temporary = wan::PairOpen {
+            id: id.into(),
+            name: "办公电脑".into(),
+            certificate: cert.to_vec(),
+            bridge: wan::Open {
+                tunnel: Arc::new(crate::quic_tunnel::QuicTunnel::new().unwrap()),
+                local_base: base,
+                remote_base: 47989,
+            },
+        };
+        let events = std::cell::RefCell::new(Notifications::new());
+        let (result, pin) = thread::scope(|scope| {
+            let server = scope.spawn(|| {
+                let paired = u8::from(mode != "denied");
+                reply(
+                    "/serverinfo",
+                    &format!("<uniqueid>{UUID}</uniqueid><PairStatus>{paired}</PairStatus>"),
+                );
+                (mode == "denied")
+                    .then(|| deny_pairing(&consent, &http, &consent_tls, &client, true))
+            });
+            let result = pair::authorize(&pending, &client, "iPad", temporary, &|kind, bytes| {
+                events.borrow_mut().push((kind, bytes.to_vec()));
+                if mode == "cancel-at-save" {
+                    fl_client_lan_cancel(req, attempt);
+                }
+                mode != "storage"
+            });
+            (result, server.join().unwrap())
+        });
+        let events = events.into_inner();
+        assert_eq!(events.len(), 1);
+        if let Some(pin) = pin {
+            assert_eq!(result, Err(Failure::PairingTimeout));
+            assert_eq!(
+                events[0],
+                (
+                    1,
+                    pairing::confirmation_code(id, &pin).unwrap().into_bytes()
+                )
+            );
+        } else {
+            assert_eq!(events[0].0, 2);
+            let packet: Value = serde_json::from_slice(&events[0].1).unwrap();
+            assert_eq!(
+                packet,
+                json!({"id":id, "port":47989, "name":"办公电脑", "record":record})
+            );
+            if mode == "storage" {
+                assert_eq!(status(result.unwrap_err()), STORAGE);
+            } else if mode == "cancel-at-save" {
+                assert!(pending.check().is_err());
+            } else {
+                result.unwrap();
+            }
+        }
+        let committed = matches!(mode, "restore" | "cancel-at-save");
+        assert_eq!(
+            c_api::session_committed_host_id(req).as_deref(),
+            committed.then_some(id)
+        );
+        assert!(pending.peer.get().is_none() && pending.bridge.get().is_none());
+        assert_eq!(fl_client_session_cancel(req, attempt, 1), STOP);
+        assert_eq!(fl_client_event(req, 2), 1);
+        assert_idle();
+    }
+
     // Supply the bridge's already-bound local endpoints in place of the
     // coordinator. Neither the saved address nor the remote base is reachable.
     #[cfg(feature = "apple-wan")]
     {
-        let address = "192.168.50.7";
         let saved_port = 47989;
-        wan_input["address"] = json!(address);
         wan_input["port"] = json!(saved_port);
-        let target = Target::parse(&serde_json::to_vec(&wan_input).unwrap(), true).unwrap();
         for (remote, url) in [
             (1032, "rtspenc://127.0.0.1:1053"),
             (65514, ""),
             (47989, "rtsp://192.168.50.7:48010"),
             (47989, "rtsp://127.0.0.1:48011"),
         ] {
-            let req = unsafe { fl_client_begin(address.as_ptr(), address.len()) };
+            let address = if remote == 1032 { "" } else { "192.168.50.7" };
+            wan_input["address"] = json!(address);
+            wan_input["just_paired"] = json!(address.is_empty());
+            let target = Target::parse(&serde_json::to_vec(&wan_input).unwrap(), true).unwrap();
+            let seat = seat_host(address);
+            let req = unsafe { fl_client_begin(seat.as_ptr(), seat.len()) };
             let attempt = fl_client_session_prepare(req, 0, 1, 0);
-            let pending = reserve(req, attempt, address).unwrap();
+            let pending = reserve(req, attempt, seat).unwrap();
             let run = || {
                 super::launch(
                     &pending,

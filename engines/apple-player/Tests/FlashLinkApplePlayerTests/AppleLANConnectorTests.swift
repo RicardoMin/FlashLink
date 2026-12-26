@@ -237,6 +237,209 @@ final class AppleLANConnectorTests: XCTestCase {
         } catch LANFailure.invalid {}
     }
 
+    private final class Notices: @unchecked Sendable {
+        private let lock = NSLock()
+        private var messages: [String?] = []
+
+        func receive(_ code: String?) { lock.withLock { messages.append(code) } }
+        var values: [String?] { lock.withLock { messages } }
+    }
+
+    private struct Grant {
+        let host: AppleDiscoveredHost
+        let confirmation: String
+        let payload: Data
+
+        init(name: String = "Studio", replaceCertificate: Bool = false) throws {
+            let certificate: [UInt8] = [3, 5, 8]
+            let id = try XCTUnwrap(AppleRustClientCore.certificateFingerprint(der: Data(certificate)))
+            host = AppleDiscoveredHost(id: id, name: name, address: "", port: 47989)
+            confirmation = try XCTUnwrap(AppleRustClientCore.confirmationCode(hostId: id, pin: "1234"))
+            let record: [String: Any] = ["uuid": "host-a", "client_id": String(repeating: "c", count: 64),
+                                         "certificate": replaceCertificate ? [UInt8(0)] : certificate]
+            payload = try JSONSerialization.data(withJSONObject: [
+                "name": name, "id": id, "port": 47989, "record": record
+            ])
+        }
+
+        func begin(_ owner: WANPairing) {
+            let session = owner.session
+            XCTAssertEqual(session.normalizedTarget, "pair.invalid")
+            XCTAssertEqual(session.redeemPairCode(attempt: owner.attempt), "AB23CD45")
+            XCTAssertNil(session.redeemPairCode(attempt: owner.attempt))
+            XCTAssertEqual(owner.notify(3, Data(host.id.utf8)), 1)
+            XCTAssertTrue(session.authorizing(attempt: owner.attempt))
+            XCTAssertEqual(owner.notify(1, Data(confirmation.utf8)), 1)
+        }
+
+        func commit(_ owner: WANPairing) {
+            XCTAssertEqual(owner.notify(2, payload), 1)
+            XCTAssertTrue(owner.session.commitPairing(attempt: owner.attempt, hostId: host.id, hostName: host.name))
+        }
+    }
+
+    func testWANPairingStoresOneGrantAndUsesOnlyItsIdentityForLaunch() async throws {
+        let memory = MemoryStore()
+        let store = memory.storage
+        let grant = try Grant()
+        let notices = Notices()
+        let host = try await WANPairing.pair(code: "ab23-cd45", store: store, exchange: { worker, input, key in
+            XCTAssertFalse(Thread.isMainThread)
+            XCTAssertEqual(key, Data([1]))
+            let fields = try? JSONDecoder().decode([String: String].self, from: input)
+            XCTAssertEqual(fields?.keys.sorted(), ["device_name"])
+            grant.begin(worker)
+            XCTAssertTrue(memory.items.isEmpty)
+            grant.commit(worker)
+            return 1
+        }) { notices.receive($0) }
+        XCTAssertEqual(AppleClientSession.currentSeatPhase, .idle)
+        XCTAssertEqual(notices.values, [grant.confirmation, nil])
+        XCTAssertEqual(host, grant.host)
+        XCTAssertTrue(host.isWANOnly)
+        XCTAssertEqual(host.endpoint, "")
+        XCTAssertEqual(try store.savedHosts(), [host])
+        let pair = try store.credentials(id: host.id, pairing: false)
+        XCTAssertEqual(pair.identity, Data([1]))
+        let record = try XCTUnwrap(JSONSerialization.jsonObject(with: pair.record) as? [String: Any])
+        XCTAssertEqual(record.keys.sorted(), ["certificate", "client_id", "uuid"])
+        XCTAssertEqual(record["certificate"] as? [Int], [3, 5, 8])
+
+        XCTAssertFalse(LANKeychain.validHint(host))
+        XCTAssertThrowsError(try store.recordAddress(host: host))
+        let statuses = try await AppleLANReachability.check([host]) { _ in
+            XCTFail("No UDP lookup for WAN-only hosts")
+            return host
+        }
+        XCTAssertTrue(statuses.isEmpty)
+        for pairing in [false, true] {
+            XCTAssertThrowsError(try AppleLANConnector.requestData(
+                host: host, pairing: pairing, device: "iPad", settings: .init()
+            ))
+        }
+        XCTAssertThrowsError(try AppleLANConnector.requestData(
+            host: first, pairing: false, device: "iPad", settings: .init(), justPaired: true
+        ))
+        for initial in [true, false] {
+            let packet = try AppleLANConnector.requestData(
+                host: host, pairing: false, device: "iPhone", settings: .init(), wan: true, justPaired: initial
+            )
+            let fields = try XCTUnwrap(JSONSerialization.jsonObject(with: packet) as? [String: Any])
+            XCTAssertEqual(fields["address"] as? String, "")
+            XCTAssertEqual(fields["wan"] as? Bool, true)
+            XCTAssertEqual(fields["just_paired"] as? Bool, initial ? true : nil)
+            XCTAssertNil(fields["code"])
+        }
+        let heartbeat = try AppleLANControlTransport.request(
+            .heartbeat, to: LANControlTarget(host: host, request: 1, attempt: 1)
+        )
+        let fields = try XCTUnwrap(JSONSerialization.jsonObject(with: heartbeat) as? [String: Any])
+        XCTAssertEqual(fields["address"] as? String, "")
+        let local = AppleDiscoveredHost(id: host.id, name: host.name, address: "10.0.0.5", port: 48000)
+        try store.recordAddress(host: local)
+        XCTAssertEqual(try store.savedHosts(), [local])
+        XCTAssertEqual(try store.credentials(id: host.id, pairing: false).identity, pair.identity)
+    }
+
+    func testWANPairingRustABIRejectsUnusableIdentityBeforeSignaling() async throws {
+        // The injected store generates a one-byte identity that cannot sign
+        // a locate. Exercise the actual C boundary without any network I/O.
+        let memory = MemoryStore()
+        do {
+            _ = try await WANPairing.pair(code: "AB23CD45", store: memory.storage) { _ in
+                XCTFail("Invalid credentials cannot request authorization")
+            }
+            XCTFail("Invalid credentials accepted")
+        } catch LANFailure.identity {
+        } catch LANFailure.wanUnavailable {
+            // macOS direct-clang builds omit native ICE.
+        }
+        XCTAssertEqual(AppleClientSession.currentSeatPhase, .idle)
+        XCTAssertTrue(memory.items.isEmpty)
+        XCTAssertEqual(memory.generated, 1)
+    }
+
+    func testWANPairingRejectsInvalidCodeLockedStoreAndExistingGrant() async throws {
+        let memory = MemoryStore()
+        let store = memory.storage
+        do {
+            _ = try await WANPairing.pair(code: "0000-1111", store: store, exchange: { _, _, _ in
+                XCTFail("Invalid code must not reach the exchange")
+                return -14
+            }) { _ in XCTFail("Unexpected confirmation") }
+            XCTFail("Invalid code accepted")
+        } catch LANFailure.invalidPairCode {}
+        XCTAssertEqual(memory.generated, 0)
+        let host = first
+        try store.save(host: host, identity: Data([9]), record: Data([2]))
+        for locked in [true, false] {
+            memory.locked = locked
+            do {
+                _ = try await WANPairing.pair(code: "AB23CD45", store: store, exchange: { worker, _, _ in
+                    XCTAssertEqual(worker.notify(3, Data(host.id.utf8)), 0)
+                    return -15
+                }) { _ in XCTFail("Existing records must not be reauthorized") }
+                XCTFail("Duplicate accepted")
+            } catch {
+                XCTAssertEqual(error as? LANFailure, locked ? .keychain : .alreadyPaired)
+            }
+            XCTAssertEqual(AppleClientSession.currentSeatPhase, .idle)
+        }
+        XCTAssertEqual(try store.credentials(id: host.id, pairing: false).identity, Data([9]))
+    }
+
+    func testWANPairingRejectsCertificateSwapOrFailedPersistenceAndClearsConfirmation() async throws {
+        for swap in [true, false] {
+            let grant = try Grant(replaceCertificate: swap)
+            let memory = MemoryStore()
+            memory.failSave = !swap
+            let notices = Notices()
+            do {
+                _ = try await WANPairing.pair(code: "AB23CD45", store: memory.storage, exchange: { worker, _, _ in
+                    grant.begin(worker)
+                    XCTAssertEqual(worker.notify(2, grant.payload), 0)
+                    return -6
+                }) { notices.receive($0) }
+                XCTFail("Unverified or unsaved grant accepted")
+            } catch {
+                XCTAssertEqual(error as? LANFailure, swap ? .identity : .keychain)
+            }
+            XCTAssertEqual(notices.values, [grant.confirmation, nil])
+            XCTAssertTrue(memory.items.isEmpty)
+            XCTAssertEqual(AppleClientSession.currentSeatPhase, .idle)
+        }
+    }
+
+    func testWANPairingCancellationKeepsOnlyAnAlreadyCommittedGrant() async throws {
+        for committed in [false, true] {
+            let grant = try Grant(name: "Office\u{202E}")
+            let memory = MemoryStore()
+            let notices = Notices()
+            let ready = expectation(description: "waiting for consent")
+            let resume = DispatchSemaphore(value: 0)
+            let task = Task {
+                try await WANPairing.pair(code: "AB23CD45", store: memory.storage, exchange: { worker, _, _ in
+                    grant.begin(worker)
+                    ready.fulfill()
+                    XCTAssertEqual(resume.wait(timeout: .now() + 5), .success)
+                    if committed { grant.commit(worker) }
+                    return committed ? 1 : -9
+                }) { notices.receive($0) }
+            }
+            await fulfillment(of: [ready], timeout: 3)
+            task.cancel()
+            resume.signal()
+            do {
+                _ = try await task.value
+                XCTFail("Cancellation should suppress launch")
+            } catch is CancellationError {}
+            XCTAssertEqual(AppleClientSession.currentSeatPhase, .idle)
+            XCTAssertEqual(notices.values, [grant.confirmation, nil])
+            let hosts = try memory.storage.savedHosts()
+            XCTAssertEqual(hosts.map { $0.name }, committed ? ["Windows 电脑"] : [])
+        }
+    }
+
     func testRustErrorMapping() {
         let failures: [LANFailure] = [.invalid, .identity, .revoked, .network, .authorization, .keychain, .desktop, .busy]
         for (index, expected) in failures.enumerated() {
@@ -248,6 +451,8 @@ final class AppleLANConnectorTests: XCTestCase {
         XCTAssertEqual(LANFailure.from(-11) as? LANFailure, .wanUnavailable)
         XCTAssertEqual(LANFailure.from(-12) as? LANFailure, .wanDirect)
         XCTAssertEqual(LANFailure.from(-13) as? LANFailure, .wanOffline)
+        XCTAssertEqual(LANFailure.from(-14) as? LANFailure, .invalidPairCode)
+        XCTAssertEqual(LANFailure.from(-15) as? LANFailure, .alreadyPaired)
         XCTAssertEqual(LANFailure.wanUnavailable.recoveryKind, .setup)
         XCTAssertEqual(LANFailure.wanDirect.recoveryKind, .transport)
         XCTAssertEqual(LANFailure.wanOffline.recoveryKind, .transport)

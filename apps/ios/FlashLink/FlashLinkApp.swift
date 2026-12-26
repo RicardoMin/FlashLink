@@ -55,7 +55,7 @@ private struct ConnectionView: View {
     @State private var launchError: String?
 
     private enum DeviceSheet: String, Identifiable {
-        case search, guide
+        case search, pairCode, guide
         var id: String { rawValue }
     }
 
@@ -63,6 +63,7 @@ private struct ConnectionView: View {
         let host: AppleDiscoveredHost
         let pairing: Bool
         var wan = false
+        var justPaired = false
     }
 
     private var streamSettings: Binding<AppleLANStreamSettings> {
@@ -86,6 +87,10 @@ private struct ConnectionView: View {
                     cancelCheck()
                     sheet = .search
                 },
+                addWAN: {
+                    cancelCheck()
+                    sheet = .pairCode
+                },
                 connect: { connect(Join(host: $0, pairing: false)) },
                 connectWAN: { connect(Join(host: $0, pairing: false, wan: true)) },
                 forget: { forgetTarget = $0 }, refresh: refresh,
@@ -107,9 +112,9 @@ private struct ConnectionView: View {
         .task(id: savedRevision) { await reload() }
         .sheet(item: $sheet, onDismiss: openQueuedHost) { item in
             switch item {
-            case .search:
-                AddComputerView(saved: hosts) { host, pairing in
-                    queued = Join(host: host, pairing: pairing)
+            case .search, .pairCode:
+                AddComputerView(saved: hosts, initial: item == .pairCode ? .pairCode : .nearby) { host, pairing in
+                    queued = Join(host: host, pairing: pairing, wan: host.isWANOnly, justPaired: host.isWANOnly)
                     sheet = nil
                 }
             case .guide:
@@ -219,6 +224,8 @@ private struct ConnectionView: View {
 
     // Dismiss the search sheet before presenting either the code or the player.
     private func openQueuedHost() {
+        // A late cancellation can still leave a committed Keychain grant.
+        savedRevision += 1
         guard let next = queued else { return }
         queued = nil
         connect(next)
@@ -244,7 +251,8 @@ private struct ConnectionView: View {
             }
             do {
                 try await playback.connect(
-                    to: selected, pairing: next.pairing, settings: settings, wan: next.wan
+                    to: selected, pairing: next.pairing, settings: settings, wan: next.wan,
+                    justPaired: next.justPaired
                 ) {
                     if !next.wan { recordAddress(selected) }
                 }
@@ -254,7 +262,8 @@ private struct ConnectionView: View {
                 launchError = "另一个会话正在使用播放器，请等它退出后再试。"
             } catch {
                 if !Task.isCancelled {
-                    launchError = (error as? LocalizedError)?.errorDescription ?? "无法启动串流，请检查电脑后重试。"
+                    let reason = (error as? LocalizedError)?.errorDescription ?? "无法启动串流，请检查电脑后重试。"
+                    launchError = next.justPaired ? "已保存配对，可从「我的设备」重试。\n\(reason)" : reason
                 }
             }
         }

@@ -19,6 +19,7 @@ struct LANPlaybackTarget: Sendable {
     let host: AppleDiscoveredHost
     let settings: AppleLANStreamSettings
     let wan: Bool
+    var justPaired = false
 }
 
 typealias LANPrepare = @MainActor (

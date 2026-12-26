@@ -29,25 +29,34 @@ public enum AppleLANConnector {
         try LANKeychain().forget(id: checkedID(host))
     }
 
+    static func deviceName() async -> String {
+        #if os(iOS)
+        return await MainActor.run { UIDevice.current.userInterfaceIdiom == .pad ? "iPad" : "iPhone" }
+        #else
+        return "Mac"
+        #endif
+    }
+
+    static func validate(_ host: AppleDiscoveredHost, pairing: Bool, wan: Bool, justPaired: Bool) throws {
+        guard LANKeychain.validHint(host, allowWANOnly: wan), !(pairing && wan), !justPaired || wan else {
+            throw LANFailure.invalid
+        }
+    }
+
     /// A non-nil code requires comparison on the host. Clear it immediately
     /// after the grant is stored, even if starting the desktop takes longer.
     public static func prepare(
         host: AppleDiscoveredHost, requestID: Int64, attempt: Int64, pairing: Bool,
-        settings: AppleLANStreamSettings = .init(), wan: Bool = false,
+        settings: AppleLANStreamSettings = .init(), wan: Bool = false, justPaired: Bool = false,
         onCode: @escaping @Sendable (String?) -> Void
     ) async throws -> AppleLANLaunch {
         try Task.checkCancellation()
-        guard !(wan && pairing), requestID > 0, attempt > 0, LANKeychain.validHint(host) else {
-            throw LANFailure.invalid
-        }
-        #if os(iOS)
-        let device = await MainActor.run { UIDevice.current.userInterfaceIdiom == .pad ? "iPad" : "iPhone" }
-        #else
-        let device = "Mac"
-        #endif
+        guard requestID > 0, attempt > 0 else { throw LANFailure.invalid }
+        try validate(host, pairing: pairing, wan: wan, justPaired: justPaired)
+        let device = await deviceName()
         let operation = LANPreparation(
             host: host, request: requestID, attempt: attempt, pairing: pairing,
-            settings: settings, wan: wan, onCode: onCode
+            settings: settings, wan: wan, justPaired: justPaired, onCode: onCode
         )
         // Blocking GameStream I/O must not occupy the main actor or a cooperative executor.
         let launch: AppleLANLaunch = try await withTaskCancellationHandler {
@@ -71,9 +80,9 @@ public enum AppleLANConnector {
 
     static func requestData(
         host: AppleDiscoveredHost, pairing: Bool, device: String, settings: AppleLANStreamSettings,
-        wan: Bool = false
+        wan: Bool = false, justPaired: Bool = false
     ) throws -> Data {
-        guard !(wan && pairing) else { throw LANFailure.invalid }
+        try validate(host, pairing: pairing, wan: wan, justPaired: justPaired)
         struct Request: Encodable {
             let id: String
             let address: String
@@ -82,10 +91,11 @@ public enum AppleLANConnector {
             let device_name: String
             let settings: AppleLANStreamSettings
             let wan: Bool?
+            let just_paired: Bool?
         }
         return try JSONEncoder().encode(Request(
             id: host.id, address: host.address, port: host.port, pairing: pairing,
-            device_name: device, settings: settings, wan: wan ? true : nil
+            device_name: device, settings: settings, wan: wan ? true : nil, just_paired: justPaired ? true : nil
         ))
     }
 
@@ -103,7 +113,7 @@ public enum AppleLANConnector {
 enum LANFailure: LocalizedError, Equatable {
     case invalid, identity, revoked, network, authorization, keychain, corruptRecord
     case missingRecord, alreadyPaired, desktop, busy, protocolError
-    case wanUnavailable, wanDirect, wanOffline
+    case wanUnavailable, wanDirect, wanOffline, invalidPairCode
 
     var errorDescription: String? {
         switch self {
@@ -114,6 +124,7 @@ enum LANFailure: LocalizedError, Equatable {
         case .wanUnavailable: return "跨网服务不可用，请检查两端系统时间，并确认 Windows 被控端使用默认信令服务。"
         case .wanDirect: return "跨网直连失败，暂不支持中继。请检查网络后重试。"
         case .wanOffline: return "暂时找不到这台电脑。若刚完成配对，请稍后重试，或检查 Windows 被控端的网络和信令设置。"
+        case .invalidPairCode: return "配对码无效、已使用或已过期，请在 Windows 上生成新的配对码。"
         case .authorization: return "电脑拒绝了请求或确认超时，请重新发起配对。"
         case .keychain: return "无法访问本机钥匙串。请解锁设备后重试。"
         case .corruptRecord: return "此电脑的配对记录不完整，请先忘记这台电脑，再重新配对。"
@@ -139,6 +150,8 @@ enum LANFailure: LocalizedError, Equatable {
         case -11: return LANFailure.wanUnavailable
         case -12: return LANFailure.wanDirect
         case -13: return LANFailure.wanOffline
+        case -14: return LANFailure.invalidPairCode
+        case -15: return LANFailure.alreadyPaired
         default: return LANFailure.protocolError
         }
     }
@@ -186,8 +199,10 @@ struct LANKeychain {
         id.utf8.count == 64 && id.utf8.allSatisfy { (48...57).contains($0) || (97...102).contains($0) }
     }
 
-    static func validHint(_ host: AppleDiscoveredHost) -> Bool {
-        validID(host.id) && AppleLANDiscovery.isPrivateIPv4(host.address)
+    // Empty addresses are valid only on stored WAN grants and their tunneled
+    // operations. Discovery, reachability and address updates remain LAN-only.
+    static func validHint(_ host: AppleDiscoveredHost, allowWANOnly: Bool = false) -> Bool {
+        validID(host.id) && (host.isWANOnly ? allowWANOnly : AppleLANDiscovery.isPrivateIPv4(host.address))
             && (1032...65514).contains(host.port)
             && (1...100).contains(host.name.unicodeScalars.count)
             && host.name == host.name.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -209,15 +224,15 @@ struct LANKeychain {
                   let bytes = item[kSecAttrGeneric as String] as? Data, bytes.count <= 1024,
                   let hint = try? PropertyListDecoder().decode(Hint.self, from: bytes) else { return nil }
             let host = AppleDiscoveredHost(id: id, name: hint.name, address: hint.address, port: hint.port)
-            return Self.validHint(host) ? host : nil
+            return Self.validHint(host, allowWANOnly: true) ? host : nil
         }.sorted { a, b in
             let order = a.name.localizedStandardCompare(b.name)
             return order == .orderedSame ? a.id < b.id : order == .orderedAscending
         }
     }
 
-    private func encodeHint(_ host: AppleDiscoveredHost) throws -> Data {
-        guard Self.validHint(host) else { throw LANFailure.invalid }
+    private func encodeHint(_ host: AppleDiscoveredHost, allowWANOnly: Bool = false) throws -> Data {
+        guard Self.validHint(host, allowWANOnly: allowWANOnly) else { throw LANFailure.invalid }
         let encoder = PropertyListEncoder()
         encoder.outputFormat = .binary
         let hint = Hint(name: host.name, address: host.address, port: host.port)
@@ -290,7 +305,7 @@ struct LANKeychain {
         }
         var request = query(id: host.id)
         request[kSecAttrAccessible as String] = kSecAttrAccessibleWhenUnlockedThisDeviceOnly
-        request[kSecAttrGeneric as String] = try encodeHint(host)
+        request[kSecAttrGeneric as String] = try encodeHint(host, allowWANOnly: true)
         request[kSecValueData as String] = data
         // One insertion commits the entire pair. Never overwrite another grant.
         switch addItem(request) {
@@ -316,6 +331,7 @@ private final class LANPreparation: @unchecked Sendable {
     let pairing: Bool
     let settings: AppleLANStreamSettings
     let wan: Bool
+    let justPaired: Bool
     let onCode: @Sendable (String?) -> Void
     private let store = LANKeychain()
     private let lock = NSLock()
@@ -324,7 +340,7 @@ private final class LANPreparation: @unchecked Sendable {
     private var pendingIdentity: Data?
 
     init(host: AppleDiscoveredHost, request: Int64, attempt: Int64, pairing: Bool,
-         settings: AppleLANStreamSettings, wan: Bool,
+         settings: AppleLANStreamSettings, wan: Bool, justPaired: Bool,
          onCode: @escaping @Sendable (String?) -> Void) {
         self.host = host
         self.request = request
@@ -332,6 +348,7 @@ private final class LANPreparation: @unchecked Sendable {
         self.pairing = pairing
         self.settings = settings
         self.wan = wan
+        self.justPaired = justPaired
         self.onCode = onCode
     }
 
@@ -350,7 +367,7 @@ private final class LANPreparation: @unchecked Sendable {
         if pairing { pendingIdentity = credentials.identity }
         defer { pendingIdentity = nil }
         let input = try AppleLANConnector.requestData(
-            host: host, pairing: pairing, device: device, settings: settings, wan: wan
+            host: host, pairing: pairing, device: device, settings: settings, wan: wan, justPaired: justPaired
         )
         try checkCancellation()
         var output = Data(count: 8192)
