@@ -365,10 +365,18 @@ def android_report(adb):
     uid = re.search(r"\b(?:userId|appId)=(\d+)", version.stdout)
     switches = []
     options = adb_run("logcat", "--help").stdout
-    if uid and "--uid" in options:
+    filter_uid = None
+    if uid and re.search(r"\buid\b", options):
         current_user = adb_run("shell", "am", "get-current-user").stdout.strip()
         if current_user.isdecimal():
-            switches = ["--uid=" + str(int(current_user) * 100000 + int(uid[1]) % 100000)]
+            app_uid = str(int(current_user) * 100000 + int(uid[1]) % 100000)
+            if "--uid" in options:
+                switches = ["--uid=" + app_uid]
+            else:
+                # Android 11 can print the owning UID but cannot filter on it.
+                # Using only the current PID would lose a previous player process.
+                switches = ["-v", "uid"]
+                filter_uid = app_uid
     if not switches and "--pid" in options:
         pid = adb_run("shell", "pidof", "-s", package).stdout.strip()
         if re.fullmatch(r"[1-9][0-9]{0,9}", pid):
@@ -378,7 +386,12 @@ def android_report(adb):
     log = adb_run("logcat", "-d", "-v", "epoch", *switches, "-s", "FlashLinkSession:D")
     if log.returncode:
         return {"status": "unavailable", "reason": "logcat_failed"}
-    result = android_samples(log.stdout.splitlines())
+    lines = log.stdout.splitlines()
+    if filter_uid is not None:
+        # epoch UID PID TID level tag message. Discard other UIDs before parsing.
+        lines = (parts[0] + " " + parts[2] for line in lines
+                 if len(parts := line.split(maxsplit=2)) == 3 and parts[1] == filter_uid)
+    result = android_samples(lines)
     result["android_package"] = package
     result["android_build_code"] = int(installed[1])
     paths = adb_run("shell", "pm", "path", package)

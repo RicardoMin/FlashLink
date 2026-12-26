@@ -87,6 +87,23 @@ class AndroidReportTest(unittest.TestCase):
         self.assertEqual(p["attempts"][0]["bitrate_samples"], 605)
         self.assertEqual(result["video"]["1280x720"]["windows"], 605)
 
+    def test_android_11_uid_format_survives_process_exit_and_rejects_other_apps(self):
+        package = "io.github.ricardomin.flashlink"
+        cmd = ("logcat", "-d", "-v", "epoch", "-v", "uid", "-s", "FlashLinkSession:D")
+        output = {("get-state",): "device", ("shell", "dumpsys", "package", package): "userId=10130 versionCode=327",
+                  ("shell", "am", "get-current-user"): "0", ("logcat", "--help"): "--pid=PID epoch uid usec",
+                  cmd: "\n".join([
+                      "  1798272879.788 10130  2480  2480 I FlashLinkSession: STREAM_STARTED",
+                      "  1798272879.789 10130  2480  2480 D FlashLinkSession: " + RATE,
+                      "  1798272879.790 10131  2540  2540 I FlashLinkSession: STREAM_STARTED",
+                      "  1798272879.791 10130 2540 I FlashLinkSession: STREAM_STARTED",
+                      "  1798272879.792 10130  2550  2550 I FlashLinkSession: STREAM_RESUMED"])}
+        def fake(command, timeout):
+            return subprocess.CompletedProcess(command, 0, output.get(tuple(command[1:]), ""))
+        with patch("test_flashlink.execute", side_effect=fake):
+            report = android_report("adb")
+        self.assertEqual([a["bitrate_samples"] for a in report["playback"]["attempts"]], [1, 0])
+
     def test_adb_requests_debug_only_for_the_selected_package_and_tag(self):
         package = "io.github.ricardomin.flashlink"
         output = {("get-state",): "device", ("shell", "dumpsys", "package", package): "appId=10234 versionCode=330",
