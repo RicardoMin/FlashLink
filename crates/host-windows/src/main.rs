@@ -2,6 +2,8 @@
 #[cfg(windows)]
 mod audio;
 #[cfg(windows)]
+mod bonjour;
+#[cfg(windows)]
 mod bundle;
 #[cfg(windows)]
 mod client;

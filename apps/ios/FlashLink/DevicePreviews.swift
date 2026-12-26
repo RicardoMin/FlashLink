@@ -39,6 +39,38 @@ private struct HomeFixture: View {
     }
 }
 
+private struct NearbyFixture: View {
+    private let desktop = AppleDiscoveredHost(
+        id: String(repeating: "1", count: 64), name: "书房电脑", address: "192.168.1.8", port: 47989
+    )
+    private let notebook = AppleDiscoveredHost(
+        id: String(repeating: "2", count: 64), name: "工作笔记本", address: "192.168.1.23", port: 47989
+    )
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Picker("查找方式", selection: .constant(false)) {
+                    Text("附近电脑").tag(false)
+                    Text("手动输入").tag(true)
+                }
+                .pickerStyle(.segmented)
+                .listRowInsets(EdgeInsets())
+                .listRowBackground(Color.clear)
+                NearbyComputers(
+                    hosts: [desktop, notebook], saved: [AppleDiscoveredHost(
+                        id: desktop.id, name: desktop.name, address: "192.168.1.6", port: desktop.port
+                    )],
+                    searching: false, retry: {}, cancel: {}, select: { _ in }
+                )
+            }
+            .navigationTitle("添加电脑")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar { ToolbarItem(placement: .cancellationAction) { Button("取消") {} } }
+        }
+    }
+}
+
 struct DevicePreviews: PreviewProvider {
     static var previews: some View {
         Group {
@@ -55,6 +87,9 @@ struct DevicePreviews: PreviewProvider {
             HomeFixture(empty: true)
                 .previewLayout(.fixed(width: 375, height: 740))
                 .previewDisplayName("首次连接")
+            NearbyFixture()
+                .previewLayout(.fixed(width: 390, height: 740))
+                .previewDisplayName("附近电脑")
         }
     }
 }

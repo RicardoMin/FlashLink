@@ -6,45 +6,42 @@ import UIKit
 
 @MainActor
 struct AddComputerView: View {
+    let saved: [AppleDiscoveredHost]
     let join: (AppleDiscoveredHost, Bool) -> Void
     @Environment(\.dismiss) private var dismiss
     @Environment(\.openURL) private var openURL
     @Environment(\.scenePhase) private var scenePhase
+    @State private var manual = false
     @State private var address = ""
+    @State private var nearby: [AppleDiscoveredHost]?
     @State private var result: AppleDiscoveredHost?
     @State private var known = false
     @State private var denied = false
     @State private var errorMessage: String?
     @State private var lookup: Task<Void, Never>?
+    @State private var resumeSearch = false
     @FocusState private var focused: Bool
 
     var body: some View {
         NavigationStack {
             Form {
-                Section {
-                    TextField("例如 192.168.1.8", text: $address)
-                        .keyboardType(.numbersAndPunctuation)
-                        .autocorrectionDisabled().textInputAutocapitalization(.never)
-                        .submitLabel(.search)
-                        .focused($focused)
-                        .onSubmit { find() }
-                        .onChange(of: address) { _ in
-                            reset()
-                        }
-                        .accessibilityLabel("局域网 IPv4 地址")
-                    Button { lookup == nil ? find() : reset() } label: {
-                        HStack {
-                            Label(lookup == nil ? "查找电脑" : "取消查找", systemImage: "magnifyingglass")
-                            Spacer()
-                            if lookup != nil { ProgressView() }
-                        }
-                    }.disabled(address.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-                } header: {
-                    Text("电脑的 IPv4 地址")
-                } footer: {
-                    Text("在 Windows 端打开 FlashLink，确认两台设备在同一局域网。查找和连接电脑需要本地网络权限。")
+                Picker("查找方式", selection: $manual) {
+                    Text("附近电脑").tag(false)
+                    Text("手动输入").tag(true)
                 }
+                .pickerStyle(.segmented)
+                .listRowInsets(EdgeInsets())
+                .listRowBackground(Color.clear)
 
+                if manual { manualSearch }
+                if let result {
+                    confirmation(result)
+                } else if !manual {
+                    NearbyComputers(
+                        hosts: nearby, saved: saved, searching: lookup != nil,
+                        retry: searchNearby, cancel: reset, select: select
+                    )
+                }
                 if let errorMessage {
                     Section {
                         Text(errorMessage).foregroundStyle(.secondary)
@@ -53,30 +50,79 @@ struct AddComputerView: View {
                         }
                     }
                 }
-                if let result {
-                    Section {
-                        Label(result.name, systemImage: "desktopcomputer").font(.headline)
-                        LabeledContent("地址", value: result.endpoint)
-                        Button { join(result, !known) } label: {
-                            Label(known ? "进入桌面" : "配对并连接", systemImage: known ? "play.fill" : "lock.open")
-                        }
-                    } footer: {
-                        Text(known ? "连接时会核验电脑身份。" : "仅在确认码完全一致时，才在 Windows 上允许连接。")
-                    }
-                }
             }
             .navigationTitle("添加电脑")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
-                    Button("取消") { dismiss() }
+                    Button("取消") { reset(); dismiss() }
                 }
             }
         }
-        .onAppear { focused = true }
+        .onAppear {
+            if !manual && nearby == nil && lookup == nil { searchNearby() }
+        }
         .onDisappear { reset() }
+        .onChange(of: manual) { manual in
+            reset()
+            focused = manual
+            if !manual { searchNearby() }
+        }
         .onChange(of: scenePhase) { phase in
-            if phase == .background { reset() }
+            // A permission prompt may make the scene inactive without backgrounding it.
+            if phase == .background {
+                reset()
+                resumeSearch = !manual
+            } else if phase == .active && resumeSearch {
+                resumeSearch = false
+                searchNearby()
+            }
+        }
+    }
+
+    private var manualSearch: some View {
+        Section {
+            TextField("例如 192.168.1.8", text: $address)
+                .keyboardType(.numbersAndPunctuation)
+                .autocorrectionDisabled().textInputAutocapitalization(.never)
+                .submitLabel(.search)
+                .focused($focused)
+                .onSubmit { find() }
+                .onChange(of: address) { _ in reset() }
+                .accessibilityLabel("局域网 IPv4 地址")
+            Button { lookup == nil ? find() : reset() } label: {
+                HStack {
+                    Label(lookup == nil ? "查找电脑" : "取消查找", systemImage: "magnifyingglass")
+                    Spacer()
+                    if lookup != nil { ProgressView() }
+                }
+            }.disabled(address.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+        } header: {
+            Text("电脑的 IPv4 地址")
+        } footer: {
+            Text("在 Windows 端打开 FlashLink，确认两台设备在同一局域网。查找和连接电脑需要本地网络权限。")
+        }
+    }
+
+    private func confirmation(_ host: AppleDiscoveredHost) -> some View {
+        Section {
+            Label(host.name, systemImage: "desktopcomputer").font(.headline)
+            LabeledContent("地址", value: host.endpoint)
+            if known, let previous = saved.first(where: { $0.id == host.id }), previous.address != host.address {
+                LabeledContent("上次地址", value: previous.address)
+                Text("核验电脑身份并显示桌面后，才会保存新地址。").font(.footnote).foregroundStyle(.secondary)
+            } else if !known && saved.contains(where: { $0.address == host.address && $0.id != host.id }) {
+                Label("此地址曾用于另一台电脑，请核对电脑身份和确认码。", systemImage: "exclamationmark.triangle")
+                    .font(.subheadline)
+            }
+            Button { join(host, !known) } label: {
+                Label(known ? "进入桌面" : "配对并连接", systemImage: known ? "play.fill" : "lock.open")
+            }
+            if !manual {
+                Button("返回附近电脑") { result = nil }
+            }
+        } footer: {
+            Text(known ? "连接时会核验电脑身份。" : "仅在确认码完全一致时，才在 Windows 上允许连接。")
         }
     }
 
@@ -84,12 +130,26 @@ struct AddComputerView: View {
         lookup?.cancel()
         lookup = nil
         result = nil
+        nearby = nil
         denied = false
         errorMessage = nil
     }
 
+    private func searchNearby() {
+        guard !manual, scenePhase != .background, lookup == nil else { return }
+        reset()
+        lookup = Task {
+            defer { if !Task.isCancelled { lookup = nil } }
+            do {
+                let hosts = try await AppleLANDiscovery.nearby()
+                try Task.checkCancellation()
+                nearby = hosts
+            } catch { report(error) }
+        }
+    }
+
     private func find() {
-        guard lookup == nil else { return }
+        guard manual, lookup == nil else { return }
         focused = false
         reset()
         let ip = address
@@ -97,16 +157,92 @@ struct AddComputerView: View {
             defer { if !Task.isCancelled { lookup = nil } }
             do {
                 let selected = try await AppleLANDiscovery.lookup(address: ip)
-                try Task.checkCancellation()
-                let paired = try await Task.detached { try AppleLANConnector.isPaired(host: selected) }.value
-                guard !Task.isCancelled else { return }
-                known = paired
-                result = selected
-            } catch {
-                guard !Task.isCancelled else { return }
-                if case AppleLANDiscoveryError.denied = error { denied = true }
-                errorMessage = error.localizedDescription
+                try await inspect(selected)
+            } catch { report(error) }
+        }
+    }
+
+    private func select(_ host: AppleDiscoveredHost) {
+        guard !manual, lookup == nil else { return }
+        errorMessage = nil
+        lookup = Task {
+            defer { if !Task.isCancelled { lookup = nil } }
+            do { try await inspect(host) } catch { report(error) }
+        }
+    }
+
+    private func inspect(_ selected: AppleDiscoveredHost) async throws {
+        // The nearby list only compares public card metadata. Read the actual
+        // pairing for a single user-selected host before offering an action.
+        try Task.checkCancellation()
+        let paired = try await Task.detached { try AppleLANConnector.isPaired(host: selected) }.value
+        try Task.checkCancellation()
+        known = paired
+        result = selected
+    }
+
+    private func report(_ error: Error) {
+        guard !Task.isCancelled else { return }
+        if case AppleLANDiscoveryError.denied = error { denied = true }
+        errorMessage = error.localizedDescription
+    }
+}
+
+struct NearbyComputers: View {
+    let hosts: [AppleDiscoveredHost]?
+    let saved: [AppleDiscoveredHost]
+    let searching: Bool
+    let retry: () -> Void
+    let cancel: () -> Void
+    let select: (AppleDiscoveredHost) -> Void
+
+    var body: some View {
+        Section {
+            if let hosts {
+                if hosts.isEmpty {
+                    Label("暂未找到电脑", systemImage: "desktopcomputer")
+                        .foregroundStyle(.secondary)
+                }
+                ForEach(hosts, id: \.id) { host in
+                    Button { select(host) } label: {
+                        HStack(spacing: 12) {
+                            Image(systemName: "desktopcomputer").font(.title2)
+                                .frame(width: 42, height: 42)
+                                .background(Color.accentColor.opacity(0.1), in: RoundedRectangle(cornerRadius: 11))
+                            VStack(alignment: .leading, spacing: 4) {
+                                Text(host.name).font(.headline).foregroundStyle(.primary)
+                                    .lineLimit(2).truncationMode(.middle)
+                                Text(host.address).font(.subheadline.monospacedDigit()).foregroundStyle(.secondary)
+                                if let paired = saved.first(where: { $0.id == host.id }) {
+                                    Text(paired.address == host.address ? "已配对" : "已配对 · 地址已变化")
+                                        .font(.footnote)
+                                }
+                            }
+                            Spacer()
+                            Image(systemName: "chevron.right").font(.footnote.bold()).foregroundStyle(.tertiary)
+                        }
+                        .padding(.vertical, 4)
+                        .contentShape(Rectangle())
+                    }
+                    .disabled(searching)
+                }
             }
+            if searching {
+                HStack {
+                    ProgressView()
+                    Text(hosts == nil ? "正在查找附近电脑…" : "正在检查配对…").foregroundStyle(.secondary)
+                    Spacer()
+                    Button("停止", action: cancel).buttonStyle(.borderless)
+                }
+            } else {
+                Button(action: retry) {
+                    Label("重新查找", systemImage: "arrow.clockwise")
+                }
+            }
+        } header: {
+            Text(hosts.map { "找到 \($0.count) 台电脑" } ?? "局域网")
+        } footer: {
+            Text("在同一局域网的 Windows 电脑上打开 FlashLink。若电脑未出现，可切换到「手动输入」填写 IP 地址。")
         }
     }
 }
@@ -180,7 +316,8 @@ struct OperationGuide: View {
                     Text("文字输入期间，外接键盘用于本机输入法。结束输入后恢复按键控制。可在串流控制中关闭外接键盘转发。")
                 }
                 Section("连接电脑") {
-                    Text("下拉刷新只检查已配对的电脑。未响应时仍可直接连接，电脑地址变化后请点加号重新查找。")
+                    Text("点加号自动查找附近电脑。Windows 端需要支持附近发现并使用专用网络。找不到时，选「手动输入」填写电脑的 IPv4 地址。")
+                    Text("下拉刷新只检查已配对的电脑。未响应时仍可直接连接。地址变化后点加号，选择标有「地址已变化」的电脑。")
                     Text("画质和电脑声音偏好用于下次连接。电脑上还有其他串流时，恢复桌面可能沿用原声音设置。")
                 }
             }

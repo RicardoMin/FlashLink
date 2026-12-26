@@ -105,7 +105,7 @@ private struct ConnectionView: View {
         .sheet(item: $sheet, onDismiss: openQueuedHost) { item in
             switch item {
             case .search:
-                AddComputerView { host, pairing in
+                AddComputerView(saved: hosts) { host, pairing in
                     queued = Join(host: host, pairing: pairing)
                     sheet = nil
                 }

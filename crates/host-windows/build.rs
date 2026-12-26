@@ -51,6 +51,7 @@ fn main() {
             .expect("compile Windows version resource");
         println!("cargo:rerun-if-changed=src/desktop_icons.cpp");
         println!("cargo:rerun-if-changed=src/audio_endpoint.cpp");
+        println!("cargo:rerun-if-changed=src/bonjour_windows.cpp");
         println!("cargo:rerun-if-changed=src/media_transport.cpp");
         println!("cargo:rerun-if-changed=src/wallpaper_windows.cpp");
         println!("cargo:rerun-if-changed=src/shortcut_badge.cpp");
@@ -65,6 +66,7 @@ fn main() {
             )
             .file("src/desktop_icons.cpp")
             .file("src/audio_endpoint.cpp")
+            .file("src/bonjour_windows.cpp")
             .file("src/media_transport.cpp")
             .file("src/wallpaper_windows.cpp")
             .file("src/shortcut_badge.cpp")

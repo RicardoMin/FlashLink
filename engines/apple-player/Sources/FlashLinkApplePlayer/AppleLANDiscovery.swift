@@ -86,7 +86,8 @@ extension NWConnection: LANDiscoverySocket {
 final class LANLookup: @unchecked Sendable {
     private let queue = DispatchQueue(label: "dev.flashlink.lan-lookup")
     private let socket: LANDiscoverySocket
-    private let address: String
+    private let resolveAddress: @Sendable () -> String?
+    private var address: String?
     private let nonce = UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased()
     private let startupTimeout: DispatchTimeInterval
     private let retryInterval: DispatchTimeInterval
@@ -95,11 +96,20 @@ final class LANLookup: @unchecked Sendable {
     private var cancelled = false
     private var started = false
 
-    init(address: String, socket: LANDiscoverySocket,
-         startupTimeout: DispatchTimeInterval = .seconds(10),
-         retryInterval: DispatchTimeInterval = .milliseconds(400),
-         timeout: DispatchTimeInterval = .seconds(3)) {
-        self.address = address
+    convenience init(address: String, socket: LANDiscoverySocket,
+                     startupTimeout: DispatchTimeInterval = .seconds(10),
+                     retryInterval: DispatchTimeInterval = .milliseconds(400),
+                     timeout: DispatchTimeInterval = .seconds(3)) {
+        self.init(socket: socket, startupTimeout: startupTimeout, retryInterval: retryInterval,
+                  timeout: timeout, resolveAddress: { address })
+    }
+
+    // A Bonjour UDP connection has no numeric peer until Network.framework
+    // resolves it. Never send the query before the destination passes policy.
+    init(socket: LANDiscoverySocket, startupTimeout: DispatchTimeInterval,
+         retryInterval: DispatchTimeInterval = .milliseconds(400), timeout: DispatchTimeInterval,
+         resolveAddress: @escaping @Sendable () -> String?) {
+        self.resolveAddress = resolveAddress
         self.socket = socket
         self.startupTimeout = startupTimeout
         self.retryInterval = retryInterval
@@ -138,6 +148,11 @@ final class LANLookup: @unchecked Sendable {
         guard continuation != nil else { return }
         switch state {
         case .ready where !started:
+            guard let peer = resolveAddress() else {
+                finish(.failure(AppleLANDiscoveryError.unavailable))
+                return
+            }
+            address = peer
             started = true
             queue.asyncAfter(deadline: .now() + timeout) { [weak self] in self?.expire() }
             receive()
@@ -153,6 +168,10 @@ final class LANLookup: @unchecked Sendable {
 
     private func send(remaining: Int) {
         guard continuation != nil else { return }
+        guard let address, resolveAddress() == address else {
+            finish(.failure(AppleLANDiscoveryError.unavailable))
+            return
+        }
         socket.sendQuery(Data("FLASHLINK_DISCOVER/1 \(nonce)\n".utf8)) { [weak self] error in
             if let error { self?.fail(error) }
         }
@@ -168,11 +187,15 @@ final class LANLookup: @unchecked Sendable {
             guard let self, self.continuation != nil else { return }
             if let error {
                 self.fail(error)
-            } else if let data, data.count < 512,
+            } else if let address = self.address, let data, data.count < 512,
                       let host = AppleRustClientCore.parseDiscovery(
-                          packet: data, nonce: self.nonce, sourceIPv4Address: self.address
+                          packet: data, nonce: self.nonce, sourceIPv4Address: address
                       ) {
-                self.finish(.success(host))
+                if self.resolveAddress() == address {
+                    self.finish(.success(host))
+                } else {
+                    self.finish(.failure(AppleLANDiscoveryError.unavailable))
+                }
             } else {
                 self.receive()
             }
@@ -187,7 +210,7 @@ final class LANLookup: @unchecked Sendable {
 
     private func fail(_ error: NWError) {
         guard continuation != nil else { return }
-        let denied = socket.localNetworkDenied || error == .posix(.EACCES) || error == .posix(.EPERM)
+        let denied = socket.localNetworkDenied || AppleLANDiscovery.permissionDenied(error)
         let reason: AppleLANDiscoveryError = denied ? .denied : .unavailable
         finish(.failure(reason))
     }

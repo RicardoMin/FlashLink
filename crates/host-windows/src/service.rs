@@ -653,6 +653,8 @@ fn run_engine(
         }),
     )
     .map_err(|e| format!("无法开启附近发现或安全配对。请关闭另一个 FlashLink 后重试。\r\n{e}"))?;
+    // The hint must follow the lifetime of the UDP responder, including engine restarts.
+    let _bonjour = crate::bonjour::publish();
     let mut audio =
         crate::audio::Playback::new(&nearby, &api, ui, engine_pid, base, dir, capture_event);
     let _ = ui.send(Event::Online {

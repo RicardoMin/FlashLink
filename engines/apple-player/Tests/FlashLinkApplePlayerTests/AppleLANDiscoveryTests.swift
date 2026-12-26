@@ -6,7 +6,8 @@ import Network
 import XCTest
 
 final class AppleLANDiscoveryTests: XCTestCase {
-    private final class Socket: LANDiscoverySocket {
+    // All callbacks and peer resolution run on the lookup's serial queue.
+    private final class Socket: LANDiscoverySocket, @unchecked Sendable {
         let fingerprint = String(repeating: "a", count: 64)
         var localNetworkDenied = false
         var replyOnSecondSend = false
@@ -66,6 +67,41 @@ final class AppleLANDiscoveryTests: XCTestCase {
             } catch {
                 XCTFail("Unexpected error \(error)")
             }
+        }
+    }
+
+    func testBonjourRequiresResolvedPrivateIPv4OnDiscoveryPortAndOriginalLink() throws {
+        let ip = try XCTUnwrap(IPv4Address("192.168.1.8"))
+        let outside = try XCTUnwrap(IPv4Address("203.0.113.8"))
+        let endpoint = NWEndpoint.hostPort(host: .ipv4(ip), port: 47980)
+        let neighbour: (String, Int) -> Bool = { $0 == "192.168.1.8" && $1 == 4 }
+        XCTAssertEqual(AppleLANDiscovery.nearbyAddress(endpoint, interfaceIndex: 4, accepts: neighbour), "192.168.1.8")
+        XCTAssertNil(AppleLANDiscovery.nearbyAddress(endpoint, interfaceIndex: 5, accepts: neighbour))
+        let invalid: [NWEndpoint?] = [
+            nil, .hostPort(host: .ipv4(ip), port: 47989), .hostPort(host: .ipv4(outside), port: 47980),
+            .hostPort(host: .ipv6(.loopback), port: 47980), .hostPort(host: .name("pc.local", nil), port: 47980)
+        ]
+        for peer in invalid {
+            XCTAssertNil(AppleLANDiscovery.nearbyAddress(peer, interfaceIndex: 4, accepts: { _, _ in true }))
+        }
+    }
+
+    func testMissingOrChangedPeerStopsQueriesAndRejectsLateValidReply() async throws {
+        for allowedSends in 0...2 {
+            let socket = Socket()
+            socket.replyOnSecondSend = true
+            let lookup = LANLookup(socket: socket, startupTimeout: .seconds(1),
+                                   retryInterval: .milliseconds(1), timeout: .seconds(1)) {
+                if allowedSends == 0 { return nil }
+                // Change before the retry or immediately before the matching reply.
+                return socket.queries.count < allowedSends ? "10.1.0.2" : "10.1.0.3"
+            }
+            do {
+                _ = try await lookup.run()
+                XCTFail("Unresolved or changed peer returned a host")
+            } catch AppleLANDiscoveryError.unavailable {}
+            XCTAssertEqual(socket.queries.count, allowedSends)
+            XCTAssertEqual(socket.closeCount, 1)
         }
     }
 
