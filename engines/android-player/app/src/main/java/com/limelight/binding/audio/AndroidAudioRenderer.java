@@ -9,6 +9,7 @@ import android.media.AudioTrack;
 import android.media.audiofx.AudioEffect;
 import android.os.Build;
 
+import com.limelight.FlashLinkAudioOutput;
 import com.limelight.LimeLog;
 import com.limelight.nvstream.av.audio.AudioRenderer;
 import com.limelight.nvstream.jni.MoonBridge;
@@ -19,12 +20,15 @@ public class AndroidAudioRenderer implements AudioRenderer {
     private final boolean enableAudioFx;
 
     private AudioTrack track;
+    private volatile FlashLinkAudioOutput output;
     private boolean muted;
 
     public AndroidAudioRenderer(Context context, boolean enableAudioFx) {
         this.context = context;
         this.enableAudioFx = enableAudioFx;
     }
+
+    public FlashLinkAudioOutput output() { return output; }
 
     public synchronized int underruns() {
         return track == null ? -1 : track.getUnderrunCount();
@@ -215,22 +219,15 @@ public class AndroidAudioRenderer implements AudioRenderer {
             return -2;
         }
 
+        output = new FlashLinkAudioOutput(audioConfiguration.channelCount,
+                (pcm, offset, length, blocking) -> track.write(pcm, offset, length,
+                        blocking ? AudioTrack.WRITE_BLOCKING : AudioTrack.WRITE_NON_BLOCKING));
         return 0;
     }
 
     @Override
     public void playDecodedAudio(short[] audioData) {
-        // Only queue up to 40 ms of pending audio data in addition to what AudioTrack is buffering for us.
-        int pendingMs = MoonBridge.getPendingAudioDuration();
-        if (pendingMs < 40) {
-            // This will block until the write is completed. That can cause a backlog
-            // of pending audio data, so we do the above check to be able to bound
-            // latency at 40 ms in that situation.
-            track.write(audioData, 0, audioData.length);
-        }
-        else {
-            LimeLog.info("Too much pending audio data: " + pendingMs + " ms");
-        }
+        output.play(audioData, MoonBridge.getPendingAudioDuration());
     }
 
     @Override
@@ -247,6 +244,10 @@ public class AndroidAudioRenderer implements AudioRenderer {
 
     @Override
     public void stop() {
+        // The core joins the decoder thread before cleanup(). Interrupt a
+        // pending write now rather than waiting for the device to drain.
+        output.stop();
+        track.pause();
         if (enableAudioFx) {
             // Close our audio effect control session when we're stopping
             Intent i = new Intent(AudioEffect.ACTION_CLOSE_AUDIO_EFFECT_CONTROL_SESSION);
@@ -258,7 +259,8 @@ public class AndroidAudioRenderer implements AudioRenderer {
 
     @Override
     public synchronized void cleanup() {
-        // Immediately drop all pending data
+        // Decoder initialization can fail after setup(), without a stop().
+        output.stop();
         track.pause();
         track.flush();
 

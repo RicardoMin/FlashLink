@@ -14,6 +14,7 @@ final class FlashLinkPlaybackReport {
     private boolean measuredAudio;
     private String frameTiming = "player_first_frame_ms=unknown";
     private String adjustments = "";
+    private String audio = "";
     final int attempt;
     final String path;
 
@@ -102,11 +103,15 @@ final class FlashLinkPlaybackReport {
                 + " probe_reversals=" + bitrate.reversals();
     }
 
+    void audio(FlashLinkAudioOutput output) {
+        if (output != null) audio = output.summary();
+    }
+
     String finish(long now) {
         observeGap(now);
         mark(now, "summary " + path + " " + frameTiming + " received=" + received + " frame_gaps=" + gaps
                 + " max_window_gap_ms=" + (longestWindowGap < 0 ? "unknown" : longestWindowGap)
-                + " audio_underruns_delta=" + (measuredAudio ? underruns : "unknown") + adjustments);
+                + " audio_underruns_delta=" + (measuredAudio ? underruns : "unknown") + adjustments + audio);
         StringBuilder summary = new StringBuilder("FlashLink playback/1 dropped_events=").append(dropped);
         for (String event : events) summary.append('\n').append(event);
         return summary.toString();
