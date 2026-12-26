@@ -281,6 +281,7 @@ private struct ConnectionView: View {
 
 private extension AppleLANPlayback {
     var outcome: String? {
+        if let controlExitWarning { return controlExitWarning }
         if let recoveryError { return recoveryError }
         if timedOut { return "等待桌面画面超时，请重新启动主机会话。" }
         guard let failure = lastFailure else {

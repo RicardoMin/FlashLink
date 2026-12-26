@@ -13,6 +13,7 @@ use rustls::{RootCertStore, ServerConfig, ServerConnection, StreamOwned};
 use serde_json::{json, Value};
 use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
 use std::net::{TcpListener, TcpStream};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::Instant;
 
@@ -143,6 +144,250 @@ fn invoke_attempt(
 fn open_direct(req: i64, attempt: i64, now: i64) -> i64 {
     // SAFETY: selected is a static UTF-8 string of exactly three bytes.
     unsafe { fl_client_session_open_link(req, attempt, 1, now, b"lan".as_ptr(), 3) }
+}
+
+fn invoke_control(
+    req: i64,
+    attempt: i64,
+    identity: &[u8],
+    target: &Value,
+    saved: &Value,
+    cancel: &AtomicBool,
+) -> Result<Value, i32> {
+    unsafe extern "C" fn cancelled(ctx: *mut c_void) -> i32 {
+        i32::from(unsafe { &*ctx.cast::<AtomicBool>() }.load(Ordering::Acquire))
+    }
+    let input = serde_json::to_vec(target).unwrap();
+    let record = serde_json::to_vec(saved).unwrap();
+    let mut output = [0u8; 32768];
+    // SAFETY: the buffers and shared cancellation flag outlive this synchronous call.
+    let n = unsafe {
+        control::fl_client_lan_control(
+            req,
+            attempt,
+            input.as_ptr(),
+            input.len(),
+            identity.as_ptr(),
+            identity.len(),
+            record.as_ptr(),
+            record.len(),
+            std::ptr::from_ref(cancel).cast_mut().cast(),
+            Some(cancelled),
+            output.as_mut_ptr(),
+            output.len(),
+        )
+    };
+    if n <= 0 {
+        assert!(output.iter().all(|&b| b == 0));
+        return Err(n);
+    }
+    Ok(serde_json::from_slice(&output[..n as usize]).unwrap())
+}
+
+// Shares the launch test's process-wide C API seat and paired TLS listener.
+fn exercise_controls(
+    (req, attempt): (i64, i64),
+    identity: &[u8],
+    saved: &Value,
+    base: u16,
+    tls: &Arc<ServerConfig>,
+    listener: &TcpListener,
+) {
+    let client = ClientIdentity::from_saved(identity).unwrap();
+    let record: Record = serde_json::from_value(saved.clone()).unwrap();
+    let target = json!({"address":ADDRESS, "id":cert_fingerprint(&record.certificate),
+        "port":base, "action":"heartbeat"});
+    let cancel = AtomicBool::new(false);
+    let heartbeat = || invoke_control(req, attempt, identity, &target, saved, &cancel);
+    // A running player without its first frame must not publish a heartbeat.
+    assert_eq!(heartbeat(), Err(CANCELLED));
+    assert_eq!(fl_client_session_event(req, attempt, 2, 1_950, 0), ACCEPTED);
+    for (request, generation) in [(req + 1, attempt), (req, attempt - 1)] {
+        assert_eq!(
+            invoke_control(request, generation, identity, &target, saved, &cancel),
+            Err(CANCELLED)
+        );
+    }
+    for (field, value) in [
+        ("address", json!("192.168.1.3")),
+        ("port", json!(base - 1)),
+        ("id", json!("0".repeat(64))),
+    ] {
+        let mut bad = target.clone();
+        bad[field] = value;
+        assert_eq!(
+            invoke_control(req, attempt, identity, &bad, saved, &cancel),
+            Err(IDENTITY)
+        );
+    }
+    for field in ["uuid", "client_id"] {
+        let mut foreign = saved.clone();
+        foreign[field] = json!("foreign");
+        assert_eq!(
+            invoke_control(req, attempt, identity, &target, &foreign, &cancel),
+            Err(IDENTITY)
+        );
+    }
+    cancel.store(true, Ordering::Release);
+    assert_eq!(heartbeat(), Err(CANCELLED));
+    cancel.store(false, Ordering::Release);
+    assert!(matches!(listener.accept(), Err(e) if e.kind() == ErrorKind::WouldBlock));
+
+    // Cancel after connecting but before the server answers the ClientHello.
+    // No application data, even for a valid certificate, may reach this host.
+    thread::scope(|scope| {
+        let pending = scope.spawn(heartbeat);
+        let mut conn = StreamOwned::new(
+            ServerConnection::new(tls.clone()).unwrap(),
+            accept(listener, "cancel during handshake"),
+        );
+        cancel.store(true, Ordering::Release);
+        assert!(!matches!(conn.read(&mut [0]), Ok(1)));
+        assert_eq!(pending.join().unwrap(), Err(CANCELLED));
+    });
+    cancel.store(false, Ordering::Release);
+
+    // A device now answering at the same address cannot receive the command.
+    let other = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+    let replaced = ServerConfig::builder()
+        .with_no_client_auth()
+        .with_single_cert(
+            vec![other.cert.der().clone()],
+            PrivatePkcs8KeyDer::from(other.key_pair.serialize_der()).into(),
+        )
+        .unwrap();
+    thread::scope(|scope| {
+        scope.spawn(move || {
+            let mut conn = StreamOwned::new(
+                ServerConnection::new(Arc::new(replaced)).unwrap(),
+                accept(listener, "pin"),
+            );
+            assert!(conn.read(&mut [0]).is_err());
+        });
+        assert_eq!(heartbeat(), Err(IDENTITY));
+    });
+
+    let receive = |expected: &str| {
+        let mut conn = StreamOwned::new(
+            ServerConnection::new(tls.clone()).unwrap(),
+            accept(listener, expected),
+        );
+        let mut line = String::new();
+        BufReader::new((&mut conn).take(512))
+            .read_line(&mut line)
+            .unwrap();
+        assert_eq!(line, expected);
+        assert_eq!(conn.conn.alpn_protocol(), None);
+        assert_eq!(
+            conn.conn.peer_certificates().unwrap()[0].as_ref(),
+            client.cert_der()
+        );
+        conn
+    };
+    for (action, line, reply, result) in [
+        (
+            "heartbeat",
+            "FLASHLINK_STREAM/1\n",
+            "OK\n",
+            json!({"status":"ok"}),
+        ),
+        (
+            "query",
+            "FLASHLINK_PRIVACY/1 query\n",
+            "PRIVACY/1 OFF\n",
+            json!({"status":"off"}),
+        ),
+        (
+            "on",
+            "FLASHLINK_PRIVACY/1 on\n",
+            "PRIVACY/1 PREPARING\n",
+            json!({"status":"preparing"}),
+        ),
+        (
+            "query",
+            "FLASHLINK_PRIVACY/1 query\n",
+            "PRIVACY/1 ON\n",
+            json!({"status":"on"}),
+        ),
+        (
+            "off",
+            "FLASHLINK_PRIVACY/1 off\n",
+            "PRIVACY/1 UNAVAILABLE 主机忙\n",
+            json!({"status":"unavailable", "reason":"主机忙"}),
+        ),
+        (
+            "leave_restore",
+            "FLASHLINK_PRIVACY/1 leave_restore\n",
+            "PRIVACY/1 LEAVING\n",
+            json!({"status":"leaving"}),
+        ),
+        (
+            "leave_lock",
+            "FLASHLINK_PRIVACY/1 leave_lock\n",
+            "NO\n",
+            json!({"status":"legacy"}),
+        ),
+        (
+            "list",
+            "FLASHLINK_DISPLAYS/1 list\n",
+            "DISPLAYS/1 PRIVATE\n",
+            json!({"status":"private"}),
+        ),
+        (
+            "list",
+            "FLASHLINK_DISPLAYS/1 list\n",
+            "DISPLAYS/1 UNAVAILABLE\n",
+            json!({"status":"unavailable"}),
+        ),
+        (
+            "list",
+            "FLASHLINK_DISPLAYS/1 list\n",
+            "DISPLAYS/1 OK - 1\nX 内屏\n",
+            json!({"status":"ok", "displays":[{"id":"X","name":"内屏"}]}),
+        ),
+        (
+            "select",
+            "FLASHLINK_DISPLAYS/1 select abc-_9\n",
+            "DISPLAYS/1 OK abc-_9 2\nX 内屏\nabc-_9 屏幕 2\n",
+            json!({"status":"ok","current":"abc-_9","displays":[{"id":"X","name":"内屏"},{"id":"abc-_9","name":"屏幕 2"}]}),
+        ),
+    ] {
+        let mut command = target.clone();
+        command["action"] = json!(action);
+        if action == "select" {
+            command["display_id"] = json!("abc-_9");
+        }
+        thread::scope(|scope| {
+            scope.spawn(|| receive(line).write_all(reply.as_bytes()).unwrap());
+            assert_eq!(
+                invoke_control(req, attempt, identity, &command, saved, &cancel),
+                Ok(result),
+                "{action}"
+            );
+        });
+    }
+
+    // Holding back a menu response must not block a heartbeat. Cancel only
+    // that menu, then retire the player while the next request is in flight.
+    let mut list = target.clone();
+    list["action"] = json!("list");
+    let menu = AtomicBool::new(false);
+    thread::scope(|scope| {
+        let pending = scope.spawn(|| invoke_control(req, attempt, identity, &list, saved, &menu));
+        let _held = receive("FLASHLINK_DISPLAYS/1 list\n");
+        scope.spawn(|| receive("FLASHLINK_STREAM/1\n").write_all(b"OK\n").unwrap());
+        assert_eq!(heartbeat(), Ok(json!({"status":"ok"})));
+        menu.store(true, Ordering::Release);
+        assert_eq!(pending.join().unwrap(), Err(CANCELLED));
+    });
+    thread::scope(|scope| {
+        let pending = scope.spawn(heartbeat);
+        let mut held = receive("FLASHLINK_STREAM/1\n");
+        assert_eq!(fl_client_session_event(req, attempt, 5, 2_000, 0), ACCEPTED);
+        let _ = held.write_all(b"OK\n");
+        assert_eq!(pending.join().unwrap(), Err(CANCELLED));
+    });
+    assert_eq!(heartbeat(), Err(CANCELLED));
 }
 
 fn retry_after_frame_loss(req: i64, attempt: i64) -> i64 {
@@ -450,8 +695,12 @@ fn lan_pairing_denial_and_verified_desktop_launch_or_resume() {
             } else {
                 assert!(first_key.as_deref() != Some(param("rikey=")));
                 assert_eq!(open_direct(req, attempt, 1_900), ACCEPTED);
-                assert_eq!(fl_client_session_event(req, attempt, 2, 1_950, 0), ACCEPTED);
-                assert_eq!(fl_client_session_event(req, attempt, 5, 2_000, 0), ACCEPTED);
+                if quality.is_none() {
+                    exercise_controls((req, attempt), &identity, &record, base, &tls, &consent);
+                } else {
+                    assert_eq!(fl_client_session_event(req, attempt, 2, 1_950, 0), ACCEPTED);
+                    assert_eq!(fl_client_session_event(req, attempt, 5, 2_000, 0), ACCEPTED);
+                }
                 assert_eq!(fl_client_session_finished(req, attempt, 2_010, 0, 0), STOP);
             }
         }

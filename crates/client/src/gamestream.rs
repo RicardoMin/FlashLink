@@ -177,7 +177,7 @@ impl<'a> GameStreamClient<'a> {
                 .ok()?;
             let socket = TimedSocket {
                 stream,
-                cancel,
+                cancel: &|| cancel.load(Ordering::Acquire),
                 deadline,
             };
             let tls =
@@ -576,7 +576,7 @@ impl<'a> GameStreamClient<'a> {
                 .map_err(|e| GameStreamError::Unreachable(e.to_string()))?;
             let result = read_http_xml_response(TimedSocket {
                 stream,
-                cancel,
+                cancel: &|| cancel.load(Ordering::Acquire),
                 deadline: Instant::now() + timeout,
             });
             if cancel.load(Ordering::Acquire) {
@@ -677,15 +677,15 @@ fn read_capabilities(stream: impl Read) -> Option<DeviceInfo> {
     DeviceInfo::parse(&line)
 }
 
-struct TimedSocket<'a> {
-    stream: TcpStream,
-    cancel: &'a AtomicBool,
-    deadline: Instant,
+pub(crate) struct TimedSocket<'a> {
+    pub(crate) stream: TcpStream,
+    pub(crate) cancel: &'a dyn Fn() -> bool,
+    pub(crate) deadline: Instant,
 }
 
 impl Write for TimedSocket<'_> {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        if self.cancel.load(Ordering::Acquire) || Instant::now() >= self.deadline {
+        if (self.cancel)() || Instant::now() >= self.deadline {
             return Err(io::ErrorKind::TimedOut.into());
         }
         self.stream.write(buf)
@@ -698,7 +698,7 @@ impl Write for TimedSocket<'_> {
 
 impl Read for TimedSocket<'_> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        while !self.cancel.load(Ordering::Acquire) && Instant::now() < self.deadline {
+        while !(self.cancel)() && Instant::now() < self.deadline {
             match self.stream.read(buf) {
                 Err(e)
                     if matches!(
@@ -717,7 +717,7 @@ impl Read for TimedSocket<'_> {
 
 // In TLS 1.3 a peer can reject the client certificate on the first response
 // read. Classify rustls errors consistently across handshake, write and read.
-fn http_io_error(error: io::Error) -> GameStreamError {
+pub(crate) fn http_io_error(error: io::Error) -> GameStreamError {
     use rustls::{AlertDescription as Alert, Error as TlsError};
     match error.get_ref().and_then(|e| e.downcast_ref::<TlsError>()) {
         Some(TlsError::InvalidCertificate(_) | TlsError::NoCertificatesPresented) => {
@@ -1050,7 +1050,7 @@ mod tests {
             let task = scope.spawn(|| {
                 let mut reader = TimedSocket {
                     stream,
-                    cancel: &cancel,
+                    cancel: &|| cancel.load(Ordering::Acquire),
                     deadline: Instant::now() + Duration::from_secs(10),
                 };
                 reader.read(&mut [0; 1])

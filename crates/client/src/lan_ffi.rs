@@ -7,7 +7,14 @@ use crate::pairing::{self, Consent};
 use crate::session::{self, Desktop, Failure, Request, Status};
 use crate::{c_api, CLIENT};
 use serde::{Deserialize, Serialize};
-use std::{ffi::c_void, net::Ipv4Addr, sync::Arc, time::Duration};
+use std::{
+    ffi::c_void,
+    net::Ipv4Addr,
+    sync::{Arc, OnceLock},
+    time::Duration,
+};
+
+mod control;
 
 const INVALID: i32 = -1;
 const IDENTITY: i32 = -2;
@@ -108,20 +115,25 @@ struct Target {
     settings: StreamSettings,
 }
 
+fn endpoint(id: &str, address: &str, port: u16) -> Result<Ipv4Addr, i32> {
+    let ip: Ipv4Addr = address.parse().map_err(|_| INVALID)?;
+    if !(ip.is_private() || cfg!(test) && ip == Ipv4Addr::LOCALHOST)
+        || !(1032..=65514).contains(&port)
+        || pairing::confirmation_code(id, "0000").is_none()
+    {
+        return Err(INVALID);
+    }
+    Ok(ip)
+}
+
 impl Target {
     fn parse(bytes: &[u8], has_record: bool) -> Result<Self, i32> {
         if bytes.iter().find(|b| !b.is_ascii_whitespace()) != Some(&b'{') {
             return Err(INVALID);
         }
         let t: Target = serde_json::from_slice(bytes).map_err(|_| INVALID)?;
-        let ip: Ipv4Addr = t.address.parse().map_err(|_| INVALID)?;
-        if !(ip.is_private() || cfg!(test) && ip == Ipv4Addr::LOCALHOST)
-            || !(1032..=65514).contains(&t.port)
-            || t.device_name.trim().is_empty()
-            || t.device_name.len() > 128
-            || t.pairing == has_record
-            || pairing::confirmation_code(&t.id, "0000").is_none()
-        {
+        endpoint(&t.id, &t.address, t.port)?;
+        if t.device_name.trim().is_empty() || t.device_name.len() > 128 || t.pairing == has_record {
             return Err(INVALID);
         }
         Ok(t)
@@ -136,21 +148,40 @@ struct Record {
 }
 
 impl Record {
-    fn validate(&self, target: &Target, client: &ClientIdentity) -> Result<(), Failure> {
+    fn validate(&self, id: &str, client: &ClientIdentity) -> Result<(), Failure> {
         if self.uuid.trim().is_empty() || self.client_id != client.fingerprint() {
             return Err(Failure::Identity);
         }
-        pairing::verify_certificate(&target.id, &self.certificate)
+        pairing::verify_certificate(id, &self.certificate)
     }
 }
 
-struct PendingLaunch {
+// Bind later control calls to the successful launch, retaining no private key.
+#[derive(PartialEq)]
+struct Peer {
+    id: String,
+    port: u16,
+    uuid: String,
+    client_id: String,
+}
+
+pub(super) struct PendingLaunch {
     request: i64,
     attempt: i64,
-    worker: Arc<Request>,
+    worker: Request,
+    peer: OnceLock<Peer>,
 }
 
 impl PendingLaunch {
+    fn new(request: i64, attempt: i64) -> Arc<Self> {
+        Arc::new(Self {
+            request,
+            attempt,
+            worker: Request::default(),
+            peer: OnceLock::new(),
+        })
+    }
+
     // A session may be released or re-prepared during blocking GameStream I/O
     // without cancelling the old worker. Never publish a retired generation.
     fn check(&self) -> Result<(), Failure> {
@@ -168,7 +199,7 @@ impl PendingLaunch {
 
 // Keep the cancellation flag in the same seat as the session. A cancellation
 // arriving before the worker registers must prevent even the first packet.
-fn reserve(request: i64, attempt: i64, address: &str) -> Result<PendingLaunch, i32> {
+fn reserve(request: i64, attempt: i64, address: &str) -> Result<Arc<PendingLaunch>, i32> {
     let mut client = CLIENT.lock().map_err(|_| BUSY)?;
     let seat = client
         .active
@@ -178,22 +209,18 @@ fn reserve(request: i64, attempt: i64, address: &str) -> Result<PendingLaunch, i
     if seat.host != address || u64::try_from(attempt) != Ok(seat.session.id().generation()) {
         return Err(INVALID);
     }
-    if let Some((generation, pending)) = &seat.lan {
-        if *generation == attempt {
-            pending.check().map_err(status)?;
+    if let Some(pending) = &seat.lan {
+        if pending.attempt == attempt {
+            pending.worker.check().map_err(status)?;
             return Err(BUSY);
         }
     }
     if seat.session.snapshot().phase != SessionPhase::Preparing {
         return Err(BUSY);
     }
-    let pending = Arc::new(Request::default());
-    seat.lan = Some((attempt, pending.clone()));
-    Ok(PendingLaunch {
-        request,
-        attempt,
-        worker: pending,
-    })
+    let pending = PendingLaunch::new(request, attempt);
+    seat.lan = Some(pending.clone());
+    Ok(pending)
 }
 
 #[no_mangle]
@@ -213,20 +240,16 @@ pub extern "C" fn fl_client_lan_cancel(request: i64, attempt: i64) {
         {
             return;
         }
-        if let Some((_, pending)) = seat
-            .lan
-            .as_ref()
-            .filter(|(generation, _)| *generation == attempt)
-        {
+        if let Some(pending) = seat.lan.as_ref().filter(|p| p.attempt == attempt) {
             pending.clone()
         } else {
-            let pending = Arc::new(Request::default());
-            pending.cancel();
-            seat.lan = Some((attempt, pending));
+            let pending = PendingLaunch::new(request, attempt);
+            pending.worker.cancel();
+            seat.lan = Some(pending);
             return;
         }
     };
-    pending.cancel();
+    pending.worker.cancel();
 }
 
 type Notify = unsafe extern "C" fn(*mut c_void, i32, *const u8, usize) -> i32;
@@ -292,7 +315,7 @@ impl pairing::Platform for Authorization<'_> {
             certificate: certificate.to_vec(),
             client_id: self.client.fingerprint().into(),
         };
-        record.validate(self.target, self.client)?;
+        record.validate(&self.target.id, self.client)?;
         self.pending.check()?;
         self.gs
             .authorize(
@@ -350,7 +373,7 @@ fn prepare(
     } else {
         serde_json::from_slice(record).map_err(|_| Failure::Identity)?
     };
-    saved.validate(target, client)?;
+    saved.validate(&target.id, client)?;
     let gs = GameStreamClient::new(
         client,
         &target.address,
@@ -389,14 +412,24 @@ fn prepare(
         0,
     )?;
     pending.check()?;
-    serde_json::to_vec(&serde_json::json!({
+    let bytes = serde_json::to_vec(&serde_json::json!({
         "address": target.address, "rtsp_url": launch.rtsp_session_url,
         "app_version": info.app_version, "gfe_version": info.gfe_version,
         "server_codec_mode_support": info.server_codec_mode_support,
         "width": width, "height": height, "fps": fps, "bitrate_kbps": bitrate_kbps,
         "aes_key_hex": gamestream::hex_upper(&key), "aes_iv_u32": iv,
     }))
-    .map_err(|_| Failure::Protocol("launch metadata".into()))
+    .map_err(|_| Failure::Protocol("launch metadata".into()))?;
+    pending
+        .peer
+        .set(Peer {
+            id: target.id.clone(),
+            port: target.port,
+            uuid: saved.uuid,
+            client_id: saved.client_id,
+        })
+        .map_err(|_| Failure::Busy)?;
+    Ok(bytes)
 }
 
 unsafe fn write(bytes: &[u8], out: *mut u8, capacity: usize) -> i32 {

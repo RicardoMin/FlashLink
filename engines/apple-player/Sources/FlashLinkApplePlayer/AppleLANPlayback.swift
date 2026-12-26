@@ -15,6 +15,7 @@ public final class AppleLANPlayback: ObservableObject {
     @Published public private(set) var lastTimeline: PlayerTimelineSnapshot?
     @Published public private(set) var lastFailure: PlayerFailureCategory?
     @Published public private(set) var timedOut = false
+    @Published public private(set) var controlExitWarning: String?
     @Published public private(set) var lastRelease: PlayerResourceDiagnostics?
     @Published public private(set) var confirmationCode: String?
     @Published public private(set) var pairingSaved = false
@@ -27,6 +28,7 @@ public final class AppleLANPlayback: ObservableObject {
     public var desktopReady: Bool { phase == .playing && recovery == nil }
 
     public let player: AppleStreamPlayer
+    public let desktopControls: AppleLANDesktopControls
     private let adapter: ApplePlayerSessionAdapter
     private let clock: MonotonicClock
     private var session: AppleClientSession?
@@ -46,7 +48,10 @@ public final class AppleLANPlayback: ObservableObject {
     private var nowMs: Int64 { Int64(clock.nowNanoseconds() / 1_000_000) }
 
     public convenience init(player: AppleStreamPlayer, clock: MonotonicClock = SystemMonotonicClock()) {
-        self.init(player: player, clock: clock) { target, request, generation, pairing, onCode in
+        let controls = AppleLANDesktopControls { action, target in
+            try await AppleLANControlTransport.send(action, to: target)
+        }
+        self.init(player: player, clock: clock, controls: controls) { target, request, generation, pairing, onCode in
             try await AppleLANConnector.prepare(
                 host: target.host, requestID: request, attempt: generation, pairing: pairing,
                 settings: target.settings, onCode: onCode
@@ -54,7 +59,10 @@ public final class AppleLANPlayback: ObservableObject {
         }
     }
 
-    init(player: AppleStreamPlayer, clock: MonotonicClock, prepare: @escaping LANPrepare) {
+    init(player: AppleStreamPlayer, clock: MonotonicClock,
+         controls: AppleLANDesktopControls? = nil, prepare: @escaping LANPrepare) {
+        // A stand-in prepare function must never opt in to real paired host I/O.
+        desktopControls = controls ?? AppleLANDesktopControls { _, _ in .legacy }
         self.prepare = prepare
         self.player = player
         self.clock = clock
@@ -162,6 +170,7 @@ public final class AppleLANPlayback: ObservableObject {
         // the player. Foreground resumes must not repeat the address update.
         if recoveryPlan == nil {
             firstFrameHandler = onFirstFrame
+            controlExitWarning = nil
             userStopped = false
             lastTimeline = nil
             lastFailure = nil
@@ -179,10 +188,34 @@ public final class AppleLANPlayback: ObservableObject {
         }
     }
 
+    private func activateDesktopControls() {
+        guard desktopReady, !isInactive, !isInBackground, !userStopped, let session, let target else { return }
+        desktopControls.activate(LANControlTarget(host: target.host, request: session.requestId, attempt: generation))
+    }
+
+    /// Only an explicit user action may ask Windows to restore physical screens.
+    public func leaveDesktop(lock: Bool = true) {
+        guard !userStopped, !desktopControls.isLeaving else { return }
+        guard desktopReady, let request = session?.requestId, target != nil else { stop(); return }
+        userStopped = true
+        let attempt = generation
+        player.handleFocusLost()
+        if desktopControls.needsExitConfirmation {
+            // Preserve the warning if the player stops before the reply arrives.
+            controlExitWarning = "电脑未确认退出时的防窥处理，请核对 Windows 屏幕状态。"
+        }
+        desktopControls.leave(lock: lock) { [weak self] accepted in
+            guard let self, self.session?.requestId == request, self.generation == attempt else { return }
+            if accepted { self.controlExitWarning = nil }
+            self.stop()
+        }
+    }
+
     public func stop() {
         preparation?.cancel()
         guard let session else { return }
         userStopped = true
+        desktopControls.suspend()
         recoveryTimer?.cancel()
         waitTask?.cancel()
         if phase == .recovering {
@@ -204,6 +237,8 @@ public final class AppleLANPlayback: ObservableObject {
     /// A frame cannot be confirmed on an inactive scene.
     public func enterInactive() {
         isInactive = true
+        if desktopControls.isLeaving { stop(); return }
+        desktopControls.suspend()
         waitTask?.cancel()
         recoveryTimer?.cancel()
         player.handleFocusLost()
@@ -232,7 +267,10 @@ public final class AppleLANPlayback: ObservableObject {
         if wasInactive && !wasBackground && [.connecting, .waitingForFrame, .resuming].contains(phase) {
             armFrameTimeout()
         }
-        guard wasBackground, phase == .suspended else { return }
+        guard wasBackground, phase == .suspended else {
+            activateDesktopControls()
+            return
+        }
         pendingResumes += 1
         phase = .resuming
         armFrameTimeout()
@@ -255,6 +293,7 @@ public final class AppleLANPlayback: ObservableObject {
         guard !isInBackground, pendingResumes == 0, phase != .stopping else { return }
         waitTask?.cancel()
         phase = .playing
+        activateDesktopControls()
         let presented = firstFrameHandler
         firstFrameHandler = nil
         presented?()
@@ -288,16 +327,19 @@ public final class AppleLANPlayback: ObservableObject {
             }
             showFrame()
         case .playerFailureRecorded:
+            desktopControls.suspend()
             waitTask?.cancel()
             recoveryTimer?.cancel()
             phase = .stopping
         case .recoveryExpiredInPlayer:
+            desktopControls.suspend()
             recoveryError = Self.expiredMessage
             recoveryTimer?.cancel()
             waitTask?.cancel()
             phase = .stopping
         case let .attemptFinished(attempt, action, reason, snapshot):
             guard attempt == generation, let session else { return }
+            desktopControls.suspend()
             waitTask?.cancel()
             waitTask = nil
             if userStopped {
@@ -329,6 +371,7 @@ public final class AppleLANPlayback: ObservableObject {
 
     private func finishSession() {
         clearRecovery()
+        desktopControls.end()
         firstFrameHandler = nil
         target = nil
         if userStopped && !timedOut {
