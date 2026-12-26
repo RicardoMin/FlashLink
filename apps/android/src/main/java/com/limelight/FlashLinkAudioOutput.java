@@ -18,7 +18,7 @@ public final class FlashLinkAudioOutput {
     private final int channels;
     private final BooleanSupplier rebuild;
     private final LongSupplier clock;
-    private boolean draining, dead;
+    private boolean boundaryTried, dead;
     private long lastAttemptNs;
     private volatile boolean stopped;
     private volatile int peakMs, skips, rescued, shortWrites, errors, rebuilds, failures;
@@ -37,6 +37,10 @@ public final class FlashLinkAudioOutput {
 
     public void stop() { stopped = true; }
 
+    private static boolean expired(int pendingMs, long elapsedNs) {
+        return elapsedNs >= (LIMIT_MS - pendingMs) * 1_000_000L;
+    }
+
     private boolean recover(int pendingMs, long blockStartNs) {
         if ((rebuilds != 0 || failures != 0) && clock.getAsLong() - lastAttemptNs < RETRY_NS) return false;
         boolean ready = rebuild.getAsBoolean();
@@ -49,21 +53,23 @@ public final class FlashLinkAudioOutput {
         dead = false;
         rebuilds++;
         // Include time spent blocked on the old device before it reported the failure.
-        return lastAttemptNs - blockStartNs < (LIMIT_MS - pendingMs) * 1_000_000L;
+        return !expired(pendingMs, lastAttemptNs - blockStartNs);
     }
 
     public void play(short[] pcm, int pendingMs) {
         if (stopped) return;
         if (pendingMs > peakMs) peakMs = pendingMs;
-        // At the first 40 ms boundary a drained device may have room right
-        // now. Never wait there, and discard stale blocks during a backlog.
+        // A burst can jump straight past 40 ms. Discarding older packets
+        // must not spend the one nonblocking attempt when we reach 40 ms.
         boolean behind = pendingMs >= LIMIT_MS;
-        boolean skip = pendingMs > LIMIT_MS || (behind && (draining || dead));
-        draining = behind;
-        if (skip) {
+        if (!behind) {
+            boundaryTried = false;
+        } else if (pendingMs > LIMIT_MS || boundaryTried || dead) {
             skips++;
             unwrittenFrames += pcm.length / channels;
             return;
+        } else {
+            boundaryTried = true;
         }
 
         // At most one tail write and one replacement per block. AudioTrack
@@ -97,6 +103,9 @@ public final class FlashLinkAudioOutput {
             }
             if (tail) break;
             shortWrites++;
+            // A blocking short write can consume the rest of this block's
+            // budget. The immediate 40 ms probe never blocks.
+            if (!behind && expired(pendingMs, clock.getAsLong() - blockStartNs)) break;
         }
         if (!stopped) unwrittenFrames += (pcm.length - offset) / channels;
     }
