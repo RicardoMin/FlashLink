@@ -4,11 +4,13 @@ FlashLink 支持局域网和跨网串流。Windows 可作为被控端或控制�
 
 ## 运行时与代码入口
 
-[iOS / iPadOS 控制端开发版](../apps/ios/README.md)使用同一个 SwiftUI 工程，复用 [Apple 播放器](../engines/apple-player) 和 Rust 会话桥。[附近电脑](../engines/apple-player/Sources/FlashLinkApplePlayer/AppleLANNearby.swift)、手动地址与已保存的设备卡片都进入 [AppleLANPlayback](../engines/apple-player/Sources/FlashLinkApplePlayer/AppleLANPlayback.swift)。连接时，[Rust 连接适配](../crates/client/src/lan_ffi.rs)调用与 Windows 控制端共用的 [GameStream 客户端](../crates/client/src/gamestream.rs)，执行首次授权或验证已保存的配对，再启动或恢复 Desktop。每台电脑的客户端身份与授权记录一起保存在本机钥匙串。首帧上屏后开放远端输入，断流后可在限时内自动按原连接方式重连。[桌面控制](../engines/apple-player/Sources/FlashLinkApplePlayer/AppleLANDesktopControls.swift)在当前首帧上屏后通过[已配对的控制接口](../crates/client/src/lan_ffi/control.rs)独立发送心跳、查询防窥和切换显示器。失焦或断流后撤销请求，主动退出时先请求 Windows 处理防窥，再释放播放器。
+[iOS / iPadOS 控制端开发版](../apps/ios/README.md)使用同一个 SwiftUI 工程，复用 [Apple 播放器](../engines/apple-player) 和 Rust 会话桥。[附近电脑](../engines/apple-player/Sources/FlashLinkApplePlayer/AppleLANNearby.swift)、手动地址与已保存的设备卡片都进入 [AppleLANPlayback](../engines/apple-player/Sources/FlashLinkApplePlayer/AppleLANPlayback.swift)。连接时，[Rust 连接适配](../crates/client/src/lan_ffi.rs)调用与 Windows 控制端共用的 [GameStream 客户端](../crates/client/src/gamestream.rs)，执行首次授权或验证已保存的配对，再启动或恢复 Desktop。每台电脑的客户端身份与授权记录一起保存在本机钥匙串。首帧上屏后开放远端输入，断流后可在限时内自动重连。[桌面控制](../engines/apple-player/Sources/FlashLinkApplePlayer/AppleLANDesktopControls.swift)在当前首帧上屏后通过[已配对的控制接口](../crates/client/src/lan_ffi/control.rs)独立发送心跳、查询防窥和切换显示器。失焦或断流后撤销请求，主动退出时先请求 Windows 处理防窥，再释放播放器。
 
 iPhone 和 iPad 还可以使用 Windows 端生成的 8 位一次性码[首次跨网配对](../engines/apple-player/Sources/FlashLinkApplePlayer/AppleWANPairing.swift)。[Rust 配对入口](../crates/client/src/lan_ffi/pair.rs)从独立会话取出暂存码，用新客户端身份校验签名应答并建立临时 QUIC 隧道。已有配对时，在发出配对请求前停止。临时隧道只承载授权、配对与状态探测。主机提交授权后，钥匙串一次写入本机身份与主机记录，再释放临时隧道。客户端重新建立已配对连接，允许首次定位短暂等待授权发布。未验证局域网地址前只提供跨网入口，局域网首帧确认后补齐地址。
 
-已配对的 iPhone 或 iPad 可主动选择[跨网直连](../crates/client/src/lan_ffi/wan.rs)。Rust 读取构建时的信令配置，用本机配对身份签名定位和协商请求，核对主机证书、会话与应答签名，只接受 ICE 直连的 QUIC v2 隧道。每次连接尝试独占回环桥，GameStream 和桌面控制仍各自验证主机。播放器将 RTSP 端口换算到本地，媒体端口按同一偏移映射。首帧不会把回环地址写回设备。中断后在 65 秒预算内重建同一路径，退出时释放隧道。TURN 中继仍未接入 iOS。
+iPhone 和 iPad 在[跨网设置](../apps/ios/FlashLink/WANSettingsSheet.swift)中为每台电脑选择内置或自建信令，以及仅直连、直连优先或仅中继。首次配对前的设置只在授权成功时随身份写入钥匙串。自建配置复用 [Coordinator](../crates/host-core/src/wan_http.rs) 校验，不回退内置服务。TURN 凭据只交给本地 ICE 代理，不进入信令、播放器或诊断。一次性码不会重放，首次配对要经过中继时需明确选择仅中继。
+
+[跨网隧道](../crates/client/src/lan_ffi/wan.rs)校验主机证书、签名、会话和 QUIC v2 实际路径。已配对设备在直连优先模式且双方支持备用中继时，仅在 ICE 明确无响应后用新会话协商 TURN。已建立的直连发生传输中断时，由共享会话策略在旧通道释放后决定首帧前一次换路或首帧后 65 秒内恢复，换路后本次连接继续使用中继。GameStream 和桌面控制仍各自验证主机。播放器将 RTSP 端口换算到本地，媒体端口按同一偏移映射。首帧不会把回环地址写回设备。
 
 [实时画质调整](../engines/apple-player/Sources/FlashLinkApplePlayer/AppleLANVideoControls.swift)通过当前串流的加密控制通道分别读写码率、帧率和分辨率。分辨率变更需同时收到主机回执与匹配尺寸的上屏回调。用户明确同步时，才通过配对的控制连接请求调整防窥虚拟屏。
 

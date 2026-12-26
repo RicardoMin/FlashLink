@@ -192,7 +192,7 @@ struct StreamView: View {
                     Text("串流控制").font(.headline)
                     Spacer()
                     if playback.isWAN {
-                        Label("跨网直连", systemImage: "globe")
+                        Label(playback.isRelay ? "个人中继" : "跨网直连", systemImage: "globe")
                             .font(.caption.weight(.medium)).foregroundStyle(.secondary)
                     }
                 }
@@ -384,7 +384,8 @@ struct StreamView: View {
     private var diagnostics: some View {
         let audio = playback.player.audioDiagnostics
         return VStack(spacing: 8) {
-            LabeledContent("连接方式", value: playback.isWAN ? "跨网直连 · QUIC" : "局域网")
+            LabeledContent("连接方式", value: playback.isWAN
+                           ? (playback.isRelay ? "个人中继 · QUIC" : "跨网直连 · QUIC") : "局域网")
             if let timeline = playback.player.currentTimeline {
                 StreamMetrics(timeline: timeline)
             }

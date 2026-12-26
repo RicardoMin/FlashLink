@@ -433,9 +433,10 @@ final class AppleClientCoreSessionTests: XCTestCase {
                 """)
         }
 
-        func wanLaunch(local: Int) throws -> AppleLANLaunch {
+        func wanLaunch(local: Int, relay: Bool = false, backup: Bool = false) throws -> AppleLANLaunch {
             try AppleLANLaunch(data: Data("""
                 {"address":"127.0.0.1","rtsp_url":"rtspenc://127.0.0.1:48010",
+                 "relay":\(relay),"relay_available":\(backup),
                  "wan":true,"local_base":\(local),"remote_base":47989,"port_offset":\(local - 47989),
                  "aes_key_hex":"0123456789abcdef0123456789abcdef","aes_iv_u32":1}
                 """.utf8), wan: true)
@@ -830,6 +831,101 @@ final class AppleClientCoreSessionTests: XCTestCase {
             XCTAssertEqual(playback.lastRelease?.isCleanlyReleased, true)
             XCTAssertEqual(AppleClientSession.currentSeatPhase, .idle)
             XCTAssertNil(f.gate.currentAttemptId)
+        }
+    }
+
+    @MainActor
+    func testWANPreparationSwitchRequiresExplicitBackupAndFreshGeneration() async throws {
+        let f = LANFixture()
+        var attempts: [Int64] = []
+        let playback = AppleLANPlayback(player: f.player, clock: f.clock) { target, _, attempt, pairing, _ in
+            XCTAssertTrue(target.wan)
+            XCTAssertFalse(pairing)
+            attempts.append(attempt)
+            if attempts.count == 1 {
+                XCTAssertTrue(target.justPaired)
+                XCTAssertFalse(target.forceRelay)
+                throw LANFailure.wanBackup
+            }
+            XCTAssertFalse(target.justPaired)
+            XCTAssertTrue(target.forceRelay)
+            return try f.wanLaunch(local: 47002, relay: true)
+        }
+        try await playback.connect(to: recoveryHost, pairing: false, wan: true, justPaired: true)
+        await awaitPhase(.waitingForFrame, on: playback)
+        XCTAssertTrue(playback.isRelay)
+        XCTAssertEqual(Set(attempts).count, 2)
+        playback.stop()
+        await awaitPhase(.idle, on: playback)
+        XCTAssertFalse(playback.isRelay)
+        for failure in [LANFailure.identity, .revoked, .wanUnavailable, .wanDirect, .wanRelaySetup, .wanRelay] {
+            var calls = 0
+            let rejected = AppleLANPlayback(player: f.player, clock: f.clock) { _, _, _, _, _ in
+                calls += 1
+                throw failure
+            }
+            do {
+                try await rejected.connect(to: recoveryHost, pairing: false, wan: true)
+                XCTFail("Terminal errors must not start a relay")
+            } catch {
+                XCTAssertEqual(error as? LANFailure, failure)
+            }
+            XCTAssertEqual(calls, 1)
+            XCTAssertEqual(AppleClientSession.currentSeatPhase, .idle)
+        }
+    }
+
+    @MainActor
+    func testWANLossUsesFreshRelayOnceBeforeFrameAndKeepsRelayDuringRecovery() async throws {
+        for beforeFrame in [true, false] {
+            let f = LANFixture()
+            var attempts: [LANControlTarget] = []
+            let playback = AppleLANPlayback(player: f.player, clock: f.clock) {
+                target, request, attempt, pairing, _ in
+                XCTAssertNil(f.gate.currentAttemptId)
+                XCTAssertTrue(target.wan)
+                XCTAssertFalse(pairing)
+                XCTAssertEqual(target.forceRelay, !attempts.isEmpty)
+                attempts.append(LANControlTarget(host: target.host, request: request, attempt: attempt))
+                return try f.wanLaunch(local: 47000 + attempts.count, relay: target.forceRelay,
+                                       backup: !target.forceRelay)
+            }
+            try await playback.connect(to: recoveryHost, pairing: false, wan: true)
+            await awaitPhase(.waitingForFrame, on: playback)
+            if !beforeFrame {
+                try f.submit(1)
+                f.presenter.triggerPresent()
+                await awaitPhase(.playing, on: playback)
+            }
+            let switched = expectation(description: "New relay after old player teardown")
+            let listener = playback.$isRelay.first(where: { $0 }).sink { _ in switched.fulfill() }
+            let (token, callbacks) = try f.connection()
+            callbacks.onConnectionTerminated(token, ECONNRESET, true)
+            await fulfillment(of: [switched], timeout: 3)
+            listener.cancel()
+            await awaitPhase(.waitingForFrame, on: playback)
+            XCTAssertFalse(playback.desktopReady)
+            XCTAssertEqual(playback.recovery?.remainingSeconds, beforeFrame ? nil : 65)
+            XCTAssertEqual(attempts.count, 2)
+            let last = try XCTUnwrap(attempts.last)
+            var raw = FlClientSessionSnapshot()
+            XCTAssertEqual(fl_client_session_snapshot(last.request, last.attempt, &raw), 1)
+            XCTAssertEqual(AppleSessionSnapshot(raw: raw).link?.path, .personalTurn)
+            try f.submit(2)
+            f.presenter.triggerPresent()
+            await awaitPhase(.playing, on: playback)
+            XCTAssertEqual(playback.recoveredConnections, beforeFrame ? 0 : 1)
+            let (nextToken, nextCallbacks) = try f.connection()
+            nextCallbacks.onConnectionTerminated(nextToken, ECONNRESET, true)
+            await awaitPhase(.recovering, on: playback)
+            f.clock.advance(ms: 1500)
+            playback.updateRecovery()
+            await awaitPhase(.waitingForFrame, on: playback)
+            XCTAssertTrue(playback.isRelay)
+            XCTAssertEqual(attempts.count, 3)
+            playback.stop()
+            await awaitPhase(.idle, on: playback)
+            XCTAssertEqual(AppleClientSession.currentSeatPhase, .idle)
         }
     }
 

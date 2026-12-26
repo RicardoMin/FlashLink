@@ -7,9 +7,9 @@ extension AppleLANConnector {
     /// Redeem a code on an isolated, temporary bridge. The returned computer
     /// is already in Keychain. Playback must acquire a new, paired seat.
     public static func pairWAN(
-        code: String, onCode: @escaping @Sendable (String?) -> Void
+        code: String, settings: AppleWANSettings = .init(), onCode: @escaping @Sendable (String?) -> Void
     ) async throws -> AppleDiscoveredHost {
-        try await WANPairing.pair(code: code, onCode: onCode)
+        try await WANPairing.pair(code: code, settings: settings, onCode: onCode)
     }
 }
 
@@ -21,6 +21,7 @@ final class WANPairing: @unchecked Sendable {
     let session: AppleClientSession
     let attempt: Int64
     private let store: LANKeychain
+    private let settings: AppleWANSettings
     private let onCode: @Sendable (String?) -> Void
     private let exchange: Exchange
     private let lock = NSLock()
@@ -31,20 +32,24 @@ final class WANPairing: @unchecked Sendable {
     private var saved: AppleDiscoveredHost?
     private var callbackError: Error?
 
-    private init(session: AppleClientSession, attempt: Int64, store: LANKeychain,
+    private init(session: AppleClientSession, attempt: Int64, store: LANKeychain, settings: AppleWANSettings,
                  exchange: @escaping Exchange, onCode: @escaping @Sendable (String?) -> Void) {
         self.session = session
         self.attempt = attempt
         self.store = store
+        self.settings = settings
         self.exchange = exchange
         self.onCode = onCode
     }
 
     static func pair(
-        code: String, store: LANKeychain = .init(), exchange: @escaping Exchange = WANPairing.callRust,
+        code: String, settings: AppleWANSettings = .init(),
+        store: LANKeychain = .init(), exchange: @escaping Exchange = WANPairing.callRust,
         onCode: @escaping @Sendable (String?) -> Void
     ) async throws -> AppleDiscoveredHost {
         try Task.checkCancellation()
+        // Validate everything that will be persisted before claiming a code.
+        try settings.validate()
         let device = await AppleLANConnector.deviceName()
         try Task.checkCancellation()
         let seat: AppleClientSession
@@ -59,7 +64,8 @@ final class WANPairing: @unchecked Sendable {
             seat.releaseSeat(failed: true)
             throw AppleClientBeginError.unavailable
         }
-        let worker = WANPairing(session: seat, attempt: attempt, store: store, exchange: exchange, onCode: onCode)
+        let worker = WANPairing(session: seat, attempt: attempt, store: store, settings: settings,
+                                exchange: exchange, onCode: onCode)
         defer {
             seat.cancel(attempt: attempt, nowMs: now())
             seat.releaseSeat(failed: worker.saved == nil)
@@ -89,7 +95,13 @@ final class WANPairing: @unchecked Sendable {
 
     private func run(device: String) throws -> AppleDiscoveredHost {
         try checkCancellation()
-        let input = try JSONEncoder().encode(["device_name": device])
+        struct Input: Encodable {
+            let device_name: String
+            let network: AppleWANSettings.Transport?
+        }
+        let network = settings.custom || settings.mode != .direct ? try settings.transport() : nil
+        var input = try JSONEncoder().encode(Input(device_name: device, network: network))
+        defer { input.resetBytes(in: 0..<input.count) }
         let key = try store.generate()
         identity = key
         defer {
@@ -100,6 +112,11 @@ final class WANPairing: @unchecked Sendable {
         let result = exchange(self, input, key)
         if let callbackError { throw callbackError }
         try checkCancellation()
+        if result == -4 || result == -12 {
+            if settings.mode == .relay { throw LANFailure.wanRelay }
+            // A second route would replay a single-use authorization.
+            if settings.mode == .auto { throw WANSettingsError.pairDirect }
+        }
         guard result == 1 else { throw LANFailure.from(result, wan: true) }
         guard let saved, session.committedHostId() == saved.id else { throw LANFailure.protocolError }
         return saved
@@ -177,7 +194,7 @@ final class WANPairing: @unchecked Sendable {
         if !LANKeychain.validHint(host, allowWANOnly: true) {
             host = AppleDiscoveredHost(id: hostID, name: "Windows 电脑", address: "", port: grant.port)
         }
-        try store.save(host: host, identity: identity, record: JSONEncoder().encode(grant.record))
+        try store.save(host: host, identity: identity, record: JSONEncoder().encode(grant.record), settings: settings)
         saved = host
     }
 }

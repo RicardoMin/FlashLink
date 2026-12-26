@@ -43,6 +43,30 @@ final class AppleLANLaunchTests: XCTestCase {
         }
     }
 
+    func testRelayResultMustMatchTheRequestedRouteAndCannotOfferItselfAsBackup() throws {
+        func launch(_ relay: Bool, _ backup: Bool) throws -> AppleLANLaunch {
+            let json = tunnel.replacingOccurrences(
+                of: #""wan":true"#, with: #""wan":true,"relay":\#(relay),"relay_available":\#(backup)"#
+            )
+            return try AppleLANLaunch(data: Data(json.utf8), wan: true)
+        }
+        let relay = try launch(true, false)
+        XCTAssertTrue(relay.isRelay)
+        XCTAssertFalse(relay.relayAvailable)
+        XCTAssertNoThrow(try relay.validateRoute(mode: .auto, forceRelay: true))
+        XCTAssertNoThrow(try relay.validateRoute(mode: .relay, forceRelay: false))
+        XCTAssertThrowsError(try relay.validateRoute(mode: .direct, forceRelay: false))
+        let direct = try launch(false, true)
+        XCTAssertNoThrow(try direct.validateRoute(mode: .auto, forceRelay: false))
+        XCTAssertThrowsError(try direct.validateRoute(mode: .auto, forceRelay: true))
+        XCTAssertThrowsError(try direct.validateRoute(mode: .relay, forceRelay: false))
+        XCTAssertThrowsError(try direct.validateRoute(mode: .direct, forceRelay: false))
+        XCTAssertThrowsError(try launch(true, true))
+        XCTAssertThrowsError(try AppleLANLaunch(json: minimal.replacingOccurrences(
+            of: "{", with: #"{"relay":true,"#
+        )))
+    }
+
     func testWANRejectsLANResponsesAndMismatchedTunnelEndpoints() {
         XCTAssertThrowsError(try AppleLANLaunch(data: Data(minimal.utf8), wan: true))
         for (before, after) in [

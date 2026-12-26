@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-only
-//! Direct-only Apple connections. A temporary pairing bridge carries only
+//! Signed Apple ICE and personal TURN connections. A pairing bridge carries only
 //! authorization traffic. Streaming always requires its own paired handshake.
+mod settings;
+
 use crate::{
     gamestream,
     identity::ClientIdentity,
@@ -10,9 +12,12 @@ use crate::{
     transport::{Carrier, ChannelError, ChannelErrorKind, Link, Path},
 };
 use base64::{engine::general_purpose::STANDARD, Engine as _};
-use flashlink_host_core::wan_http::{self, Coordinator};
+use flashlink_host_core::wan_http::{self, Coordinator, PairedCapabilities};
 use flashlink_wan_signaling::{unix_time, Envelope, Identity};
+use flashlink_wan_tunnel::TunnelError;
 use serde_json::Value;
+pub(super) use settings::Settings;
+use settings::Turn;
 use std::{
     io,
     net::{Ipv4Addr, Shutdown, TcpListener, TcpStream, UdpSocket},
@@ -24,6 +29,8 @@ pub(super) struct Open {
     pub tunnel: Arc<QuicTunnel>,
     pub local_base: u16,
     pub remote_base: u16,
+    pub relay: bool,
+    pub backup: bool,
 }
 
 pub(super) struct PairOpen {
@@ -38,13 +45,17 @@ pub(super) fn open_pair(
     code: pairing::OneTimeCode,
     cancel: &Request,
     available: &dyn Fn(&str) -> bool,
+    settings: &Settings,
 ) -> Result<PairOpen, Failure> {
     cancel.check()?;
     code.redeem(|raw| {
         let code = pairing::normalize_code(raw)
             .ok_or_else(|| channel(ChannelErrorKind::PairCodeInvalid, "invalid_code"))?;
-        let signal = Signal::new(cancel)?;
-        Handshake::new(client, cancel)?.pair(&signal.service, &code, available, |msg| {
+        let signal = Signal::new(cancel, settings)?;
+        // A pair-offer consumes the code even if its answer is lost. Auto
+        // always pairs directly; only an explicit relay choice uses TURN.
+        let turn = signal.turn.as_ref().filter(|_| settings.is_relay());
+        Handshake::new(client, cancel)?.pair(&signal.service, &code, turn, available, |msg| {
             signal.send(msg, Exchange::Pair)
         })
     })
@@ -56,37 +67,62 @@ pub(super) fn open(
     host_cert: &[u8],
     cancel: &Request,
     just_paired: bool,
+    settings: &Settings,
+    force_relay: bool,
 ) -> Result<Open, Failure> {
     cancel.check()?;
     pairing::verify_certificate(host_id, host_cert)?;
-    let signal = Signal::new(cancel)?;
-    let attempt = Handshake::new(client, cancel)?;
-    let locate = attempt.sign("locate", host_id, "")?;
-    let location = signal
-        .send(
-            &locate,
-            if just_paired {
-                Exchange::Registration
-            } else {
-                Exchange::Normal
-            },
-        )?
-        .ok_or_else(|| channel(ChannelErrorKind::HostOffline, "locate_empty"))?;
-    let remote_base = direct_base(&location)?;
-    if !signal.supports_ice()? {
-        return Err(channel(
-            ChannelErrorKind::SignalingUnavailable,
-            "unsupported_coordinator",
-        ));
+    let signal = Signal::new(cancel, settings)?;
+    if force_relay && signal.turn.is_none() {
+        return Err(channel(ChannelErrorKind::RelayFailed, "relay_disabled"));
     }
-    attempt.connect(
-        &signal.service,
-        host_id,
-        host_cert,
-        remote_base,
-        None,
-        |msg| signal.send(msg, Exchange::Normal),
-    )
+    let room = |relay, mode| {
+        cancel.check()?;
+        let attempt = Handshake::new(client, cancel)?;
+        let locate = attempt.sign("locate", host_id, "")?;
+        let location = signal
+            .send(&locate, mode)?
+            .ok_or_else(|| channel(ChannelErrorKind::HostOffline, "locate_empty"))?;
+        let plan = paired_plan(&location, signal.turn.as_ref(), relay, || {
+            signal.capabilities()
+        })?;
+        attempt.connect(&signal.service, host_id, host_cert, plan, |msg| {
+            signal.send(msg, Exchange::Normal)
+        })
+    };
+    let mode = if just_paired {
+        Exchange::Registration
+    } else {
+        Exchange::Normal
+    };
+    // Only positively identified, unanswered ICE checks permit a second
+    // room. The first tunnel is already gone. Re-locate under a new nonce
+    // and recheck both endpoints, respecting the original request deadline.
+    match room(force_relay || settings.is_relay(), mode)? {
+        Attempt::Ready(open) => Ok(open),
+        Attempt::Silent => room(true, Exchange::Normal)?.ready(),
+    }
+}
+
+struct Plan<'a> {
+    remote_base: u16,
+    code: Option<&'a str>,
+    turn: Option<&'a Turn<'a>>,
+    backup: bool,
+}
+
+enum Attempt {
+    Ready(Open),
+    Silent,
+}
+
+impl Attempt {
+    fn ready(self) -> Result<Open, Failure> {
+        match self {
+            Self::Ready(open) => Ok(open),
+            Self::Silent => Err(Failure::Protocol("unexpected_handoff".into())),
+        }
+    }
 }
 
 // One short-lived identity binding and one session nonce per tunnel. Never
@@ -124,6 +160,7 @@ impl<'a> Handshake<'a> {
         self,
         service: &Coordinator,
         code: &str,
+        turn: Option<&Turn<'_>>,
         available: &dyn Fn(&str) -> bool,
         mut send: impl FnMut(&Envelope) -> Result<Option<Value>, Failure>,
     ) -> Result<PairOpen, Failure> {
@@ -143,7 +180,15 @@ impl<'a> Handshake<'a> {
         if !available(id) {
             return Err(Failure::Busy);
         }
-        let bridge = self.connect(service, id, &certificate, remote_base, Some(code), send)?;
+        let plan = Plan {
+            remote_base,
+            code: Some(code),
+            turn,
+            backup: false,
+        };
+        let bridge = self
+            .connect(service, id, &certificate, plan, send)?
+            .ready()?;
         Ok(PairOpen {
             bridge,
             id: id.to_owned(),
@@ -157,14 +202,21 @@ impl<'a> Handshake<'a> {
         service: &Coordinator,
         host_id: &str,
         host_cert: &[u8],
-        remote_base: u16,
-        code: Option<&str>,
+        plan: Plan<'_>,
         send: impl FnMut(&Envelope) -> Result<Option<Value>, Failure>,
-    ) -> Result<Open, Failure> {
+    ) -> Result<Attempt, Failure> {
         let cancel = self.cancel;
         cancel.check()?;
+        let Plan {
+            remote_base,
+            code,
+            turn,
+            backup,
+        } = plan;
+        let relay = turn.is_some();
+        let failure = |e| failure_from_tunnel(e, relay);
         let local_base = local_base(remote_base, code.is_some())?;
-        let tunnel = Arc::new(QuicTunnel::new().map_err(|e| failure_from_tunnel(e, false))?);
+        let tunnel = Arc::new(QuicTunnel::new().map_err(failure)?);
         let interrupt = || {
             let tunnel = Arc::clone(&tunnel);
             cancel.pending(move || tunnel.cancel())
@@ -172,13 +224,23 @@ impl<'a> Handshake<'a> {
         // Release the ICE interrupt before installing the HTTPS socket interrupt.
         let data = {
             let _guard = interrupt()?;
-            let gathered = tunnel.offer_ice_observed(
-                &service.stun,
-                service.stun_alternate.as_deref().unwrap_or_default(),
-                false,
-            );
+            let gathered = match turn {
+                Some(turn) => tunnel.offer_turn(&turn.url, turn.username, turn.password),
+                None => tunnel.offer_ice_observed(
+                    &service.stun,
+                    service.stun_alternate.as_deref().unwrap_or_default(),
+                    backup,
+                ),
+            };
             cancel.check()?;
-            gathered.map_err(|e| failure_from_tunnel(e, false))?
+            // An allocation failure can mean rejected credentials. Do not
+            // repeatedly submit them via transient playback recovery.
+            gathered.map_err(|e| match e {
+                TunnelError::Network if relay => {
+                    channel(ChannelErrorKind::RelayFailed, "turn_allocation")
+                }
+                _ => failure(e),
+            })?
         };
         let offer = if let Some(code) = code {
             let data = flashlink_wan_signaling::ice::pair_offer_data(code, &data)
@@ -201,24 +263,28 @@ impl<'a> Handshake<'a> {
         };
         let result = match code {
             Some(code) => tunnel.connect_pair_ice(params, self.identity, code),
-            None => tunnel.connect_ice(params, self.identity),
+            None => tunnel.connect_ice_for_session(params, self.identity, backup),
         };
         cancel.check()?;
-        let link = result.map_err(|e| failure_from_tunnel(e, false))?;
-        if !matches!(
-            link,
-            Link {
-                path: Path::IceDirect,
-                carrier: Carrier::QuicV2
-            }
-        ) {
+        if backup && matches!(result, Err(TunnelError::IceNoResponse)) {
+            return Ok(Attempt::Silent);
+        }
+        let link = result.map_err(failure)?;
+        let path = if relay { Path::Relay } else { Path::IceDirect };
+        let expected = Link {
+            path,
+            carrier: Carrier::QuicV2,
+        };
+        if link != expected {
             return Err(Failure::Protocol("unexpected_path".into()));
         }
-        Ok(Open {
+        Ok(Attempt::Ready(Open {
             tunnel,
             local_base,
             remote_base,
-        })
+            relay,
+            backup,
+        }))
     }
 }
 
@@ -262,7 +328,12 @@ fn pair_base(location: &Value) -> Result<u16, Failure> {
     remote_base(location)
 }
 
-fn direct_base(location: &Value) -> Result<u16, Failure> {
+fn paired_plan<'a>(
+    location: &Value,
+    turn: Option<&'a Turn<'a>>,
+    forced: bool,
+    capabilities: impl FnOnce() -> Result<PairedCapabilities, Failure>,
+) -> Result<Plan<'a>, Failure> {
     let flag = |name: &str| capability(location, name);
     let ice = flag("pairedQuicIceV1")?;
     let relay = flag("pairedQuicIceTurnV1")?;
@@ -270,18 +341,42 @@ fn direct_base(location: &Value) -> Result<u16, Failure> {
     let host_turn = flag("relaySupported")?;
     let only = flag("pairedQuicOnlyV1")?;
     let audio = flag("pairedQuicAudioV1")?;
-    // Same consistency rules as the Windows paired client. Even if both
-    // routes are advertised, this client never requests a relay.
-    if (only || audio) && !(ice && relay && client_turn && host_turn) {
+    let can_relay = relay && client_turn && host_turn;
+    if (only || audio) && !(ice && can_relay) {
         return Err(Failure::Protocol("incomplete_capabilities".into()));
     }
-    if !ice {
+    if forced && (turn.is_none() || !can_relay) {
+        return Err(channel(
+            ChannelErrorKind::RelayFailed,
+            "unsupported_relay_host",
+        ));
+    }
+    if !forced && !ice {
         return Err(channel(
             ChannelErrorKind::ConnectionSetupFailed,
             "unsupported_host",
         ));
     }
-    remote_base(location)
+    let remote_base = remote_base(location)?;
+    let caps = capabilities()?;
+    if forced && !caps.relay {
+        return Err(channel(
+            ChannelErrorKind::RelayFailed,
+            "unsupported_relay_coordinator",
+        ));
+    }
+    if !forced && !caps.ice {
+        return Err(channel(
+            ChannelErrorKind::SignalingUnavailable,
+            "unsupported_coordinator",
+        ));
+    }
+    Ok(Plan {
+        remote_base,
+        code: None,
+        turn: turn.filter(|_| forced),
+        backup: !forced && turn.is_some() && can_relay && caps.relay,
+    })
 }
 
 fn remote_base(location: &Value) -> Result<u16, Failure> {
@@ -365,14 +460,23 @@ fn channel(kind: ChannelErrorKind, detail: &str) -> Failure {
 
 struct Signal<'a> {
     service: Coordinator,
+    turn: Option<Turn<'a>>,
     cancel: &'a Request,
 }
 
 impl<'a> Signal<'a> {
-    fn new(cancel: &'a Request) -> Result<Self, Failure> {
-        let service = Coordinator::embedded()
-            .map_err(|_| channel(ChannelErrorKind::SignalingUnavailable, "embedded_profile"))?;
-        Ok(Self { service, cancel })
+    fn new(cancel: &'a Request, settings: &'a Settings) -> Result<Self, Failure> {
+        let service = settings
+            .coordinator()
+            .map_err(|_| channel(ChannelErrorKind::SignalingUnavailable, "invalid_profile"))?;
+        let turn = settings
+            .turn()
+            .map_err(|_| channel(ChannelErrorKind::ConnectionSetupFailed, "invalid_turn"))?;
+        Ok(Self {
+            service,
+            turn,
+            cancel,
+        })
     }
 
     fn send(&self, request: &Envelope, mode: Exchange) -> Result<Option<Value>, Failure> {
@@ -386,15 +490,13 @@ impl<'a> Signal<'a> {
         })
     }
 
-    fn supports_ice(&self) -> Result<bool, Failure> {
+    fn capabilities(&self) -> Result<PairedCapabilities, Failure> {
         exchange(self.cancel, Exchange::Normal, || {
-            self.service
-                .paired_capabilities_guarded(
-                    |host, port| self.cancel.resolve(host, port),
-                    |limit| self.timeout(limit),
-                    |socket| self.watch(socket),
-                )
-                .map(|caps| caps.ice)
+            self.service.paired_capabilities_guarded(
+                |host, port| self.cancel.resolve(host, port),
+                |limit| self.timeout(limit),
+                |socket| self.watch(socket),
+            )
         })
     }
 
@@ -482,6 +584,15 @@ mod tests {
 
     #[test]
     fn location_requires_direct_ice_and_a_valid_port_block() {
+        let direct_base = |location: &Value| {
+            paired_plan(location, None, false, || {
+                Ok(PairedCapabilities {
+                    ice: true,
+                    ..Default::default()
+                })
+            })
+            .map(|plan| plan.remote_base)
+        };
         let mut location = json!({"pairedQuicIceV1":true, "base":47989});
         assert_eq!(direct_base(&location), Ok(47989));
         for field in [
@@ -524,6 +635,60 @@ mod tests {
         drop(tcp);
         let _udp = UdpSocket::bind((Ipv4Addr::LOCALHOST, base + 10)).unwrap();
         assert_ne!(local_base(base, false).unwrap(), base);
+    }
+
+    #[test]
+    fn handoff_requires_an_enabled_relay_and_both_endpoints() {
+        let host = json!({"pairedQuicIceV1":true, "pairedQuicIceTurnV1":true,
+            "relaySupported":true, "clientTurnSupported":true, "base":47989});
+        let turn = Turn {
+            url: "turn:server:3478".into(),
+            username: "user",
+            password: "secret",
+        };
+        let service = |relay| {
+            Ok(PairedCapabilities {
+                ice: true,
+                relay,
+                ..Default::default()
+            })
+        };
+        let auto = |location: &Value, enabled| {
+            paired_plan(location, Some(&turn), false, || service(enabled))
+        };
+        let direct = paired_plan(&host, None, false, || service(true)).unwrap();
+        assert!(direct.turn.is_none() && !direct.backup);
+        assert!(paired_plan(&host, None, true, || panic!("unexpected GET")).is_err());
+        let preferred = auto(&host, true).unwrap();
+        assert!(preferred.turn.is_none() && preferred.backup);
+        assert!(!auto(&host, false).unwrap().backup);
+        assert!(
+            matches!(paired_plan(&host, Some(&turn), true, || service(false)),
+            Err(Failure::Channel(e)) if e.kind == ChannelErrorKind::RelayFailed && !e.transient())
+        );
+        for flag in [
+            "pairedQuicIceTurnV1",
+            "clientTurnSupported",
+            "relaySupported",
+        ] {
+            let mut old = host.clone();
+            old[flag] = false.into();
+            assert!(!auto(&old, true).unwrap().backup);
+            assert!(
+                matches!(paired_plan(&old, Some(&turn), true, || panic!("unexpected GET")),
+                Err(Failure::Channel(e)) if e.kind == ChannelErrorKind::RelayFailed && !e.transient())
+            );
+        }
+        let mut only_relay = host;
+        only_relay["pairedQuicIceV1"] = false.into();
+        let forced = paired_plan(&only_relay, Some(&turn), true, || {
+            Ok(PairedCapabilities {
+                relay: true,
+                ..Default::default()
+            })
+        })
+        .unwrap();
+        assert!(forced.turn.is_some() && !forced.backup);
     }
 
     #[test]
@@ -574,7 +739,8 @@ mod tests {
     fn cancellation_shuts_down_the_watched_socket() {
         use std::io::Read;
         let cancel = Request::default();
-        let signal = Signal::new(&cancel).unwrap();
+        let settings = Settings::default();
+        let signal = Signal::new(&cancel, &settings).unwrap();
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
         let socket = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
         let (mut peer, _) = listener.accept().unwrap();
@@ -597,6 +763,8 @@ mod tests {
                 host.fingerprint(),
                 client.cert_der(),
                 &cancel,
+                false,
+                &Settings::default(),
                 false
             ),
             Err(Failure::Identity)

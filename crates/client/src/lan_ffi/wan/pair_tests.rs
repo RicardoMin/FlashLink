@@ -16,6 +16,7 @@ use tokio::{
 const CODE: &str = "ABCD2345";
 const STUN: &str = "stun:127.0.0.1:1";
 const BASE: u16 = 52637;
+static BRIDGES: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 fn devices() -> &'static (ClientIdentity, ClientIdentity) {
     static DEVICES: OnceLock<(ClientIdentity, ClientIdentity)> = OnceLock::new();
@@ -71,7 +72,7 @@ fn invalid_expired_or_existing_pairing_never_posts_an_offer() {
     let (client, host) = devices();
     let cancel = Request::default();
     assert!(matches!(
-        open_pair(client, pairing::OneTimeCode::new("12345678".into()), &cancel, &|_| panic!()),
+        open_pair(client, pairing::OneTimeCode::new("12345678".into()), &cancel, &|_| panic!(), &Settings::default()),
         Err(Failure::Channel(err)) if err.kind == ChannelErrorKind::PairCodeInvalid
     ));
     let mut service = Coordinator::embedded().unwrap();
@@ -80,7 +81,7 @@ fn invalid_expired_or_existing_pairing_never_posts_an_offer() {
     let locate = |response: Option<Value>, available: &dyn Fn(&str) -> bool| {
         Handshake::new(client, &cancel)
             .unwrap()
-            .pair(&service, CODE, available, |msg| {
+            .pair(&service, CODE, None, available, |msg| {
                 assert_eq!(msg.op, "pair-locate");
                 assert_eq!(msg.host, pairing::UNPAIRED_HOST_SENTINEL);
                 assert_eq!(msg.client, client.fingerprint());
@@ -124,6 +125,60 @@ fn invalid_expired_or_existing_pairing_never_posts_an_offer() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn temporary_ice_bridge_authenticates_both_peers_and_forwards_control() {
+    let _guard = BRIDGES.lock().await;
+    exercise_pair(None).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires FLASHLINK_TEST_TURN_SERVER and FLASHLINK_TEST_TURN_IP"]
+async fn turn_pairing_and_automatic_handoff_over_pinned_signaling() {
+    let _guard = BRIDGES.lock().await;
+    use std::{
+        io::{BufRead, BufReader, Write},
+        process::{Child, Command, Stdio},
+    };
+    struct Fixture(Child);
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            drop(self.0.stdin.take());
+            let _ = self.0.wait();
+        }
+    }
+    let ip: Ipv4Addr = std::env::var("FLASHLINK_TEST_TURN_IP")
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert!(ip.is_private());
+    let mut fixture = Fixture(
+        Command::new(std::env::var_os("FLASHLINK_TEST_TURN_SERVER").unwrap())
+            .arg(ip.to_string())
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    let secret = gamestream::random_hex(32).unwrap();
+    writeln!(fixture.0.stdin.as_mut().unwrap(), "{secret}").unwrap();
+    let mut line = String::new();
+    BufReader::new(fixture.0.stdout.take().unwrap())
+        .read_line(&mut line)
+        .unwrap();
+    let mut input = json!({
+        "mode":"relay", "address":format!("turn:{ip}:{}?transport=udp",line.trim()),
+        "username":"flashlink-test", "password":secret
+    });
+    let settings: Settings = serde_json::from_value(input.clone()).unwrap();
+    let cancel = Request::default();
+    let signal = Signal::new(&cancel, &settings).unwrap();
+    exercise_pair(signal.turn.as_ref()).await;
+
+    let server = PinnedServer::new();
+    input["profile"] = server.profile.clone().into();
+    input["mode"] = "auto".into();
+    exercise_handoff(ip, server, serde_json::from_value(input).unwrap()).await;
+}
+
+async fn exercise_pair(turn: Option<&Turn<'_>>) {
     let (client, host) = devices();
     let cancel = Request::default();
     let mut service = Coordinator::embedded().unwrap();
@@ -139,78 +194,85 @@ async fn temporary_ice_bridge_authenticates_both_peers_and_forwards_control() {
     let mut answer = None;
     let mut task = None;
     let mut operations = vec![];
-    let pair = handshake
-        .pair(&service, CODE, &|id| id == host.fingerprint(), |msg| {
-            msg.verify(unix_time()).unwrap();
-            assert_eq!(msg.session, nonce);
-            operations.push(msg.op.clone());
-            match msg.op.as_str() {
-                "pair-locate" => Ok(Some(location(host))),
-                "pair-offer" => {
-                    let (description, relay) = NetworkIce::verify_pair_offer(
-                        msg,
-                        &nonce,
+    let send = |msg: &Envelope| {
+        msg.verify(unix_time()).unwrap();
+        assert_eq!(msg.session, nonce);
+        operations.push(msg.op.clone());
+        match msg.op.as_str() {
+            "pair-locate" => Ok(Some(location(host))),
+            "pair-offer" => {
+                let (description, relay) = NetworkIce::verify_pair_offer(
+                    msg,
+                    &nonce,
+                    host.fingerprint(),
+                    client.fingerprint(),
+                    CODE,
+                )
+                .unwrap();
+                assert_eq!(relay, turn.is_some());
+                let agent = if let Some(turn) = turn {
+                    assert!(!msg.data.contains(turn.password));
+                    assert!(!msg.data.contains(turn.username));
+                    Agent::answer_turn(description, STUN)
+                } else {
+                    Agent::answer(description, STUN)
+                }
+                .unwrap();
+                let data =
+                    ice::pair_answer_data(&msg.data, &agent.description().unwrap(), BASE).unwrap();
+                let response = host
+                    .wan_identity()
+                    .unwrap()
+                    .sign(
+                        "pair-answer",
                         host.fingerprint(),
                         client.fingerprint(),
+                        &nonce,
+                        &data,
+                    )
+                    .unwrap();
+                answer = Some(json!(response));
+                let offer = msg.clone();
+                let permit = authorized.clone();
+                task = Some(tokio::spawn(async move {
+                    let identity = host.tunnel_identity().unwrap();
+                    let session = NetworkIce::verify_pair(
+                        &offer,
+                        &response,
+                        &offer.session,
+                        host.fingerprint(),
+                        client.fingerprint(),
+                        BASE,
                         CODE,
                     )
                     .unwrap();
-                    assert!(!relay);
-                    let agent = Agent::answer(description, STUN).unwrap();
-                    let data =
-                        ice::pair_answer_data(&msg.data, &agent.description().unwrap(), BASE)
-                            .unwrap();
-                    let response = host
-                        .wan_identity()
+                    let (session, path) = session.nominate(agent, &identity).await.unwrap();
+                    let config = HostBridgeConfig {
+                        base_port: BASE,
+                        sidecar_port,
+                        bind_addr: path.local_addr().unwrap(),
+                        expected_client_fingerprint: client.fingerprint().into(),
+                        // Match BridgePurpose::Pair in host-core/wan/ice.rs.
+                        // The paired-stream source (127.0.0.2) is neither
+                        // the pairing source nor available on every Mac.
+                        tuning: TransportTuning {
+                            host_loopback_source: Ipv4Addr::LOCALHOST,
+                            require_host_loopback_source: true,
+                            ..TransportTuning::paired_streaming()
+                        },
+                    };
+                    HostBridge::start_ice(&identity, config, path, session, permit)
+                        .await
                         .unwrap()
-                        .sign(
-                            "pair-answer",
-                            host.fingerprint(),
-                            client.fingerprint(),
-                            &nonce,
-                            &data,
-                        )
-                        .unwrap();
-                    answer = Some(json!(response));
-                    let offer = msg.clone();
-                    let permit = authorized.clone();
-                    task = Some(tokio::spawn(async move {
-                        let identity = host.tunnel_identity().unwrap();
-                        let session = NetworkIce::verify_pair(
-                            &offer,
-                            &response,
-                            &offer.session,
-                            host.fingerprint(),
-                            client.fingerprint(),
-                            BASE,
-                            CODE,
-                        )
-                        .unwrap();
-                        let (session, path) = session.nominate(agent, &identity).await.unwrap();
-                        let config = HostBridgeConfig {
-                            base_port: BASE,
-                            sidecar_port,
-                            bind_addr: path.local_addr().unwrap(),
-                            expected_client_fingerprint: client.fingerprint().into(),
-                            // Match BridgePurpose::Pair in host-core/wan/ice.rs.
-                            // The paired-stream source (127.0.0.2) is neither
-                            // the pairing source nor available on every Mac.
-                            tuning: TransportTuning {
-                                host_loopback_source: Ipv4Addr::LOCALHOST,
-                                require_host_loopback_source: true,
-                                ..TransportTuning::paired_streaming()
-                            },
-                        };
-                        HostBridge::start_ice(&identity, config, path, session, permit)
-                            .await
-                            .unwrap()
-                    }));
-                    Ok(None)
-                }
-                "pair-read" => Ok(answer.take()),
-                _ => panic!("unexpected operation"),
+                }));
+                Ok(None)
             }
-        })
+            "pair-read" => Ok(answer.take()),
+            _ => panic!("unexpected operation"),
+        }
+    };
+    let pair = handshake
+        .pair(&service, CODE, turn, &|id| id == host.fingerprint(), send)
         .unwrap();
     let host_bridge = timeout(Duration::from_secs(5), task.unwrap())
         .await
@@ -220,6 +282,8 @@ async fn temporary_ice_bridge_authenticates_both_peers_and_forwards_control() {
     assert_eq!(pair.id, host.fingerprint());
     assert_eq!(pair.certificate, host.cert_der());
     assert_eq!(pair.name, "书房电脑");
+    assert_eq!(pair.bridge.relay, turn.is_some());
+    assert!(!pair.bridge.backup);
     assert_eq!(pair.bridge.tunnel.video_packet_size(), None);
     timeout(Duration::from_secs(5), async {
         let mut sender =
@@ -239,14 +303,120 @@ async fn temporary_ice_bridge_authenticates_both_peers_and_forwards_control() {
     host_bridge.shutdown().await;
 }
 
+struct PinnedServer {
+    listener: TcpListener,
+    tls: Arc<rustls::ServerConfig>,
+    _stun: UdpSocket,
+    profile: String,
+}
+
+impl PinnedServer {
+    fn new() -> Self {
+        use rustls::{pki_types::PrivatePkcs8KeyDer, ServerConfig};
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let tls = rcgen::generate_simple_self_signed(vec!["127.0.0.1".into()]).unwrap();
+        // Keep STUN bound but silent. A closed port may emit ICMP, which
+        // correctly vetoes silent ICE handoff on Windows.
+        let stun = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let profile = json!({
+            "url": format!("https://{}", listener.local_addr().unwrap()),
+            "stun":format!("stun:{}", stun.local_addr().unwrap()),
+            "certSha256":pairing::fingerprint(tls.cert.der()),
+            "caPem":tls.cert.pem(),
+        })
+        .to_string();
+        let tls = Arc::new(
+            ServerConfig::builder()
+                .with_no_client_auth()
+                .with_single_cert(
+                    vec![tls.cert.der().clone()],
+                    PrivatePkcs8KeyDer::from(tls.key_pair.serialize_der()).into(),
+                )
+                .unwrap(),
+        );
+        Self {
+            listener,
+            tls,
+            _stun: stun,
+            profile,
+        }
+    }
+
+    fn reply(&self, status: u16, response: Option<Value>) -> Option<Envelope> {
+        use rustls::{ServerConnection, StreamOwned};
+        use std::io::{BufRead, BufReader, Read, Write};
+        let end = Instant::now() + Duration::from_secs(10);
+        let socket = loop {
+            match self.listener.accept() {
+                Ok((socket, _)) => break socket,
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock && Instant::now() < end => {
+                    std::thread::sleep(Duration::from_millis(5))
+                }
+                Err(e) => panic!("waiting for coordinator request: {e}"),
+            }
+        };
+        socket.set_nonblocking(false).unwrap();
+        socket
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let mut conn = StreamOwned::new(ServerConnection::new(self.tls.clone()).unwrap(), socket);
+        let mut reader = BufReader::new(&mut conn);
+        let mut line = String::new();
+        let mut size = None;
+        loop {
+            line.clear();
+            assert!(reader.read_line(&mut line).unwrap() > 0);
+            if let Some(length) = line.strip_prefix("Content-Length: ") {
+                size = Some(length.trim().parse::<usize>().unwrap());
+            }
+            if line == "\r\n" {
+                break;
+            }
+        }
+        let request = size.map(|size| {
+            let mut data = vec![0; size];
+            reader.read_exact(&mut data).unwrap();
+            let msg: Envelope = serde_json::from_slice(&data).unwrap();
+            msg.verify(unix_time()).unwrap();
+            msg
+        });
+        let body = response.map(|v| v.to_string()).unwrap_or_default();
+        write!(
+            conn,
+            "HTTP/1.1 {status} test\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        )
+        .unwrap();
+        conn.flush().unwrap();
+        request
+    }
+}
+
+#[test]
+fn rejects_bad_pins_and_disabled_relay_before_sending() {
+    let (client, host) = devices();
+    let cancel = Request::default();
+    let server = PinnedServer::new();
+    let settings_for = |profile| {
+        serde_json::from_value::<Settings>(json!({"mode":"direct","profile":profile})).unwrap()
+    };
+    let disabled = settings_for(server.profile.clone());
+    assert!(matches!(
+        open(client, host.fingerprint(), host.cert_der(), &cancel, false, &disabled, true),
+        Err(Failure::Channel(e)) if e.kind == ChannelErrorKind::RelayFailed && !e.transient()
+    ));
+    let mut profile: Value = serde_json::from_str(&server.profile).unwrap();
+    profile["certSha256"] = "0".repeat(64).into();
+    let invalid = settings_for(profile.to_string());
+    assert_eq!(invalid.validate(), Err(-17));
+    assert!(matches!(Signal::new(&cancel, &invalid),
+        Err(Failure::Channel(e)) if e.kind == ChannelErrorKind::SignalingUnavailable));
+    assert!(matches!(server.listener.accept(), Err(e) if e.kind() == io::ErrorKind::WouldBlock));
+}
+
 #[test]
 fn only_new_grants_retry_a_missing_registration_over_pinned_https() {
-    use rustls::{pki_types::PrivatePkcs8KeyDer, ServerConfig, ServerConnection, StreamOwned};
-    use std::{
-        io::{BufRead, BufReader, Read, Write},
-        thread,
-    };
-
     let (client, host) = devices();
     let cancel = Request::default();
     let attempt = Handshake::new(client, &cancel).unwrap();
@@ -254,69 +424,19 @@ fn only_new_grants_retry_a_missing_registration_over_pinned_https() {
     let pair = attempt
         .sign("pair-locate", pairing::UNPAIRED_HOST_SENTINEL, CODE)
         .unwrap();
-    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-    listener.set_nonblocking(true).unwrap();
-    let tls = rcgen::generate_simple_self_signed(vec!["127.0.0.1".into()]).unwrap();
-    let config = json!({
-        "url": format!("https://{}", listener.local_addr().unwrap()),
-        "stun":STUN,
-        "certSha256":pairing::fingerprint(tls.cert.der()),
-        "caPem":tls.cert.pem(),
-    });
-    let signal = Signal {
-        service: Coordinator::from_profile(&serde_json::to_vec(&config).unwrap()).unwrap(),
-        cancel: &cancel,
-    };
-    let server = Arc::new(
-        ServerConfig::builder()
-            .with_no_client_auth()
-            .with_single_cert(
-                vec![tls.cert.der().clone()],
-                PrivatePkcs8KeyDer::from(tls.key_pair.serialize_der()).into(),
-            )
-            .unwrap(),
-    );
-
-    thread::scope(|scope| {
+    let server = PinnedServer::new();
+    let settings: Settings = serde_json::from_value(json!({
+        "mode":"direct", "profile":server.profile
+    }))
+    .unwrap();
+    settings.validate().unwrap();
+    let signal = Signal::new(&cancel, &settings).unwrap();
+    std::thread::scope(|scope| {
         scope.spawn(|| {
-            // Verify the entire original signed envelope, including nonce.
             for (expected, status) in [(&pair, 404), (&locate, 404), (&locate, 404), (&locate, 204)]
             {
-                let end = Instant::now() + Duration::from_secs(5);
-                let socket = loop {
-                    match listener.accept() {
-                        Ok((socket, _)) => break socket,
-                        Err(e) if e.kind() == io::ErrorKind::WouldBlock && Instant::now() < end => {
-                            thread::sleep(Duration::from_millis(5))
-                        }
-                        Err(e) => panic!("waiting for coordinator request: {e}"),
-                    }
-                };
-                socket.set_nonblocking(false).unwrap();
-                socket
-                    .set_read_timeout(Some(Duration::from_secs(5)))
-                    .unwrap();
-                let mut conn =
-                    StreamOwned::new(ServerConnection::new(server.clone()).unwrap(), socket);
-                let mut reader = BufReader::new(&mut conn);
-                let mut line = String::new();
-                loop {
-                    line.clear();
-                    assert!(reader.read_line(&mut line).unwrap() > 0);
-                    if line == "\r\n" {
-                        break;
-                    }
-                }
-                let body = serde_json::to_vec(expected).unwrap();
-                let mut data = vec![0; body.len()];
-                reader.read_exact(&mut data).unwrap();
-                assert!(body == data);
-                write!(
-                    conn,
-                    "HTTP/1.1 {status} test\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
-                )
-                .unwrap();
-                conn.flush().unwrap();
+                let request = server.reply(status, None).unwrap();
+                assert!(serde_json::to_value(request).unwrap() == json!(expected));
             }
         });
         assert!(matches!(
@@ -329,4 +449,100 @@ fn only_new_grants_retry_a_missing_registration_over_pinned_https() {
         ));
         assert_eq!(signal.send(&locate, Exchange::Registration), Ok(None));
     });
+}
+
+// The first signed answer points to a silent socket on this machine. The
+// second uses the local TURN fixture. Both go through the real WAN open
+// entry point, including pinned TLS, fresh locate and capability probes.
+async fn exercise_handoff(ip: Ipv4Addr, server: PinnedServer, settings: Settings) {
+    let (client, host) = devices();
+    let h = host.fingerprint();
+    let c = client.fingerprint();
+    let (_grant, authorized) = watch::channel(true);
+    let task = tokio::task::spawn_blocking(move || {
+        let sink = UdpSocket::bind((ip, 0)).unwrap();
+        let port = sink.local_addr().unwrap().port();
+        let mut previous = String::new();
+        let mut host_task = None;
+        for relay in [false, true] {
+            let locate = server
+                .reply(
+                    200,
+                    Some(json!({
+                        "base":BASE, "pairedQuicIceV1":true, "pairedQuicIceTurnV1":true,
+                        "clientTurnSupported":true, "relaySupported":true
+                    })),
+                )
+                .unwrap();
+            assert_eq!(locate.op, "locate");
+            assert_ne!(locate.session, previous);
+            previous = locate.session;
+            let caps = json!({"protocol":flashlink_wan_signaling::PROTOCOL_VERSION,
+                "capabilities":[ice::CAPABILITY, ice::TURN_CAPABILITY]});
+            assert!(server.reply(200, Some(caps)).is_none());
+            let offer = server.reply(204, None).unwrap();
+            let mut agent = None;
+            let data = if relay {
+                let desc = NetworkIce::verify_turn_offer(&offer, &previous, h, c).unwrap();
+                let host_agent = Agent::answer_turn(desc, STUN).unwrap();
+                let data =
+                    ice::turn_answer_data(&offer.data, &host_agent.description().unwrap(), BASE)
+                        .unwrap();
+                agent = Some(host_agent);
+                data
+            } else {
+                NetworkIce::verify_offer(&offer, &previous, h, c).unwrap();
+                let desc = format!(
+                    "a=ice-ufrag:Hr45\r\na=ice-pwd:0123456789abcdefghij+/\r\n\
+                    a=candidate:1 1 UDP 2130706431 {ip} {port} typ host\r\n\
+                    a=end-of-candidates\r\na=ice-options:ice2\r\n"
+                );
+                ice::answer_data(&offer.data, &desc, BASE).unwrap()
+            };
+            let answer = host
+                .wan_identity()
+                .unwrap()
+                .sign("answer", h, c, &previous, &data)
+                .unwrap();
+            let read = server.reply(200, Some(json!(answer))).unwrap();
+            assert_eq!(read.op, "read");
+            assert_eq!(read.session, previous);
+            if let Some(agent) = agent {
+                let permit = authorized.clone();
+                host_task = Some(tokio::spawn(async move {
+                    let identity = host.tunnel_identity().unwrap();
+                    let session =
+                        NetworkIce::verify_turn(&offer, &answer, &offer.session, h, c, BASE)
+                            .unwrap();
+                    let (session, path) = session.nominate(agent, &identity).await.unwrap();
+                    let config = HostBridgeConfig {
+                        base_port: BASE,
+                        sidecar_port: BASE - 8,
+                        bind_addr: path.local_addr().unwrap(),
+                        expected_client_fingerprint: c.into(),
+                        tuning: TransportTuning::paired_streaming(),
+                    };
+                    HostBridge::start_ice(&identity, config, path, session, permit)
+                        .await
+                        .unwrap()
+                }));
+            }
+        }
+        host_task.unwrap()
+    });
+    let opened = open(
+        client,
+        h,
+        host.cert_der(),
+        &Request::default(),
+        false,
+        &settings,
+        false,
+    )
+    .unwrap();
+    assert!(opened.relay && !opened.backup);
+    assert!(opened.tunnel.stats().contains("path=personal_turn"));
+    let bridge = task.await.unwrap().await.unwrap();
+    opened.tunnel.close();
+    bridge.shutdown().await;
 }

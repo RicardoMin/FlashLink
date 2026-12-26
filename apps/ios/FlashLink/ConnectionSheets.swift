@@ -21,6 +21,7 @@ struct AddComputerView: View {
     @Environment(\.scenePhase) private var scenePhase
     @State private var method: AddMethod
     @State private var pairCode = ""
+    @State private var network = AppleWANSettings()
     @State private var confirmationCode: String?
     @State private var pairTask: Task<Void, Never>?
     @State private var pairingID: UUID?
@@ -54,8 +55,9 @@ struct AddComputerView: View {
                 if method == .manual { manualSearch }
                 if method == .pairCode {
                     WANPairCodeSection(
-                        code: $pairCode, active: scenePhase == .active, submit: startPairing
+                        code: $pairCode, network: $network, active: scenePhase == .active, submit: startPairing
                     )
+                    .onChange(of: network) { _ in errorMessage = nil }
                 }
                 if let result {
                     confirmation(result)
@@ -189,7 +191,7 @@ struct AddComputerView: View {
                 cancelling = false
             }
             do {
-                let host = try await AppleLANConnector.pairWAN(code: code) { confirmation in
+                let host = try await AppleLANConnector.pairWAN(code: code, settings: network) { confirmation in
                     DispatchQueue.main.async {
                         guard pairingID == id, !cancelling else { return }
                         confirmationCode = confirmation
@@ -279,8 +281,10 @@ struct AddComputerView: View {
 
 struct WANPairCodeSection: View {
     @Binding var code: String
+    @Binding var network: AppleWANSettings
     let active: Bool
     let submit: () -> Void
+    @State private var editing = false
 
     private var valid: Bool {
         AppleRustClientCore.normalizePairCode(code) != nil
@@ -290,8 +294,19 @@ struct WANPairCodeSection: View {
         Section {
             Label("在 Windows 上生成配对码", systemImage: "desktopcomputer")
                 .font(.headline)
-            Text("打开「本机被控」，允许其他设备连接本机，点「生成配对码」。两端需使用相同的默认信令服务。")
+            Text("打开「本机被控」，允许其他设备连接本机，点「生成配对码」。两端需使用同一信令服务器。")
                 .font(.subheadline).foregroundStyle(.secondary)
+            Button { editing = true } label: {
+                WANSettingsRow(detail: network.summary)
+            }
+            .buttonStyle(.plain)
+            .sheet(isPresented: $editing) {
+                WANSettingsSheet(source: .pairing($network))
+            }
+            if network.mode == .auto {
+                Text("配对时只尝试直连。若直连不通，请在「跨网设置」选择「仅中继」，然后生成新码。")
+                    .font(.footnote).foregroundStyle(.secondary)
+            }
         }
         Section {
             TextField("XXXX-XXXX", text: $code)
@@ -320,7 +335,7 @@ struct WANPairCodeSection: View {
         } header: {
             Text("8 位一次性配对码")
         } footer: {
-            Text("可以直接粘贴，字母不分大小写。配对时请核对两端的确认码。若配对失败，请在电脑上生成新码。跨网直连可能消耗蜂窝数据。")
+            Text("可以直接粘贴，字母不分大小写。配对时请核对两端的确认码。若配对失败，请在电脑上生成新码。跨网连接可能消耗蜂窝数据。")
         }
     }
 }
@@ -416,9 +431,9 @@ struct JoinProgress: View {
                 Text("确认两端的代码完全一致后，在电脑上选择「允许连接」。")
                     .font(.subheadline).foregroundStyle(.secondary).multilineTextAlignment(.center)
             } else if wan {
-                ProgressView(cancelling ? "正在取消…" : pairing ? "正在建立配对通道…" : "正在跨网直连…")
+                ProgressView(cancelling ? "正在取消…" : pairing ? "正在建立配对通道…" : "正在跨网连接…")
                     .font(.headline)
-                Text("请让电脑保持唤醒，并确认 Windows 端使用默认信令服务。")
+                Text("请让电脑保持唤醒，并确认两端使用同一信令服务器。")
                     .font(.subheadline).foregroundStyle(.secondary).multilineTextAlignment(.center)
             } else {
                 ProgressView(cancelling ? "正在取消…" : pairing ? "正在请求配对…" : "正在验证电脑并启动桌面…")
@@ -470,10 +485,14 @@ struct OperationGuide: View {
                 Section("连接电脑") {
                     Text("点加号自动查找附近电脑。Windows 端需要支持附近发现并使用专用网络。找不到时，选「手动输入」填写电脑的 IPv4 地址。")
                     Text("下拉刷新只检查已配对的电脑。未响应时仍可直接连接。地址变化后点加号，选择标有「地址已变化」的电脑。")
-                    Label("不在同一网络时，点加号选择「跨网配对」，输入 Windows 端生成的 8 位配对码。已配对的电脑可以直接点「跨网直连」。", systemImage: "globe")
+                    Label("不在同一网络时，点加号选择「跨网配对」，输入 Windows 端生成的 8 位配对码。已配对的电脑可以直接点「跨网连接」。", systemImage: "globe")
                     Text("只有跨网配对的电脑，可以在同一局域网内通过「附近电脑」添加本地地址。")
-                    Text("电脑需允许其他设备连接本机，并使用默认信令服务。直连失败时不会切换到中继。使用蜂窝网络时建议选择「流畅」。")
                     Text("画质和电脑声音偏好用于下次连接。电脑上还有其他串流时，恢复桌面可能沿用原声音设置。")
+                }
+                Section("跨网设置") {
+                    Text("电脑需允许其他设备连接本机。两端默认使用内置信令，如果电脑使用自建信令，请在配对前或设备卡下方打开「跨网设置」，粘贴相同的配置。")
+                    Text("默认仅直连。已有个人 TURN 服务器时，可选「直连优先」或「仅中继」。首次配对无法直连时，请选择「仅中继」并重新生成配对码。")
+                    Text("这些设置只影响跨网连接。串流可能消耗大量蜂窝数据，建议选择「流畅」。")
                 }
             }
             .navigationTitle("操作指南")

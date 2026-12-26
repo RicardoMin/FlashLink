@@ -20,6 +20,9 @@ struct LANPlaybackTarget: Sendable {
     let settings: AppleLANStreamSettings
     let wan: Bool
     var justPaired = false
+    // Sticky only within one run. The next explicit connection starts from
+    // the per-computer preference again. No credentials live in this target.
+    var forceRelay = false
 }
 
 typealias LANPrepare = @MainActor (
@@ -65,7 +68,7 @@ extension LANFailure {
     // must not be converted into transient network errors.
     var recoveryKind: ApplePreparationFailureKind {
         switch self {
-        case .network, .wanDirect, .wanOffline: return .transport
+        case .network, .wanDirect, .wanOffline, .wanRelay, .wanBackup, .wanSignalNetwork: return .transport
         case .identity: return .identity
         case .revoked: return .revoked
         default: return .setup

@@ -54,9 +54,18 @@ private struct ConnectionView: View {
     @State private var cancelling = false
     @State private var launchError: String?
 
-    private enum DeviceSheet: String, Identifiable {
+    private enum DeviceSheet: Identifiable, Equatable {
         case search, pairCode, guide
-        var id: String { rawValue }
+        case network(AppleDiscoveredHost)
+
+        var id: String {
+            switch self {
+            case .search: return "search"
+            case .pairCode: return "pairCode"
+            case .guide: return "guide"
+            case .network(let host): return host.id
+            }
+        }
     }
 
     private struct Join {
@@ -93,6 +102,10 @@ private struct ConnectionView: View {
                 },
                 connect: { connect(Join(host: $0, pairing: false)) },
                 connectWAN: { connect(Join(host: $0, pairing: false, wan: true)) },
+                configureWAN: { host in
+                    cancelCheck()
+                    sheet = .network(host)
+                },
                 forget: { forgetTarget = $0 }, refresh: refresh,
                 guide: { sheet = .guide }
             )
@@ -119,6 +132,8 @@ private struct ConnectionView: View {
                 }
             case .guide:
                 OperationGuide()
+            case .network(let host):
+                WANSettingsSheet(source: .paired(host))
             }
         }
         .confirmationDialog("忘记这台电脑？", isPresented: Binding(
@@ -127,7 +142,7 @@ private struct ConnectionView: View {
         ), titleVisibility: .visible, presenting: forgetTarget) { target in
             Button("忘记配对", role: .destructive) { forget(target) }
         } message: { target in
-            Text("将删除「\(target.name)」的本机配对和密钥。如需撤销 Windows 上的授权，请同时在电脑上移除此设备。")
+            Text("将删除「\(target.name)」的本机配对、密钥与跨网设置。如需撤销 Windows 上的授权，请同时在电脑上移除此设备。")
         }
         .alert("未能连接", isPresented: Binding(
             get: { launchError != nil },

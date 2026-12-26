@@ -13,6 +13,7 @@ public final class AppleLANPlayback: ObservableObject {
 
     @Published public private(set) var phase = Phase.idle
     @Published public private(set) var isWAN = false
+    @Published public private(set) var isRelay = false
     @Published public private(set) var lastTimeline: PlayerTimelineSnapshot?
     @Published public private(set) var lastFailure: PlayerFailureCategory?
     @Published public private(set) var timedOut = false
@@ -55,7 +56,8 @@ public final class AppleLANPlayback: ObservableObject {
         self.init(player: player, clock: clock, controls: controls) { target, request, generation, pairing, onCode in
             try await AppleLANConnector.prepare(
                 host: target.host, requestID: request, attempt: generation, pairing: pairing,
-                settings: target.settings, wan: target.wan, justPaired: target.justPaired, onCode: onCode
+                settings: target.settings, wan: target.wan, justPaired: target.justPaired,
+                forceRelay: target.forceRelay, onCode: onCode
             )
         }
     }
@@ -100,9 +102,41 @@ public final class AppleLANPlayback: ObservableObject {
             confirmationCode = nil
             pairingSaved = false
         }
-        let target = LANPlaybackTarget(host: host, settings: settings, wan: wan, justPaired: justPaired)
+        var target = LANPlaybackTarget(host: host, settings: settings, wan: wan, justPaired: justPaired)
+        var attempt = generation
+        do {
+            let launch: AppleLANLaunch
+            do {
+                launch = try await initialLaunch(target, request, attempt, pairing)
+            } catch LANFailure.wanBackup where wan && !pairing {
+                // Only an established direct tunnel with an unused TURN route
+                // can report this. Release it before opening the new room.
+                try Task.checkCancellation()
+                guard preparation?.isCancelled != true, !isInBackground else { throw CancellationError() }
+                guard next.preparationFailed(attempt: attempt, nowMs: nowMs, kind: .transport,
+                                             alternative: .relay) == .tryRelay,
+                      case let .prepared(retry) = next.prepare(
+                        previousAttempt: attempt, mode: .retryDue, nowMs: nowMs
+                      ) else { throw LANFailure.wanDirect }
+                attempt = retry
+                target.justPaired = false
+                target.forceRelay = true
+                launch = try await initialLaunch(target, request, attempt, false)
+            }
+            try start(launch, session: next, generation: attempt, target: target, onFirstFrame: onFirstFrame)
+        } catch {
+            next.cancel(attempt: attempt, nowMs: nowMs)
+            next.releaseSeat(failed: true)
+            throw error
+        }
+    }
+
+    private func initialLaunch(
+        _ target: LANPlaybackTarget, _ request: Int64, _ generation: Int64, _ pairing: Bool
+    ) async throws -> AppleLANLaunch {
         let operation = Task {
-            try await prepare(target, request, generation, pairing) { [weak self] code in
+            try Task.checkCancellation()
+            return try await prepare(target, request, generation, pairing) { [weak self] code in
                 guard pairing else { return }
                 DispatchQueue.main.async { [weak self] in
                     guard let self, self.preparingRequest == request else { return }
@@ -112,20 +146,14 @@ public final class AppleLANPlayback: ObservableObject {
             }
         }
         preparation = operation
-        do {
-            let launch = try await withTaskCancellationHandler {
-                try await operation.value
-            } onCancel: {
-                operation.cancel()
-            }
-            try Task.checkCancellation()
-            guard !operation.isCancelled else { throw CancellationError() }
-            try start(launch, session: next, generation: generation, target: target, onFirstFrame: onFirstFrame)
-        } catch {
-            next.cancel(attempt: generation, nowMs: Int64(clock.nowNanoseconds() / 1_000_000))
-            next.releaseSeat(failed: true)
-            throw error
+        let launch = try await withTaskCancellationHandler {
+            try await operation.value
+        } onCancel: {
+            operation.cancel()
         }
+        try Task.checkCancellation()
+        guard !operation.isCancelled else { throw CancellationError() }
+        return launch
     }
 
     public func start(_ launch: AppleLANLaunch, onFirstFrame: (@MainActor () -> Void)? = nil) throws {
@@ -144,7 +172,8 @@ public final class AppleLANPlayback: ObservableObject {
         _ launch: AppleLANLaunch, session next: AppleClientSession, generation: Int64,
         target: LANPlaybackTarget?, onFirstFrame: (@MainActor () -> Void)?
     ) throws {
-        guard launch.isWAN == (target?.wan ?? false) else { throw LANFailure.protocolError }
+        guard launch.isWAN == (target?.wan ?? false),
+              target?.forceRelay != true || launch.isRelay else { throw LANFailure.protocolError }
         let request = next.requestId
 
         // The adapter invokes both observers on the player's serialized event
@@ -176,15 +205,21 @@ public final class AppleLANPlayback: ObservableObject {
         }
         let route: AppleSessionPlaybackRoute = launch.isWAN ? .bridge : (target == nil ? .once : .direct)
         try adapter.startPlayback(
-            session: next, attempt: generation, route: route, selectedPath: launch.isWAN ? "ice_direct" : "lan"
+            session: next, attempt: generation, route: route,
+            selectedPath: launch.isRelay ? "personal_turn" : (launch.isWAN ? "ice_direct" : "lan"),
+            relayAvailable: launch.relayAvailable, immediateRelay: launch.relayAvailable
         ) { launch.parameters(attemptId: $0) }
         _ = player.inputController.coordinateMapper.resetZoom()
         self.generation = generation
         self.target = target
         // The host registration grace period applies only to the first launch.
         self.target?.justPaired = false
+        // A direct stream with an unused backup hands off on network loss.
+        // Keep that relay for the rest of this run, never as a new preference.
+        self.target?.forceRelay = launch.isRelay || launch.relayAvailable
         session = next
         isWAN = launch.isWAN
+        isRelay = launch.isRelay
         // Bind success to this session even if the device view is covered by
         // the player. Foreground resumes must not repeat the address update.
         if recoveryPlan == nil {
@@ -378,6 +413,19 @@ public final class AppleLANPlayback: ObservableObject {
             case .remoteClosed: lastFailure = .remoteGracefulTermination
             case .userClosed, .cancelledDuringStartup: break
             }
+            if action == .tryRelay, snapshot?.phase == .switching(.relay),
+               target?.forceRelay == true, !isRelay {
+                // Before the first frame there is one switch, not an unbounded
+                // reconnect loop. The old player and channel have drained.
+                guard !isInactive, !isInBackground else {
+                    session.cancel(attempt: attempt, nowMs: nowMs)
+                    finishSession()
+                    return
+                }
+                phase = .recovering
+                beginRetry(session)
+                return
+            }
             if scheduleRecovery(action, snapshot) { return }
             if action == .expired || snapshot?.failure == .expired { recoveryError = Self.expiredMessage }
             finishSession()
@@ -410,6 +458,7 @@ public final class AppleLANPlayback: ObservableObject {
         lastRelease = player.resourceDiagnostics
         phase = .idle
         isWAN = false
+        isRelay = false
     }
 }
 
@@ -504,7 +553,9 @@ extension AppleLANPlayback {
     }
 
     private func finishRetry(_ result: Result<AppleLANLaunch, Error>, interrupted: Bool) {
-        guard let session, let target, let plan = recoveryPlan else { return }
+        // A pre-frame switch has no recovery deadline. It may only run once.
+        guard let session, let target else { return }
+        let deadline = recoveryPlan?.deadlineMs ?? Int64.max
         if userStopped || recoveryError != nil {
             session.cancel(attempt: generation, nowMs: nowMs)
             finishSession()
@@ -517,11 +568,18 @@ extension AppleLANPlayback {
             retryFailed(failure, session: session)
             return
         }
-        if nowMs >= plan.deadlineMs {
+        if nowMs >= deadline {
             expireRecovery(session, stage: .preparing)
             return
         }
         if interrupted || isInactive || isInBackground {
+            if recoveryPlan == nil {
+                // A cancelled pre-frame handoff has no recovery window.
+                userStopped = true
+                session.cancel(attempt: generation, nowMs: nowMs)
+                finishSession()
+                return
+            }
             // Never play parameters received while inactive. Ask Rust for the
             // next eligible attempt without resetting its deadline.
             retryFailed(.network, session: session)
@@ -537,12 +595,13 @@ extension AppleLANPlayback {
             try start(launch, session: session, generation: generation, target: target, onFirstFrame: nil)
         } catch {
             session.cancel(attempt: generation, nowMs: nowMs)
-            recoveryError = nowMs >= plan.deadlineMs ? Self.expiredMessage : "未能重新启动播放器，请重新进入桌面。"
+            recoveryError = nowMs >= deadline ? Self.expiredMessage : "未能重新启动播放器，请重新进入桌面。"
             finishSession()
         }
     }
 
     private func retryFailed(_ failure: LANFailure, session: AppleClientSession) {
+        if failure == .wanBackup { target?.forceRelay = true }
         let action = session.preparationFailed(attempt: generation, nowMs: nowMs, kind: failure.recoveryKind)
         if scheduleRecovery(action, session.snapshot(attempt: generation)) { return }
         recoveryError = action == .expired ? Self.expiredMessage : failure.errorDescription

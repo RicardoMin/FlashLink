@@ -486,6 +486,43 @@ fn deny_pairing(
     pin.to_owned()
 }
 
+#[cfg(feature = "apple-wan")]
+#[test]
+fn wan_validation_and_launch_require_explicit_compatible_settings() {
+    let check = |v: Value| {
+        let bytes = serde_json::to_vec(&v).unwrap();
+        unsafe { fl_client_wan_validate(bytes.as_ptr(), bytes.len()) }
+    };
+    assert_eq!(check(json!({"mode":"direct"})), 1);
+    assert_eq!(check(json!({"mode":"auto"})), -18);
+    assert_eq!(check(json!({"mode":"direct","profile":"{}"})), -17);
+    assert_eq!(check(json!({"mode":"unknown"})), INVALID);
+    assert_eq!(check(json!(["direct"])), INVALID);
+    assert_eq!(
+        check(json!({"mode":"relay","password":"a".repeat(MAX_INPUT)})),
+        INVALID
+    );
+    let network = json!({"mode":"auto", "address":"turn.example.org:3478", "username":"demo", "password":"example"});
+    assert_eq!(check(network.clone()), 1);
+    let mut input = json!({
+        "id":"a".repeat(64), "address":"192.168.0.4", "port":47989, "pairing":false,
+        "device_name":"iPad", "network":network
+    });
+    let parse = |v: &Value| Target::parse(&serde_json::to_vec(v).unwrap(), true);
+    assert_eq!(parse(&input).err(), Some(INVALID));
+    input["wan"] = json!(true);
+    input["force_relay"] = json!(true);
+    assert!(parse(&input).is_ok());
+    input["just_paired"] = json!(true);
+    assert_eq!(parse(&input).err(), Some(INVALID));
+    input["just_paired"] = json!(false);
+    input["network"] = json!({"mode":"direct"});
+    assert_eq!(parse(&input).err(), Some(INVALID));
+    input["force_relay"] = json!(false);
+    input["network"] = Value::Null;
+    assert_eq!(parse(&input).err(), Some(INVALID));
+}
+
 #[test]
 fn lan_pairing_denial_and_verified_desktop_launch_or_resume() {
     let mut identity = vec![0; 16_384];
@@ -831,6 +868,8 @@ fn lan_pairing_denial_and_verified_desktop_launch_or_resume() {
             name: "办公电脑".into(),
             certificate: cert.to_vec(),
             bridge: wan::Open {
+                relay: false,
+                backup: false,
                 tunnel: Arc::new(crate::quic_tunnel::QuicTunnel::new().unwrap()),
                 local_base: base,
                 remote_base: 47989,
@@ -925,6 +964,8 @@ fn lan_pairing_denial_and_verified_desktop_launch_or_resume() {
             assert!(pending
                 .bridge
                 .set(wan::Open {
+                    relay: remote == 1032,
+                    backup: remote == 65514,
                     tunnel: Arc::new(crate::quic_tunnel::QuicTunnel::new().unwrap()),
                     local_base: base,
                     remote_base: remote,
@@ -951,6 +992,8 @@ fn lan_pairing_denial_and_verified_desktop_launch_or_resume() {
             } else {
                 let payload: Value = serde_json::from_slice(&result.unwrap()).unwrap();
                 assert_eq!(payload["wan"], true);
+                assert_eq!(payload["relay"], remote == 1032);
+                assert_eq!(payload["relay_available"], remote == 65514);
                 assert_eq!(payload["address"], ADDRESS);
                 assert_eq!(payload["local_base"], base);
                 assert_eq!(payload["remote_base"], remote);
@@ -963,7 +1006,15 @@ fn lan_pairing_denial_and_verified_desktop_launch_or_resume() {
                         url
                     }
                 );
-                let path = b"ice_direct";
+                let (path, wrong) = if remote == 1032 {
+                    ("personal_turn", "ice_direct")
+                } else {
+                    ("ice_direct", "personal_turn")
+                };
+                assert_eq!(
+                    c_api::session_open_link(req, attempt, 3, 100, wrong),
+                    IGNORED
+                );
                 assert_eq!(
                     unsafe {
                         fl_client_session_open_link(req, attempt, 3, 100, path.as_ptr(), path.len())
