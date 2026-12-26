@@ -33,6 +33,7 @@ public final class AppleLANDesktopControls: ObservableObject {
     private var showingPanel = false
     private var heartbeatTask: Task<Void, Never>?
     private var privacyTask: Task<Void, Never>?
+    private var queryingPrivacy = false
     private var displayTask: Task<Void, Never>?
     private var leaveTask: Task<Void, Never>?
     private var leaveTimeout: Task<Void, Never>?
@@ -92,6 +93,7 @@ public final class AppleLANDesktopControls: ObservableObject {
         leaveTimeout?.cancel()
         heartbeatTask = nil
         privacyTask = nil
+        queryingPrivacy = false
         displayTask = nil
         leaveTask = nil
         leaveTimeout = nil
@@ -126,7 +128,9 @@ public final class AppleLANDesktopControls: ObservableObject {
 
     public func refresh() {
         guard target != nil, showingPanel, !isLeaving, !changingPrivacy, switchingDisplay == nil else { return }
-        requestPrivacy(.query)
+        // A refresh may advance the next poll, but must not starve a slow
+        // in-flight reply by repeatedly cancelling it while ON is displayed.
+        if !queryingPrivacy { requestPrivacy(.query) }
         if usesVirtualDisplay {
             displays = .privateDisplay
         } else {
@@ -201,13 +205,16 @@ public final class AppleLANDesktopControls: ObservableObject {
     private func requestPrivacy(_ action: LANControlAction, delayMs: UInt64 = 0) {
         guard let target, !isLeaving else { return }
         privacyTask?.cancel()
+        queryingPrivacy = false
         privacyTask = Task { [weak self, send] in
             if delayMs > 0 {
                 do { try await Task.sleep(nanoseconds: delayMs * 1_000_000) } catch { return }
             }
             guard !Task.isCancelled else { return }
+            self?.queryingPrivacy = action == .query
             let reply = try? await send(action, target)
             guard !Task.isCancelled, let self, self.target == target else { return }
+            self.queryingPrivacy = false
             self.receivedPrivacy(reply)
         }
     }

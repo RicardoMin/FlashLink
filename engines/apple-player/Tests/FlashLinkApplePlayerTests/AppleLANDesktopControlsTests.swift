@@ -256,6 +256,28 @@ final class AppleLANDesktopControlsTests: XCTestCase {
     }
 
     @MainActor
+    func testRefreshDoesNotStarvePendingPrivacyStatus() async {
+        let host = Host()
+        defer { host.finish() }
+        host.privacy = .on
+        host.activate()
+        let controls = host.controls
+        await waitFor { controls.canRestoreOnExit }
+        host.hold = .query
+        controls.setPanelVisible(true)
+        await waitFor { host.waiting }
+        let count = host.calls.filter { $0.action == .query }.count
+        controls.refresh()
+        controls.setPanelVisible(false)
+        controls.setPanelVisible(true)
+        host.release(.off)
+        await waitFor { controls.privacy == .off }
+        XCTAssertEqual(host.calls.filter { $0.action == .query }.count, count)
+        XCTAssertNotNil(controls.warning)
+        XCTAssertFalse(controls.canRestoreOnExit)
+    }
+
+    @MainActor
     func testPrivacyWithoutAHeartbeatCannotPermitAnUnlockedExit() async {
         let host = Host()
         defer { host.finish() }
