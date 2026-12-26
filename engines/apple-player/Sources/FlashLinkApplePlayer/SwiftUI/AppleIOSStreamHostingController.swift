@@ -51,7 +51,8 @@ internal final class RemoteKeyboardInputField: UITextField, UITextFieldDelegate 
         self.bridge = bridge
         super.init(frame: CGRect(x: 0, y: 0, width: 1, height: 1))
         alpha = 0.01
-        isUserInteractionEnabled = false
+        isEnabled = false
+        isAccessibilityElement = false
         backgroundColor = .clear
         textColor = .clear
         tintColor = .clear
@@ -77,6 +78,7 @@ internal final class RemoteKeyboardInputField: UITextField, UITextFieldDelegate 
     }
 
     override func deleteBackward() {
+        guard isEnabled, isFirstResponder else { return }
         if markedTextRange == nil && (text ?? "").isEmpty {
             bridge.deleteBackward()
         } else {
@@ -85,6 +87,10 @@ internal final class RemoteKeyboardInputField: UITextField, UITextFieldDelegate 
     }
 
     @objc private func handleEditingChanged() {
+        guard isEnabled, isFirstResponder else {
+            text = ""
+            return
+        }
         guard markedTextRange == nil else { return }
         guard let committed = text, !committed.isEmpty else { return }
         text = ""
@@ -92,6 +98,7 @@ internal final class RemoteKeyboardInputField: UITextField, UITextFieldDelegate 
     }
 
     func textFieldShouldReturn(_ textField: UITextField) -> Bool {
+        guard isEnabled, isFirstResponder else { return false }
         if markedTextRange != nil {
             return true
         }
@@ -253,7 +260,7 @@ internal final class RemoteKeyboardAccessoryBar: UIInputView {
     }
 
     @objc private func handleKeyTap(_ sender: UIButton) {
-        guard sender.tag >= 0 && sender.tag < Self.items.count else { return }
+        guard isUserInteractionEnabled, Self.items.indices.contains(sender.tag) else { return }
         let item = Self.items[sender.tag]
         if let modifier = item.modifier {
             _ = bridge.toggleModifier(modifier)
@@ -385,11 +392,14 @@ public final class AppleStreamPlayerViewController: UIViewController {
         displayHostView.interactionMode = mode
     }
 
+    func setRemoteInputAllowed(_ allowed: Bool) {
+        if !allowed { pendingKeyboardShow = false }
+        displayHostView.allowsRemoteInput = allowed
+    }
+
     public func setKeyboardVisible(_ visible: Bool) {
-        if visible {
-            if !displayHostView.showOnScreenKeyboard() {
-                pendingKeyboardShow = true
-            }
+        if visible && displayHostView.allowsRemoteInput {
+            pendingKeyboardShow = !displayHostView.showOnScreenKeyboard()
         } else {
             pendingKeyboardShow = false
             displayHostView.hideOnScreenKeyboard()
@@ -451,7 +461,10 @@ public final class AppleStreamPlayerViewController: UIViewController {
         ) { [weak self] notification in
             let height = (notification.userInfo?[UIResponder.keyboardFrameEndUserInfoKey] as? CGRect)?.height ?? 0
             Task { @MainActor [weak self] in
-                self?.onKeyboardVisibilityChanged?(true, height)
+                // Keyboard notifications are process-wide and can outlive the original request.
+                guard let self, self.displayHostView.allowsRemoteInput,
+                      self.displayHostView.isOnScreenKeyboardActive else { return }
+                self.onKeyboardVisibilityChanged?(true, height)
             }
         }
         keyboardWillHideObserver = NotificationCenter.default.addObserver(
@@ -477,6 +490,7 @@ public struct AppleIOSStreamContainerView: UIViewControllerRepresentable {
     public let onMappedTouch: ((MappedVideoPoint) -> Void)?
     public let onViewportTransformChanged: ((VideoViewportTransform) -> Void)?
     public let onKeyboardHeightChanged: ((CGFloat) -> Void)?
+    public let allowsRemoteInput: Bool
 
     public init(
         presenter: AVSampleBufferDisplayLayerPresenter,
@@ -487,7 +501,8 @@ public struct AppleIOSStreamContainerView: UIViewControllerRepresentable {
         zoomResetTrigger: Int = 0,
         onMappedTouch: ((MappedVideoPoint) -> Void)? = nil,
         onViewportTransformChanged: ((VideoViewportTransform) -> Void)? = nil,
-        onKeyboardHeightChanged: ((CGFloat) -> Void)? = nil
+        onKeyboardHeightChanged: ((CGFloat) -> Void)? = nil,
+        allowsRemoteInput: Bool = true
     ) {
         self.presenter = presenter
         self.inputController = inputController
@@ -498,6 +513,7 @@ public struct AppleIOSStreamContainerView: UIViewControllerRepresentable {
         self.onMappedTouch = onMappedTouch
         self.onViewportTransformChanged = onViewportTransformChanged
         self.onKeyboardHeightChanged = onKeyboardHeightChanged
+        self.allowsRemoteInput = allowsRemoteInput
     }
 
     @MainActor
@@ -528,6 +544,7 @@ public struct AppleIOSStreamContainerView: UIViewControllerRepresentable {
             onMappedTouch: onMappedTouch,
             onViewportTransformChanged: onViewportTransformChanged
         )
+        controller.setRemoteInputAllowed(allowsRemoteInput)
         let keyboardBinding = $isKeyboardPresented
         let coordinator = context.coordinator
         controller.onKeyboardVisibilityChanged = { visible, height in
@@ -540,6 +557,7 @@ public struct AppleIOSStreamContainerView: UIViewControllerRepresentable {
     }
 
     public func updateUIViewController(_ uiViewController: AppleStreamPlayerViewController, context: Context) {
+        uiViewController.setRemoteInputAllowed(allowsRemoteInput)
         context.coordinator.onKeyboardHeightChanged = onKeyboardHeightChanged
         var updatedConfig = configuration
         updatedConfig.initialInteractionMode = interactionMode
@@ -549,8 +567,9 @@ public struct AppleIOSStreamContainerView: UIViewControllerRepresentable {
         if uiViewController.displayHostView.interactionMode != interactionMode {
             uiViewController.setInteractionMode(interactionMode)
         }
-        if uiViewController.displayHostView.isOnScreenKeyboardActive != isKeyboardPresented {
-            uiViewController.setKeyboardVisible(isKeyboardPresented)
+        let showKeyboard = allowsRemoteInput && isKeyboardPresented
+        if uiViewController.displayHostView.isOnScreenKeyboardActive != showKeyboard {
+            uiViewController.setKeyboardVisible(showKeyboard)
         }
         if context.coordinator.lastZoomResetTrigger != zoomResetTrigger {
             context.coordinator.lastZoomResetTrigger = zoomResetTrigger

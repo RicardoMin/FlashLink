@@ -108,12 +108,14 @@ final class InputMappingTests: XCTestCase {
             rotation: UInt16
         ) -> Int32 {
             lock.lock()
-            let code = touchReturnCode
-            if code == 0 {
-                events.append(.touch(type: eventType, pointerId: pointerId, x: x, y: y))
+            defer { lock.unlock() }
+            guard !queueFull else { return FL_INPUT_QUEUE_FULL }
+            guard touchReturnCode == 0 else { return touchReturnCode }
+            events.append(.touch(type: eventType, pointerId: pointerId, x: x, y: y))
+            if eventType == UInt8(FL_TOUCH_EVENT_CANCEL) || eventType == UInt8(FL_TOUCH_EVENT_CANCEL_ALL) {
+                releaseAccepted.signal()
             }
-            lock.unlock()
-            return code
+            return 0
         }
 
         @discardableResult
@@ -564,6 +566,89 @@ final class InputMappingTests: XCTestCase {
             .mousePos(x: 960, y: 540, refW: 1920, refH: 1080),
             .key(code: 0x41, pressed: false, mods: []),
         ])
+    }
+
+    private func mobileTouchFixture() -> (MockInputForwarder, AppleInputController, MobileTouchGestureEngine) {
+        let forwarder = MockInputForwarder()
+        forwarder.featureFlags = UInt32(FL_FF_PEN_TOUCH_EVENTS)
+        let mapper = VideoCoordinateMapper(layout: VideoViewportLayout(
+            containerSize: CGSize(width: 800, height: 600),
+            videoSize: CGSize(width: 1920, height: 1080)
+        ))
+        let input = AppleInputController(coordinateMapper: mapper, forwarder: forwarder)
+        input.setInputEnabled(true)
+        return (forwarder, input, MobileTouchGestureEngine(inputController: input))
+    }
+
+    func testMobileSlideDefersNativeDownAndUsesTheFinalSample() {
+        let (forwarder, input, engine) = mobileTouchFixture()
+        let center = CGPoint(x: 400, y: 300)
+        let end = CGPoint(x: 600, y: 300)
+        engine.touchBegan(id: 7, at: center, timestamp: 1)
+        engine.touchMoved(id: 7, to: CGPoint(x: 403, y: 300), timestamp: 1.01)
+        XCTAssertTrue(forwarder.snapshot().isEmpty)
+        engine.touchEnded(id: 7, at: end, timestamp: 1.03)
+        XCTAssertEqual(forwarder.snapshot(), [
+            .touch(type: UInt8(FL_TOUCH_EVENT_DOWN), pointerId: 7, x: 0.5, y: 0.5),
+            .touch(type: UInt8(FL_TOUCH_EVENT_MOVE), pointerId: 7, x: 0.75, y: 0.5),
+            .touch(type: UInt8(FL_TOUCH_EVENT_UP), pointerId: 7, x: 0.75, y: 0.5),
+        ])
+        XCTAssertFalse(input.hasHeldInputs)
+    }
+
+    func testMobileInterruptedSlideCancelsOnceWithoutMouseReplay() {
+        let (forwarder, input, engine) = mobileTouchFixture()
+        let center = CGPoint(x: 400, y: 300)
+        engine.touchBegan(id: 7, at: center, timestamp: 1)
+        engine.touchMoved(id: 7, to: CGPoint(x: 600, y: 300), timestamp: 1.05)
+        XCTAssertTrue(input.hasHeldInputs)
+        engine.touchBegan(id: 8, at: center, timestamp: 1.06)
+        engine.touchCancelled(id: 7, at: center, timestamp: 1.07)
+        engine.cancelAllGestures()
+        engine.touchEnded(id: 8, at: center, timestamp: 1.08)
+        XCTAssertEqual(forwarder.snapshot(), [
+            .touch(type: UInt8(FL_TOUCH_EVENT_DOWN), pointerId: 7, x: 0.5, y: 0.5),
+            .touch(type: UInt8(FL_TOUCH_EVENT_MOVE), pointerId: 7, x: 0.75, y: 0.5),
+            .touch(type: UInt8(FL_TOUCH_EVENT_CANCEL), pointerId: 7, x: 0, y: 0),
+        ])
+        XCTAssertFalse(input.hasHeldInputs)
+    }
+
+    func testMobileRejectedDownDoesNotFallBackToMouse() {
+        let (forwarder, input, engine) = mobileTouchFixture()
+        let center = CGPoint(x: 400, y: 300)
+        let end = CGPoint(x: 600, y: 300)
+        engine.touchBegan(id: 1, at: center, timestamp: 1)
+        forwarder.setQueueFull(true)
+        engine.touchMoved(id: 1, to: end, timestamp: 1.05)
+        XCTAssertFalse(input.hasHeldInputs)
+        forwarder.setQueueFull(false)
+        engine.touchEnded(id: 1, at: end, timestamp: 1.1)
+        XCTAssertTrue(forwarder.snapshot().isEmpty)
+    }
+
+    func testMobileQueueFullOnMoveOrUpRetriesOnlyCancellation() {
+        for rejectMove in [true, false] {
+            let (forwarder, input, engine) = mobileTouchFixture()
+            let center = CGPoint(x: 400, y: 300)
+            let end = CGPoint(x: 600, y: 300)
+            engine.touchBegan(id: 7, at: center, timestamp: 1)
+            engine.touchMoved(id: 7, to: end, timestamp: 1.05)
+            XCTAssertTrue(input.hasHeldInputs)
+            forwarder.clear()
+            forwarder.setQueueFull(true)
+            if rejectMove {
+                engine.touchMoved(id: 7, to: center, timestamp: 1.06)
+            }
+            engine.touchEnded(id: 7, at: center, timestamp: 1.07)
+            XCTAssertTrue(input.hasHeldInputs)
+            forwarder.setQueueFull(false)
+            XCTAssertEqual(forwarder.releaseAccepted.wait(timeout: .now() + 1), .success)
+            XCTAssertFalse(input.hasHeldInputs)
+            XCTAssertEqual(forwarder.snapshot(), [
+                .touch(type: UInt8(FL_TOUCH_EVENT_CANCEL), pointerId: 7, x: 0, y: 0),
+            ])
+        }
     }
 
     func testNativeTouchFallsBackToDirectMouseWhenHostReturnsUnsupported() {

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
 import CFlashLinkClientCore
+import Combine
 import CoreMedia
 import CoreVideo
 import Darwin
@@ -392,6 +393,211 @@ final class AppleClientCoreSessionTests: XCTestCase {
             XCTAssertEqual(session.cancel(attempt: b2, nowMs: 270), .stop)
         }
 
+        XCTAssertEqual(AppleClientSession.currentSeatPhase, .idle)
+    }
+
+    // MARK: - Pre-authorized LAN playback
+
+    private final class LANFixture {
+        let clock = FakeClock(startMs: 100)
+        let backend = MockStreamingBackend()
+        let decoder = MockDecoder()
+        let presenter = MockPresenter()
+        let gate = ProcessStreamingSessionGate()
+        lazy var player = AppleStreamPlayer(
+            backend: backend, decoder: decoder, presenter: presenter,
+            audioRenderer: AVAudioEngineAudioRenderer(enableHardwareOutput: false),
+            clock: clock, sessionGate: gate
+        )
+
+        init() {
+            presenter.autoPresent = false
+        }
+
+        func launch() throws -> AppleLANLaunch {
+            try AppleLANLaunch(json: """
+                {"address":"192.168.1.8","rtsp_url":"rtspenc://192.168.1.8:48010",
+                 "aes_key_hex":"0123456789abcdef0123456789abcdef","aes_iv_u32":1}
+                """)
+        }
+
+        func connection() throws -> (UInt64, StreamingCoreCallbacks) {
+            backend.lock.lock()
+            let token = backend.lastToken
+            let callbacks = backend.lastCallbacks
+            backend.lock.unlock()
+            return (token, try XCTUnwrap(callbacks))
+        }
+
+        func submit(_ number: Int32) throws {
+            let (token, callbacks) = try connection()
+            decoder.submitHandler = { _, cb in
+                cb?.onFrameDecoded(AppleClientCoreSessionTests.makeDecodedFrame(sessionToken: token))
+                return .ok
+            }
+            _ = callbacks.onSubmitDecodeUnit(token, EncodedVideoUnit(
+                frameNumber: number, isKeyFrame: true, presentationTimeMs: 0, annexBData: Data([0])
+            ))
+        }
+    }
+
+    func testLANAdapterAdmitsOnceAndDoesNotRecoverWithUsedLaunch() throws {
+        let f = LANFixture()
+        let launch = try f.launch()
+        let session = try AppleClientSession(host: launch.address)
+        defer { session.releaseSeat() }
+        guard case let .prepared(attempt) = session.prepare(mode: .connect, nowMs: f.clock.nowMs) else {
+            return XCTFail("expected LAN preparation")
+        }
+        let adapter = ApplePlayerSessionAdapter(player: f.player, clock: f.clock)
+        let connected = expectation(description: "LAN admitted")
+        let committed = expectation(description: "LAN displayed")
+        let finished = expectation(description: "one-shot LAN attempt finished")
+        adapter.setUpdateHandler { update in
+            switch update {
+            case let .playerConnected(_, snapshot):
+                XCTAssertEqual(snapshot?.link, AppleSessionLink(path: .lan, carrier: .native))
+                XCTAssertEqual(snapshot?.phase, .waitingForFrame)
+                connected.fulfill()
+            case let .routeCommitted(_, snapshot):
+                XCTAssertEqual(snapshot?.phase, .playing)
+                committed.fulfill()
+            case let .attemptFinished(_, action, _, snapshot):
+                XCTAssertEqual(action, .stop)
+                XCTAssertEqual(snapshot?.phase, .finished)
+                XCTAssertEqual(snapshot?.failure, .network)
+                finished.fulfill()
+            default: break
+            }
+        }
+        try adapter.startPlayback(session: session, attempt: attempt, route: .once, selectedPath: "lan") {
+            launch.parameters(attemptId: $0)
+        }
+        wait(for: [connected], timeout: 2)
+        try f.submit(1)
+        XCTAssertEqual(session.snapshot(attempt: attempt)?.phase, .waitingForFrame)
+        f.presenter.triggerPresent()
+        wait(for: [committed], timeout: 2)
+        let (token, callbacks) = try f.connection()
+        callbacks.onConnectionTerminated(token, ECONNRESET, true)
+        wait(for: [finished], timeout: 2)
+        XCTAssertNil(adapter.boundAttempt)
+    }
+
+    @MainActor
+    private func awaitPhase(_ phase: AppleLANPlayback.Phase, on playback: AppleLANPlayback) async {
+        let reached = expectation(description: "LAN phase \(phase)")
+        let listener = playback.$phase.first(where: { $0 == phase }).sink { _ in reached.fulfill() }
+        defer { listener.cancel() }
+        await fulfillment(of: [reached], timeout: 2)
+        XCTAssertEqual(playback.phase, phase)
+    }
+
+    @MainActor
+    func testInvalidLANPreparationReleasesSeatBeforeAnExplicitRetry() async throws {
+        let f = LANFixture()
+        let playback = AppleLANPlayback(player: f.player, clock: f.clock)
+        // The IP is valid for the Rust seat. The invalid fingerprint must abort
+        // preparation before either a Keychain lookup or a network request.
+        let target = AppleDiscoveredHost(id: "", name: "PC", address: "192.168.1.8", port: 47989)
+        for pairing in [true, false] {
+            do {
+                try await playback.connect(to: target, pairing: pairing)
+                XCTFail("Invalid discovery identity should fail")
+            } catch {
+                XCTAssertFalse(error is AppleClientBeginError)
+            }
+            XCTAssertEqual(AppleClientSession.currentSeatPhase, .idle)
+            XCTAssertEqual(playback.phase, .idle)
+            XCTAssertNil(playback.confirmationCode)
+            XCTAssertFalse(playback.pairingSaved)
+            XCTAssertNil(f.gate.currentAttemptId)
+        }
+        let retry = try AppleClientSession(host: target.address)
+        XCTAssertTrue(retry.releaseSeat())
+    }
+
+    @MainActor
+    func testLANPlaybackWaitsForPresentationOnStartAndResumeThenReleasesBothSeats() async throws {
+        let f = LANFixture()
+        let playback = AppleLANPlayback(player: f.player, clock: f.clock)
+        let launch = try f.launch()
+        try playback.start(launch)
+        defer { playback.stop() }
+        XCTAssertEqual(playback.phase, .connecting)
+        XCTAssertThrowsError(try playback.start(launch)) {
+            XCTAssertEqual($0 as? AppleClientBeginError, .busy)
+        }
+        await awaitPhase(.waitingForFrame, on: playback)
+        XCTAssertEqual(AppleClientSession.currentSeatPhase, .player)
+        XCTAssertNotNil(f.player.currentTimeline?.connectionEstablishedAtNs)
+        f.clock.advance(ms: 20)
+        try f.submit(1)
+        XCTAssertNotNil(f.player.currentTimeline?.firstFrameEnqueuedAtNs)
+        XCTAssertNil(f.player.currentTimeline?.firstFramePresentedAtNs)
+        XCTAssertEqual(playback.phase, .waitingForFrame)
+        f.clock.advance(ms: 10)
+        f.presenter.triggerPresent()
+        await awaitPhase(.playing, on: playback)
+
+        playback.enterBackground()
+        XCTAssertEqual(playback.phase, .suspended)
+        XCTAssertFalse(f.player.inputController.isInputEnabled)
+        playback.enterForeground()
+        f.clock.advance(ms: 200)
+        try f.submit(2)
+        XCTAssertEqual(f.player.currentTimeline?.presentedFrames, 1)
+        XCTAssertEqual(playback.phase, .resuming)
+        f.presenter.triggerPresent()
+        await awaitPhase(.playing, on: playback)
+        playback.stop()
+        playback.stop()
+        XCTAssertEqual(playback.phase, .stopping)
+        await awaitPhase(.idle, on: playback)
+        XCTAssertEqual(playback.lastTimeline?.firstFramePresentElapsedMs, 30)
+        XCTAssertEqual(playback.lastTimeline?.presentedFrames, 2)
+        XCTAssertNil(playback.lastFailure)
+        XCTAssertEqual(playback.lastRelease?.isCleanlyReleased, true)
+        XCTAssertEqual(playback.lastRelease?.completedSessionsCount, 1)
+        XCTAssertEqual(AppleClientSession.currentSeatPhase, .idle)
+        XCTAssertNil(f.gate.currentAttemptId)
+    }
+
+    @MainActor
+    func testLANPlaybackReleasesRejectedStartAndIgnoresEarlierTermination() async throws {
+        let f = LANFixture()
+        let playback = AppleLANPlayback(player: f.player, clock: f.clock)
+        XCTAssertNil(f.gate.tryAcquire(attemptId: 91))
+        XCTAssertThrowsError(try playback.start(f.launch())) {
+            XCTAssertEqual($0 as? AppleStreamValidationError, .sessionAlreadyActive(activeAttemptId: 91))
+        }
+        XCTAssertEqual(AppleClientSession.currentSeatPhase, .idle)
+        XCTAssertEqual(playback.phase, .idle)
+        f.gate.release(attemptId: 91)
+        try playback.start(f.launch())
+        defer { playback.stop() }
+        await awaitPhase(.waitingForFrame, on: playback)
+        let (oldToken, oldCallbacks) = try f.connection()
+        let mapper = f.player.inputController.coordinateMapper
+        mapper.updateContainerSize(CGSize(width: 960, height: 540))
+        let center = CGPoint(x: 480, y: 270)
+        XCTAssertTrue(mapper.applyPinch(from: center, to: center, scaleFactor: 2).isZoomed)
+        playback.stop()
+        await awaitPhase(.idle, on: playback)
+
+        try playback.start(f.launch())
+        XCTAssertFalse(mapper.currentLayout.zoomTransform.isZoomed)
+        await awaitPhase(.waitingForFrame, on: playback)
+        let (newToken, _) = try f.connection()
+        XCTAssertNotEqual(oldToken, newToken)
+        oldCallbacks.onConnectionTerminated(oldToken, ECONNRESET, true)
+        try f.submit(1)
+        f.presenter.triggerPresent()
+        await awaitPhase(.playing, on: playback)
+        playback.stop()
+        await awaitPhase(.idle, on: playback)
+        XCTAssertNil(playback.lastFailure)
+        XCTAssertEqual(playback.lastRelease?.completedSessionsCount, 2)
         XCTAssertEqual(AppleClientSession.currentSeatPhase, .idle)
     }
 

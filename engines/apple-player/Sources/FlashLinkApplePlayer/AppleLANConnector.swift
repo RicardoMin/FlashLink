@@ -1,0 +1,361 @@
+// SPDX-License-Identifier: GPL-3.0-only
+
+import CFlashLinkClientCore
+import Foundation
+import Security
+#if os(iOS)
+import UIKit
+#endif
+
+/// Each computer has an independent client identity and verified pairing in one Keychain item.
+/// The discovery response alone never creates or changes a trusted record.
+public enum AppleLANConnector {
+    public static func isPaired(host: AppleDiscoveredHost) throws -> Bool {
+        try LANKeychain().contains(id: checkedID(host))
+    }
+
+    /// Public address hints only. Reading the list never fetches credential bytes.
+    public static func savedHosts() throws -> [AppleDiscoveredHost] {
+        try LANKeychain().savedHosts()
+    }
+
+    /// Call only after the first frame has been presented for this verified host.
+    public static func recordAddress(host: AppleDiscoveredHost) throws {
+        try LANKeychain().recordAddress(host: host)
+    }
+
+    /// Forget only this computer's local record. Windows manages its own authorization.
+    public static func forget(host: AppleDiscoveredHost) throws {
+        try LANKeychain().forget(id: checkedID(host))
+    }
+
+    /// A non-nil code requires comparison on the host. Clear it immediately
+    /// after the grant is stored, even if starting the desktop takes longer.
+    public static func prepare(
+        host: AppleDiscoveredHost, requestID: Int64, attempt: Int64, pairing: Bool,
+        onCode: @escaping @Sendable (String?) -> Void
+    ) async throws -> AppleLANLaunch {
+        try Task.checkCancellation()
+        guard requestID > 0, attempt > 0, LANKeychain.validHint(host) else { throw LANFailure.invalid }
+        #if os(iOS)
+        let device = await MainActor.run { UIDevice.current.userInterfaceIdiom == .pad ? "iPad" : "iPhone" }
+        #else
+        let device = "Mac"
+        #endif
+        let operation = LANPreparation(
+            host: host, request: requestID, attempt: attempt, pairing: pairing, onCode: onCode
+        )
+        // Blocking GameStream I/O must not occupy the main actor or a cooperative executor.
+        let launch: AppleLANLaunch = try await withTaskCancellationHandler {
+            try Task.checkCancellation()
+            return try await withCheckedThrowingContinuation { continuation in
+                DispatchQueue.global(qos: .userInitiated).async {
+                    continuation.resume(with: Result { try operation.run(device: device) })
+                }
+            }
+        } onCancel: {
+            operation.cancel()
+        }
+        try Task.checkCancellation()
+        return launch
+    }
+
+    private static func checkedID(_ host: AppleDiscoveredHost) throws -> String {
+        guard LANKeychain.validID(host.id) else { throw LANFailure.invalid }
+        return host.id
+    }
+}
+
+enum LANFailure: LocalizedError, Equatable {
+    case invalid, identity, revoked, network, authorization, keychain, corruptRecord
+    case missingRecord, alreadyPaired, desktop, busy, protocolError
+
+    var errorDescription: String? {
+        switch self {
+        case .invalid: return "连接参数无效，请重新查找电脑。"
+        case .identity: return "电脑身份与记录不符，已停止连接。请在电脑上核对身份。"
+        case .revoked: return "电脑已撤销授权，请忘记本机记录后重新配对。"
+        case .network: return "无法连接电脑，请检查本地网络和 Windows 被控端。"
+        case .authorization: return "电脑拒绝了请求或确认超时，请重新发起配对。"
+        case .keychain: return "无法访问本机钥匙串。请解锁设备后重试。"
+        case .corruptRecord: return "此电脑的配对记录不完整，请先忘记这台电脑，再重新配对。"
+        case .missingRecord: return "未找到此电脑的配对记录，请先配对。"
+        case .alreadyPaired: return "此电脑已有配对记录，请直接连接。"
+        case .desktop: return "电脑未提供 Desktop，请检查 Windows 被控端的桌面设置。"
+        case .busy: return "电脑上已有其他应用正在串流，请结束后重试。"
+        case .protocolError: return "无法启动桌面，请检查电脑上的 FlashLink 版本后重试。"
+        }
+    }
+
+    static func from(_ status: Int32) -> Error {
+        switch status {
+        case -1: return LANFailure.invalid
+        case -2: return LANFailure.identity
+        case -3: return LANFailure.revoked
+        case -4: return LANFailure.network
+        case -5: return LANFailure.authorization
+        case -6: return LANFailure.keychain
+        case -7: return LANFailure.desktop
+        case -8: return LANFailure.busy
+        case -9: return CancellationError()
+        default: return LANFailure.protocolError
+        }
+    }
+}
+
+struct LANKeychain {
+    // Tests inject an isolated store. They never read or modify the user's Keychain.
+    var copyItem: ([String: Any]) -> (OSStatus, Any?) = { request in
+        var result: CFTypeRef?
+        let status = SecItemCopyMatching(request as CFDictionary, &result)
+        return (status, result)
+    }
+    var addItem: ([String: Any]) -> OSStatus = { SecItemAdd($0 as CFDictionary, nil) }
+    var deleteItem: ([String: Any]) -> OSStatus = { SecItemDelete($0 as CFDictionary) }
+    var updateItem: ([String: Any], [String: Any]) -> OSStatus = {
+        SecItemUpdate($0 as CFDictionary, $1 as CFDictionary)
+    }
+    var generate: () throws -> Data = LANKeychain.newIdentity
+
+    struct Credentials: Codable, CustomStringConvertible, CustomReflectable {
+        let identity: Data
+        let record: Data
+        var description: String { "Credentials(<redacted>)" }
+        var customMirror: Mirror { Mirror(self, unlabeledChildren: EmptyCollection<Any>()) }
+    }
+
+    private struct Hint: Codable {
+        let name: String
+        let address: String
+        let port: UInt16
+    }
+
+    private func query(id: String? = nil) -> [String: Any] {
+        // Omit kSecAttrSynchronizable: only non-synchronizing items are added/matched.
+        var attributes: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecUseDataProtectionKeychain as String: true,
+            kSecAttrService as String: "io.github.ricardomin.flashlink.host.v1"
+        ]
+        if let id { attributes[kSecAttrAccount as String] = id }
+        return attributes
+    }
+
+    static func validID(_ id: String) -> Bool {
+        id.utf8.count == 64 && id.utf8.allSatisfy { (48...57).contains($0) || (97...102).contains($0) }
+    }
+
+    static func validHint(_ host: AppleDiscoveredHost) -> Bool {
+        validID(host.id) && AppleLANDiscovery.isPrivateIPv4(host.address)
+            && (1032...65514).contains(host.port)
+            && (1...100).contains(host.name.unicodeScalars.count)
+            && host.name == host.name.trimmingCharacters(in: .whitespacesAndNewlines)
+            && !host.name.unicodeScalars.contains {
+                CharacterSet.controlCharacters.contains($0) || CharacterSet.newlines.contains($0)
+                    || $0.properties.generalCategory == .format || $0.value == 0xFFFD
+            }
+    }
+
+    func savedHosts() throws -> [AppleDiscoveredHost] {
+        var request = query()
+        request[kSecMatchLimit as String] = kSecMatchLimitAll
+        request[kSecReturnAttributes as String] = true
+        let (status, result) = copyItem(request)
+        if status == errSecItemNotFound { return [] }
+        guard status == errSecSuccess, let items = result as? [[String: Any]] else { throw LANFailure.keychain }
+        return items.compactMap { item -> AppleDiscoveredHost? in
+            guard let id = item[kSecAttrAccount as String] as? String,
+                  let bytes = item[kSecAttrGeneric as String] as? Data, bytes.count <= 1024,
+                  let hint = try? PropertyListDecoder().decode(Hint.self, from: bytes) else { return nil }
+            let host = AppleDiscoveredHost(id: id, name: hint.name, address: hint.address, port: hint.port)
+            return Self.validHint(host) ? host : nil
+        }.sorted { a, b in
+            let order = a.name.localizedStandardCompare(b.name)
+            return order == .orderedSame ? a.id < b.id : order == .orderedAscending
+        }
+    }
+
+    private func encodeHint(_ host: AppleDiscoveredHost) throws -> Data {
+        guard Self.validHint(host) else { throw LANFailure.invalid }
+        let encoder = PropertyListEncoder()
+        encoder.outputFormat = .binary
+        let hint = Hint(name: host.name, address: host.address, port: host.port)
+        guard let data = try? encoder.encode(hint), data.count <= 1024 else { throw LANFailure.invalid }
+        return data
+    }
+
+    func recordAddress(host: AppleDiscoveredHost) throws {
+        // Update metadata only after first presentation. Never resurrect a forgotten item.
+        let attributes: [String: Any] = [kSecAttrGeneric as String: try encodeHint(host)]
+        switch updateItem(query(id: host.id), attributes) {
+        case errSecSuccess: return
+        case errSecItemNotFound: throw LANFailure.missingRecord
+        default: throw LANFailure.keychain
+        }
+    }
+
+    private func read(id: String) throws -> Data? {
+        guard Self.validID(id) else { throw LANFailure.invalid }
+        var request = query(id: id)
+        request[kSecMatchLimit as String] = kSecMatchLimitOne
+        request[kSecReturnData as String] = true
+        let (status, result) = copyItem(request)
+        if status == errSecItemNotFound { return nil }
+        if status == errSecDecode { throw LANFailure.corruptRecord }
+        guard status == errSecSuccess else { throw LANFailure.keychain }
+        guard let data = result as? Data else { throw LANFailure.corruptRecord }
+        return data
+    }
+
+    func contains(id: String) throws -> Bool {
+        // An unreadable record still occupies the account and can be explicitly forgotten.
+        do { return try read(id: id) != nil }
+        catch LANFailure.corruptRecord { return true }
+    }
+
+    private static func newIdentity() throws -> Data {
+        var data = Data(count: 16_384)
+        let size = data.withUnsafeMutableBytes { raw in
+            fl_client_lan_identity(raw.bindMemory(to: UInt8.self).baseAddress, raw.count)
+        }
+        guard size > 0, Int(size) <= data.count else { throw LANFailure.protocolError }
+        data.count = Int(size)
+        return data
+    }
+
+    func credentials(id: String, pairing: Bool) throws -> Credentials {
+        if let data = try read(id: id) {
+            guard !pairing else { throw LANFailure.alreadyPaired }
+            guard data.count <= 33_792,
+                  let pair = try? PropertyListDecoder().decode(Credentials.self, from: data),
+                  (1...16_384).contains(pair.identity.count), (1...16_384).contains(pair.record.count)
+            else { throw LANFailure.corruptRecord }
+            return pair
+        }
+        guard pairing else { throw LANFailure.missingRecord }
+        // A disabled or duplicate certificate is rejected by the Windows host. Every
+        // explicit new pairing gets a fresh identity, held only in memory until commit.
+        return Credentials(identity: try generate(), record: Data())
+    }
+
+    func save(host: AppleDiscoveredHost, identity: Data, record: Data) throws {
+        guard (1...16_384).contains(identity.count), (1...16_384).contains(record.count) else {
+            throw LANFailure.corruptRecord
+        }
+        let encoder = PropertyListEncoder()
+        encoder.outputFormat = .binary
+        guard let data = try? encoder.encode(Credentials(identity: identity, record: record)) else {
+            throw LANFailure.keychain
+        }
+        var request = query(id: host.id)
+        request[kSecAttrAccessible as String] = kSecAttrAccessibleWhenUnlockedThisDeviceOnly
+        request[kSecAttrGeneric as String] = try encodeHint(host)
+        request[kSecValueData as String] = data
+        // One insertion commits the entire pair. Never overwrite another grant.
+        switch addItem(request) {
+        case errSecSuccess: return
+        case errSecDuplicateItem: throw LANFailure.alreadyPaired
+        default: throw LANFailure.keychain
+        }
+    }
+
+    func forget(id: String) throws {
+        guard try contains(id: id) else { return }
+        let status = deleteItem(query(id: id))
+        guard status == errSecSuccess || status == errSecItemNotFound else { throw LANFailure.keychain }
+    }
+}
+
+/// Rust invokes the callback synchronously during fl_client_lan_launch. Only cancellation
+/// crosses threads, and no lock is held over a system call, C call or application callback.
+private final class LANPreparation: @unchecked Sendable {
+    let host: AppleDiscoveredHost
+    let request: Int64
+    let attempt: Int64
+    let pairing: Bool
+    let onCode: @Sendable (String?) -> Void
+    private let store = LANKeychain()
+    private let lock = NSLock()
+    private var cancelled = false
+    // Accessible only to run() and the synchronous notification on its worker.
+    private var pendingIdentity: Data?
+
+    init(host: AppleDiscoveredHost, request: Int64, attempt: Int64, pairing: Bool,
+         onCode: @escaping @Sendable (String?) -> Void) {
+        self.host = host
+        self.request = request
+        self.attempt = attempt
+        self.pairing = pairing
+        self.onCode = onCode
+    }
+
+    func cancel() {
+        lock.withLock { cancelled = true }
+        fl_client_lan_cancel(request, attempt)
+    }
+
+    private func checkCancellation() throws {
+        if lock.withLock({ cancelled }) { throw CancellationError() }
+    }
+
+    func run(device: String) throws -> AppleLANLaunch {
+        try checkCancellation()
+        let credentials = try store.credentials(id: host.id, pairing: pairing)
+        if pairing { pendingIdentity = credentials.identity }
+        defer { pendingIdentity = nil }
+        let input = try JSONSerialization.data(withJSONObject: [
+            "id": host.id, "address": host.address, "port": host.port,
+            "pairing": pairing, "device_name": device
+        ] as [String: Any])
+        try checkCancellation()
+        var output = Data(count: 8192)
+        defer { output.resetBytes(in: 0..<8192) }
+        let size = withDataBytes(input) { packet, packetLen in
+            withDataBytes(credentials.identity) { key, keyLen in
+                withDataBytes(credentials.record) { saved, savedLen in
+                    output.withUnsafeMutableBytes { raw in
+                        fl_client_lan_launch(
+                            request, attempt, packet, packetLen, key, keyLen,
+                            savedLen == 0 ? nil : saved, savedLen,
+                            Unmanaged.passUnretained(self).toOpaque(), { context, kind, bytes, count in
+                                guard let context, let bytes, count > 0, count <= 16_384 else { return 0 }
+                                let owner = Unmanaged<LANPreparation>.fromOpaque(context).takeUnretainedValue()
+                                return owner.notify(kind, Data(bytes: bytes, count: count))
+                            }, raw.bindMemory(to: UInt8.self).baseAddress, raw.count
+                        )
+                    }
+                }
+            }
+        }
+        try checkCancellation()
+        guard size > 0 else { throw LANFailure.from(size) }
+        guard Int(size) <= output.count,
+              let launch = try? AppleLANLaunch(data: output.prefix(Int(size))), launch.address == host.address else {
+            throw LANFailure.protocolError
+        }
+        return launch
+    }
+
+    private func notify(_ kind: Int32, _ data: Data) -> Int32 {
+        guard pairing else { return 0 }
+        do {
+            switch kind {
+            case 1:
+                try checkCancellation()
+                guard data.count == 19, let code = String(data: data, encoding: .ascii),
+                      AppleRustClientCore.confirmationCode(hostId: host.id, pin: String(code.suffix(4))) == code else {
+                    return 0
+                }
+                onCode(code)
+            case 2:
+                // Windows has already committed the pairing. Save even if the user
+                // just cancelled playback, so the next attempt can reconnect.
+                guard let pendingIdentity else { return 0 }
+                try store.save(host: host, identity: pendingIdentity, record: data)
+                onCode(nil)
+            default: return 0
+            }
+            return 1
+        } catch { return 0 }
+    }
+}

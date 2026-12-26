@@ -746,7 +746,7 @@ mod tests {
     #[test]
     fn each_uninstall_choice_permits_reinstall_at_default_and_custom_locations() {
         let seed = env::temp_dir().join(format!("身份-{}", bundle::nonce().unwrap()));
-        identity::ClientIdentity::load_or_create(&seed).unwrap();
+        identity::load_or_create(&seed).unwrap();
         let identity_bytes = fs::read(seed.join(identity::IDENTITY_FILE)).unwrap();
         fs::remove_dir_all(seed).unwrap();
         for purge in [false, true] {
@@ -820,7 +820,7 @@ mod tests {
         fs::create_dir_all(&client).unwrap();
         fs::write(client.join("identity.json"), b"unrelated").unwrap();
         fs::write(client.join("stream-settings.json"), b"unrelated").unwrap();
-        assert!(identity::ClientIdentity::load_or_create(&client).is_err());
+        assert!(identity::load_or_create(&client).is_err());
         assert!(client.join(identity::IDENTITY_LOCK).is_file());
         assert!(check_target(&root, false).is_err());
         fs::write(client.join("paired-hosts.json"), br#"{"hosts":[]}"#).unwrap();

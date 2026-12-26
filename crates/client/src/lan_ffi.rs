@@ -1,0 +1,377 @@
+//! Blocking, single-use LAN preparation for native clients. The platform owns
+//! protected storage, UI, and the player. Never return raw protocol errors to it.
+use crate::gamestream::{self, GameStreamClient, GameStreamError};
+use crate::identity::ClientIdentity;
+use crate::lifecycle::SessionPhase;
+use crate::pairing::{self, Consent};
+use crate::session::{self, Desktop, Failure, Request, Status};
+use crate::{c_api, CLIENT};
+use serde::{Deserialize, Serialize};
+use std::{ffi::c_void, net::Ipv4Addr, sync::Arc, time::Duration};
+
+const INVALID: i32 = -1;
+const IDENTITY: i32 = -2;
+const REVOKED: i32 = -3;
+const NETWORK: i32 = -4;
+const AUTHORIZATION: i32 = -5;
+const STORAGE: i32 = -6;
+const NO_DESKTOP: i32 = -7;
+const BUSY: i32 = -8;
+const CANCELLED: i32 = -9;
+const PROTOCOL: i32 = -10;
+const TIMEOUT: Duration = Duration::from_secs(6);
+
+fn status(err: Failure) -> i32 {
+    match err {
+        Failure::Identity | Failure::MissingPairing => IDENTITY,
+        Failure::Revoked => REVOKED,
+        Failure::Transport(_) => NETWORK,
+        Failure::PairingTimeout => AUTHORIZATION,
+        Failure::Setup(_) => STORAGE,
+        Failure::DesktopMissing => NO_DESKTOP,
+        Failure::Busy => BUSY,
+        Failure::Cancelled => CANCELLED,
+        _ => PROTOCOL,
+    }
+}
+
+#[derive(Deserialize)]
+struct Target {
+    id: String,
+    address: String,
+    port: u16,
+    device_name: String,
+    pairing: bool,
+}
+
+impl Target {
+    fn parse(bytes: &[u8], has_record: bool) -> Result<Self, i32> {
+        let t: Target = serde_json::from_slice(bytes).map_err(|_| INVALID)?;
+        let ip: Ipv4Addr = t.address.parse().map_err(|_| INVALID)?;
+        if !(ip.is_private() || cfg!(test) && ip == Ipv4Addr::LOCALHOST)
+            || !(1032..=65514).contains(&t.port)
+            || t.device_name.trim().is_empty()
+            || t.device_name.len() > 128
+            || t.pairing == has_record
+            || pairing::confirmation_code(&t.id, "0000").is_none()
+        {
+            return Err(INVALID);
+        }
+        Ok(t)
+    }
+}
+
+#[derive(Deserialize, Serialize)]
+struct Record {
+    uuid: String,
+    certificate: Vec<u8>,
+    client_id: String,
+}
+
+impl Record {
+    fn validate(&self, target: &Target, client: &ClientIdentity) -> Result<(), Failure> {
+        if self.uuid.trim().is_empty() || self.client_id != client.fingerprint() {
+            return Err(Failure::Identity);
+        }
+        pairing::verify_certificate(&target.id, &self.certificate)
+    }
+}
+
+// Keep the cancellation flag in the same seat as the session. A cancellation
+// arriving before the worker registers must prevent even the first packet.
+fn reserve(request: i64, attempt: i64, address: &str) -> Result<Arc<Request>, i32> {
+    let mut client = CLIENT.lock().map_err(|_| BUSY)?;
+    let seat = client
+        .active
+        .as_mut()
+        .filter(|s| s.id == request)
+        .ok_or(CANCELLED)?;
+    if seat.host != address || u64::try_from(attempt) != Ok(seat.session.id().generation()) {
+        return Err(INVALID);
+    }
+    if let Some((generation, pending)) = &seat.lan {
+        if *generation == attempt {
+            pending.check().map_err(status)?;
+            return Err(BUSY);
+        }
+    }
+    if seat.session.snapshot().phase != SessionPhase::Preparing {
+        return Err(BUSY);
+    }
+    let pending = Arc::new(Request::default());
+    seat.lan = Some((attempt, pending.clone()));
+    Ok(pending)
+}
+
+#[no_mangle]
+pub extern "C" fn fl_client_lan_cancel(request: i64, attempt: i64) {
+    let pending = {
+        let Ok(mut client) = CLIENT.lock() else {
+            return;
+        };
+        let Some(seat) = client.active.as_mut().filter(|s| s.id == request) else {
+            return;
+        };
+        if u64::try_from(attempt) != Ok(seat.session.id().generation())
+            || !matches!(
+                seat.session.snapshot().phase,
+                SessionPhase::Preparing | SessionPhase::Authorizing
+            )
+        {
+            return;
+        }
+        if let Some((_, pending)) = seat
+            .lan
+            .as_ref()
+            .filter(|(generation, _)| *generation == attempt)
+        {
+            pending.clone()
+        } else {
+            let pending = Arc::new(Request::default());
+            pending.cancel();
+            seat.lan = Some((attempt, pending));
+            return;
+        }
+    };
+    pending.cancel();
+}
+
+type Notify = unsafe extern "C" fn(*mut c_void, i32, *const u8, usize) -> i32;
+
+struct Authorization<'a> {
+    target: &'a Target,
+    client: &'a ClientIdentity,
+    request: &'a Request,
+    gs: GameStreamClient<'a>,
+    notify: &'a dyn Fn(i32, &[u8]) -> bool,
+    token: String,
+    pin: String,
+    saved: Option<Record>,
+}
+
+fn auth_error(err: GameStreamError) -> Failure {
+    match err {
+        GameStreamError::PairingFailed(_) | GameStreamError::AuthRejected(..) => {
+            Failure::PairingTimeout
+        }
+        other => other.into(),
+    }
+}
+
+impl pairing::Platform for Authorization<'_> {
+    type Record = Record;
+
+    fn probe(&mut self, _: &[u8], _: Duration) -> Result<Status<Record>, Failure> {
+        // A restore probe belongs to a temporary WAN bridge only.
+        Err(Failure::MissingPairing)
+    }
+
+    fn consent(&mut self) -> Result<Consent, Failure> {
+        let mut bytes = [0; 2];
+        getrandom::fill(&mut bytes).map_err(|_| Failure::Identity)?;
+        self.pin = format!("{:04}", u16::from_le_bytes(bytes) % 10000);
+        self.token = gamestream::random_hex(16).map_err(|_| Failure::Identity)?;
+        let certificate = self
+            .gs
+            .send_consent_request(
+                &self.target.id,
+                &self.token,
+                &self.pin,
+                &self.target.device_name,
+            )
+            .map_err(auth_error)?;
+        Ok(Consent {
+            certificate,
+            pin: self.pin.clone(),
+        })
+    }
+
+    fn waiting(&mut self, confirmation: String) {
+        if !(self.notify)(1, confirmation.as_bytes()) {
+            self.request.cancel();
+        }
+    }
+
+    fn authorize(&mut self, certificate: &[u8]) -> Result<Record, Failure> {
+        let record = Record {
+            uuid: self.gs.server_info_http(TIMEOUT)?.unique_id,
+            certificate: certificate.to_vec(),
+            client_id: self.client.fingerprint().into(),
+        };
+        record.validate(self.target, self.client)?;
+        self.gs
+            .authorize(
+                &self.pin,
+                &self.token,
+                certificate,
+                self.request.cancel_flag(),
+            )
+            .map_err(auth_error)?;
+        Ok(record)
+    }
+
+    fn save(&mut self, record: Record) -> Result<(), Failure> {
+        let bytes = serde_json::to_vec(&record).map_err(|_| Failure::Identity)?;
+        if !(self.notify)(2, &bytes) {
+            return Err(Failure::Setup("pairing storage".into()));
+        }
+        self.saved = Some(record);
+        Ok(())
+    }
+
+    fn confirm_lan(&mut self) -> Result<(), Failure> {
+        self.gs.confirm_pairing(&self.token).map_err(auth_error)
+    }
+}
+
+fn prepare(
+    pending: &Request,
+    target: &Target,
+    client: &ClientIdentity,
+    record: &[u8],
+    notify: &dyn Fn(i32, &[u8]) -> bool,
+) -> Result<Vec<u8>, Failure> {
+    pending.check()?;
+    let saved: Record = if target.pairing {
+        let mut auth = Authorization {
+            target,
+            client,
+            request: pending,
+            notify,
+            gs: GameStreamClient::new(client, &target.address, target.port, None)
+                .with_request(pending),
+            token: String::new(),
+            pin: String::new(),
+            saved: None,
+        };
+        pairing::pair(pending, &target.id, pairing::Channel::Lan, &mut auth)?;
+        auth.saved.ok_or(Failure::MissingPairing)?
+    } else {
+        serde_json::from_slice(record).map_err(|_| Failure::Identity)?
+    };
+    saved.validate(target, client)?;
+    let gs = GameStreamClient::new(
+        client,
+        &target.address,
+        target.port,
+        Some(saved.certificate),
+    )
+    .with_request(pending);
+    pending.check()?;
+    let info = gs.server_info_https(TIMEOUT)?;
+    pairing::verify_peer(&saved.uuid, &info.unique_id, info.paired)?;
+    let apps = gs.app_list()?;
+    let (id, resume) = match session::desktop(
+        info.running_game_id,
+        apps.iter().map(|app| (app.id, app.title.as_str())),
+    )? {
+        Desktop::Launch(id) => (id, false),
+        Desktop::Resume(id) => (id, true),
+    };
+    let mut key = [0; 16];
+    let mut iv = [0; 4];
+    getrandom::fill(&mut key).map_err(|_| Failure::Identity)?;
+    getrandom::fill(&mut iv).map_err(|_| Failure::Identity)?;
+    let iv = u32::from_be_bytes(iv);
+    pending.check()?;
+    let launch = gs.launch_or_resume(resume, id, 1920, 1080, 60, &key, iv, true, 0)?;
+    pending.check()?;
+    serde_json::to_vec(&serde_json::json!({
+        "address": target.address, "rtsp_url": launch.rtsp_session_url,
+        "app_version": info.app_version, "gfe_version": info.gfe_version,
+        "server_codec_mode_support": info.server_codec_mode_support,
+        "width": 1920, "height": 1080, "fps": 60, "bitrate_kbps": 15000,
+        "aes_key_hex": gamestream::hex_upper(&key), "aes_iv_u32": iv,
+    }))
+    .map_err(|_| Failure::Protocol("launch metadata".into()))
+}
+
+unsafe fn write(bytes: &[u8], out: *mut u8, capacity: usize) -> i32 {
+    if out.is_null() || bytes.len() > capacity || bytes.len() > i32::MAX as usize {
+        return INVALID;
+    }
+    unsafe {
+        std::ptr::copy_nonoverlapping(bytes.as_ptr(), out, bytes.len());
+    }
+    bytes.len() as i32
+}
+
+/// # Safety
+/// The caller supplies an exclusively writable buffer of capacity bytes.
+#[no_mangle]
+pub unsafe extern "C" fn fl_client_lan_identity(out: *mut u8, capacity: usize) -> i32 {
+    if out.is_null() || capacity < 16384 {
+        return INVALID;
+    }
+    match ClientIdentity::generate_saved() {
+        Ok(bytes) => unsafe { write(&bytes, out, capacity) },
+        Err(_) => IDENTITY,
+    }
+}
+
+/// # Safety
+/// Input buffers must remain readable for their lengths throughout this call.
+/// The output buffer is exclusively writable. The callback and its context must
+/// be valid synchronously and must not retain borrowed bytes or unwind.
+#[no_mangle]
+pub unsafe extern "C" fn fl_client_lan_launch(
+    request: i64,
+    attempt: i64,
+    input: *const u8,
+    input_len: usize,
+    identity: *const u8,
+    identity_len: usize,
+    record: *const u8,
+    record_len: usize,
+    context: *mut c_void,
+    notify: Option<Notify>,
+    out: *mut u8,
+    capacity: usize,
+) -> i32 {
+    let Some(notify) = notify else { return INVALID };
+    if input.is_null()
+        || !(1..=1024).contains(&input_len)
+        || identity.is_null()
+        || !(1..=16384).contains(&identity_len)
+        || record_len > 16384
+        || (record_len > 0 && record.is_null())
+        || out.is_null()
+        || capacity < 8192
+    {
+        return INVALID;
+    }
+    let input = unsafe { std::slice::from_raw_parts(input, input_len) };
+    let target = match Target::parse(input, record_len != 0) {
+        Ok(target) => target,
+        Err(err) => return err,
+    };
+    let pending = match reserve(request, attempt, &target.address) {
+        Ok(pending) => pending,
+        Err(err) => return err,
+    };
+    let identity = unsafe { std::slice::from_raw_parts(identity, identity_len) };
+    let record = if record_len == 0 {
+        &[]
+    } else {
+        unsafe { std::slice::from_raw_parts(record, record_len) }
+    };
+    let Ok(client) = ClientIdentity::from_saved(identity) else {
+        return IDENTITY;
+    };
+    if target.pairing && !c_api::session_authorizing(request, attempt) {
+        return CANCELLED;
+    }
+    let result = prepare(&pending, &target, &client, record, &|kind, bytes| unsafe {
+        notify(context, kind, bytes.as_ptr(), bytes.len()) == 1
+    });
+    if pending.check().is_err() {
+        return CANCELLED;
+    }
+    match result {
+        Ok(bytes) => unsafe { write(&bytes, out, capacity) },
+        Err(error) => status(error),
+    }
+}
+
+#[cfg(test)]
+mod tests;

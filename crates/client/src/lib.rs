@@ -1,6 +1,12 @@
 //! FlashLink's single local player seat. A foreground player is distinct from a
 //! decoded stream: the Moonlight activity also handles pairing and app selection.
 pub mod discovery;
+#[cfg(feature = "gamestream")]
+pub mod gamestream;
+#[cfg(feature = "gamestream")]
+pub mod identity;
+#[cfg(feature = "gamestream")]
+mod lan_ffi;
 pub mod lifecycle;
 pub mod pairing;
 pub mod quic_tunnel;
@@ -40,6 +46,8 @@ struct Attempt {
     phase: Phase,
     session: lifecycle::Session,
     pairing: c_api::PairingState,
+    #[cfg(feature = "gamestream")]
+    lan: Option<(i64, std::sync::Arc<session::Request>)>,
 }
 
 #[derive(Default)]
@@ -66,6 +74,8 @@ impl Client {
             phase: Phase::Launching,
             session: lifecycle::Session::default(),
             pairing: c_api::PairingState::default(),
+            #[cfg(feature = "gamestream")]
+            lan: None,
         });
         id
     }

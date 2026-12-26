@@ -6,7 +6,6 @@ use session::Status;
 
 struct Authorization<'a> {
     ctx: &'a SessionContext,
-    identity: &'a ClientIdentity,
     id: &'a str,
     name: &'a str,
     address: &'a str,
@@ -68,7 +67,6 @@ impl SessionContext {
         };
         let mut platform = Authorization {
             ctx: self,
-            identity,
             id,
             name,
             address,
@@ -158,10 +156,7 @@ impl Platform for Authorization<'_> {
         self.pin = random_pin().map_err(|e| Failure::Setup(format!("无法生成配对 PIN：{e}")))?;
         self.ctx
             .update_session(|s| s.stage = "正在向主机发送加密授权请求…".into());
-        let certificate = gamestream::send_consent_request(
-            self.identity,
-            self.address,
-            self.port,
+        let certificate = self.gs.send_consent_request(
             self.id,
             &self.token,
             &self.pin,

@@ -195,7 +195,7 @@ public final class AppleInputController: @unchecked Sendable {
     private let serialLock = NSRecursiveLock()
 
     private var acceptingInput = false
-    private var touchMode: TouchInputMode = .directMouse
+    private var touchMode: TouchInputMode = .nativeMultiTouchWithFallback
     private var dispatchDepth = 0
     private var deferredReleasePending = false
 
@@ -205,6 +205,8 @@ public final class AppleInputController: @unchecked Sendable {
     private enum Release {
         case key(Int16, RemoteKeyModifiers, Int8)
         case mouse(RemoteMouseButton)
+        case cancelTouch(UInt32)
+        case cancelAllTouches
     }
     private var pendingReleases: [Release] = []
     private var retryScheduled = false
@@ -261,6 +263,16 @@ public final class AppleInputController: @unchecked Sendable {
 
     // MARK: - Touch input (iOS / iPadOS)
 
+    private func sendTouchLocked(
+        _ type: UInt8, pointerId: UInt32, point: MappedVideoPoint? = nil, pressure: Float = 0
+    ) -> Int32 {
+        forwarder.sendTouchEvent(
+            eventType: type, pointerId: pointerId,
+            x: point?.normalizedX ?? 0, y: point?.normalizedY ?? 0, pressure: pressure,
+            contactAreaMajor: 0, contactAreaMinor: 0, rotation: UInt16(FL_ROT_UNKNOWN)
+        )
+    }
+
     @discardableResult
     public func handleTouchBegan(
         pointerId: UInt32,
@@ -269,36 +281,26 @@ public final class AppleInputController: @unchecked Sendable {
         ignoreLetterboxStarts: Bool = true
     ) -> MappedVideoPoint? {
         withSerializedInput {
-            guard acceptingInput else { return nil }
-            guard let mapped = coordinateMapper.mapPoint(localPoint, clampToVideoBounds: !ignoreLetterboxStarts) else {
+            guard acceptingInput, readyForPressLocked(),
+                  let mapped = coordinateMapper.mapPoint(localPoint, clampToVideoBounds: !ignoreLetterboxStarts) else {
                 return nil
             }
 
             if touchMode == .nativeMultiTouchWithFallback &&
                 (forwarder.hostFeatureFlags() & UInt32(FL_FF_PEN_TOUCH_EVENTS)) != 0 {
-                let res = forwarder.sendTouchEvent(
-                    eventType: UInt8(FL_TOUCH_EVENT_DOWN),
-                    pointerId: pointerId,
-                    x: mapped.normalizedX,
-                    y: mapped.normalizedY,
-                    pressure: pressure,
-                    contactAreaMajor: 0,
-                    contactAreaMinor: 0,
-                    rotation: UInt16(FL_ROT_UNKNOWN)
+                let status = sendTouchLocked(
+                    UInt8(FL_TOUCH_EVENT_DOWN), pointerId: pointerId, point: mapped, pressure: pressure
                 )
-                if res != FL_ERR_UNSUPPORTED {
+                if status == 0 {
                     activeNativeTouchPointers.insert(pointerId)
                     return mapped
                 }
-                guard acceptingInput else { return nil }
+                // A full queue is not evidence that the host needs mouse emulation.
+                guard status == FL_ERR_UNSUPPORTED, acceptingInput else { return nil }
             }
 
             // Direct mouse simulation: position cursor accurately, then press left button.
-            guard activeMouseSimulatedTouchPointer == nil else {
-                return mapped
-            }
-
-            guard readyForPressLocked(),
+            guard activeMouseSimulatedTouchPointer == nil,
                   forwarder.sendMousePosition(
                     x: mapped.referenceX, y: mapped.referenceY,
                     referenceWidth: mapped.referenceWidth, referenceHeight: mapped.referenceHeight
@@ -323,16 +325,14 @@ public final class AppleInputController: @unchecked Sendable {
             }
 
             if activeNativeTouchPointers.contains(pointerId) {
-                forwarder.sendTouchEvent(
-                    eventType: UInt8(FL_TOUCH_EVENT_MOVE),
-                    pointerId: pointerId,
-                    x: mapped.normalizedX,
-                    y: mapped.normalizedY,
-                    pressure: pressure,
-                    contactAreaMajor: 0,
-                    contactAreaMinor: 0,
-                    rotation: UInt16(FL_ROT_UNKNOWN)
+                let status = sendTouchLocked(
+                    UInt8(FL_TOUCH_EVENT_MOVE), pointerId: pointerId, point: mapped, pressure: pressure
                 )
+                guard status == 0 else {
+                    activeNativeTouchPointers.remove(pointerId)
+                    sendReleaseLocked(.cancelTouch(pointerId))
+                    return nil
+                }
                 return mapped
             }
 
@@ -367,17 +367,11 @@ public final class AppleInputController: @unchecked Sendable {
             guard acceptingInput else { return nil }
 
             if wasNative {
-                let type: UInt8 = cancelled ? UInt8(FL_TOUCH_EVENT_CANCEL) : UInt8(FL_TOUCH_EVENT_UP)
-                forwarder.sendTouchEvent(
-                    eventType: type,
-                    pointerId: pointerId,
-                    x: mapped?.normalizedX ?? 0,
-                    y: mapped?.normalizedY ?? 0,
-                    pressure: 0,
-                    contactAreaMajor: 0,
-                    contactAreaMinor: 0,
-                    rotation: UInt16(FL_ROT_UNKNOWN)
-                )
+                // Never replay a rejected UP as a click. Cancel the accepted contact first.
+                if cancelled || mapped == nil ||
+                    sendTouchLocked(UInt8(FL_TOUCH_EVENT_UP), pointerId: pointerId, point: mapped) != 0 {
+                    sendReleaseLocked(.cancelTouch(pointerId))
+                }
                 return mapped
             }
 
@@ -600,6 +594,10 @@ public final class AppleInputController: @unchecked Sendable {
             status = forwarder.sendKeyboardEvent(keyCode: code, pressed: false, modifiers: modifiers, flags: flags)
         case let .mouse(button):
             status = forwarder.sendMouseButton(pressed: false, button: button)
+        case let .cancelTouch(pointerId):
+            status = sendTouchLocked(UInt8(FL_TOUCH_EVENT_CANCEL), pointerId: pointerId)
+        case .cancelAllTouches:
+            status = sendTouchLocked(UInt8(FL_TOUCH_EVENT_CANCEL_ALL), pointerId: 0)
         }
         guard status == FL_INPUT_QUEUE_FULL, acceptingInput else { return }
         pendingReleases.append(release)
@@ -644,16 +642,7 @@ public final class AppleInputController: @unchecked Sendable {
             sendReleaseLocked(.key(keyCode, [], 0))
         }
         if hadNativeTouches {
-            forwarder.sendTouchEvent(
-                eventType: UInt8(FL_TOUCH_EVENT_CANCEL_ALL),
-                pointerId: 0,
-                x: 0,
-                y: 0,
-                pressure: 0,
-                contactAreaMajor: 0,
-                contactAreaMinor: 0,
-                rotation: UInt16(FL_ROT_UNKNOWN)
-            )
+            sendReleaseLocked(.cancelAllTouches)
         }
         for (controller, entry) in gamepadsToNeutralize.sorted(by: { $0.key < $1.key }) {
             forwarder.sendMultiControllerEvent(

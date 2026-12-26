@@ -2,7 +2,7 @@
 mod authorization;
 mod capabilities;
 pub mod discovery;
-pub mod gamestream;
+pub use flashlink_client::gamestream;
 pub mod identity;
 mod paired;
 pub mod store;
@@ -604,7 +604,7 @@ impl SessionContext {
     }
 
     fn load_identity(&self) -> Result<ClientIdentity, String> {
-        ClientIdentity::load_or_create(&self.client_dir)
+        identity::load_or_create(&self.client_dir)
             .map_err(|e| format!("无法加载本机客户端凭证：{e}"))
     }
 

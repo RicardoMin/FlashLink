@@ -27,6 +27,19 @@ public final class DisplayLayerHostUIView: UIView {
     private var keyboardField: RemoteKeyboardInputField?
     private var accessoryBar: RemoteKeyboardAccessoryBar?
 
+    // The player owns its session input gate. This view additionally blocks local
+    // gestures and keyboard callbacks while covered or awaiting a visible frame.
+    var allowsRemoteInput = true {
+        didSet {
+            guard oldValue != allowsRemoteInput else { return }
+            if !allowsRemoteInput {
+                hideOnScreenKeyboard()
+                cancelActiveInputs()
+            }
+            isUserInteractionEnabled = allowsRemoteInput
+        }
+    }
+
     public init(
         displayLayer: AVSampleBufferDisplayLayer,
         inputController: AppleInputController? = nil,
@@ -71,8 +84,9 @@ public final class DisplayLayerHostUIView: UIView {
     public var interactionMode: ApplePointerInteractionMode {
         get { gestureEngine?.interactionMode ?? .directTouch }
         set {
+            guard gestureEngine?.interactionMode != newValue else { return }
+            cancelActiveInputs()
             gestureEngine?.interactionMode = newValue
-            syncLongPressTimer()
         }
     }
 
@@ -91,18 +105,27 @@ public final class DisplayLayerHostUIView: UIView {
 
     @discardableResult
     public func showOnScreenKeyboard() -> Bool {
-        guard let keyboardField else { return false }
-        return keyboardField.becomeFirstResponder()
+        guard allowsRemoteInput, let keyboardField else { return false }
+        keyboardField.isEnabled = true
+        let shown = keyboardField.becomeFirstResponder()
+        accessoryBar?.isUserInteractionEnabled = shown
+        return shown
     }
 
     public func hideOnScreenKeyboard() {
+        // Resigning first responder can synchronously commit marked text. Close the
+        // field and its separately mounted accessory bar before asking UIKit to resign.
+        accessoryBar?.isUserInteractionEnabled = false
+        keyboardField?.isEnabled = false
         keyboardField?.resignFirstResponder()
+        keyboardField?.text = ""
         keyboardBridge?.releaseLatchedModifiers()
     }
 
     @discardableResult
     public func resetZoom() -> VideoViewportTransform {
         guard let engine = gestureEngine else { return .identity }
+        cancelActiveInputs()
         let reset = engine.resetZoom()
         applyDisplayLayerFrame()
         return reset
@@ -129,6 +152,11 @@ public final class DisplayLayerHostUIView: UIView {
     public override func layoutSubviews() {
         super.layoutSubviews()
         let sizeChanged = bounds.size != lastBoundsSize
+        // Finish the old gesture in its original coordinate system. UIKit may
+        // deliver the final UP after rotation or an iPad window resize.
+        if sizeChanged && lastBoundsSize != .zero {
+            cancelActiveInputs()
+        }
         lastBoundsSize = bounds.size
         let wasZoomed = viewportTransform.isZoomed
         inputController?.coordinateMapper.updateContainerSize(bounds.size, viewportOffset: .zero, originMode: .topLeft)
@@ -139,7 +167,7 @@ public final class DisplayLayerHostUIView: UIView {
     }
 
     public override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {
-        guard let gestureEngine else { return }
+        guard allowsRemoteInput, let gestureEngine else { return }
         let now = ProcessInfo.processInfo.systemUptime
         for touch in touches {
             let key = ObjectIdentifier(touch)
@@ -155,7 +183,7 @@ public final class DisplayLayerHostUIView: UIView {
     }
 
     public override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent?) {
-        guard let gestureEngine else { return }
+        guard allowsRemoteInput, let gestureEngine else { return }
         let now = ProcessInfo.processInfo.systemUptime
         var updates: [(id: UInt32, point: CGPoint)] = []
         updates.reserveCapacity(touches.count)
@@ -177,7 +205,7 @@ public final class DisplayLayerHostUIView: UIView {
     }
 
     private func finishTouches(_ touches: Set<UITouch>, cancelled: Bool) {
-        guard let gestureEngine else { return }
+        guard allowsRemoteInput, let gestureEngine else { return }
         let now = ProcessInfo.processInfo.systemUptime
         for touch in touches {
             let key = ObjectIdentifier(touch)
@@ -230,13 +258,13 @@ public final class DisplayLayerHostUIView: UIView {
 
     private func syncLongPressTimer() {
         cancelLongPressTimer()
-        guard let deadline = gestureEngine?.pendingLongPressDeadline else { return }
+        guard allowsRemoteInput, let deadline = gestureEngine?.pendingLongPressDeadline else { return }
         let delay = max(0, deadline - ProcessInfo.processInfo.systemUptime)
         longPressTask = Task { @MainActor [weak self] in
             if delay > 0 {
                 try? await Task.sleep(nanoseconds: UInt64((delay * 1_000_000_000).rounded()))
             }
-            guard !Task.isCancelled, let self else { return }
+            guard !Task.isCancelled, let self, self.allowsRemoteInput else { return }
             self.gestureEngine?.checkLongPress(at: ProcessInfo.processInfo.systemUptime)
             self.syncLongPressTimer()
         }

@@ -1,5 +1,7 @@
 # FlashLink Apple 共享原生串流播放器（PR 1 + PR 2 + PR 3）
 
+独立 iPhone 和 iPad 控制端的构建步骤、配对流程和验收记录见 [apps/ios](../../apps/ios/README.md)。共享包新增单播发现、Keychain 适配和一次性局域网播放协调。构建脚本为 Rust 启用 `gamestream`，旧的静态库和 XCFramework 需要重建。
+
 本目录实现 [Issue #147](https://github.com/RicardoMin/FlashLink/issues/147) 的共享 Apple 原生串流播放器 Swift Package（`FlashLinkApplePlayer`），面向 **iOS 16+、iPadOS 16+ 和 macOS 13+**，直接复用仓库内 [engines/client-core](../client-core/README.md) 及其配套 ENet 与单一头文件 `Limelight.h`，不向 Flutter 或 Rust 业务层传递每帧媒体数据。
 
 ## 模块边界（PR 1 + PR 2 + PR 3）
@@ -34,7 +36,7 @@
 
 ## 干净检出后的构建命令
 
-日常 PR 在已有的 `macOS host` 任务中检查构建脚本、Rust C 头文件同步和 Swift 包清单。改动 `crates/client`、`engines/apple-player`、`engines/client-core`、`.gitattributes` 或 [检查流程](../../.github/workflows/development.yml) 时，还会编译本机切片（含 `crates/client` 静态库）、运行 C 和 Swift 测试，并以 iOS 16 为最低部署版本做 Swift 类型检查。
+日常 PR 在已有的 `macOS host` 任务中检查构建脚本、Rust C 头文件同步和 Swift 包清单。改动 `apps/ios`、`crates/client`、`crates/device`、`engines/apple-player`、`engines/client-core`、`.gitattributes` 或 [检查流程](../../.github/workflows/development.yml) 时，还会编译本机切片（含 `crates/client` 静态库）、运行 C 和 Swift 测试，并以 iOS 16 为最低部署版本对播放器与应用进行 Swift 类型检查。
 
 需要验证 XCFramework 打包、iOS 真机与模拟器链接、离线 H.264 自检时，在 GitHub Actions 中选择 `PR checks`，点击 `Run workflow` 并选择待测分支。完整的 `Apple player` 任务只在手动运行时申请独立的 macOS 机器。
 

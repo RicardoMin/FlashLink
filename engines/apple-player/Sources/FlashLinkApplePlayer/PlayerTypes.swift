@@ -36,7 +36,7 @@ public enum AppleStreamingMode: Int32, Sendable {
 /// Session launch parameters supplied by the session layer (#146) or test harness.
 /// The player never persists pairing credentials, selects relays, or initiates retries.
 public struct AppleStreamLaunchParameters: Sendable, Equatable {
-    /// Fallback Sunshine `appversion` matching `crates/host-windows/src/client/gamestream.rs`.
+    /// Fallback Sunshine `appversion` matching `crates/client/src/gamestream.rs`.
     /// A negative 4th component (`-1`) is required by `engines/client-core` (`IS_SUNSHINE`)
     /// to advertise Sunshine video encryption in SDP when `/serverinfo` did not supply one.
     public static let defaultSunshineAppVersion = "7.1.431.-1"

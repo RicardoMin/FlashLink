@@ -6,7 +6,7 @@ import Foundation
 /// High-level pointer interaction mode for touch-first devices (iPhone & iPad).
 public enum ApplePointerInteractionMode: String, Sendable, CaseIterable, Equatable {
     /// Direct touch: finger position maps directly to remote desktop coordinates,
-    /// with long-press right-click, two-finger right-click/scroll, and pinch zoom.
+    /// with native slides, long-press right-click, two-finger scroll, and pinch zoom.
     case directTouch
     /// Laptop-style relative trackpad: single-finger move slides the remote cursor,
     /// tap clicks left, long-press or double-tap-and-hold drags, two-finger taps
@@ -31,7 +31,7 @@ public struct MobileGestureConfiguration: Sendable, Equatable {
         longPressDuration: TimeInterval = 0.45,
         twoFingerTapMaxDuration: TimeInterval = 0.32,
         doubleTapDragMaxInterval: TimeInterval = 0.28,
-        trackpadSensitivity: CGFloat = 1.25,
+        trackpadSensitivity: CGFloat = 1.0,
         scrollUnitsPerPoint: CGFloat = 3.75,
         naturalScrolling: Bool = true,
         minPinchSpanDeltaPoints: CGFloat = 14,
@@ -98,14 +98,10 @@ public final class MobileTouchGestureEngine {
         case trackpadMove(id: UInt32, last: CGPoint)
         case trackpadDrag(id: UInt32, last: CGPoint)
         case twoFingerPending(
-            id1: UInt32, p1: CGPoint, start1: CGPoint,
-            id2: UInt32, p2: CGPoint, start2: CGPoint,
-            startMid: CGPoint, startSpan: CGFloat, startTime: TimeInterval
+            id1: UInt32, start1: CGPoint, id2: UInt32, start2: CGPoint,
+            startMid: CGPoint, startSpan: CGFloat, tapStart: TimeInterval?
         )
-        case twoFingerOneLeft(
-            remainingId: UInt32, remainingStart: CGPoint,
-            tapAnchor: CGPoint, startTime: TimeInterval
-        )
+        case twoFingerOneLeft(remainingId: UInt32, remainingStart: CGPoint, startTime: TimeInterval)
         case twoFingerScroll(id1: UInt32, id2: UInt32, lastMid: CGPoint)
         case twoFingerPan(id1: UInt32, id2: UInt32, lastMid: CGPoint, anchorSpan: CGFloat)
         case twoFingerViewport(id1: UInt32, id2: UInt32, lastMid: CGPoint, lastSpan: CGFloat)
@@ -155,29 +151,25 @@ public final class MobileTouchGestureEngine {
             beginSingleFinger(id: id, at: point, timestamp: timestamp)
 
         case let .outsideSingle(id1, p1) where id1 != id && activePointers.count == 2:
-            beginTwoFinger(id1: id1, p1: p1, id2: id, p2: point, timestamp: timestamp)
+            beginTwoFinger(id1: id1, p1: p1, id2: id, p2: point)
 
         case let .directCandidate(id1, _, last1, _) where id1 != id && activePointers.count == 2:
-            beginTwoFinger(id1: id1, p1: last1, id2: id, p2: point, timestamp: timestamp)
+            beginTwoFinger(id1: id1, p1: last1, id2: id, p2: point)
 
-        case let .trackpadCandidate(id1, _, last1, _) where id1 != id && activePointers.count == 2:
+        case let .trackpadCandidate(id1, _, last1, firstDown) where id1 != id && activePointers.count == 2:
             lastTrackpadTapTime = nil
-            beginTwoFinger(id1: id1, p1: last1, id2: id, p2: point, timestamp: timestamp)
+            // Only a stationary trackpad finger is eligible for a two-finger right click.
+            beginTwoFinger(id1: id1, p1: last1, id2: id, p2: point, tapStart: firstDown)
 
         case .trackpadMove where activePointers.count == 2:
             // Transition smoothly from 1-finger move to 2-finger scroll/pinch if second finger joins.
             if let other = activePointers.first(where: { $0.key != id }) {
                 trackpadRemainderX = 0
                 trackpadRemainderY = 0
-                beginTwoFinger(id1: other.key, p1: other.value, id2: id, p2: point, timestamp: timestamp)
+                beginTwoFinger(id1: other.key, p1: other.value, id2: id, p2: point)
             } else {
                 enterDraining()
             }
-
-        case .directDrag, .trackpadDrag:
-            // Never leak a held drag button when extra fingers interrupt an active drag.
-            releaseHeldDragButton(at: nil)
-            enterDraining()
 
         default:
             enterDraining()
@@ -223,9 +215,7 @@ public final class MobileTouchGestureEngine {
 
         case let .directDrag(id1):
             guard let point = activePointers[id1], appliedIds.contains(id1) else { return }
-            if let mapped = inputController.handlePointerMoved(to: point, clampToVideoBounds: true) {
-                feedbackDelegate?.mobileGestureDidMapPoint(mapped)
-            }
+            moveDirectDrag(id: id1, to: point)
 
         case let .trackpadCandidate(id1, start, last, startTime):
             guard let point = activePointers[id1], appliedIds.contains(id1) else { return }
@@ -258,7 +248,7 @@ public final class MobileTouchGestureEngine {
             emitTrackpadDelta(from: last, to: point)
             state = .trackpadDrag(id: id1, last: point)
 
-        case let .twoFingerPending(id1, _, start1, id2, _, start2, startMid, startSpan, startTime):
+        case let .twoFingerPending(id1, _, id2, _, startMid, startSpan, _):
             guard appliedIds.contains(id1) || appliedIds.contains(id2),
                   let nextP1 = activePointers[id1],
                   let nextP2 = activePointers[id2] else { return }
@@ -287,15 +277,9 @@ public final class MobileTouchGestureEngine {
                     emitScrollDelta(from: startMid, to: curMid)
                     state = .twoFingerScroll(id1: id1, id2: id2, lastMid: curMid)
                 }
-            } else {
-                state = .twoFingerPending(
-                    id1: id1, p1: nextP1, start1: start1,
-                    id2: id2, p2: nextP2, start2: start2,
-                    startMid: startMid, startSpan: startSpan, startTime: startTime
-                )
             }
 
-        case let .twoFingerOneLeft(remainingId, remainingStart, _, _):
+        case let .twoFingerOneLeft(remainingId, remainingStart, _):
             if let point = activePointers[remainingId],
                appliedIds.contains(remainingId),
                distance(remainingStart, point) > configuration.tapSlopPoints {
@@ -336,6 +320,11 @@ public final class MobileTouchGestureEngine {
     }
 
     public func touchEnded(id: UInt32, at point: CGPoint, timestamp: TimeInterval) {
+        // A fast swipe may cross the threshold only in the final sample.
+        if case let .directCandidate(first, start, _, _) = state, first == id,
+           distance(start, point) > configuration.tapSlopPoints {
+            beginDirectDrag(id: id, from: start, current: point)
+        }
         finishTouch(id: id, at: point, timestamp: timestamp, cancelled: false)
     }
 
@@ -357,7 +346,7 @@ public final class MobileTouchGestureEngine {
 
     /// Cancels all in-progress gestures and releases any held mouse buttons cleanly.
     public func cancelAllGestures() {
-        releaseHeldDragButton(at: nil)
+        cancelActiveDrag()
         activePointers.removeAll()
         trackpadRemainderX = 0
         trackpadRemainderY = 0
@@ -405,13 +394,12 @@ public final class MobileTouchGestureEngine {
         }
     }
 
-    private func beginTwoFinger(id1: UInt32, p1: CGPoint, id2: UInt32, p2: CGPoint, timestamp: TimeInterval) {
+    private func beginTwoFinger(id1: UInt32, p1: CGPoint, id2: UInt32, p2: CGPoint, tapStart: TimeInterval? = nil) {
         let mid = midpoint(p1, p2)
         let span = distance(p1, p2)
         state = .twoFingerPending(
-            id1: id1, p1: p1, start1: p1,
-            id2: id2, p2: p2, start2: p2,
-            startMid: mid, startSpan: span, startTime: timestamp
+            id1: id1, start1: p1, id2: id2, start2: p2,
+            startMid: mid, startSpan: span, tapStart: tapStart
         )
     }
 
@@ -440,23 +428,28 @@ public final class MobileTouchGestureEngine {
     }
 
     private func beginDirectDrag(id: UInt32, from start: CGPoint, current: CGPoint) {
-        inputController.handleMouseButton(.left, pressed: true, at: start)
-        guard inputController.isMouseButtonPressed(.left) else {
+        // Defer DOWN until a slide is recognized. Taps still use positioned mouse clicks.
+        guard inputController.handleTouchBegan(pointerId: id, at: start) != nil else {
             state = .draining
             return
         }
         state = .directDrag(id: id)
-        if let mapped = inputController.handlePointerMoved(to: current, clampToVideoBounds: true) {
-            feedbackDelegate?.mobileGestureDidMapPoint(mapped)
+        moveDirectDrag(id: id, to: current)
+    }
+
+    private func moveDirectDrag(id: UInt32, to point: CGPoint) {
+        guard let mapped = inputController.handleTouchMoved(pointerId: id, to: point) else {
+            enterDraining()
+            return
         }
+        feedbackDelegate?.mobileGestureDidMapPoint(mapped)
     }
 
     private func finishTouch(id: UInt32, at point: CGPoint, timestamp: TimeInterval, cancelled: Bool) {
         guard activePointers.removeValue(forKey: id) != nil else { return }
 
         if cancelled {
-            releaseHeldDragButton(at: nil)
-            state = activePointers.isEmpty ? .idle : .draining
+            enterDraining()
             return
         }
 
@@ -472,10 +465,9 @@ public final class MobileTouchGestureEngine {
             state = activePointers.isEmpty ? .idle : .draining
 
         case let .directDrag(id1) where id1 == id:
-            if let mapped = inputController.coordinateMapper.mapPoint(point, clampToVideoBounds: true) {
+            if let mapped = inputController.handleTouchEnded(pointerId: id, at: point) {
                 feedbackDelegate?.mobileGestureDidMapPoint(mapped)
             }
-            inputController.handleMouseButton(.left, pressed: false, at: point)
             state = activePointers.isEmpty ? .idle : .draining
 
         case let .trackpadCandidate(id1, start, _, startTime) where id1 == id:
@@ -506,31 +498,24 @@ public final class MobileTouchGestureEngine {
             trackpadRemainderY = 0
             state = activePointers.isEmpty ? .idle : .draining
 
-        case let .twoFingerPending(id1, _, start1, id2, _, start2, startMid, _, startTime):
-            if (id == id1 || id == id2),
+        case let .twoFingerPending(id1, start1, id2, start2, _, _, tapStart):
+            if let startTime = tapStart, (id == id1 || id == id2),
                timestamp - startTime <= configuration.twoFingerTapMaxDuration,
                distance(id == id1 ? start1 : start2, point) <= configuration.tapSlopPoints {
-                let remainingId = (id == id1) ? id2 : id1
-                let remainingStart = (id == id1) ? start2 : start1
-                if activePointers[remainingId] != nil {
-                    state = .twoFingerOneLeft(
-                        remainingId: remainingId,
-                        remainingStart: remainingStart,
-                        tapAnchor: startMid,
-                        startTime: startTime
-                    )
-                } else {
-                    emitTwoFingerRightClick(at: startMid)
-                    state = .idle
-                }
+                state = .twoFingerOneLeft(
+                    remainingId: id == id1 ? id2 : id1,
+                    remainingStart: id == id1 ? start2 : start1,
+                    startTime: startTime
+                )
             } else {
                 state = activePointers.isEmpty ? .idle : .draining
             }
 
-        case let .twoFingerOneLeft(remainingId, remainingStart, tapAnchor, startTime) where id == remainingId:
+        case let .twoFingerOneLeft(remainingId, remainingStart, startTime) where id == remainingId:
             if timestamp - startTime <= configuration.twoFingerTapMaxDuration &&
                 distance(remainingStart, point) <= configuration.tapSlopPoints {
-                emitTwoFingerRightClick(at: tapAnchor)
+                inputController.handleMouseButton(.right, pressed: true)
+                inputController.handleMouseButton(.right, pressed: false)
             }
             state = activePointers.isEmpty ? .idle : .draining
 
@@ -545,14 +530,14 @@ public final class MobileTouchGestureEngine {
     }
 
     private func enterDraining() {
-        releaseHeldDragButton(at: nil)
+        cancelActiveDrag()
         state = activePointers.isEmpty ? .idle : .draining
     }
 
-    private func releaseHeldDragButton(at point: CGPoint?) {
+    private func cancelActiveDrag() {
         switch state {
-        case .directDrag:
-            inputController.handleMouseButton(.left, pressed: false, at: point)
+        case let .directDrag(id):
+            inputController.handleTouchEnded(pointerId: id, at: .zero, cancelled: true)
         case .trackpadDrag:
             inputController.handleMouseButton(.left, pressed: false)
         default:
@@ -569,28 +554,15 @@ public final class MobileTouchGestureEngine {
         inputController.handleMouseButton(button, pressed: false, at: point)
     }
 
-    private func emitTwoFingerRightClick(at anchor: CGPoint) {
-        switch interactionMode {
-        case .directTouch:
-            sendPositionedClick(.right, at: anchor)
-        case .trackpad:
-            inputController.handleMouseButton(.right, pressed: true)
-            inputController.handleMouseButton(.right, pressed: false)
-        }
-    }
-
     private func emitTrackpadDelta(from previous: CGPoint, to current: CGPoint) {
-        let rawDelta = CGVector(
-            dx: (current.x - previous.x) * configuration.trackpadSensitivity,
-            dy: (current.y - previous.y) * configuration.trackpadSensitivity
-        )
-        let mapped = inputController.coordinateMapper.mapRelativeDelta(rawDelta)
-        let scaled = (mapped.dx == 0 && mapped.dy == 0 && (rawDelta.dx != 0 || rawDelta.dy != 0))
-            ? rawDelta
-            : mapped
-
-        let accX = trackpadRemainderX + scaled.dx
-        let accY = trackpadRemainderY + scaled.dy
+        // Match Android's 1280×720 reference surface. Local zoom and stream resolution
+        // should never change how far the pointer moves for the same finger motion.
+        let size = inputController.coordinateMapper.baseVideoDisplayRect.size
+        guard size.width > 0, size.height > 0 else { return }
+        let dx = (current.x - previous.x) * 1280 / size.width
+        let dy = (current.y - previous.y) * 720 / size.height
+        let accX = trackpadRemainderX + dx * configuration.trackpadSensitivity
+        let accY = trackpadRemainderY + dy * configuration.trackpadSensitivity
         let stepX = Int(accX.rounded())
         let stepY = Int(accY.rounded())
         trackpadRemainderX = accX - CGFloat(stepX)
