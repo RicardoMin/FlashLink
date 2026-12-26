@@ -241,6 +241,30 @@ fn lan_pairing_denial_and_verified_desktop_launch_or_resume() {
     // Neither response may trigger a save notification or a launch.
     let mut first = input.clone();
     first["pairing"] = json!(true);
+    first["settings"] = json!({"quality":"economy", "play_local_audio":false});
+    for invalid in [
+        Value::Null,
+        json!({}),
+        json!(["economy", false]),
+        json!({"quality":"economy"}),
+        json!({"play_local_audio":true}),
+        json!({"quality":"4k", "play_local_audio":false}),
+        json!({"quality":"Balanced", "play_local_audio":true}),
+        json!({"quality":{"clarity":null}, "play_local_audio":true}),
+        json!({"quality":"economy", "play_local_audio":1}),
+        json!({"quality":"clarity", "play_local_audio":"false"}),
+        json!({"quality":"balanced", "play_local_audio":true, "bitrate_kbps":100000}),
+    ] {
+        let mut bad = first.clone();
+        bad["settings"] = invalid;
+        let mut events = Notifications::new();
+        assert_eq!(
+            invoke(&identity, &bad, None, false, &mut events).err(),
+            Some(INVALID)
+        );
+        assert!(events.is_empty());
+    }
+    assert_idle();
     for show_code in [false, true] {
         let mut events = Notifications::new();
         let pin = thread::scope(|scope| {
@@ -301,37 +325,56 @@ fn lan_pairing_denial_and_verified_desktop_launch_or_resume() {
         assert_idle();
     }
 
-    for (running, verb, tag) in [(0, "/launch", "gamesession"), (42, "/resume", "resume")] {
-        let info = format!(
+    // Older native callers omit settings entirely. Explicit profiles must reach
+    // both the GameStream request and the player handoff on launch and resume.
+    for (quality, audio, width, height, fps, bitrate) in [
+        (None, true, 1920, 1080, 60, 15_000),
+        (Some("economy"), false, 1280, 720, 30, 5_000),
+        (Some("balanced"), false, 1920, 1080, 60, 15_000),
+        (Some("clarity"), true, 1920, 1080, 60, 30_000),
+    ] {
+        let mut target = input.clone();
+        if let Some(quality) = quality {
+            target["settings"] = json!({"quality":quality, "play_local_audio":audio});
+        }
+        for (running, verb, tag) in [(0, "/launch", "gamesession"), (42, "/resume", "resume")] {
+            let info = format!(
             "<uniqueid>{UUID}</uniqueid><PairStatus>1</PairStatus><currentgame>{running}</currentgame>"
         );
-        let (payload, query) = thread::scope(|scope| {
-            let server = scope.spawn(|| {
-                reply("/serverinfo", &info);
-                reply(
-                    "/applist",
-                    "<App><ID>42</ID><AppTitle>Desktop</AppTitle></App>",
-                );
-                reply(
-                    verb,
-                    &format!("<{tag}>1</{tag}><sessionUrl0>{url}</sessionUrl0>"),
-                )
+            let (payload, query) = thread::scope(|scope| {
+                let server = scope.spawn(|| {
+                    reply("/serverinfo", &info);
+                    reply(
+                        "/applist",
+                        "<App><ID>42</ID><AppTitle>Desktop</AppTitle></App>",
+                    );
+                    reply(
+                        verb,
+                        &format!("<{tag}>1</{tag}><sessionUrl0>{url}</sessionUrl0>"),
+                    )
+                });
+                let payload = launch(&target, &record, false);
+                (payload.unwrap(), server.join().unwrap())
             });
-            let payload = launch(&input, &record, false);
-            (payload.unwrap(), server.join().unwrap())
-        });
-        assert_eq!(payload["address"], ADDRESS);
-        assert_eq!(payload["rtsp_url"], url);
-        let param = |name| {
-            query
-                .split('&')
-                .find_map(|item| item.strip_prefix(name))
-                .unwrap()
-        };
-        assert_eq!(param("appid="), "42");
-        assert_eq!(param("corever="), "1");
-        assert_eq!(param("rikey=").len(), 32);
-        assert!(payload["aes_key_hex"] == param("rikey="));
-        assert!(payload["aes_iv_u32"] == param("rikeyid=").parse::<u32>().unwrap());
+            assert_eq!(payload["address"], ADDRESS);
+            assert_eq!(payload["rtsp_url"], url);
+            assert_eq!(payload["width"], width);
+            assert_eq!(payload["height"], height);
+            assert_eq!(payload["fps"], fps);
+            assert_eq!(payload["bitrate_kbps"], bitrate);
+            let param = |name| {
+                query
+                    .split('&')
+                    .find_map(|item| item.strip_prefix(name))
+                    .unwrap()
+            };
+            assert_eq!(param("appid="), "42");
+            assert_eq!(param("mode="), format!("{width}x{height}x{fps}"));
+            assert_eq!(param("localAudioPlayMode="), if audio { "1" } else { "0" });
+            assert_eq!(param("corever="), "1");
+            assert_eq!(param("rikey=").len(), 32);
+            assert!(payload["aes_key_hex"] == param("rikey="));
+            assert!(payload["aes_iv_u32"] == param("rikeyid=").parse::<u32>().unwrap());
+        }
     }
 }

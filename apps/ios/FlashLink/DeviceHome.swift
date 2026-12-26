@@ -1,0 +1,359 @@
+// SPDX-License-Identifier: GPL-3.0-only
+
+import FlashLinkApplePlayer
+import SwiftUI
+import UIKit
+
+/// The device page is independent of the player and Keychain. It can be
+/// previewed with sample addresses without making discovery requests.
+@MainActor
+struct DeviceHome: View {
+    let hosts: [AppleDiscoveredHost]
+    let statuses: [String: AppleLANReachability]
+    let refreshing: Bool
+    let loading: Bool
+    let feedback: String?
+    let previous: PlayerTimelineSnapshot?
+    let release: PlayerResourceDiagnostics?
+    let outcome: String?
+    @Binding var selection: String?
+    @Binding var settings: AppleLANStreamSettings
+    let add: () -> Void
+    let connect: (AppleDiscoveredHost) -> Void
+    let forget: (AppleDiscoveredHost) -> Void
+    let refresh: () async -> Void
+    let guide: () -> Void
+
+    @Environment(\.dynamicTypeSize) private var typeSize
+    @Environment(\.openURL) private var openURL
+    @State private var expanded = false
+
+    private var current: AppleDiscoveredHost? {
+        hosts.first { $0.id == selection } ?? hosts.first
+    }
+
+    var body: some View {
+        GeometryReader { proxy in
+            let wide = proxy.size.width >= 800 && !typeSize.isAccessibilitySize
+            VStack(spacing: 0) {
+                header.padding(.vertical, 10)
+                if wide {
+                    HStack(alignment: .top, spacing: 28) {
+                        ScrollView {
+                            VStack(alignment: .leading, spacing: 14) {
+                                devicesTitle
+                                rows(hosts, wide: true)
+                                if hosts.isEmpty && !loading {
+                                    Text("添加同一局域网内的 Windows 电脑。")
+                                        .font(.subheadline).foregroundStyle(.secondary)
+                                }
+                                networkFeedback
+                            }.padding(.vertical, 12)
+                        }
+                        .frame(width: min(330, proxy.size.width * 0.345))
+                        .refreshable { await refresh() }
+                        ScrollView {
+                            VStack(alignment: .leading, spacing: 18) {
+                                featured
+                                preferences
+                                utilities
+                            }.padding(.vertical, 12)
+                        }
+                    }
+                } else {
+                    ScrollViewReader { proxy in
+                        ScrollView {
+                            VStack(alignment: .leading, spacing: 16) {
+                                devicesTitle.id("deviceTitle")
+                                featured
+                                networkFeedback
+                                let others = hosts.filter { $0.id != current?.id }
+                                if !others.isEmpty { rows(others, wide: false) }
+                                preferences
+                                utilities
+                            }.padding(.vertical, 8)
+                        }
+                        .refreshable { await refresh() }
+                        .onChange(of: selection) { _ in
+                            proxy.scrollTo("deviceTitle", anchor: .top)
+                        }
+                    }
+                }
+            }
+            .padding(.horizontal, wide ? 32 : 18)
+            .frame(maxWidth: wide ? 1120 : 610)
+            .frame(maxWidth: .infinity)
+        }
+        .background(Color(uiColor: .systemGroupedBackground).ignoresSafeArea())
+    }
+
+    private var header: some View {
+        HStack(spacing: 5) {
+            Image("FlashLinkMark").resizable().scaledToFit().frame(width: 36, height: 36)
+                .accessibilityHidden(true)
+            Text("FlashLink").font(.title2.bold())
+            Spacer()
+            Button(action: add) {
+                Image(systemName: "plus").font(.system(size: 18, weight: .semibold))
+                    .foregroundStyle(.white).frame(width: 36, height: 36)
+                    .background(Color.flashAction, in: Circle())
+                    .frame(width: 44, height: 44)
+            }
+            .accessibilityLabel("添加电脑")
+        }
+    }
+
+    private var devicesTitle: some View {
+        HStack {
+            Text("我的设备").font(.title.bold())
+            Spacer()
+            if !hosts.isEmpty {
+                Button { Task { await refresh() } } label: {
+                    HStack(spacing: 6) {
+                        if refreshing { ProgressView().controlSize(.small) }
+                        else { Image(systemName: "arrow.clockwise") }
+                        Text(refreshing ? "检查中" : "刷新")
+                    }.font(.subheadline.weight(.medium)).frame(minHeight: 44)
+                }
+                .disabled(refreshing)
+                .accessibilityHint("检查已配对电脑是否在局域网响应")
+            }
+        }
+    }
+
+    private func rows(_ computers: [AppleDiscoveredHost], wide: Bool) -> some View {
+        VStack(spacing: 10) {
+            ForEach(computers, id: \.id) { host in
+                let selected = wide && host.id == current?.id
+                let status = statuses[host.id]
+                HStack(spacing: 2) {
+                    Button { selection = host.id } label: {
+                        HStack(spacing: 12) {
+                            Image(systemName: "desktopcomputer")
+                                .font(.title3.weight(.medium)).foregroundStyle(Color.flashAction)
+                                .frame(width: 42, height: 42)
+                                .background(Color.accentColor.opacity(0.13), in: RoundedRectangle(cornerRadius: 13))
+                                .accessibilityHidden(true)
+                            VStack(alignment: .leading, spacing: 5) {
+                                Text(host.name).font(.body.weight(.semibold)).lineLimit(1)
+                                ViewThatFits(in: .horizontal) {
+                                    HStack(spacing: 6) {
+                                        HostStatus(value: status)
+                                        Text(host.address).monospacedDigit().foregroundStyle(.secondary)
+                                    }
+                                    HostStatus(value: status)
+                                }.font(.caption)
+                            }
+                            Spacer(minLength: 0)
+                        }
+                        .frame(minHeight: 46)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityHint("切换到这台电脑")
+                    .accessibilityAddTraits(selected ? .isSelected : [])
+                    Button { connect(host) } label: {
+                        Image(systemName: "play.fill").frame(width: 44, height: 44)
+                    }
+                    .disabled(status == .differentHost)
+                    .accessibilityLabel("连接\(host.name)")
+                }
+                .padding(.leading, 14).padding(.trailing, 4).padding(.vertical, 12)
+                .background(Color(uiColor: .secondarySystemGroupedBackground),
+                            in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+                .overlay(RoundedRectangle(cornerRadius: 18, style: .continuous)
+                    .strokeBorder(selected ? Color.accentColor : .clear, lineWidth: 1.6))
+                .contextMenu {
+                    Button("忘记这台电脑", role: .destructive) { forget(host) }
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var networkFeedback: some View {
+        if let feedback { Text(feedback).font(.footnote).foregroundStyle(.secondary) }
+        if statuses.values.contains(.denied), let url = URL(string: UIApplication.openSettingsURLString) {
+            Button("允许访问本地网络") { openURL(url) }.font(.callout)
+        }
+    }
+
+    @ViewBuilder
+    private var featured: some View {
+        if loading && hosts.isEmpty {
+            ProgressView("正在读取设备…").frame(maxWidth: .infinity, minHeight: 208)
+        } else {
+            let status = current.flatMap { statuses[$0.id] }
+            VStack(alignment: .leading, spacing: 0) {
+                HStack(alignment: .top) {
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text(current?.name ?? "连接你的电脑")
+                            .font(.title2.bold()).lineLimit(2).truncationMode(.middle)
+                        if let current {
+                            Text(current.address).font(.subheadline.monospacedDigit())
+                            HostStatus(value: status).font(.caption.weight(.medium))
+                                .padding(.horizontal, 10).padding(.vertical, 5)
+                                .background(Color(uiColor: .systemBackground).opacity(0.86), in: Capsule())
+                        } else {
+                            Text("在同一局域网中打开 Windows 端 FlashLink。")
+                                .font(.subheadline).frame(maxWidth: 214, alignment: .leading)
+                        }
+                    }
+                    Spacer()
+                    if let current {
+                        Menu {
+                            Button("使用新地址查找", action: add)
+                            Button("忘记这台电脑", role: .destructive) { forget(current) }
+                        } label: {
+                            Image(systemName: "ellipsis").font(.headline)
+                                .frame(width: 36, height: 36)
+                                .background(Color(uiColor: .systemBackground).opacity(0.8), in: Circle())
+                                .frame(width: 44, height: 44)
+                        }
+                        .accessibilityLabel("管理\(current.name)")
+                    }
+                }
+                Spacer(minLength: 48)
+                Button {
+                    if let current, status != .differentHost { connect(current) }
+                    else { add() }
+                } label: {
+                    HStack(spacing: 9) {
+                        if current == nil {
+                            Image(systemName: "plus")
+                            Text("添加电脑")
+                        } else if status == .differentHost {
+                            Text("重新查找")
+                            Image(systemName: "magnifyingglass")
+                        } else {
+                            Image(systemName: "play.fill").font(.subheadline)
+                            Text("进入桌面")
+                        }
+                    }
+                    .font(.body.weight(.semibold))
+                    .foregroundStyle(Color(red: 0.10, green: 0.15, blue: 0.31))
+                    .padding(.horizontal, 22).frame(minHeight: 48)
+                    .background(.white, in: Capsule())
+                }
+                .buttonStyle(.plain)
+            }
+            .padding(22)
+            .frame(maxWidth: .infinity, minHeight: 224, alignment: .leading)
+            .background(DeviceCover())
+            .clipShape(RoundedRectangle(cornerRadius: 24, style: .continuous))
+            if status == .differentHost {
+                Text("这个地址上的电脑身份已变化。请核对 Windows 端的地址后重新查找。")
+                    .font(.footnote).foregroundStyle(.secondary)
+            }
+        }
+    }
+
+    private var preferences: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            HStack {
+                Label("串流画质", systemImage: "slider.horizontal.3").font(.headline)
+                Spacer(minLength: 4)
+                Text("下次连接生效").font(.caption).foregroundStyle(.secondary)
+            }
+            Picker("串流画质", selection: $settings.quality) {
+                ForEach(AppleLANQuality.allCases, id: \.self) { quality in
+                    Text(quality.title).tag(quality)
+                }
+            }.pickerStyle(.segmented)
+            Text(settings.summary)
+                .font(.subheadline.monospacedDigit()).foregroundStyle(.secondary)
+                .frame(maxWidth: .infinity)
+            Divider()
+            Toggle(isOn: $settings.playLocalAudio) {
+                Label("电脑同时播放声音", systemImage: "speaker.wave.2")
+            }
+            .font(.body)
+            .accessibilityHint("已有其他串流时，电脑可能保留原设置")
+        }.panel()
+    }
+
+    private var utilities: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Button(action: guide) {
+                HStack {
+                    Label("操作指南", systemImage: "hand.tap")
+                    Spacer()
+                    Image(systemName: "chevron.right").font(.footnote).foregroundStyle(.secondary)
+                }.contentShape(Rectangle()).frame(minHeight: 44)
+            }.buttonStyle(.plain)
+            if previous != nil || outcome != nil { Divider() }
+            if let outcome { Text(outcome).font(.footnote).foregroundStyle(.secondary) }
+            if let previous {
+                DisclosureGroup(isExpanded: $expanded) {
+                    StreamMetrics(timeline: previous)
+                    if let release {
+                        let clean = release.isCleanlyReleased && release.callbackBridgeStatus.isVerifiedZero
+                        Label(clean ? "播放器与回调已释放" : "资源释放未确认",
+                              systemImage: clean ? "checkmark.circle" : "exclamationmark.triangle")
+                            .font(.footnote)
+                    }
+                } label: {
+                    Label("上次串流", systemImage: "waveform.path.ecg")
+                }
+            }
+        }.panel(vertical: 8)
+    }
+}
+
+private struct HostStatus: View {
+    let value: AppleLANReachability?
+
+    var body: some View {
+        HStack(spacing: 5) {
+            Circle().fill(dot).frame(width: 7, height: 7)
+            Text(title)
+        }
+    }
+
+    private var title: String {
+        switch value {
+        case .responded: return "已响应"
+        case .noResponse: return "未响应"
+        case .differentHost: return "身份变化"
+        case .denied: return "无权限"
+        case nil: return "已配对"
+        }
+    }
+
+    private var dot: Color {
+        switch value {
+        case .responded: return .green
+        case .denied, .differentHost: return .orange
+        case .noResponse, nil: return .secondary
+        }
+    }
+}
+
+extension AppleLANQuality {
+    var title: String {
+        switch self {
+        case .economy: return "流畅"
+        case .balanced: return "均衡"
+        case .clarity: return "清晰"
+        }
+    }
+}
+
+extension AppleLANStreamSettings {
+    var summary: String {
+        "\(height)p  ·  \(fps) FPS  ·  \(bitrateKbps / 1000) Mbps"
+    }
+}
+
+extension Color {
+    static let flashAction = Color(red: 0.17, green: 0.39, blue: 0.81)
+}
+
+extension View {
+    func panel(vertical: CGFloat = 18) -> some View {
+        frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.horizontal, 18).padding(.vertical, vertical)
+            .background(Color(uiColor: .secondarySystemGroupedBackground),
+                        in: RoundedRectangle(cornerRadius: 20, style: .continuous))
+    }
+}

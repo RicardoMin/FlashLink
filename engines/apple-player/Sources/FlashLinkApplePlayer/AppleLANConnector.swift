@@ -33,6 +33,7 @@ public enum AppleLANConnector {
     /// after the grant is stored, even if starting the desktop takes longer.
     public static func prepare(
         host: AppleDiscoveredHost, requestID: Int64, attempt: Int64, pairing: Bool,
+        settings: AppleLANStreamSettings = .init(),
         onCode: @escaping @Sendable (String?) -> Void
     ) async throws -> AppleLANLaunch {
         try Task.checkCancellation()
@@ -43,7 +44,8 @@ public enum AppleLANConnector {
         let device = "Mac"
         #endif
         let operation = LANPreparation(
-            host: host, request: requestID, attempt: attempt, pairing: pairing, onCode: onCode
+            host: host, request: requestID, attempt: attempt, pairing: pairing,
+            settings: settings, onCode: onCode
         )
         // Blocking GameStream I/O must not occupy the main actor or a cooperative executor.
         let launch: AppleLANLaunch = try await withTaskCancellationHandler {
@@ -63,6 +65,33 @@ public enum AppleLANConnector {
     private static func checkedID(_ host: AppleDiscoveredHost) throws -> String {
         guard LANKeychain.validID(host.id) else { throw LANFailure.invalid }
         return host.id
+    }
+
+    static func requestData(
+        host: AppleDiscoveredHost, pairing: Bool, device: String, settings: AppleLANStreamSettings
+    ) throws -> Data {
+        struct Request: Encodable {
+            let id: String
+            let address: String
+            let port: UInt16
+            let pairing: Bool
+            let device_name: String
+            let settings: AppleLANStreamSettings
+        }
+        return try JSONEncoder().encode(Request(
+            id: host.id, address: host.address, port: host.port, pairing: pairing,
+            device_name: device, settings: settings
+        ))
+    }
+
+    static func verifiedLaunch(
+        data: Data, host: AppleDiscoveredHost, settings: AppleLANStreamSettings
+    ) throws -> AppleLANLaunch {
+        guard let launch = try? AppleLANLaunch(data: data, expectedSettings: settings),
+              launch.address == host.address else {
+            throw LANFailure.protocolError
+        }
+        return launch
     }
 }
 
@@ -273,6 +302,7 @@ private final class LANPreparation: @unchecked Sendable {
     let request: Int64
     let attempt: Int64
     let pairing: Bool
+    let settings: AppleLANStreamSettings
     let onCode: @Sendable (String?) -> Void
     private let store = LANKeychain()
     private let lock = NSLock()
@@ -281,11 +311,13 @@ private final class LANPreparation: @unchecked Sendable {
     private var pendingIdentity: Data?
 
     init(host: AppleDiscoveredHost, request: Int64, attempt: Int64, pairing: Bool,
+         settings: AppleLANStreamSettings,
          onCode: @escaping @Sendable (String?) -> Void) {
         self.host = host
         self.request = request
         self.attempt = attempt
         self.pairing = pairing
+        self.settings = settings
         self.onCode = onCode
     }
 
@@ -303,10 +335,9 @@ private final class LANPreparation: @unchecked Sendable {
         let credentials = try store.credentials(id: host.id, pairing: pairing)
         if pairing { pendingIdentity = credentials.identity }
         defer { pendingIdentity = nil }
-        let input = try JSONSerialization.data(withJSONObject: [
-            "id": host.id, "address": host.address, "port": host.port,
-            "pairing": pairing, "device_name": device
-        ] as [String: Any])
+        let input = try AppleLANConnector.requestData(
+            host: host, pairing: pairing, device: device, settings: settings
+        )
         try checkCancellation()
         var output = Data(count: 8192)
         defer { output.resetBytes(in: 0..<8192) }
@@ -329,11 +360,10 @@ private final class LANPreparation: @unchecked Sendable {
         }
         try checkCancellation()
         guard size > 0 else { throw LANFailure.from(size) }
-        guard Int(size) <= output.count,
-              let launch = try? AppleLANLaunch(data: output.prefix(Int(size))), launch.address == host.address else {
-            throw LANFailure.protocolError
-        }
-        return launch
+        guard Int(size) <= output.count else { throw LANFailure.protocolError }
+        return try AppleLANConnector.verifiedLaunch(
+            data: output.prefix(Int(size)), host: host, settings: settings
+        )
     }
 
     private func notify(_ kind: Int32, _ data: Data) -> Int32 {

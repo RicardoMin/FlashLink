@@ -1,0 +1,196 @@
+// SPDX-License-Identifier: GPL-3.0-only
+
+import CoreGraphics
+@testable import FlashLinkApplePlayer
+import Foundation
+import XCTest
+#if canImport(UIKit)
+import AVFoundation
+import UIKit
+#endif
+
+final class ApplePointerAdapterTests: XCTestCase {
+    private enum Event: Equatable {
+        case position(Int16, Int16)
+        case button(RemoteMouseButton, Bool)
+        case vertical(Int16)
+        case horizontal(Int16)
+    }
+
+    // Synchronous test sink. No networking, system mouse, or simulated UIKit contacts.
+    private final class Sink: StreamingInputForwarding, @unchecked Sendable {
+        var events: [Event] = []
+        var rejectDown = false
+
+        func sendMousePosition(x: Int16, y: Int16, referenceWidth: Int16, referenceHeight: Int16) -> Int32 {
+            events.append(.position(x, y))
+            return 0
+        }
+        func sendMouseButton(pressed: Bool, button: RemoteMouseButton) -> Int32 {
+            events.append(.button(button, pressed))
+            return pressed && rejectDown ? -1 : 0
+        }
+        func sendHighResScroll(vertical: Int16) -> Int32 {
+            events.append(.vertical(vertical))
+            return 0
+        }
+        func sendHighResHScroll(horizontal: Int16) -> Int32 {
+            events.append(.horizontal(horizontal))
+            return 0
+        }
+        func sendMouseMove(deltaX: Int16, deltaY: Int16) -> Int32 {
+            XCTFail("System pointers use absolute coordinates")
+            return -1
+        }
+        func sendTouchEvent(eventType: UInt8, pointerId: UInt32, x: Float, y: Float, pressure: Float,
+                            contactAreaMajor: Float, contactAreaMinor: Float, rotation: UInt16) -> Int32 {
+            XCTFail("An indirect pointer must not generate native touches")
+            return -1
+        }
+        func sendKeyboardEvent(keyCode: Int16, pressed: Bool, modifiers: RemoteKeyModifiers, flags: Int8) -> Int32 { 0 }
+        func sendUtf8Text(_ text: String) -> Int32 { 0 }
+        func sendMultiControllerEvent(controllerNumber: Int16, activeGamepadMask: Int16,
+                                      state: RemoteGamepadState) -> Int32 { 0 }
+        func hostFeatureFlags() -> UInt32 { 0 }
+    }
+
+    private let first = ObjectIdentifier(ApplePointerAdapter.self)
+    private let second = ObjectIdentifier(ApplePointerAdapterTests.self)
+    private let center = CGPoint(x: 100, y: 100)
+
+    private func makePointer() -> (ApplePointerAdapter, AppleInputController, Sink) {
+        let sink = Sink()
+        let mapper = VideoCoordinateMapper(layout: VideoViewportLayout(
+            containerSize: CGSize(width: 200, height: 200), videoSize: CGSize(width: 200, height: 100)
+        ))
+        let input = AppleInputController(coordinateMapper: mapper, forwarder: sink)
+        input.setInputEnabled(true)
+        return (ApplePointerAdapter(input: input), input, sink)
+    }
+
+    func testHoverAndSecondaryDragReleaseAcrossBlackBar() {
+        let (pointer, input, sink) = makePointer()
+        pointer.hover(at: CGPoint(x: 0, y: 50))
+        pointer.begin(first, button: .right, at: center)
+        pointer.hover(at: CGPoint(x: 10, y: 60))
+        pointer.move(first, to: CGPoint(x: 200, y: 150))
+        pointer.end(first, at: CGPoint(x: 200, y: 170))
+        pointer.end(first, at: center)
+        XCTAssertEqual(sink.events, [
+            .position(0, 0), .position(100, 50), .button(.right, true),
+            .position(199, 99), .position(199, 99), .button(.right, false)
+        ])
+        XCTAssertFalse(input.hasHeldInputs)
+    }
+
+    func testBlackBarDoesNotAcquirePointerWhenDraggingIntoVideo() {
+        let (pointer, _, sink) = makePointer()
+        let bar = CGPoint(x: 90, y: 40)
+        pointer.hover(at: bar)
+        pointer.begin(first, button: .left, at: bar)
+        pointer.move(first, to: center)
+        pointer.end(first, at: center)
+        pointer.beginScroll(at: bar)
+        pointer.scroll(by: CGPoint(x: 0, y: 3), discrete: true, configuration: .init())
+        pointer.begin(second, button: nil, at: center)
+        pointer.end(second, at: center)
+        XCTAssertTrue(sink.events.isEmpty)
+    }
+
+    func testZoomedDragClampsToVisiblePartOfDesktop() {
+        let (pointer, input, sink) = makePointer()
+        _ = input.coordinateMapper.updateZoomTransform(.init(scale: 2, translation: CGPoint(x: -100, y: -50)))
+        pointer.begin(first, button: .left, at: .zero)
+        pointer.move(first, to: CGPoint(x: -70, y: 100))
+        pointer.end(first, at: CGPoint(x: 310, y: 280))
+        XCTAssertEqual(sink.events, [
+            .position(50, 0), .button(.left, true), .position(50, 50),
+            .position(149, 99), .button(.left, false)
+        ])
+    }
+
+    func testCancelReleasesOnceAndStaleUpCannotEndNextDrag() {
+        let (pointer, input, sink) = makePointer()
+        pointer.begin(first, button: .left, at: center)
+        pointer.cancel()
+        input.releaseAllInputs()
+        pointer.begin(second, button: .left, at: center)
+        pointer.move(first, to: CGPoint(x: 30, y: 60))
+        pointer.end(first, at: center)
+        XCTAssertTrue(input.hasHeldInputs)
+        input.setInputEnabled(false)
+        pointer.cancel()
+        pointer.hover(at: center)
+        pointer.begin(first, button: .right, at: center)
+        XCTAssertFalse(pointer.isTracking)
+        XCTAssertFalse(input.hasHeldInputs)
+        let once: [Event] = [.position(100, 50), .button(.left, true), .button(.left, false)]
+        XCTAssertEqual(sink.events, once + once)
+    }
+
+    func testRejectedPressAndExistingGestureDoNotSendExtraUp() {
+        let (pointer, input, sink) = makePointer()
+        sink.rejectDown = true
+        pointer.begin(first, button: .left, at: center)
+        pointer.move(first, to: center)
+        pointer.end(first, at: center)
+        XCTAssertFalse(input.hasHeldInputs)
+        sink.rejectDown = false
+        input.handleMouseButton(.left, pressed: true)
+        pointer.begin(second, button: .left, at: center)
+        pointer.cancel()
+        XCTAssertTrue(input.hasHeldInputs)
+        input.releaseAllInputs()
+        XCTAssertEqual(sink.events, [
+            .position(100, 50), .button(.left, true), .button(.left, true), .button(.left, false)
+        ])
+    }
+
+    func testDiscreteWheelAndFractionalTrackpadScrollStopOnCancel() {
+        let (pointer, _, sink) = makePointer()
+        let sample = CGPoint(x: -0.2, y: 0.2)
+        pointer.beginScroll(at: center)
+        pointer.scroll(by: sample, discrete: false, configuration: .init())
+        pointer.scroll(by: sample, discrete: false, configuration: .init())
+        pointer.cancel()
+        pointer.scroll(by: sample, discrete: true, configuration: .init())
+        pointer.beginScroll(at: center)
+        pointer.scroll(by: sample, discrete: false, configuration: .init())
+        pointer.endScroll()
+        pointer.beginScroll(at: center)
+        pointer.scroll(by: CGPoint(x: 8, y: -31), discrete: true, configuration: .init())
+        pointer.scroll(by: .zero, discrete: true, configuration: .init())
+        XCTAssertEqual(sink.events, [
+            .position(100, 50), .vertical(1), .horizontal(1),
+            .position(100, 50), .position(100, 50), .vertical(-120), .horizontal(-120)
+        ])
+    }
+
+    #if canImport(UIKit)
+    func testHostInstallsPointerWithoutEnablingFingerPan() async {
+        await MainActor.run {
+            let input = AppleInputController(forwarder: Sink())
+            input.setInputEnabled(true)
+            let view = DisplayLayerHostUIView(
+                displayLayer: AVSampleBufferDisplayLayer(),
+                inputController: input
+            )
+            let recognizers = view.gestureRecognizers ?? []
+            let pans = recognizers.compactMap { $0 as? UIPanGestureRecognizer }
+            XCTAssertTrue(pans.contains { $0.allowedScrollTypesMask == .discrete })
+            XCTAssertTrue(pans.contains { $0.allowedScrollTypesMask == .continuous })
+            XCTAssertTrue(pans.allSatisfy { !$0.cancelsTouchesInView && $0.delegate != nil })
+            let hover = recognizers.compactMap { $0 as? UIHoverGestureRecognizer }.first
+            XCTAssertEqual(hover?.allowedTouchTypes, [NSNumber(value: UITouch.TouchType.indirectPointer.rawValue)])
+            input.handleMouseButton(.left, pressed: true)
+            XCTAssertTrue(input.hasHeldInputs)
+            view.interactionMode = .trackpad
+            XCTAssertFalse(input.hasHeldInputs)
+            input.handleMouseButton(.right, pressed: true)
+            view.allowsRemoteInput = false
+            XCTAssertFalse(input.hasHeldInputs)
+            XCTAssertFalse(view.isUserInteractionEnabled)
+        }
+    }
+    #endif
+}

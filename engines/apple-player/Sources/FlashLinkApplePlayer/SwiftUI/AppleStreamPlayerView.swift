@@ -7,6 +7,14 @@ import SwiftUI
 #if canImport(UIKit)
 import UIKit
 
+/// A pan recognizer normally also consumes finger drags and mouse clicks.
+/// Accept only non-touch scroll events, leaving both contact paths untouched.
+private final class PointerScrollFilter: NSObject, UIGestureRecognizerDelegate {
+    func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldReceive event: UIEvent) -> Bool {
+        event.type == .scroll
+    }
+}
+
 /// UIKit host view hosting `AVSampleBufferDisplayLayer`, updating `VideoCoordinateMapper`
 /// on every layout/rotation change, recognizing direct-touch / trackpad / pinch-zoom / scroll
 /// gestures via `MobileTouchGestureEngine`, and hosting an IME-safe hidden on-screen keyboard
@@ -15,6 +23,8 @@ public final class DisplayLayerHostUIView: UIView {
     private let displayLayer: AVSampleBufferDisplayLayer
     private let inputController: AppleInputController?
     private let gestureEngine: MobileTouchGestureEngine?
+    private let pointer: ApplePointerAdapter?
+    private let pointerScrollFilter = PointerScrollFilter()
     private let keyboardBridge: VirtualKeyboardBridge?
     private let onMappedTouch: ((MappedVideoPoint) -> Void)?
     private let onViewportTransformChanged: ((VideoViewportTransform) -> Void)?
@@ -59,9 +69,11 @@ public final class DisplayLayerHostUIView: UIView {
                 configuration: gestureConfiguration
             )
             self.gestureEngine = engine
+            self.pointer = ApplePointerAdapter(input: inputController)
             self.keyboardBridge = VirtualKeyboardBridge(inputController: inputController)
         } else {
             self.gestureEngine = nil
+            self.pointer = nil
             self.keyboardBridge = nil
         }
 
@@ -73,6 +85,7 @@ public final class DisplayLayerHostUIView: UIView {
 
         feedbackProxy.owner = self
         gestureEngine?.feedbackDelegate = feedbackProxy
+        if pointer != nil { setupPointerInput() }
         setupKeyboardInputIfNeeded()
     }
 
@@ -136,6 +149,7 @@ public final class DisplayLayerHostUIView: UIView {
     public func cancelActiveInputs() {
         cancelLongPressTimer()
         touchPointerIds.removeAll()
+        pointer?.cancel()
         gestureEngine?.cancelAllGestures()
         keyboardBridge?.releaseLatchedModifiers()
         inputController?.releaseAllInputs()
@@ -143,10 +157,29 @@ public final class DisplayLayerHostUIView: UIView {
 
     public override func willMove(toWindow newWindow: UIWindow?) {
         super.willMove(toWindow: newWindow)
-        if newWindow == nil {
+        if let window, window !== newWindow {
+            NotificationCenter.default.removeObserver(self, name: UIWindow.didResignKeyNotification, object: window)
+            NotificationCenter.default.removeObserver(self, name: UIScene.willDeactivateNotification, object: window.windowScene)
             hideOnScreenKeyboard()
             cancelActiveInputs()
         }
+    }
+
+    public override func didMoveToWindow() {
+        super.didMoveToWindow()
+        guard let window, pointer != nil else { return }
+        // A Stage Manager window can lose key status while its scene remains active.
+        let center = NotificationCenter.default
+        center.addObserver(self, selector: #selector(lostInputFocus(_:)),
+                           name: UIWindow.didResignKeyNotification, object: window)
+        if let scene = window.windowScene {
+            center.addObserver(self, selector: #selector(lostInputFocus(_:)),
+                               name: UIScene.willDeactivateNotification, object: scene)
+        }
+    }
+
+    @objc private func lostInputFocus(_ notification: Notification) {
+        cancelActiveInputs()
     }
 
     public override func layoutSubviews() {
@@ -171,6 +204,18 @@ public final class DisplayLayerHostUIView: UIView {
         let now = ProcessInfo.processInfo.systemUptime
         for touch in touches {
             let key = ObjectIdentifier(touch)
+            if touch.type == .indirectPointer {
+                guard acceptsPointerInput else { continue }
+                let mask = event?.buttonMask ?? []
+                let button: RemoteMouseButton? = mask.contains(.secondary) ? .right :
+                    (mask.contains(.primary) ? .left : nil)
+                pointer?.begin(key, button: button, at: touch.location(in: self))
+                continue
+            }
+            // The first contact owns the cursor until it ends. Never let a
+            // simulated left drag and a physical button release each other.
+            guard pointer?.isTracking != true else { continue }
+            pointer?.endScroll()
             let pointerId = nextPointerId
             nextPointerId &+= 1
             if nextPointerId == 0 { nextPointerId = 1 }
@@ -189,9 +234,14 @@ public final class DisplayLayerHostUIView: UIView {
         updates.reserveCapacity(touches.count)
         for touch in touches {
             let key = ObjectIdentifier(touch)
+            if touch.type == .indirectPointer {
+                if acceptsPointerInput { pointer?.move(key, to: touch.location(in: self)) }
+                continue
+            }
             guard let pointerId = touchPointerIds[key] else { continue }
             updates.append((id: pointerId, point: touch.location(in: self)))
         }
+        guard !updates.isEmpty else { return }
         gestureEngine.touchesMoved(updates, timestamp: now)
         syncLongPressTimer()
     }
@@ -209,6 +259,11 @@ public final class DisplayLayerHostUIView: UIView {
         let now = ProcessInfo.processInfo.systemUptime
         for touch in touches {
             let key = ObjectIdentifier(touch)
+            if touch.type == .indirectPointer {
+                let point: CGPoint? = cancelled || !acceptsPointerInput ? nil : touch.location(in: self)
+                pointer?.end(key, at: point)
+                continue
+            }
             guard let pointerId = touchPointerIds.removeValue(forKey: key) else { continue }
             let loc = touch.location(in: self)
             if cancelled {
@@ -218,6 +273,50 @@ public final class DisplayLayerHostUIView: UIView {
             }
         }
         syncLongPressTimer()
+    }
+
+    private var acceptsPointerInput: Bool {
+        allowsRemoteInput && touchPointerIds.isEmpty && window?.isKeyWindow == true &&
+            window?.windowScene?.activationState == .foregroundActive
+    }
+
+    private func setupPointerInput() {
+        let hover = UIHoverGestureRecognizer(target: self, action: #selector(pointerHovered(_:)))
+        hover.allowedTouchTypes = [NSNumber(value: UITouch.TouchType.indirectPointer.rawValue)]
+        hover.cancelsTouchesInView = false
+        addGestureRecognizer(hover)
+
+        for type in [UIScrollTypeMask.continuous, .discrete] {
+            let pan = UIPanGestureRecognizer(target: self, action: #selector(pointerScrolled(_:)))
+            pan.delegate = pointerScrollFilter
+            pan.allowedScrollTypesMask = type
+            pan.cancelsTouchesInView = false
+            addGestureRecognizer(pan)
+        }
+    }
+
+    @objc private func pointerHovered(_ gesture: UIHoverGestureRecognizer) {
+        guard acceptsPointerInput, gesture.buttonMask.isEmpty,
+              gesture.state == .began || gesture.state == .changed else { return }
+        pointer?.hover(at: gesture.location(in: self))
+    }
+
+    @objc private func pointerScrolled(_ gesture: UIPanGestureRecognizer) {
+        guard let pointer else { return }
+        guard acceptsPointerInput else { pointer.endScroll(); return }
+        switch gesture.state {
+        case .began, .changed, .ended:
+            // A scroll event has no UITouch. Use the gesture's location, never
+            // location(ofTouch:in:), and consume each translation only once.
+            if gesture.state == .began { pointer.beginScroll(at: gesture.location(in: self)) }
+            let delta = gesture.translation(in: self)
+            gesture.setTranslation(.zero, in: self)
+            pointer.scroll(by: delta, discrete: gesture.allowedScrollTypesMask == .discrete,
+                           configuration: gestureConfiguration)
+            if gesture.state == .ended { pointer.endScroll() }
+        default:
+            pointer.endScroll()
+        }
     }
 
     private func setupKeyboardInputIfNeeded() {

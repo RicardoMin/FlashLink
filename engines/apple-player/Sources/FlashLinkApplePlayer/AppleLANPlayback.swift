@@ -29,6 +29,7 @@ public final class AppleLANPlayback: ObservableObject {
     private var isInBackground = false
     private var isInactive = false
     private var pendingResumes = 0
+    private var firstFrameHandler: (@MainActor () -> Void)?
 
     public init(player: AppleStreamPlayer, clock: MonotonicClock = SystemMonotonicClock()) {
         self.player = player
@@ -49,7 +50,10 @@ public final class AppleLANPlayback: ObservableObject {
         return (next, generation)
     }
 
-    public func connect(to host: AppleDiscoveredHost, pairing: Bool) async throws {
+    public func connect(
+        to host: AppleDiscoveredHost, pairing: Bool, settings: AppleLANStreamSettings = .init(),
+        onFirstFrame: (@MainActor () -> Void)? = nil
+    ) async throws {
         try Task.checkCancellation()
         let (next, generation) = try begin(host: host.address)
         let request = next.requestId
@@ -62,7 +66,7 @@ public final class AppleLANPlayback: ObservableObject {
         }
         let operation = Task {
             try await AppleLANConnector.prepare(
-                host: host, requestID: request, attempt: generation, pairing: pairing
+                host: host, requestID: request, attempt: generation, pairing: pairing, settings: settings
             ) { [weak self] code in
                 DispatchQueue.main.async { [weak self] in
                     guard let self, self.preparingRequest == request else { return }
@@ -80,7 +84,7 @@ public final class AppleLANPlayback: ObservableObject {
             }
             try Task.checkCancellation()
             guard !operation.isCancelled else { throw CancellationError() }
-            try start(launch, session: next, generation: generation)
+            try start(launch, session: next, generation: generation, onFirstFrame: onFirstFrame)
         } catch {
             next.cancel(attempt: generation, nowMs: Int64(clock.nowNanoseconds() / 1_000_000))
             next.releaseSeat(failed: true)
@@ -88,17 +92,20 @@ public final class AppleLANPlayback: ObservableObject {
         }
     }
 
-    public func start(_ launch: AppleLANLaunch) throws {
+    public func start(_ launch: AppleLANLaunch, onFirstFrame: (@MainActor () -> Void)? = nil) throws {
         let (next, generation) = try begin(host: launch.address)
         do {
-            try start(launch, session: next, generation: generation)
+            try start(launch, session: next, generation: generation, onFirstFrame: onFirstFrame)
         } catch {
             next.releaseSeat(failed: true)
             throw error
         }
     }
 
-    private func start(_ launch: AppleLANLaunch, session next: AppleClientSession, generation: Int64) throws {
+    private func start(
+        _ launch: AppleLANLaunch, session next: AppleClientSession, generation: Int64,
+        onFirstFrame: (@MainActor () -> Void)?
+    ) throws {
         let request = next.requestId
 
         // The adapter invokes both observers on the player's serialized event
@@ -126,6 +133,9 @@ public final class AppleLANPlayback: ObservableObject {
         ) { launch.parameters(attemptId: $0) }
         _ = player.inputController.coordinateMapper.resetZoom()
         session = next
+        // Bind success to this session even if the device view is covered by
+        // the player. Foreground resumes must not repeat the address update.
+        firstFrameHandler = onFirstFrame
         lastTimeline = nil
         lastFailure = nil
         timedOut = false
@@ -192,6 +202,9 @@ public final class AppleLANPlayback: ObservableObject {
         guard !isInBackground, pendingResumes == 0, phase != .stopping else { return }
         waitTask?.cancel()
         phase = .playing
+        let presented = firstFrameHandler
+        firstFrameHandler = nil
+        presented?()
     }
 
     private func handle(_ event: PlayerEvent) {
@@ -217,6 +230,7 @@ public final class AppleLANPlayback: ObservableObject {
             waitTask?.cancel()
             phase = .stopping
         case let .attemptFinished(_, _, reason, _):
+            firstFrameHandler = nil
             waitTask?.cancel()
             waitTask = nil
             switch reason {
