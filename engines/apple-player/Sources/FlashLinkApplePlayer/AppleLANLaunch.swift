@@ -1,0 +1,133 @@
+// SPDX-License-Identifier: GPL-3.0-only
+
+import Foundation
+
+/// Ephemeral parameters from the Rust GameStream launch/resume (crates/client/src/lan_ffi.rs).
+/// Keep this value only for the current attempt. Never persist or log the source JSON.
+public struct AppleLANLaunch: Sendable, CustomStringConvertible, CustomReflectable {
+    public let address: String
+    private let template: AppleStreamLaunchParameters
+
+    public var description: String { "AppleLANLaunch(<redacted>)" }
+    public var customMirror: Mirror { Mirror(self, unlabeledChildren: EmptyCollection<Any>()) }
+
+    public init(json: String) throws {
+        guard json.utf8.count <= 8192 else { throw InvalidLaunch.json }
+        try self.init(data: Data(json.utf8))
+    }
+
+    init(data: Data) throws {
+        // Bound the one-shot handoff and never forward Foundation errors containing input.
+        guard data.count <= 8192,
+              let payload = try? JSONDecoder().decode(Payload.self, from: data) else {
+            throw InvalidLaunch.json
+        }
+        guard AppleLANDiscovery.isPrivateIPv4(payload.address),
+              (payload.port_offset ?? 0) == 0, payload.watch_direct != true else {
+            throw InvalidLaunch.address
+        }
+        guard Self.isLocalRTSPURL(payload.rtsp_url, address: payload.address) else {
+            throw InvalidLaunch.rtsp
+        }
+        guard payload.aes_key_hex.utf8.count == 32,
+              payload.aes_key_hex.allSatisfy({ $0.isASCII && $0.isHexDigit }),
+              let key = AppleStreamLaunchParameters.decodeHex16(payload.aes_key_hex) else {
+            throw InvalidLaunch.key
+        }
+
+        let width = payload.width ?? 1920
+        let height = payload.height ?? 1080
+        let fps = payload.fps ?? 60
+        let bitrate = payload.bitrate_kbps ?? 15_000
+        // Match the Windows ClientStreamSettings LAN bounds.
+        guard (640...3840).contains(width), (480...2160).contains(height),
+              [30, 60, 90, 120, 144].contains(fps), (2000...80_000).contains(bitrate) else {
+            throw InvalidLaunch.video
+        }
+
+        // Match parse_server_info in crates/client/src/gamestream.rs. Preserve all
+        // host capabilities, but advertise only H.264 in the player's format mask.
+        let appVersion = payload.app_version ?? AppleStreamLaunchParameters.defaultSunshineAppVersion
+        let gfeVersion = payload.gfe_version ?? "3.23.0.74"
+        let codecs = payload.server_codec_mode_support ?? 0x03
+        let h264Mode: Int32 = 0x00001 // SCM_H264 in engines/client-core/src/Limelight.h
+        guard Self.isVersion(appVersion, sunshine: true), Self.isVersion(gfeVersion, sunshine: false),
+              codecs > 0, codecs & h264Mode != 0 else {
+            throw InvalidLaunch.host
+        }
+        address = payload.address
+        template = AppleStreamLaunchParameters(
+            attemptId: 1, address: payload.address, appVersion: appVersion, gfeVersion: gfeVersion,
+            rtspSessionURL: payload.rtsp_url, serverCodecModeSupport: codecs,
+            width: width, height: height, fps: fps, bitrateKbps: bitrate,
+            codec: .h264, remoteInputAesKey: key,
+            remoteInputAesIv: AppleStreamLaunchParameters.makeAesIv(rikeyId: payload.aes_iv_u32)
+        )
+    }
+
+    /// Use only the attempt ID allocated by ApplePlayerSessionAdapter.
+    public func parameters(attemptId: UInt64) -> AppleStreamLaunchParameters {
+        var parameters = template
+        parameters.attemptId = attemptId
+        return parameters
+    }
+
+    // Rust lan_ffi::prepare emits the GameStream subset of the Windows PlayerLaunchPayload.
+    // Only the Windows handoff includes port_offset and watch_direct. Neither may
+    // redirect a LAN session to a tunnel. Windows-only UI fields are discarded.
+    private struct Payload: Decodable {
+        let address: String
+        let rtsp_url: String
+        let aes_key_hex: String
+        let aes_iv_u32: UInt32
+        let port_offset: Int32?
+        let watch_direct: Bool?
+        let app_version: String?
+        let gfe_version: String?
+        let server_codec_mode_support: Int32?
+        let width: Int32?
+        let height: Int32?
+        let fps: Int32?
+        let bitrate_kbps: Int32?
+    }
+
+    private static func isLocalRTSPURL(_ url: String, address: String) -> Bool {
+        // The C core reads the port after the final colon and detects encryption
+        // by literal scheme. Validate the original bytes without URL normalization.
+        let parts = url.split(separator: ":", omittingEmptySubsequences: false)
+        guard parts.count == 3, parts[0] == "rtsp" || parts[0] == "rtspenc",
+              parts[1] == "//" + address else { return false }
+        let tail = parts[2].split(separator: "/", maxSplits: 1, omittingEmptySubsequences: false)
+        guard let number = tail.first, let port = UInt16(number),
+              port >= 1024, String(port) == number else { return false }
+        return tail.count == 1 || tail[1].isEmpty || tail[1] == "session"
+    }
+
+    private static func isVersion(_ version: String, sunshine: Bool) -> Bool {
+        let fields = version.split(separator: ".", omittingEmptySubsequences: false)
+        guard fields.count == 4 else { return false }
+        // The C core's IS_SUNSHINE() checks for a negative fourth component.
+        if sunshine {
+            guard let suffix = Int32(fields[3]), suffix < 0, String(suffix) == fields[3] else { return false }
+        }
+        return fields.prefix(sunshine ? 3 : 4).allSatisfy { field in
+            guard let value = UInt16(field) else { return false }
+            return String(value) == field
+        }
+    }
+
+    private enum InvalidLaunch: LocalizedError {
+        case json, address, rtsp, key, video, host
+
+        var errorDescription: String? {
+            switch self {
+            case .json: return "请检查会话 JSON 的格式、必填字段和数值范围。"
+            case .address: return "仅支持局域网私有 IPv4 地址和零端口偏移。"
+            case .rtsp: return "RTSP 地址需指向同一台电脑，并包含有效的端口。"
+            case .key: return "会话密钥应为 32 个十六进制字符。"
+            case .video: return "分辨率、帧率或码率超出 Windows 直连设置范围。"
+            case .host: return "请检查 Windows 主机版本和 H.264 支持。"
+            }
+        }
+    }
+}

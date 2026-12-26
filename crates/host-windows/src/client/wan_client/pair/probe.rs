@@ -112,10 +112,8 @@ fn windows_pair_code_probe() {
     if matches!(case.as_str(), "authorize" | "relay") {
         // The control listener is the real host implementation. Validate its
         // pinned TLS acknowledgement before the fixture can grant access.
-        let certificate = crate::client::gamestream::send_consent_request(
-            &identity,
-            "127.0.0.1",
-            local,
+        let gs = crate::client::gamestream::GameStreamClient::new(&identity, "127.0.0.1", local, None);
+        let certificate = gs.send_consent_request(
             &host.host_id,
             &crate::client::gamestream::random_hex(16).unwrap(),
             &crate::client::random_pin().unwrap(),

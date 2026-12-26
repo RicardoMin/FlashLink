@@ -169,6 +169,7 @@ jobs:
           persist-credentials: false
           fetch-depth: 2
           sparse-checkout: |
+            apps/ios
             crates
             engines/apple-player
             engines/client-core
@@ -203,18 +204,22 @@ jobs:
           cmp -s crates/client/include/flashlink_client.h engines/apple-player/Sources/CFlashLinkClientCore/include/FlashLinkRustClient.h
           swift package --package-path engines/apple-player dump-package > /dev/null
           # Compare the merge result to its first parent, including earlier PR commits.
-          if git diff --quiet HEAD^1 HEAD -- crates/client crates/device engines/apple-player engines/client-core .github/workflows/development.yml .gitattributes; then
-            echo "Apple player, Rust client core, and shared C core unchanged"
+          if git diff --quiet HEAD^1 HEAD -- apps/ios crates/client crates/device engines/apple-player engines/client-core .github/workflows/development.yml .gitattributes; then
+            echo "iOS app, Apple player, Rust client core, and shared C core unchanged"
             exit 0
           fi
+          plutil -lint apps/ios/FlashLink/Info.plist apps/ios/FlashLink.xcodeproj/project.pbxproj
           engines/apple-player/scripts/build-client-core.sh --target host --crypto mbedtls --run-core-tests
           cd engines/apple-player
           swift test
-          # Include UIKit-only branches without linking two more client-core slices.
+          # Check the app against the iOS player module without linking two more native slices.
+          ios_flags=(-parse-as-library -swift-version 5 -target arm64-apple-ios16.0
+                     -sdk "$(xcrun --sdk iphoneos --show-sdk-path)" -I Sources/CFlashLinkClientCore/include)
           find Sources/FlashLinkApplePlayer -name '*.swift' -print0 | xargs -0 xcrun --sdk iphoneos swiftc \
-            -typecheck -parse-as-library -module-name FlashLinkApplePlayer -swift-version 5 \
-            -target arm64-apple-ios16.0 -sdk "$(xcrun --sdk iphoneos --show-sdk-path)" \
-            -I Sources/CFlashLinkClientCore/include
+            "${ios_flags[@]}" -module-name FlashLinkApplePlayer -emit-module \
+            -emit-module-path "$RUNNER_TEMP/FlashLinkApplePlayer.swiftmodule"
+          find ../../apps/ios/FlashLink -name '*.swift' -print0 | xargs -0 xcrun --sdk iphoneos swiftc \
+            "${ios_flags[@]}" -I "$RUNNER_TEMP" -module-name FlashLink -D DEBUG -typecheck
 
   apple-player:
     name: Apple player
@@ -226,6 +231,7 @@ jobs:
         with:
           persist-credentials: false
           sparse-checkout: |
+            apps/ios
             crates
             engines/client-core
             engines/apple-player
@@ -259,4 +265,12 @@ jobs:
             -scheme FlashLinkApplePlayer \
             -destination 'generic/platform=iOS Simulator' \
             IPHONEOS_DEPLOYMENT_TARGET=16.0 \
+            ARCHS=arm64 \
             CODE_SIGNING_ALLOWED=NO
+      - name: Build the unsigned iPhone and iPad app for device and simulator
+        working-directory: apps/ios
+        run: |
+          xcodebuild build -project FlashLink.xcodeproj -scheme FlashLink -configuration Release \
+            -destination 'generic/platform=iOS' CODE_SIGNING_ALLOWED=NO
+          xcodebuild build -project FlashLink.xcodeproj -scheme FlashLink -configuration Debug \
+            -destination 'generic/platform=iOS Simulator' ARCHS=arm64 CODE_SIGNING_ALLOWED=NO

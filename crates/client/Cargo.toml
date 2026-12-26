@@ -6,17 +6,25 @@ license.workspace = true
 publish = false
 
 [features]
+gamestream = ["dep:aes", "dep:base64", "dep:getrandom", "dep:rsa", "dep:rustls", "dep:serde", "dep:serde_json"]
 native-ice = ["flashlink-wan-tunnel/native-ice"]
 
 [lib]
 crate-type = ["cdylib", "staticlib", "rlib"]
 
 [dependencies]
+aes = { version = "0.8", optional = true }
+base64 = { version = "0.22.1", optional = true }
 flashlink-device = { path = "../device" }
 # Also used by the host JVM session adapter in debug builds.
 jni = { version = "0.21.1", default-features = false }
 flashlink-wan-signaling = { path = "../wan-signaling" }
 flashlink-wan-tunnel = { path = "../wan-tunnel" }
+getrandom = { version = "0.3.4", optional = true }
+rsa = { version = "0.9", features = ["sha2", "pem"], optional = true }
+rustls = { version = "0.23.35", default-features = false, features = ["std", "ring", "tls12"], optional = true }
+serde = { version = "1", features = ["derive"], optional = true }
+serde_json = { version = "1", optional = true }
 sha2 = "0.10.9"
 tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "sync", "time"] }
 

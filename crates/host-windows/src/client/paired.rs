@@ -36,18 +36,6 @@ pub(super) fn report(session: &mut ClientSessionInfo, link: Link) {
     session.transport = Some(link.carrier.name().into());
 }
 
-impl From<GameStreamError> for Failure {
-    fn from(error: GameStreamError) -> Self {
-        match error {
-            GameStreamError::Cancelled => Self::Cancelled,
-            GameStreamError::CertMismatch(_) => Self::Identity,
-            GameStreamError::AuthRejected(..) => Self::Revoked,
-            GameStreamError::Unreachable(reason) => Self::Transport(reason),
-            other => Self::Protocol(other.to_string()),
-        }
-    }
-}
-
 impl PairedHost {
     pub(super) fn verified_certificate(&self) -> Result<Vec<u8>, Failure> {
         let cert = parse_cert_pem(self.cert_pem.as_bytes()).map_err(|_| Failure::Identity)?;

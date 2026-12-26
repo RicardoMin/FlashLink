@@ -1,0 +1,260 @@
+// SPDX-License-Identifier: GPL-3.0-only
+
+import FlashLinkApplePlayer
+import Foundation
+import SwiftUI
+
+@MainActor
+struct StreamView: View {
+    @ObservedObject var playback: AppleLANPlayback
+    let presenter: AVSampleBufferDisplayLayerPresenter
+
+    @Environment(\.scenePhase) private var scenePhase
+    @AppStorage("flashlink.mobile.pointerMode") private var mode = ApplePointerInteractionMode.directTouch
+    @State private var controlsOpen = false
+    @State private var showDiagnostics = false
+    @State private var keyboardVisible = false
+    @State private var resetTrigger = 0
+    @State private var muted = false
+    @State private var rightEdge = false
+    @State private var heightFraction: CGFloat = 0.35
+
+    private var allowsInput: Bool {
+        playback.phase == .playing && scenePhase == .active && !controlsOpen
+    }
+
+    var body: some View {
+        ZStack {
+            Color.black.ignoresSafeArea()
+
+            // Keep the display layer mounted while waiting for the first presentation.
+            AppleIOSStreamContainerView(
+                presenter: presenter,
+                inputController: playback.player.inputController,
+                configuration: AppleStreamHostingConfiguration(
+                    prefersLandscapeOnPhone: true, respectSafeAreaForVideo: true
+                ),
+                interactionMode: $mode,
+                isKeyboardPresented: $keyboardVisible,
+                zoomResetTrigger: resetTrigger,
+                allowsRemoteInput: allowsInput
+            )
+            .allowsHitTesting(allowsInput)
+            .accessibilityHidden(!allowsInput)
+
+            if scenePhase != .active {
+                Color.black.ignoresSafeArea()
+            } else if playback.phase != .playing {
+                waitingOverlay
+            } else if controlsOpen {
+                Color.black.opacity(0.35).ignoresSafeArea()
+                    .onTapGesture { closeControls() }
+                    .accessibilityHidden(true)
+                controls
+            } else {
+                StreamControlButton(rightEdge: $rightEdge, heightFraction: $heightFraction) {
+                    keyboardVisible = false
+                    playback.player.handleFocusLost()
+                    muted = playback.player.isAudioMuted
+                    controlsOpen = true
+                }
+            }
+        }
+        .ignoresSafeArea(.keyboard)
+        .statusBarHidden()
+        .onChange(of: scenePhase) { phase in
+            if phase != .active { suspendInput() }
+        }
+        .onChange(of: playback.phase) { phase in
+            if phase != .playing { suspendInput() }
+        }
+    }
+
+    private var waitingOverlay: some View {
+        VStack(spacing: 18) {
+            ProgressView().tint(.white)
+            Text(status).font(.headline)
+            if playback.phase != .stopping && playback.phase != .idle {
+                Button("退出串流") { playback.stop() }
+                    .buttonStyle(.bordered)
+                    .tint(.white)
+            }
+        }
+        .foregroundStyle(.white)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(Color.black.ignoresSafeArea())
+    }
+
+    private var status: String {
+        switch playback.phase {
+        case .connecting: return "正在连接电脑"
+        case .waitingForFrame: return "正在等待桌面画面"
+        case .suspended: return "串流已暂停"
+        case .resuming: return "正在恢复桌面画面"
+        case .idle, .stopping: return "正在退出串流"
+        case .playing: return "播放中"
+        }
+    }
+
+    private var controls: some View {
+        VStack(spacing: 0) {
+            HStack {
+                Image("FlashLinkMark").resizable().scaledToFit()
+                    .frame(width: 23, height: 23).accessibilityHidden(true)
+                Text("串流控制").font(.headline)
+                Spacer()
+                Button(action: closeControls) {
+                    Image(systemName: "xmark.circle.fill")
+                        .font(.title2)
+                        .foregroundStyle(.secondary)
+                        .frame(width: 44, height: 44)
+                }
+                .accessibilityLabel("关闭控制面板")
+            }
+
+            ScrollView {
+                VStack(spacing: 14) {
+                    Picker("触控模式", selection: $mode) {
+                        Text("直接触控").tag(ApplePointerInteractionMode.directTouch)
+                        Text("触控板").tag(ApplePointerInteractionMode.trackpad)
+                    }
+                    .pickerStyle(.segmented)
+
+                    HStack(spacing: 10) {
+                        Button {
+                            closeControls()
+                            keyboardVisible = true
+                        } label: {
+                            Label("键盘", systemImage: "keyboard")
+                                .frame(maxWidth: .infinity, minHeight: 30)
+                        }
+                        Button {
+                            resetTrigger &+= 1
+                            closeControls()
+                        } label: {
+                            Label("复位视图", systemImage: "arrow.up.left.and.arrow.down.right")
+                                .frame(maxWidth: .infinity, minHeight: 30)
+                        }
+                    }
+                    .font(.subheadline)
+                    .buttonStyle(.bordered)
+                    Toggle("仅本机静音", isOn: $muted)
+                        .onChange(of: muted) { playback.player.setAudioMuted($0) }
+                    Divider()
+                    DisclosureGroup("串流诊断", isExpanded: $showDiagnostics) {
+                        TimelineView(.periodic(from: .now, by: 1)) { _ in
+                            diagnostics
+                        }
+                        .padding(.top, 10)
+                    }
+                }
+                .padding(.vertical, 8)
+            }
+
+            Divider()
+            Button(role: .destructive) { playback.stop() } label: {
+                Label("退出串流", systemImage: "rectangle.portrait.and.arrow.right")
+                    .frame(maxWidth: .infinity, minHeight: 48)
+            }
+        }
+        .padding(.horizontal, 18)
+        .padding(.top, 6)
+        .frame(maxWidth: 366, maxHeight: showDiagnostics ? 570 : 320)
+        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 22, style: .continuous))
+        .padding(12)
+        .accessibilityAddTraits(.isModal)
+    }
+
+    private var diagnostics: some View {
+        let audio = playback.player.audioDiagnostics
+        return VStack(spacing: 8) {
+            if let timeline = playback.player.currentTimeline {
+                StreamMetrics(timeline: timeline)
+            }
+            Divider()
+            LabeledContent("音频引擎", value: audio.isRunning ? "运行中" : "未运行")
+            LabeledContent("解码包 / 渲染帧", value: "\(audio.decodedPackets) / \(audio.renderedFrames)")
+            LabeledContent("音频解码错误 / 欠载", value: "\(audio.decodeErrors) / \(audio.underrunInterruptions)")
+        }
+        .font(.footnote.monospacedDigit())
+    }
+
+    private func closeControls() {
+        controlsOpen = false
+        showDiagnostics = false
+    }
+
+    private func suspendInput() {
+        keyboardVisible = false
+        closeControls()
+        playback.player.handleFocusLost()
+    }
+}
+
+/// Store the vertical position as a fraction so the button stays reachable after resizing an iPad window.
+private struct StreamControlButton: View {
+    @Binding var rightEdge: Bool
+    @Binding var heightFraction: CGFloat
+    let action: () -> Void
+    @GestureState private var drag: CGPoint? = nil
+
+    var body: some View {
+        GeometryReader { proxy in
+            let inset: CGFloat = 30
+            let travel = max(1, proxy.size.height - 2 * inset)
+            let right = max(inset, proxy.size.width - inset)
+            let x = rightEdge ? right : inset
+            let y = inset + travel * heightFraction
+            Button(action: action) {
+                Image("FlashLinkMark").resizable().scaledToFit()
+                    .frame(width: 26, height: 26)
+                    .frame(width: 44, height: 44)
+                    .background(.regularMaterial, in: Circle())
+                    .overlay(Circle().stroke(.white.opacity(0.25), lineWidth: 1))
+                    .shadow(color: .black.opacity(0.2), radius: 4, y: 2)
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("串流控制")
+            .accessibilityHint("轻点打开控制面板，拖动可调整位置")
+            // Limit the drag recognizer to the button, before position expands the layout.
+            .contentShape(Circle())
+            .highPriorityGesture(
+                DragGesture(minimumDistance: 8, coordinateSpace: .named("streamControls"))
+                    .updating($drag) { value, location, _ in location = value.location }
+                    .onEnded { value in
+                        rightEdge = value.location.x > proxy.size.width / 2
+                        heightFraction = min(1, max(0, (value.location.y - inset) / travel))
+                    }
+            )
+            .position(
+                x: min(right, max(inset, drag?.x ?? x)),
+                y: min(inset + travel, max(inset, drag?.y ?? y))
+            )
+        }
+        .coordinateSpace(name: "streamControls")
+    }
+}
+
+struct StreamMetrics: View {
+    let timeline: PlayerTimelineSnapshot
+
+    var body: some View {
+        VStack(spacing: 8) {
+            LabeledContent("建流", value: latency(timeline.connectionElapsedMs))
+            LabeledContent("首帧解码", value: latency(timeline.firstFrameDecodeElapsedMs))
+            LabeledContent("首帧入队", value: latency(timeline.firstFrameEnqueueElapsedMs))
+            LabeledContent("首帧上屏", value: latency(timeline.firstFramePresentElapsedMs))
+            if let hardware = timeline.usingHardwareDecoder {
+                LabeledContent("视频解码", value: hardware ? "硬件" : "软件")
+            }
+            LabeledContent("解码 / 上屏 / 丢帧",
+                           value: "\(timeline.decodedFrames) / \(timeline.presentedFrames) / \(timeline.droppedFrames)")
+        }
+        .font(.footnote.monospacedDigit())
+    }
+
+    private func latency(_ value: Double?) -> String {
+        guard let value else { return "—" }
+        return String(format: "%.1f ms", value)
+    }
+}

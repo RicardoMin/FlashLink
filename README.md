@@ -120,7 +120,7 @@
 | **Windows 10 / 11 (x64)** | 被控端（Host） | ✅ 已支持 |
 | **Android 7.0+ (arm64)** | 手机 / 平板控制端（Client） | ✅ 已支持 |
 | **Linux (x64)** | 自建信令 / 中继服务端（可选） | ✅ 已支持 |
-| **iPadOS / iOS** | 手机 / 平板控制端（Client） | 🗓️ 规划中 |
+| **iPadOS / iOS** | 手机 / 平板控制端（Client） | [局域网开发版，待真机验证](apps/ios/README.md) |
 | **Windows** | 控制端（Client） | 🗓️ 规划中 |
 | **macOS / Linux** | 被控端（Host） | 🗓️ 规划中 |
 

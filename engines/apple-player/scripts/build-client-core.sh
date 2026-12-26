@@ -282,6 +282,7 @@ build_rust_client_slice() {
         cargo rustc --locked \
             --manifest-path "$REPO_ROOT/Cargo.toml" \
             -p flashlink-client \
+            --features gamestream \
             --lib \
             --crate-type staticlib \
             --target "$rust_target" \

@@ -1,7 +1,8 @@
 //! GameStream / Sunshine HTTP & mTLS client and FlashLink consent / pairing handshake.
-use super::identity::{
+use crate::identity::{
     cert_fingerprint, extract_x509_signature, parse_cert_pem, verify_cert_sha256, ClientIdentity,
 };
+use crate::session::{Failure, Request};
 use aes::cipher::{generic_array::GenericArray, BlockDecrypt, BlockEncrypt, KeyInit};
 use aes::Aes128;
 use flashlink_device::DeviceInfo;
@@ -63,6 +64,18 @@ impl std::fmt::Display for GameStreamError {
 
 impl std::error::Error for GameStreamError {}
 
+impl From<GameStreamError> for Failure {
+    fn from(error: GameStreamError) -> Self {
+        match error {
+            GameStreamError::Cancelled => Self::Cancelled,
+            GameStreamError::CertMismatch(_) => Self::Identity,
+            GameStreamError::AuthRejected(..) => Self::Revoked,
+            GameStreamError::Unreachable(reason) => Self::Transport(reason),
+            other => Self::Protocol(other.to_string()),
+        }
+    }
+}
+
 fn random_bytes<const N: usize>() -> io::Result<[u8; N]> {
     let mut buf = [0u8; N];
     getrandom::fill(&mut buf).map_err(|e| io::Error::other(e.to_string()))?;
@@ -95,7 +108,7 @@ pub fn hex_upper(bytes: &[u8]) -> String {
 
 pub fn hex_decode(input: &str) -> Result<Vec<u8>, GameStreamError> {
     let s = input.trim();
-    if !s.is_ascii() || s.len() % 2 != 0 {
+    if !s.is_ascii() || !s.len().is_multiple_of(2) {
         return Err(GameStreamError::Protocol("十六进制字段长度无效".into()));
     }
     let mut out = Vec::with_capacity(s.len() / 2);
@@ -107,74 +120,9 @@ pub fn hex_decode(input: &str) -> Result<Vec<u8>, GameStreamError> {
     Ok(out)
 }
 
-/// Send FlashLink's first-time consent request over TLS (`base - 8`), pinned to the expected host fingerprint.
-/// Returns the verified leaf certificate DER.
-pub fn send_consent_request(
-    identity: &ClientIdentity,
-    host: &str,
-    base_port: u16,
-    expected_fingerprint: &str,
-    token: &str,
-    pin: &str,
-    device_name: &str,
-) -> Result<Vec<u8>, GameStreamError> {
-    let consent_port = base_port
-        .checked_sub(8)
-        .ok_or_else(|| GameStreamError::Protocol("无效的串流端口".into()))?;
-    let tls_cfg = identity
-        .tls_config_pinned_fingerprint(expected_fingerprint.to_owned())
-        .map_err(|e| GameStreamError::Protocol(e.to_string()))?;
-    let socket = connect_tcp(host, consent_port, Duration::from_secs(4))?;
-    socket
-        .set_read_timeout(Some(Duration::from_secs(5)))
-        .map_err(|e| GameStreamError::Unreachable(e.to_string()))?;
-    socket
-        .set_write_timeout(Some(Duration::from_secs(5)))
-        .map_err(|e| GameStreamError::Unreachable(e.to_string()))?;
-
-    let server_name = ServerName::try_from("localhost").unwrap();
-    let tls = ClientConnection::new(tls_cfg, server_name)
-        .map_err(|e| GameStreamError::Protocol(e.to_string()))?;
-    let mut conn = StreamOwned::new(tls, socket);
-    while conn.conn.is_handshaking() {
-        conn.conn
-            .complete_io(&mut conn.sock)
-            .map_err(http_io_error)?;
-    }
-    let leaf = conn
-        .conn
-        .peer_certificates()
-        .and_then(|c| c.first())
-        .map(|c| c.as_ref().to_vec())
-        .ok_or_else(|| GameStreamError::CertMismatch("主机未提供证书".into()))?;
-    if cert_fingerprint(&leaf) != expected_fingerprint {
-        return Err(GameStreamError::CertMismatch("主机证书指纹不匹配".into()));
-    }
-
-    let safe_name: String = device_name
-        .chars()
-        .filter(|c| !c.is_control())
-        .take(48)
-        .collect();
-    let line = format!("FLASHLINK_PAIR/1 {token} {pin} {safe_name}\n");
-    conn.write_all(line.as_bytes())
-        .and_then(|_| conn.flush())
-        .map_err(|e| GameStreamError::Unreachable(format!("发送授权请求失败：{e}")))?;
-
-    let mut reply = [0u8; 3];
-    conn.read_exact(&mut reply)
-        .map_err(|e| GameStreamError::Unreachable(format!("读取授权回执失败：{e}")))?;
-    if &reply != b"OK\n" {
-        return Err(GameStreamError::PairingFailed(
-            "电脑未接受配对请求，请稍后重试。".into(),
-        ));
-    }
-    Ok(leaf)
-}
-
 pub struct GameStreamClient<'a> {
     identity: &'a ClientIdentity,
-    request: Option<&'a flashlink_client::session::Request>,
+    request: Option<&'a Request>,
     host: String,
     http_port: u16,
     https_port: u16,
@@ -198,7 +146,7 @@ impl<'a> GameStreamClient<'a> {
         }
     }
 
-    pub fn with_request(mut self, request: &'a flashlink_client::session::Request) -> Self {
+    pub fn with_request(mut self, request: &'a Request) -> Self {
         self.request = Some(request);
         self
     }
@@ -209,24 +157,125 @@ impl<'a> GameStreamClient<'a> {
 
     /// Use the authenticated GameStream endpoint, including the *local*
     /// mapped base for WAN. A temporary pairing session never reaches here.
-    pub(super) fn capability_probe(
+    pub fn capability_probe(
         &self,
     ) -> Option<impl Fn(&AtomicBool) -> Option<DeviceInfo> + Send + 'static> {
         let host = self.host.clone();
         let port = self.http_port.checked_sub(8)?;
-        let config = self.identity.tls_config_pinned(self.server_cert_der.clone()?, true).ok()?;
+        let config = self
+            .identity
+            .tls_config_pinned(self.server_cert_der.clone()?, true)
+            .ok()?;
         Some(move |cancel: &AtomicBool| {
             let deadline = Instant::now() + Duration::from_secs(3);
             let stream = connect_tcp(&host, port, Duration::from_secs(2)).ok()?;
-            stream.set_read_timeout(Some(Duration::from_millis(200))).ok()?;
-            stream.set_write_timeout(Some(Duration::from_secs(1))).ok()?;
-            let socket = TimedSocket { stream, cancel, deadline };
-            let tls = ClientConnection::new(config.clone(), ServerName::try_from("localhost").ok()?).ok()?;
+            stream
+                .set_read_timeout(Some(Duration::from_millis(200)))
+                .ok()?;
+            stream
+                .set_write_timeout(Some(Duration::from_secs(1)))
+                .ok()?;
+            let socket = TimedSocket {
+                stream,
+                cancel,
+                deadline,
+            };
+            let tls =
+                ClientConnection::new(config.clone(), ServerName::try_from("localhost").ok()?)
+                    .ok()?;
             let mut conn = StreamOwned::new(tls, socket);
             conn.write_all(flashlink_device::QUERY.as_bytes()).ok()?;
             conn.flush().ok()?;
             read_capabilities(conn)
         })
+    }
+
+    fn interrupt_on_cancel(
+        &self,
+        socket: &TcpStream,
+    ) -> Result<Option<crate::session::Pending<'_>>, GameStreamError> {
+        // Interrupt only this socket, never the host's other RTSP sessions.
+        Ok(if let Some(request) = self.request {
+            let handle = socket.try_clone().map_err(http_io_error)?;
+            Some(
+                request
+                    .pending(move || {
+                        let _ = handle.shutdown(std::net::Shutdown::Both);
+                    })
+                    .map_err(|_| GameStreamError::Cancelled)?,
+            )
+        } else {
+            None
+        })
+    }
+
+    /// Send FlashLink's first-time consent request over TLS (`base - 8`), pinned to the expected host fingerprint.
+    /// Returns the verified leaf certificate DER.
+    pub fn send_consent_request(
+        &self,
+        expected_fingerprint: &str,
+        token: &str,
+        pin: &str,
+        device_name: &str,
+    ) -> Result<Vec<u8>, GameStreamError> {
+        let consent_port = self
+            .http_port
+            .checked_sub(8)
+            .ok_or_else(|| GameStreamError::Protocol("无效的串流端口".into()))?;
+        let tls_cfg = self
+            .identity
+            .tls_config_pinned_fingerprint(expected_fingerprint.to_owned())
+            .map_err(|e| GameStreamError::Protocol(e.to_string()))?;
+        let socket = connect_tcp(&self.host, consent_port, Duration::from_secs(4))?;
+        let _pending = self.interrupt_on_cancel(&socket)?;
+        socket
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .map_err(|e| GameStreamError::Unreachable(e.to_string()))?;
+        socket
+            .set_write_timeout(Some(Duration::from_secs(5)))
+            .map_err(|e| GameStreamError::Unreachable(e.to_string()))?;
+
+        let server_name = ServerName::try_from("localhost").unwrap();
+        let tls = ClientConnection::new(tls_cfg, server_name)
+            .map_err(|e| GameStreamError::Protocol(e.to_string()))?;
+        let mut conn = StreamOwned::new(tls, socket);
+        while conn.conn.is_handshaking() {
+            conn.conn
+                .complete_io(&mut conn.sock)
+                .map_err(http_io_error)?;
+        }
+        let leaf = conn
+            .conn
+            .peer_certificates()
+            .and_then(|c| c.first())
+            .map(|c| c.as_ref().to_vec())
+            .ok_or_else(|| GameStreamError::CertMismatch("主机未提供证书".into()))?;
+        if cert_fingerprint(&leaf) != expected_fingerprint {
+            return Err(GameStreamError::CertMismatch("主机证书指纹不匹配".into()));
+        }
+
+        let safe_name: String = device_name
+            .chars()
+            .filter(|c| !c.is_control())
+            .take(48)
+            .collect();
+        let line = format!("FLASHLINK_PAIR/1 {token} {pin} {safe_name}\n");
+        if let Some(request) = self.request {
+            request.check().map_err(|_| GameStreamError::Cancelled)?;
+        }
+        conn.write_all(line.as_bytes())
+            .and_then(|_| conn.flush())
+            .map_err(|e| GameStreamError::Unreachable(format!("发送授权请求失败：{e}")))?;
+
+        let mut reply = [0u8; 3];
+        conn.read_exact(&mut reply)
+            .map_err(|e| GameStreamError::Unreachable(format!("读取授权回执失败：{e}")))?;
+        if &reply != b"OK\n" {
+            return Err(GameStreamError::PairingFailed(
+                "电脑未接受配对请求，请稍后重试。".into(),
+            ));
+        }
+        Ok(leaf)
     }
 
     pub fn server_info_http(&self, timeout: Duration) -> Result<ServerInfo, GameStreamError> {
@@ -315,7 +364,9 @@ impl<'a> GameStreamClient<'a> {
         )?;
         let dec_server_resp = aes_ecb_decrypt(&enc_server_resp, &aes_key);
         if dec_server_resp.len() < 48 {
-            return Err(GameStreamError::PairingFailed("主机质询应答长度异常。".into()));
+            return Err(GameStreamError::PairingFailed(
+                "主机质询应答长度异常。".into(),
+            ));
         }
         let server_response = &dec_server_resp[..32];
         let server_challenge = &dec_server_resp[32..48];
@@ -343,23 +394,27 @@ impl<'a> GameStreamClient<'a> {
             return Err(GameStreamError::Cancelled);
         }
         if xml_tag(&sec_xml, "paired").as_deref() != Some("1") {
-            return Err(GameStreamError::PairingFailed("主机未接受配对响应。".into()));
+            return Err(GameStreamError::PairingFailed(
+                "主机未接受配对响应。".into(),
+            ));
         }
         let server_secret_resp = hex_decode(
             &xml_tag(&sec_xml, "pairingsecret")
                 .ok_or_else(|| GameStreamError::Protocol("缺少 pairingsecret".into()))?,
         )?;
         if server_secret_resp.len() <= 16 {
-            return Err(GameStreamError::PairingFailed("主机签名秘密格式无效。".into()));
+            return Err(GameStreamError::PairingFailed(
+                "主机签名秘密格式无效。".into(),
+            ));
         }
         let server_secret = &server_secret_resp[..16];
         let server_signature = &server_secret_resp[16..];
 
         // Verify server signature over server_secret.
-        if !verify_cert_sha256(&server_cert_der, server_secret, server_signature)
-            .unwrap_or(false)
-        {
-            return Err(GameStreamError::CertMismatch("主机配对签名验证失败。".into()));
+        if !verify_cert_sha256(&server_cert_der, server_secret, server_signature).unwrap_or(false) {
+            return Err(GameStreamError::CertMismatch(
+                "主机配对签名验证失败。".into(),
+            ));
         }
 
         // Verify server knew the PIN.
@@ -370,7 +425,9 @@ impl<'a> GameStreamClient<'a> {
         check_hasher.update(&server_cert_sig);
         check_hasher.update(server_secret);
         if check_hasher.finalize().as_slice() != server_response {
-            return Err(GameStreamError::PairingFailed("验证码不匹配，请重新配对。".into()));
+            return Err(GameStreamError::PairingFailed(
+                "验证码不匹配，请重新配对。".into(),
+            ));
         }
 
         // Final cancellation check before Step 4 (clientpairingsecret), which is the
@@ -389,9 +446,13 @@ impl<'a> GameStreamClient<'a> {
             "devicename={devicename}&updateState=1&clientpairingsecret={}",
             hex_upper(&client_pairing_secret)
         );
-        let final_xml = self.get_http("/pair", &final_query, Duration::from_secs(15))?;
+        // Do not interrupt the commit response. The caller must persist a successful grant.
+        let final_xml =
+            self.get_http_response("/pair", &final_query, Duration::from_secs(15), None)?;
         if xml_tag(&final_xml, "paired").as_deref() != Some("1") {
-            return Err(GameStreamError::PairingFailed("主机拒绝客户端配对凭证。".into()));
+            return Err(GameStreamError::PairingFailed(
+                "主机拒绝客户端配对凭证。".into(),
+            ));
         }
 
         Ok(())
@@ -436,7 +497,9 @@ impl<'a> GameStreamClient<'a> {
         let xml = self.get_https(verb, &query, Duration::from_secs(30))?;
         let key = if resume { "resume" } else { "gamesession" };
         if xml_tag(&xml, key).as_deref() == Some("0") {
-            return Err(GameStreamError::Protocol("主机拒绝启动桌面串流会话。".into()));
+            return Err(GameStreamError::Protocol(
+                "主机拒绝启动桌面串流会话。".into(),
+            ));
         }
         let rtsp_session_url = rtsp_session_url(&xml, &self.host, self.http_port, port_offset)?;
         Ok(LaunchResult { rtsp_session_url })
@@ -467,7 +530,12 @@ impl<'a> GameStreamClient<'a> {
         extra_query: &str,
         timeout: Duration,
     ) -> Result<String, GameStreamError> {
-        self.get_http_response(endpoint, extra_query, timeout, None)
+        self.get_http_response(
+            endpoint,
+            extra_query,
+            timeout,
+            self.request.map(Request::cancel_flag),
+        )
     }
 
     fn get_http_response(
@@ -478,13 +546,23 @@ impl<'a> GameStreamClient<'a> {
         cancel: Option<&AtomicBool>,
     ) -> Result<String, GameStreamError> {
         let path = self.build_path(endpoint, extra_query)?;
-        let mut stream = connect_tcp(&self.host, self.http_port, timeout.min(Duration::from_secs(4)))?;
+        if cancel.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+            return Err(GameStreamError::Cancelled);
+        }
+        let mut stream = connect_tcp(
+            &self.host,
+            self.http_port,
+            timeout.min(Duration::from_secs(4)),
+        )?;
         stream
             .set_read_timeout(Some(timeout))
             .map_err(|e| GameStreamError::Unreachable(e.to_string()))?;
         stream
             .set_write_timeout(Some(Duration::from_secs(5)))
             .map_err(|e| GameStreamError::Unreachable(e.to_string()))?;
+        if cancel.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+            return Err(GameStreamError::Cancelled);
+        }
         let host_hdr = format_host_header(&self.host, self.http_port);
         write!(
             stream,
@@ -526,22 +604,12 @@ impl<'a> GameStreamClient<'a> {
         let path = self.build_path(endpoint, extra_query)?;
         let mut connect_timeout = timeout.min(Duration::from_secs(4));
         if let Some(request) = self.request {
-            connect_timeout = request.timeout(connect_timeout).map_err(|_| GameStreamError::Cancelled)?;
+            connect_timeout = request
+                .timeout(connect_timeout)
+                .map_err(|_| GameStreamError::Cancelled)?;
         }
         let socket = connect_tcp(&self.host, self.https_port, connect_timeout)?;
-        // Interrupt only this socket, never the host's other RTSP sessions.
-        let _pending = if let Some(request) = self.request {
-            let handle = socket.try_clone().map_err(http_io_error)?;
-            Some(
-                request
-                    .pending(move || {
-                        let _ = handle.shutdown(std::net::Shutdown::Both);
-                    })
-                    .map_err(|_| GameStreamError::Cancelled)?,
-            )
-        } else {
-            None
-        };
+        let _pending = self.interrupt_on_cancel(&socket)?;
         // The shorter cached-address probes only bound TCP connect. Once a
         // peer answers, keep the original TLS/serverinfo read budget on VPNs.
         socket
@@ -742,14 +810,19 @@ fn read_http_xml_response(stream: impl Read) -> Result<String, GameStreamError> 
     };
 
     if http_code != 200 {
-        return Err(GameStreamError::Protocol(format!("主机返回 HTTP {http_code}")));
+        return Err(GameStreamError::Protocol(format!(
+            "主机返回 HTTP {http_code}"
+        )));
     }
 
     let xml = String::from_utf8(body_bytes)
         .map_err(|_| GameStreamError::Protocol("主机返回的 XML 编码无效".into()))?;
     if let Some((status_code, status_msg)) = xml_root_status(&xml) {
         if status_code == 401 || status_code == 403 {
-            return Err(GameStreamError::AuthRejected(status_code as u16, status_msg));
+            return Err(GameStreamError::AuthRejected(
+                status_code as u16,
+                status_msg,
+            ));
         }
         if status_code != 200 {
             return Err(GameStreamError::Protocol(format!(
@@ -931,10 +1004,18 @@ mod tests {
     fn capabilities_require_a_complete_bounded_reply() {
         let mac = DeviceInfo::macos();
         assert_eq!(read_capabilities(mac.response().as_bytes()), Some(mac));
-        for reply in ["NO\n", "", "CAPABILITIES/1 windows host available none", "unrecognised\n"] {
+        for reply in [
+            "NO\n",
+            "",
+            "CAPABILITIES/1 windows host available none",
+            "unrecognised\n",
+        ] {
             assert_eq!(read_capabilities(reply.as_bytes()), None);
         }
-        assert_eq!(read_capabilities(format!("CAPABILITIES/1 {}\n", "a".repeat(256)).as_bytes()), None);
+        assert_eq!(
+            read_capabilities(format!("CAPABILITIES/1 {}\n", "a".repeat(256)).as_bytes()),
+            None
+        );
     }
 
     #[test]
@@ -961,12 +1042,16 @@ mod tests {
         let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
         let stream = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
         let (_peer, _) = listener.accept().unwrap();
-        stream.set_read_timeout(Some(Duration::from_millis(50))).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_millis(50)))
+            .unwrap();
         let cancel = AtomicBool::new(false);
         std::thread::scope(|scope| {
             let task = scope.spawn(|| {
                 let mut reader = TimedSocket {
-                    stream, cancel: &cancel, deadline: Instant::now() + Duration::from_secs(10),
+                    stream,
+                    cancel: &cancel,
+                    deadline: Instant::now() + Duration::from_secs(10),
                 };
                 reader.read(&mut [0; 1])
             });
@@ -1007,8 +1092,8 @@ mod tests {
         ));
         for kind in [io::ErrorKind::ConnectionReset, io::ErrorKind::TimedOut] {
             assert!(matches!(
-                super::super::Failure::from(http_io_error(kind.into())),
-                super::super::Failure::Transport(_)
+                Failure::from(http_io_error(kind.into())),
+                Failure::Transport(_)
             ));
         }
     }

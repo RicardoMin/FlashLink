@@ -14,20 +14,17 @@ no-legacy-bridge = ["native-ice"]
 [dependencies]
 flashlink-device = { path = "../device" }
 flashlink-host-core = { path = "../host-core" }
-aes = "0.8"
 if-addrs = "0.14"
 image = { version = "0.25.9", default-features = false, features = ["bmp", "gif", "jpeg", "png", "webp"] }
 base64 = "0.22.1"
 getrandom = "0.3.4"
-rsa = { version = "0.9", features = ["sha2", "pem"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 sha2 = "0.10.9"
 socket2 = "0.6"
-rustls = { version = "0.23.35", default-features = false, features = ["std", "ring", "tls12"] }
 
 [target.'cfg(windows)'.dependencies]
-flashlink-client = { path = "../client" }
+flashlink-client = { path = "../client", features = ["gamestream"] }
 flashlink-wan-tunnel = { path = "../wan-tunnel", optional = true }
 roxmltree = "0.21"
 flashlink-wan-signaling = { path = "../wan-signaling" }

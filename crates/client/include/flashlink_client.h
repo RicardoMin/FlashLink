@@ -388,6 +388,25 @@ int32_t fl_client_session_snapshot(
     FlClientSessionSnapshot *out_snapshot
 );
 
+/* Optional gamestream feature. These blocking calls return bytes written or a
+ * negative error. Store identity bytes only in protected, device-local storage.
+ * notify runs synchronously, returning 1 for success or 0 for failure. Kind 1
+ * displays the confirmation code. Kind 2 persists the opaque host record after
+ * authorization commits, even if the UI has requested cancellation.
+ * All buffers, including callback data, are borrowed only for the call.
+ * Provide 16384 bytes for identity, 8192 for launch. A new pairing requires a
+ * zero-length record. A reconnect requires the stored record and its identity.
+ * Errors: -1 invalid, -2 identity, -3 revoked, -4 transport, -5 authorization,
+ * -6 storage, -7 missing Desktop, -8 busy, -9 cancelled, -10 protocol. */
+int32_t fl_client_lan_identity(uint8_t *out, size_t capacity);
+typedef int32_t (*FlLanNotify)(void *context, int32_t kind, const uint8_t *data, size_t len);
+int32_t fl_client_lan_launch(
+    int64_t request, int64_t attempt, const uint8_t *input, size_t input_len,
+    const uint8_t *identity, size_t identity_len, const uint8_t *record, size_t record_len,
+    void *context, FlLanNotify notify, uint8_t *out, size_t capacity
+);
+void fl_client_lan_cancel(int64_t request, int64_t attempt);
+
 #ifdef __cplusplus
 }
 #endif

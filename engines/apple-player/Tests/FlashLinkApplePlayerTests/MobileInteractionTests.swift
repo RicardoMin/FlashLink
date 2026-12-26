@@ -240,17 +240,12 @@ final class MobileInteractionTests: XCTestCase {
         let engine = MobileTouchGestureEngine(inputController: input, interactionMode: .directTouch)
         engine.feedbackDelegate = feedback
 
-        // Two-finger tap emits right-click at midpoint.
+        // In direct mode a two-finger tap must not accidentally open a context menu.
         engine.touchBegan(id: 1, at: CGPoint(x: 380, y: 300), timestamp: 1.0)
         engine.touchBegan(id: 2, at: CGPoint(x: 420, y: 300), timestamp: 1.02)
         engine.touchEnded(id: 1, at: CGPoint(x: 380, y: 300), timestamp: 1.10)
         engine.touchEnded(id: 2, at: CGPoint(x: 420, y: 300), timestamp: 1.12)
-        XCTAssertEqual(forwarder.snapshot(), [
-            .mousePos(x: 960, y: 540, refW: 1920, refH: 1080),
-            .mouseButton(pressed: true, button: .right),
-            .mousePos(x: 960, y: 540, refW: 1920, refH: 1080),
-            .mouseButton(pressed: false, button: .right),
-        ])
+        XCTAssertTrue(forwarder.snapshot().isEmpty)
 
         // Two-finger parallel drag when unzoomed emits high-res scroll.
         forwarder.clear()
@@ -301,6 +296,33 @@ final class MobileInteractionTests: XCTestCase {
 
     // MARK: - Trackpad Mode
 
+    func testFingerMotionUsesFixedReferenceBeforeAndAfterZoomWithoutChangingExternalMouse() {
+        let forwarder = MockForwarder()
+        let mapper = VideoCoordinateMapper(layout: VideoViewportLayout(
+            containerSize: CGSize(width: 800, height: 600),
+            videoSize: CGSize(width: 1920, height: 1080)
+        ))
+        let input = AppleInputController(coordinateMapper: mapper, forwarder: forwarder)
+        input.setInputEnabled(true)
+        let engine = MobileTouchGestureEngine(inputController: input, interactionMode: .trackpad)
+        let center = CGPoint(x: 400, y: 300)
+        let end = CGPoint(x: 480, y: 345)
+        engine.touchBegan(id: 1, at: center, timestamp: 1)
+        engine.touchMoved(id: 1, to: end, timestamp: 1.05)
+        engine.touchEnded(id: 1, at: end, timestamp: 1.1)
+        _ = mapper.applyPinch(from: center, to: center, scaleFactor: 2)
+        engine.touchBegan(id: 2, at: center, timestamp: 2)
+        engine.touchMoved(id: 2, to: end, timestamp: 2.05)
+        engine.touchEnded(id: 2, at: end, timestamp: 2.1)
+        input.handleRelativeMouseMove(delta: CGVector(dx: 80, dy: 45))
+
+        XCTAssertEqual(forwarder.snapshot(), [
+            .mouseMove(dx: 128, dy: 72),
+            .mouseMove(dx: 128, dy: 72),
+            .mouseMove(dx: 96, dy: 54),
+        ])
+    }
+
     func testTrackpadRelativeMoveSubpixelAccumulationTapDoubleTapDragAndModeSwitchRelease() {
         let forwarder = MockForwarder()
         let mapper = VideoCoordinateMapper(layout: VideoViewportLayout(
@@ -328,7 +350,7 @@ final class MobileInteractionTests: XCTestCase {
             if case let .mouseMove(dx, _) = event { return sum + Int(dx) }
             return sum
         }
-        XCTAssertEqual(totalDx, 16)
+        XCTAssertEqual(totalDx, 26) // 16 points × 1280/800, rounded after accumulation.
 
         // Tap clicks left without changing absolute position; quick second tap+drag holds left button.
         forwarder.clear()
@@ -343,7 +365,7 @@ final class MobileInteractionTests: XCTestCase {
             .mouseButton(pressed: true, button: .left),
             .mouseButton(pressed: false, button: .left),
             .mouseButton(pressed: true, button: .left),
-            .mouseMove(dx: 20, dy: 10),
+            .mouseMove(dx: 32, dy: 16),
             .mouseButton(pressed: false, button: .left),
         ])
 
@@ -370,6 +392,22 @@ final class MobileInteractionTests: XCTestCase {
             .mouseButton(pressed: true, button: .right),
             .mouseButton(pressed: false, button: .right),
         ])
+
+        // The two-finger tap window starts with the first finger.
+        forwarder.clear()
+        engine.touchBegan(id: 7, at: CGPoint(x: 300, y: 300), timestamp: 5.0)
+        engine.touchBegan(id: 8, at: CGPoint(x: 340, y: 300), timestamp: 5.2)
+        engine.touchEnded(id: 8, at: CGPoint(x: 340, y: 300), timestamp: 5.3)
+        engine.touchEnded(id: 7, at: CGPoint(x: 300, y: 300), timestamp: 5.35)
+        XCTAssertTrue(forwarder.snapshot().isEmpty)
+
+        // A second finger resting briefly after a pointer move must not cause a right click.
+        engine.touchBegan(id: 9, at: CGPoint(x: 300, y: 300), timestamp: 6.0)
+        engine.touchMoved(id: 9, to: CGPoint(x: 320, y: 300), timestamp: 6.05)
+        engine.touchBegan(id: 10, at: CGPoint(x: 340, y: 300), timestamp: 6.1)
+        engine.touchEnded(id: 10, at: CGPoint(x: 340, y: 300), timestamp: 6.15)
+        engine.touchEnded(id: 9, at: CGPoint(x: 320, y: 300), timestamp: 6.2)
+        XCTAssertEqual(forwarder.snapshot(), [.mouseMove(dx: 32, dy: 0)])
     }
 
     // MARK: - Virtual Keyboard Bridge
