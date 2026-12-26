@@ -5,9 +5,9 @@
 ## 1. 设计目标与安全边界
 
 - **单一加密传输底座**：以 QUIC（RFC 9000）+ QUIC Unreliable Datagrams（RFC 9221）取代 WebRTC DataChannel（`libdatachannel` / `usrsctp` / `MbedTLS`），在 Windows、Android 与 macOS 之间共享同一套 Rust 实现。
-- **零信任信令边界不变**：官方协调服务继续只承担已配对设备的在线发现、签名信令交换与地址观测，不接触媒体明文或传输密钥。
-- **配对证书强绑定**：复用局域网首次配对建立的 X.509 证书，双方在 TLS 1.3 握手阶段执行**双向叶证书 DER SHA-256 指纹校验**，拒绝未授权或已撤销对端。
-- **最小端口暴露面**：仅转发 GameStream 必需的 3 条 TCP 通道与 3 条 UDP 通道，以及会话专用 Sidecar 监听器；系统管理端口与任意端口永不暴露。
+- **协调服务**只处理设备发现、一次性配对码登记、签名信令交换和地址观测。媒体走端到端直连或用户配置的个人 TURN，官方协调端不转发媒体。
+- **证书校验**。双方在 TLS 1.3 握手中核对叶证书 DER 的 SHA-256 指纹。临时会话绑定本次配对提议和应答，正式串流还必须通过当前授权名单校验。
+- **端口范围**。主机根据会话用途限制 TCP 和 UDP 路由，不能请求任意端口。临时配对没有媒体路由。
 
 ## 2. 传输参数与认证
 
@@ -157,14 +157,14 @@ python tools/wan-probe/server/test_paired_transport.py tools/wan-probe/server/ta
 
 <a id="paired-auto"></a>
 
-### 已配对跨网连接的默认策略
+### 跨网连接的默认策略
 
 Windows 与 Android 的正式打包配置包含原生 ICE 和兼容桥。会话层先检查可用的已知地址，强制中继除外。需要跨网隧道时，控制端复用进程内的 [QuicTunnel](../crates/client/src/quic_tunnel.rs)。Android 通过 JNI 接入，Windows 通过 [Transport 适配器](../crates/host-windows/src/client/wan_client/paired.rs)接入。路径和承载分开记录，只有通道就绪后才报告真实结果。
 
 | 条件 | 行为 |
 | --- | --- |
-| 一次性配对码 | 双方和服务都支持时优先使用[临时 QUIC](wan-quic-pairing.md)，否则完整包使用兼容桥。强制中继只走个人 TURN |
-| 兼容模式、构建缺少原生 ICE、Android 7.1 且无分片能力 | 使用旧桥并保留中继策略 |
+| 一次性配对码 | 双方和服务都支持时优先使用[临时 QUIC](wan-quic-pairing.md)，否则完整包使用兼容桥。强制中继只走个人 TURN。码被占用后不执行下方串流换路策略 |
+| 兼容模式、构建缺少原生 ICE、Android 选择 7.1 声道且无分片能力 | 使用旧桥并保留中继策略 |
 | 个人 TURN 使用 IPv6 字面量地址 | Windows 和 Android 可通过 IPv6 访问服务，仍需 [IPv4 中继候选](wan-standalone-turn.md) |
 | 主机未宣告所需能力，或已固定证书的协调端缺少对应能力 | 复用本次查找，签名协商旧桥。缺字段与格式错误严格区分 |
 | 自动直连 | 需要主机 `pairedQuicIceV1` 和服务 `paired-quic-ice-v1`。配置备用 TURN 时还需双方的中继能力，直连成功不分配 TURN |

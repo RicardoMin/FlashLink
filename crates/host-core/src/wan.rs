@@ -872,6 +872,18 @@ fn supervise<S: BridgeSpawner, F: Fn(Status), P: Fn(Option<WanPairInfo>)>(
                 .as_ref()
                 .err()
                 .is_none_or(|e| e.kind() == io::ErrorKind::NotFound);
+            // A missing file is normal on first use. A corrupt or inaccessible
+            // roster must not turn a restore into a new pairing grant.
+            if !roster_readable {
+                if let Some(old) = active_pair.take() {
+                    if let Ok(close) = id.sign("pair-close", id.id(), "", "", &old.code) {
+                        let _ = exchange(&server, &send, close, None);
+                    }
+                    on_pair(Some(WanPairInfo::status_only(
+                        "无法读取配对记录，请检查主机的配对数据后重新生成配对码。",
+                    )));
+                }
+            }
             let current: BTreeSet<_> = result
                 .unwrap_or_default()
                 .iter()
@@ -1522,6 +1534,7 @@ fn supervise<S: BridgeSpawner, F: Fn(Status), P: Fn(Option<WanPairInfo>)>(
                             })?;
                     }
                     active_pair = Some(pair);
+                    refresh = Instant::now();
                 } else {
                     on_pair(Some(WanPairInfo::status_only(
                         "生成配对码失败，请取消后重试。",

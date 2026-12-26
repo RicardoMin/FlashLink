@@ -68,11 +68,13 @@ def trial(args, case, folder):
         if case == "restore":
             send(host, "authorize")
             event(events, "registered")
+        if case == "bad_roster":
+            send(host, "bad-roster")
         send(host, "pair")
         code = event(events, "pair ")
-        if case == "only_signal":
+        if case in ("only_signal", "bad_roster"):
             if code != "unavailable":
-                raise AssertionError("no common pairing transport should publish no code")
+                raise AssertionError(f"{case} should publish no code")
             send(host, "quit")
             if host.wait(timeout=12):
                 raise AssertionError("host shutdown failed")
@@ -142,6 +144,9 @@ def trial(args, case, folder):
                 for offset in (9, 10, 11):
                     echo(paired + offset, False, 128, 4)
                 send(client, "close")
+            elif case == "roster_lost":
+                send(host, "bad-roster")
+                send(client, "closed")
             elif transport == "quic-v2":
                 send(host, "close-pair")
                 event(events, "pair closed")
@@ -173,7 +178,7 @@ def main():
     parser.add_argument("--cases", nargs="+")
     args = parser.parse_args()
     cases = ["direct", "authorize", "restore", "revoke", "backup", "relay", "badturn", "badpin",
-             "badcode", "cancel", "compat_only"]
+             "badcode", "cancel", "compat_only", "bad_roster", "roster_lost"]
     if args.bridge:
         cases.extend(["dual", "no_common"] if args.quic_only else ["dual", "legacy", "compat"])
     if args.legacy_service:

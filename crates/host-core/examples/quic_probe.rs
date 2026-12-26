@@ -201,6 +201,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 println!("pair closed");
             }
             "authorize" if pairing => fs::write(&roster, &authorized)?,
+            "bad-roster" if pairing => fs::write(&roster, b"{")?,
             "revoke" => fs::write(&roster, b"{}")?,
             "quit" => break,
             _ => return Err("unexpected input".into()),
