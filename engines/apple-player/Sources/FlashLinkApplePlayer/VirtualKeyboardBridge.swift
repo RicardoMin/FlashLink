@@ -139,6 +139,14 @@ public final class VirtualKeyboardBridge: @unchecked Sendable {
         guard let vk = Self.virtualKey(forSingleModifier: modifier) else {
             return latchedModifiers
         }
+        guard inputController.isInputEnabled else {
+            releaseLatchedModifiers()
+            return []
+        }
+        guard let existing = currentModifiers() else { return [] }
+        if !existing.contains(modifier), inputController.isKeyPressed(vk.moonlightKeyCode) {
+            return existing
+        }
 
         lock.lock()
         let wasLatched = latched.contains(modifier)
@@ -147,15 +155,9 @@ public final class VirtualKeyboardBridge: @unchecked Sendable {
             let updated = latched
             let handler = modifierChangeHandler
             lock.unlock()
-            inputController.handleKey(keyCode: vk.moonlightKeyCode, pressed: false, modifiers: updated)
+            releaseIfHeld(vk.moonlightKeyCode, modifiers: updated)
             handler?(updated)
             return updated
-        }
-
-        guard inputController.isInputEnabled else {
-            let current = latched
-            lock.unlock()
-            return current
         }
 
         latched.insert(modifier)
@@ -163,8 +165,7 @@ public final class VirtualKeyboardBridge: @unchecked Sendable {
         let handler = modifierChangeHandler
         lock.unlock()
 
-        inputController.handleKey(keyCode: vk.moonlightKeyCode, pressed: true, modifiers: updated)
-        if !inputController.isKeyPressed(vk.moonlightKeyCode) {
+        if !pressIfAvailable(vk.moonlightKeyCode, modifiers: updated) {
             lock.lock()
             latched.remove(modifier)
             let reverted = latched
@@ -173,8 +174,15 @@ public final class VirtualKeyboardBridge: @unchecked Sendable {
             revertHandler?(reverted)
             return reverted
         }
-        handler?(updated)
-        return updated
+        // The accessory can be dismissed from a forwarding callback before
+        // the controller records the successful down. Finish that release now.
+        let current = latchedModifiers
+        guard current.contains(modifier) else {
+            releaseIfHeld(vk.moonlightKeyCode, modifiers: current)
+            return current
+        }
+        handler?(current)
+        return current
     }
 
     /// Sends a physical key down/up for a special virtual key, incorporating any latched modifiers
@@ -190,9 +198,8 @@ public final class VirtualKeyboardBridge: @unchecked Sendable {
             return
         }
 
-        let mods = latchedModifiers
-        inputController.handleKey(keyCode: key.moonlightKeyCode, pressed: true, modifiers: mods)
-        inputController.handleKey(keyCode: key.moonlightKeyCode, pressed: false, modifiers: mods)
+        guard let mods = currentModifiers() else { return }
+        tap(key.moonlightKeyCode, modifiers: mods)
         if !mods.isEmpty {
             releaseLatchedModifiers()
         }
@@ -220,29 +227,22 @@ public final class VirtualKeyboardBridge: @unchecked Sendable {
             return
         }
 
-        let mods = latchedModifiers
+        guard let mods = currentModifiers() else { return }
         if !mods.isEmpty, text.count == 1, let ch = text.first,
            let shortcut = RemoteVirtualKey.asciiShortcutKey(for: ch) {
-            let needsExtraShift = shortcut.needsShift && !mods.contains(.shift)
-            let effectiveMods = needsExtraShift ? mods.union(.shift) : mods
-            if needsExtraShift {
-                inputController.handleKey(
-                    keyCode: RemoteVirtualKey.leftShift.moonlightKeyCode,
-                    pressed: true,
-                    modifiers: effectiveMods
-                )
+            defer { releaseLatchedModifiers() }
+            let shift = RemoteVirtualKey.leftShift.moonlightKeyCode
+            let effectiveMods = shortcut.needsShift ? mods.union(.shift) : mods
+            let addShift = shortcut.needsShift && !mods.contains(.shift) && !inputController.isKeyPressed(shift)
+            if addShift {
+                // Do not turn a rejected Ctrl+Shift+key into a different shortcut.
+                guard pressIfAvailable(shift, modifiers: effectiveMods) else { return }
             }
             let code = RemoteVirtualKey.moonlightKeyCode(windowsVirtualKey: shortcut.vk)
-            inputController.handleKey(keyCode: code, pressed: true, modifiers: effectiveMods)
-            inputController.handleKey(keyCode: code, pressed: false, modifiers: effectiveMods)
-            if needsExtraShift {
-                inputController.handleKey(
-                    keyCode: RemoteVirtualKey.leftShift.moonlightKeyCode,
-                    pressed: false,
-                    modifiers: mods
-                )
+            tap(code, modifiers: effectiveMods)
+            if addShift {
+                releaseIfHeld(shift, modifiers: mods)
             }
-            releaseLatchedModifiers()
             return
         }
 
@@ -265,40 +265,59 @@ public final class VirtualKeyboardBridge: @unchecked Sendable {
         let handler = modifierChangeHandler
         lock.unlock()
 
-        let ordered: [(RemoteKeyModifiers, RemoteVirtualKey)] = [
-            (.shift, .leftShift),
-            (.ctrl, .leftControl),
-            (.alt, .leftAlt),
-            (.meta, .leftWin),
-        ]
-        for (mod, vk) in ordered where previous.contains(mod) {
-            inputController.handleKey(keyCode: vk.moonlightKeyCode, pressed: false, modifiers: [])
+        for (mod, vk) in Self.modifierKeys where previous.contains(mod) {
+            releaseIfHeld(vk.moonlightKeyCode, modifiers: [])
         }
         handler?([])
     }
 
+    // Focus loss can reset the player before UIKit tells the accessory bar.
+    // Never synthesize a shortcut from those stale modifiers in the next session.
+    private func currentModifiers() -> RemoteKeyModifiers? {
+        let modifiers = latchedModifiers
+        for (mod, key) in Self.modifierKeys where modifiers.contains(mod) {
+            guard inputController.isKeyPressed(key.moonlightKeyCode) else {
+                releaseLatchedModifiers()
+                return nil
+            }
+        }
+        return modifiers
+    }
+
+    // A held hardware key belongs to its original press. A rejected down never
+    // enters the controller's held set, so it must not generate an up either.
+    private func pressIfAvailable(_ code: Int16, modifiers: RemoteKeyModifiers) -> Bool {
+        guard !inputController.isKeyPressed(code) else { return false }
+        inputController.handleKey(keyCode: code, pressed: true, modifiers: modifiers)
+        return inputController.isKeyPressed(code)
+    }
+
+    private func releaseIfHeld(_ code: Int16, modifiers: RemoteKeyModifiers) {
+        guard inputController.isKeyPressed(code) else { return }
+        inputController.handleKey(keyCode: code, pressed: false, modifiers: modifiers)
+    }
+
+    private func tap(_ code: Int16, modifiers: RemoteKeyModifiers = []) {
+        guard pressIfAvailable(code, modifiers: modifiers) else { return }
+        releaseIfHeld(code, modifiers: modifiers)
+    }
+
     private func sendTextWithControlKeys(_ text: String) {
         var chunk = ""
-        var index = text.startIndex
-        while index < text.endIndex {
-            let ch = text[index]
-            if ch == "\r" {
+        for ch in text {
+            switch ch {
+            case "\0":
+                // A pasted NUL would truncate the rest of the C string.
+                continue
+            case "\r\n", "\r", "\n": // CRLF is one Swift Character.
                 flushChunk(&chunk)
-                let next = text.index(after: index)
-                if next < text.endIndex && text[next] == "\n" {
-                    index = next
-                }
-                sendControlKey(.returnKey)
-            } else if ch == "\n" {
+                tap(RemoteVirtualKey.returnKey.moonlightKeyCode)
+            case "\t":
                 flushChunk(&chunk)
-                sendControlKey(.returnKey)
-            } else if ch == "\t" {
-                flushChunk(&chunk)
-                sendControlKey(.tab)
-            } else {
+                tap(RemoteVirtualKey.tab.moonlightKeyCode)
+            default:
                 chunk.append(ch)
             }
-            index = text.index(after: index)
         }
         flushChunk(&chunk)
     }
@@ -309,28 +328,18 @@ public final class VirtualKeyboardBridge: @unchecked Sendable {
         chunk.removeAll(keepingCapacity: true)
     }
 
-    private func sendControlKey(_ key: RemoteVirtualKey) {
-        inputController.handleKey(keyCode: key.moonlightKeyCode, pressed: true, modifiers: [])
-        inputController.handleKey(keyCode: key.moonlightKeyCode, pressed: false, modifiers: [])
-    }
+    private static let modifierKeys: [(RemoteKeyModifiers, RemoteVirtualKey)] = [
+        (.shift, .leftShift),
+        (.ctrl, .leftControl),
+        (.alt, .leftAlt),
+        (.meta, .leftWin),
+    ]
 
     private static func virtualKey(forSingleModifier modifier: RemoteKeyModifiers) -> RemoteVirtualKey? {
-        switch modifier {
-        case .shift: return .leftShift
-        case .ctrl: return .leftControl
-        case .alt: return .leftAlt
-        case .meta: return .leftWin
-        default: return nil
-        }
+        modifierKeys.first { $0.0 == modifier }?.1
     }
 
     private static func singleModifier(forVirtualKey key: RemoteVirtualKey) -> RemoteKeyModifiers? {
-        switch key {
-        case .leftShift: return .shift
-        case .leftControl: return .ctrl
-        case .leftAlt: return .alt
-        case .leftWin: return .meta
-        default: return nil
-        }
+        modifierKeys.first { $0.1 == key }?.0
     }
 }

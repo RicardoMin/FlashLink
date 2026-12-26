@@ -11,9 +11,12 @@ struct StreamView: View {
 
     @Environment(\.scenePhase) private var scenePhase
     @AppStorage("flashlink.mobile.pointerMode") private var mode = ApplePointerInteractionMode.directTouch
+    @AppStorage("flashlink.mobile.trackpadSensitivityTenths") private var speed = 10
+    @AppStorage("flashlink.mobile.hardwareKeyboard") private var forwardHardwareKeyboard = true
     @State private var controlsOpen = false
     @State private var showDiagnostics = false
     @State private var keyboardVisible = false
+    @State private var keyboardHeight: CGFloat = 0
     @State private var resetTrigger = 0
     @State private var muted = false
     @State private var rightEdge = false
@@ -22,6 +25,8 @@ struct StreamView: View {
     private var allowsInput: Bool {
         playback.desktopReady && scenePhase == .active && !controlsOpen
     }
+
+    private var speedTenths: Int { max(3, min(60, speed)) }
 
     var body: some View {
         ZStack {
@@ -32,11 +37,14 @@ struct StreamView: View {
                 presenter: presenter,
                 inputController: playback.player.inputController,
                 configuration: AppleStreamHostingConfiguration(
-                    prefersLandscapeOnPhone: true, respectSafeAreaForVideo: true
+                    prefersLandscapeOnPhone: true, respectSafeAreaForVideo: true,
+                    gestureConfiguration: MobileGestureConfiguration(trackpadSensitivity: CGFloat(speedTenths) / 10),
+                    forwardHardwareKeyboard: forwardHardwareKeyboard
                 ),
                 interactionMode: $mode,
                 isKeyboardPresented: $keyboardVisible,
                 zoomResetTrigger: resetTrigger,
+                onKeyboardHeightChanged: { keyboardHeight = $0 },
                 allowsRemoteInput: allowsInput
             )
             .allowsHitTesting(allowsInput)
@@ -65,6 +73,19 @@ struct StreamView: View {
                     playback.player.handleFocusLost()
                     muted = playback.player.isAudioMuted
                     controlsOpen = true
+                }
+                // iPad can keep the IME active without a visible software keyboard or dismiss key.
+                if keyboardVisible && keyboardHeight < 100 {
+                    Button { keyboardVisible = false } label: {
+                        Label("结束文字输入", systemImage: "keyboard.chevron.compact.down")
+                            .font(.subheadline)
+                            .padding(.horizontal, 14)
+                            .frame(minHeight: 44)
+                            .background(.regularMaterial, in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+                    .padding(.top, 6)
+                    .frame(maxHeight: .infinity, alignment: .top)
                 }
             }
         }
@@ -129,12 +150,16 @@ struct StreamView: View {
                     }
                     .pickerStyle(.segmented)
 
+                    if mode == .trackpad {
+                        trackpadSpeed
+                    }
+
                     HStack(spacing: 10) {
                         Button {
                             closeControls()
                             keyboardVisible = true
                         } label: {
-                            Label("键盘", systemImage: "keyboard")
+                            Label("输入文字", systemImage: "keyboard")
                                 .frame(maxWidth: .infinity, minHeight: 30)
                         }
                         Button {
@@ -147,6 +172,7 @@ struct StreamView: View {
                     }
                     .font(.subheadline)
                     .buttonStyle(.bordered)
+                    Toggle("外接键盘控制电脑", isOn: $forwardHardwareKeyboard)
                     // Apply the change even if a disconnect removes the menu this turn.
                     Toggle("仅本机静音", isOn: Binding(
                         get: { muted },
@@ -174,10 +200,33 @@ struct StreamView: View {
         }
         .padding(.horizontal, 18)
         .padding(.top, 6)
-        .frame(maxWidth: 366, maxHeight: showDiagnostics ? 570 : 320)
+        .frame(maxWidth: 366, maxHeight: showDiagnostics ? 570 : (mode == .trackpad ? 446 : 356))
         .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 22, style: .continuous))
         .padding(12)
         .accessibilityAddTraits(.isModal)
+    }
+
+    private var trackpadSpeed: some View {
+        let value = String(format: "%.1f×", Double(speedTenths) / 10)
+        return VStack(spacing: 0) {
+            HStack {
+                Text("指针速度")
+                Spacer()
+                Text(value).monospacedDigit().foregroundStyle(.secondary)
+                Button { speed = 10 } label: {
+                    Image(systemName: "arrow.counterclockwise")
+                        .frame(width: 44, height: 44)
+                }
+                .accessibilityLabel("恢复默认指针速度")
+                .disabled(speedTenths == 10)
+            }
+            Slider(value: Binding(
+                get: { Double(speedTenths) },
+                set: { speed = Int($0.rounded()) }
+            ), in: 3...60, step: 1)
+            .accessibilityLabel("触控板指针速度")
+            .accessibilityValue(value)
+        }
     }
 
     private var diagnostics: some View {

@@ -4,13 +4,14 @@ import CoreGraphics
 import Foundation
 
 /// High-level pointer interaction mode for touch-first devices (iPhone & iPad).
+/// Both modes recognize a three-finger tap to toggle the keyboard.
 public enum ApplePointerInteractionMode: String, Sendable, CaseIterable, Equatable {
     /// Direct touch: finger position maps directly to remote desktop coordinates,
     /// with native slides, long-press right-click, two-finger scroll, and pinch zoom.
     case directTouch
-    /// Laptop-style relative trackpad: single-finger move slides the remote cursor,
-    /// tap clicks left, long-press or double-tap-and-hold drags, two-finger taps
-    /// right-click, two-finger drags scroll (or pan while zoomed), and pinch zooms.
+    /// Move one finger to position the cursor and tap to click. Drag with three fingers,
+    /// a long press or a double-tap-and-hold. Two fingers tap to right-click,
+    /// scroll (or pan while zoomed), and pinch to zoom.
     case trackpad
 }
 
@@ -20,6 +21,7 @@ public struct MobileGestureConfiguration: Sendable, Equatable {
     public var longPressDuration: TimeInterval
     public var twoFingerTapMaxDuration: TimeInterval
     public var doubleTapDragMaxInterval: TimeInterval
+    /// Relative cursor speed, clamped to 0.3...6.0 independently of viewport zoom.
     public var trackpadSensitivity: CGFloat
     public var scrollUnitsPerPoint: CGFloat
     public var naturalScrolling: Bool
@@ -28,7 +30,7 @@ public struct MobileGestureConfiguration: Sendable, Equatable {
 
     public init(
         tapSlopPoints: CGFloat = 12,
-        longPressDuration: TimeInterval = 0.45,
+        longPressDuration: TimeInterval = 0.5,
         twoFingerTapMaxDuration: TimeInterval = 0.32,
         doubleTapDragMaxInterval: TimeInterval = 0.28,
         trackpadSensitivity: CGFloat = 1.0,
@@ -54,12 +56,14 @@ public protocol MobileGestureFeedbackDelegate: AnyObject {
     func mobileGestureDidUpdateViewport(_ transform: VideoViewportTransform)
     func mobileGestureDidTriggerLongPressFeedback()
     func mobileGestureDidMapPoint(_ point: MappedVideoPoint)
+    func mobileGestureDidRequestKeyboardToggle()
 }
 
 public extension MobileGestureFeedbackDelegate {
     func mobileGestureDidUpdateViewport(_ transform: VideoViewportTransform) {}
     func mobileGestureDidTriggerLongPressFeedback() {}
     func mobileGestureDidMapPoint(_ point: MappedVideoPoint) {}
+    func mobileGestureDidRequestKeyboardToggle() {}
 }
 
 /// Pure-Swift touch, trackpad, scroll, and pinch-zoom state machine shared between
@@ -74,8 +78,7 @@ public final class MobileTouchGestureEngine {
     public var configuration: MobileGestureConfiguration {
         didSet {
             if configuration.trackpadSensitivity != oldValue.trackpadSensitivity {
-                trackpadRemainderX = 0
-                trackpadRemainderY = 0
+                trackpadRemainder = .zero
             }
         }
     }
@@ -94,7 +97,7 @@ public final class MobileTouchGestureEngine {
         case directCandidate(id: UInt32, start: CGPoint, last: CGPoint, startTime: TimeInterval)
         case directLongPressCompleted(id: UInt32)
         case directDrag(id: UInt32)
-        case trackpadCandidate(id: UInt32, start: CGPoint, last: CGPoint, startTime: TimeInterval)
+        case trackpadCandidate(id: UInt32, start: CGPoint, last: CGPoint, startTime: TimeInterval, travel: CGFloat)
         case trackpadMove(id: UInt32, last: CGPoint)
         case trackpadDrag(id: UInt32, last: CGPoint)
         case twoFingerPending(
@@ -105,13 +108,27 @@ public final class MobileTouchGestureEngine {
         case twoFingerScroll(id1: UInt32, id2: UInt32, lastMid: CGPoint)
         case twoFingerPan(id1: UInt32, id2: UInt32, lastMid: CGPoint, anchorSpan: CGFloat)
         case twoFingerViewport(id1: UInt32, id2: UInt32, lastMid: CGPoint, lastSpan: CGFloat)
+        case threeFinger(ThreeFingerChord)
         case draining
     }
 
+    /// Starts are keyed by contact ID because UIKit reports unordered subsets of moved touches.
+    private struct ThreeFingerChord {
+        let starts: [UInt32: CGPoint]
+        let deadline: TimeInterval
+        var canTap = true
+        var dragging = false
+        var lastOffset: CGPoint = .zero
+    }
+
+    private static let threeFingerTapWindow: TimeInterval = 0.3
+    private static let trackpadTapWindow: TimeInterval = 0.25
+    private static let trackpadTravelLimit: CGFloat = 25
+
     private var state: GestureState = .idle
     private var activePointers: [UInt32: CGPoint] = [:]
-    private var trackpadRemainderX: CGFloat = 0
-    private var trackpadRemainderY: CGFloat = 0
+    private var firstDownTime: TimeInterval = 0
+    private var trackpadRemainder: CGPoint = .zero
     private var scrollRemainderV: CGFloat = 0
     private var scrollRemainderH: CGFloat = 0
     private var lastTrackpadTapTime: TimeInterval?
@@ -132,7 +149,7 @@ public final class MobileTouchGestureEngine {
     public var pendingLongPressDeadline: TimeInterval? {
         switch state {
         case let .directCandidate(_, _, _, startTime),
-             let .trackpadCandidate(_, _, _, startTime):
+             let .trackpadCandidate(_, _, _, startTime, _):
             return startTime + configuration.longPressDuration
         default:
             return nil
@@ -140,6 +157,8 @@ public final class MobileTouchGestureEngine {
     }
 
     public func touchBegan(id: UInt32, at point: CGPoint, timestamp: TimeInterval) {
+        guard activePointers[id] == nil else { enterDraining(); return }
+        firstDownTime = activePointers.isEmpty ? timestamp : min(firstDownTime, timestamp)
         activePointers[id] = point
 
         switch state {
@@ -156,20 +175,22 @@ public final class MobileTouchGestureEngine {
         case let .directCandidate(id1, _, last1, _) where id1 != id && activePointers.count == 2:
             beginTwoFinger(id1: id1, p1: last1, id2: id, p2: point)
 
-        case let .trackpadCandidate(id1, _, last1, firstDown) where id1 != id && activePointers.count == 2:
-            lastTrackpadTapTime = nil
+        case let .trackpadCandidate(id1, start, last1, _, _) where activePointers.count == 2:
             // Only a stationary trackpad finger is eligible for a two-finger right click.
-            beginTwoFinger(id1: id1, p1: last1, id2: id, p2: point, tapStart: firstDown)
+            beginTwoFinger(id1: id1, p1: last1, id2: id, p2: point, tapOrigin: start)
 
-        case .trackpadMove where activePointers.count == 2:
-            // Transition smoothly from 1-finger move to 2-finger scroll/pinch if second finger joins.
-            if let other = activePointers.first(where: { $0.key != id }) {
-                trackpadRemainderX = 0
-                trackpadRemainderY = 0
-                beginTwoFinger(id1: other.key, p1: other.value, id2: id, p2: point)
-            } else {
+        case .trackpadMove, .trackpadDrag, .directDrag, .directLongPressCompleted:
+            guard activePointers.count == 2, let other = activePointers.first(where: { $0.key != id }) else {
                 enterDraining()
+                return
             }
+            cancelActiveDrag()
+            beginTwoFinger(id1: other.key, p1: other.value, id2: id, p2: point)
+
+        case .twoFingerPending where activePointers.count == 3:
+            // Never steal an established scroll, pan or pinch. The tap window
+            // starts with the first finger, not when the third one arrives.
+            state = .threeFinger(ThreeFingerChord(starts: activePointers, deadline: firstDownTime + Self.threeFingerTapWindow))
 
         default:
             enterDraining()
@@ -186,7 +207,10 @@ public final class MobileTouchGestureEngine {
         var appliedIds: [UInt32] = []
         appliedIds.reserveCapacity(updates.count)
         for update in updates {
-            guard activePointers[update.id] != nil else { continue }
+            guard activePointers[update.id] != nil else {
+                if case .threeFinger = state { enterDraining(); return }
+                continue
+            }
             activePointers[update.id] = update.point
             appliedIds.append(update.id)
         }
@@ -196,14 +220,16 @@ public final class MobileTouchGestureEngine {
         case .idle, .directLongPressCompleted, .draining:
             return
 
+        case let .threeFinger(chord):
+            sampleThreeFinger(chord, at: timestamp)
+
         case let .outsideSingle(id1, _):
             guard let point = activePointers[id1], appliedIds.contains(id1) else { return }
             state = .outsideSingle(id: id1, point: point)
 
         case let .directCandidate(id1, start, _, startTime):
             guard let point = activePointers[id1], appliedIds.contains(id1) else { return }
-            if timestamp - startTime >= configuration.longPressDuration &&
-                distance(start, point) <= configuration.tapSlopPoints {
+            if timestamp >= startTime + configuration.longPressDuration {
                 triggerLongPress(at: timestamp)
                 return
             }
@@ -217,26 +243,22 @@ public final class MobileTouchGestureEngine {
             guard let point = activePointers[id1], appliedIds.contains(id1) else { return }
             moveDirectDrag(id: id1, to: point)
 
-        case let .trackpadCandidate(id1, start, last, startTime):
+        case let .trackpadCandidate(id1, start, last, startTime, travel):
             guard let point = activePointers[id1], appliedIds.contains(id1) else { return }
-            if timestamp - startTime >= configuration.longPressDuration &&
-                distance(start, point) <= configuration.tapSlopPoints {
-                triggerLongPress(at: timestamp)
-                if case .trackpadDrag = state {
-                    emitTrackpadDelta(from: last, to: point)
-                    state = .trackpadDrag(id: id1, last: point)
-                }
-                return
-            }
-            if distance(start, point) > configuration.tapSlopPoints {
+            // RelativeTouchContext moves the pointer even before deciding
+            // whether a contact is a tap. A back-and-forth nudge counts too.
+            let travelled = travel + distance(last, point)
+            if distance(start, point) > configuration.tapSlopPoints || travelled >= Self.trackpadTravelLimit {
                 lastTrackpadTapTime = nil
-                trackpadRemainderX = 0
-                trackpadRemainderY = 0
-                emitTrackpadDelta(from: start, to: point)
                 state = .trackpadMove(id: id1, last: point)
+            } else if timestamp >= startTime + configuration.longPressDuration {
+                triggerLongPress(at: timestamp)
+                guard case .trackpadDrag = state else { return }
+                state = .trackpadDrag(id: id1, last: point)
             } else {
-                state = .trackpadCandidate(id: id1, start: start, last: point, startTime: startTime)
+                state = .trackpadCandidate(id: id1, start: start, last: point, startTime: startTime, travel: travelled)
             }
+            emitTrackpadDelta(from: last, to: point)
 
         case let .trackpadMove(id1, last):
             guard let point = activePointers[id1], appliedIds.contains(id1) else { return }
@@ -248,10 +270,18 @@ public final class MobileTouchGestureEngine {
             emitTrackpadDelta(from: last, to: point)
             state = .trackpadDrag(id: id1, last: point)
 
-        case let .twoFingerPending(id1, _, id2, _, startMid, startSpan, _):
+        case let .twoFingerPending(id1, start1, id2, start2, startMid, startSpan, tapStart):
             guard appliedIds.contains(id1) || appliedIds.contains(id2),
                   let nextP1 = activePointers[id1],
                   let nextP2 = activePointers[id2] else { return }
+            if tapStart != nil {
+                // Opposing jitter can change the span by twice the tap slop.
+                // Once either finger leaves its tap area it cannot rearm a click.
+                guard distance(start1, nextP1) > configuration.tapSlopPoints ||
+                    distance(start2, nextP2) > configuration.tapSlopPoints else { return }
+                state = .twoFingerPending(id1: id1, start1: start1, id2: id2, start2: start2,
+                                          startMid: startMid, startSpan: startSpan, tapStart: nil)
+            }
             let curMid = midpoint(nextP1, nextP2)
             let curSpan = distance(nextP1, nextP2)
             let spanDelta = abs(curSpan - startSpan)
@@ -320,10 +350,14 @@ public final class MobileTouchGestureEngine {
     }
 
     public func touchEnded(id: UInt32, at point: CGPoint, timestamp: TimeInterval) {
-        // A fast swipe may cross the threshold only in the final sample.
-        if case let .directCandidate(first, start, _, _) = state, first == id,
-           distance(start, point) > configuration.tapSlopPoints {
-            beginDirectDrag(id: id, from: start, current: point)
+        guard activePointers[id] != nil else { return }
+        // A swipe can cross its threshold on UP, and the last sample can
+        // arrive before a scheduled long-press callback on a busy main thread.
+        switch state {
+        case .directCandidate, .trackpadCandidate, .threeFinger:
+            touchMoved(id: id, to: point, timestamp: timestamp)
+        default:
+            break
         }
         finishTouch(id: id, at: point, timestamp: timestamp, cancelled: false)
     }
@@ -334,22 +368,14 @@ public final class MobileTouchGestureEngine {
 
     /// Evaluates whether an armed long-press candidate has crossed `longPressDuration`.
     public func checkLongPress(at timestamp: TimeInterval) {
-        switch state {
-        case let .directCandidate(_, _, _, startTime) where timestamp - startTime >= configuration.longPressDuration:
-            triggerLongPress(at: timestamp)
-        case let .trackpadCandidate(_, _, _, startTime) where timestamp - startTime >= configuration.longPressDuration:
-            triggerLongPress(at: timestamp)
-        default:
-            break
-        }
+        triggerLongPress(at: timestamp)
     }
 
     /// Cancels all in-progress gestures and releases any held mouse buttons cleanly.
     public func cancelAllGestures() {
         cancelActiveDrag()
         activePointers.removeAll()
-        trackpadRemainderX = 0
-        trackpadRemainderY = 0
+        trackpadRemainder = .zero
         scrollRemainderV = 0
         scrollRemainderH = 0
         lastTrackpadTapTime = nil
@@ -376,46 +402,70 @@ public final class MobileTouchGestureEngine {
             }
 
         case .trackpad:
-            trackpadRemainderX = 0
-            trackpadRemainderY = 0
+            trackpadRemainder = .zero
+            defer { lastTrackpadTapTime = nil }
             if let lastTap = lastTrackpadTapTime,
-               timestamp - lastTap <= configuration.doubleTapDragMaxInterval,
+               timestamp >= lastTap, timestamp <= lastTap + configuration.doubleTapDragMaxInterval,
                distance(lastTrackpadTapPoint, point) <= configuration.tapSlopPoints * 2.5 {
-                lastTrackpadTapTime = nil
-                inputController.handleMouseButton(.left, pressed: true)
-                if inputController.isMouseButtonPressed(.left) {
-                    state = .trackpadDrag(id: id, last: point)
-                } else {
-                    state = .trackpadCandidate(id: id, start: point, last: point, startTime: timestamp)
-                }
+                state = pressButton(.left) ? .trackpadDrag(id: id, last: point) : .draining
             } else {
-                state = .trackpadCandidate(id: id, start: point, last: point, startTime: timestamp)
+                state = .trackpadCandidate(id: id, start: point, last: point, startTime: timestamp, travel: 0)
             }
         }
     }
 
-    private func beginTwoFinger(id1: UInt32, p1: CGPoint, id2: UInt32, p2: CGPoint, tapStart: TimeInterval? = nil) {
+    private func beginTwoFinger(id1: UInt32, p1: CGPoint, id2: UInt32, p2: CGPoint, tapOrigin: CGPoint? = nil) {
+        lastTrackpadTapTime = nil
+        trackpadRemainder = .zero
         let mid = midpoint(p1, p2)
         let span = distance(p1, p2)
         state = .twoFingerPending(
-            id1: id1, start1: p1, id2: id2, start2: p2,
-            startMid: mid, startSpan: span, tapStart: tapStart
+            id1: id1, start1: tapOrigin ?? p1, id2: id2, start2: p2,
+            startMid: mid, startSpan: span, tapStart: tapOrigin == nil ? nil : firstDownTime
         )
     }
 
+    private func sampleThreeFinger(_ previous: ThreeFingerChord, at timestamp: TimeInterval) {
+        var chord = previous
+        // One ulp compensates for rounding when a seconds timestamp comes
+        // from a clock rather than from adding the tap duration to DOWN.
+        if timestamp > chord.deadline.nextUp { chord.canTap = false }
+        var offset: CGPoint = .zero
+        for (id, point) in activePointers {
+            guard let start = chord.starts[id] else { enterDraining(); return }
+            if distance(start, point) > configuration.tapSlopPoints { chord.canTap = false }
+            offset.x += point.x - start.x
+            offset.y += point.y - start.y
+        }
+
+        if interactionMode == .trackpad && activePointers.count == 3 {
+            offset.x /= 3
+            offset.y /= 3
+            if !chord.dragging && distance(.zero, offset) > configuration.tapSlopPoints {
+                guard pressButton(.left) else { enterDraining(); return }
+                chord.dragging = true
+                chord.canTap = false
+            }
+            if chord.dragging {
+                // FlashLinkThreeFingerGesture forwards the centroid displacement
+                // directly to the sensitivity accumulator, including the first step.
+                emitRelativeMotion(dx: offset.x - chord.lastOffset.x, dy: offset.y - chord.lastOffset.y)
+                chord.lastOffset = offset
+            }
+        }
+        state = .threeFinger(chord)
+    }
+
     private func triggerLongPress(at timestamp: TimeInterval) {
+        guard let deadline = pendingLongPressDeadline, timestamp >= deadline else { return }
         switch state {
-        case let .directCandidate(id, start, _, startTime):
-            guard timestamp - startTime >= configuration.longPressDuration else { return }
+        case let .directCandidate(id, start, _, _):
             sendPositionedClick(.right, at: start)
             state = .directLongPressCompleted(id: id)
             feedbackDelegate?.mobileGestureDidTriggerLongPressFeedback()
 
-        case let .trackpadCandidate(id, _, last, startTime):
-            guard timestamp - startTime >= configuration.longPressDuration else { return }
-            lastTrackpadTapTime = nil
-            inputController.handleMouseButton(.left, pressed: true)
-            if inputController.isMouseButtonPressed(.left) {
+        case let .trackpadCandidate(id, _, last, _, _):
+            if pressButton(.left) {
                 state = .trackpadDrag(id: id, last: last)
                 feedbackDelegate?.mobileGestureDidTriggerLongPressFeedback()
             } else {
@@ -454,14 +504,8 @@ public final class MobileTouchGestureEngine {
         }
 
         switch state {
-        case let .directCandidate(id1, start, _, startTime) where id1 == id:
-            if timestamp - startTime >= configuration.longPressDuration &&
-                distance(start, point) <= configuration.tapSlopPoints {
-                sendPositionedClick(.right, at: start)
-                feedbackDelegate?.mobileGestureDidTriggerLongPressFeedback()
-            } else {
-                sendPositionedClick(.left, at: start)
-            }
+        case let .directCandidate(id1, start, _, _) where id1 == id:
+            sendPositionedClick(.left, at: start)
             state = activePointers.isEmpty ? .idle : .draining
 
         case let .directDrag(id1) where id1 == id:
@@ -470,15 +514,9 @@ public final class MobileTouchGestureEngine {
             }
             state = activePointers.isEmpty ? .idle : .draining
 
-        case let .trackpadCandidate(id1, start, _, startTime) where id1 == id:
-            if timestamp - startTime >= configuration.longPressDuration &&
-                distance(start, point) <= configuration.tapSlopPoints {
-                // Held until lift without moving: emit a clean left click.
-                inputController.handleMouseButton(.left, pressed: true)
-                inputController.handleMouseButton(.left, pressed: false)
-                lastTrackpadTapTime = nil
-            } else {
-                inputController.handleMouseButton(.left, pressed: true)
+        case let .trackpadCandidate(id1, start, _, startTime, _) where id1 == id:
+            // Between the 250 ms tap and the 500 ms hold a lift does nothing.
+            if timestamp >= startTime, timestamp <= startTime + Self.trackpadTapWindow, pressButton(.left) {
                 inputController.handleMouseButton(.left, pressed: false)
                 lastTrackpadTapTime = timestamp
                 lastTrackpadTapPoint = start
@@ -487,20 +525,17 @@ public final class MobileTouchGestureEngine {
 
         case let .trackpadMove(id1, last) where id1 == id:
             emitTrackpadDelta(from: last, to: point)
-            trackpadRemainderX = 0
-            trackpadRemainderY = 0
+            trackpadRemainder = .zero
             state = activePointers.isEmpty ? .idle : .draining
 
         case let .trackpadDrag(id1, last) where id1 == id:
             emitTrackpadDelta(from: last, to: point)
-            inputController.handleMouseButton(.left, pressed: false)
-            trackpadRemainderX = 0
-            trackpadRemainderY = 0
+            releaseTrackpadDrag()
             state = activePointers.isEmpty ? .idle : .draining
 
         case let .twoFingerPending(id1, start1, id2, start2, _, _, tapStart):
             if let startTime = tapStart, (id == id1 || id == id2),
-               timestamp - startTime <= configuration.twoFingerTapMaxDuration,
+               timestamp >= startTime, timestamp <= (startTime + configuration.twoFingerTapMaxDuration).nextUp,
                distance(id == id1 ? start1 : start2, point) <= configuration.tapSlopPoints {
                 state = .twoFingerOneLeft(
                     remainingId: id == id1 ? id2 : id1,
@@ -512,12 +547,23 @@ public final class MobileTouchGestureEngine {
             }
 
         case let .twoFingerOneLeft(remainingId, remainingStart, startTime) where id == remainingId:
-            if timestamp - startTime <= configuration.twoFingerTapMaxDuration &&
-                distance(remainingStart, point) <= configuration.tapSlopPoints {
-                inputController.handleMouseButton(.right, pressed: true)
+            if timestamp >= startTime, timestamp <= (startTime + configuration.twoFingerTapMaxDuration).nextUp,
+               distance(remainingStart, point) <= configuration.tapSlopPoints, pressButton(.right) {
                 inputController.handleMouseButton(.right, pressed: false)
             }
             state = activePointers.isEmpty ? .idle : .draining
+
+        case let .threeFinger(chord):
+            // Releasing any finger ends dragging immediately. A stationary chord
+            // owns the remaining contacts until the very last lift.
+            if chord.dragging || !chord.canTap {
+                enterDraining()
+            } else if activePointers.isEmpty {
+                state = .idle
+                if timestamp >= firstDownTime && inputController.isInputEnabled {
+                    feedbackDelegate?.mobileGestureDidRequestKeyboardToggle()
+                }
+            }
 
         case .twoFingerScroll, .twoFingerPan, .twoFingerViewport, .outsideSingle, .directLongPressCompleted, .draining, .idle:
             scrollRemainderV = 0
@@ -531,6 +577,8 @@ public final class MobileTouchGestureEngine {
 
     private func enterDraining() {
         cancelActiveDrag()
+        lastTrackpadTapTime = nil
+        trackpadRemainder = .zero
         state = activePointers.isEmpty ? .idle : .draining
     }
 
@@ -539,9 +587,24 @@ public final class MobileTouchGestureEngine {
         case let .directDrag(id):
             inputController.handleTouchEnded(pointerId: id, at: .zero, cancelled: true)
         case .trackpadDrag:
-            inputController.handleMouseButton(.left, pressed: false)
+            releaseTrackpadDrag()
+        case let .threeFinger(chord) where chord.dragging:
+            releaseTrackpadDrag()
         default:
             break
+        }
+    }
+
+    private func pressButton(_ button: RemoteMouseButton) -> Bool {
+        guard !inputController.isMouseButtonPressed(button) else { return false }
+        inputController.handleMouseButton(button, pressed: true)
+        return inputController.isMouseButtonPressed(button)
+    }
+
+    private func releaseTrackpadDrag() {
+        trackpadRemainder = .zero
+        if inputController.isMouseButtonPressed(.left) {
+            inputController.handleMouseButton(.left, pressed: false)
         }
     }
 
@@ -561,18 +624,26 @@ public final class MobileTouchGestureEngine {
         guard size.width > 0, size.height > 0 else { return }
         let dx = (current.x - previous.x) * 1280 / size.width
         let dy = (current.y - previous.y) * 720 / size.height
-        let accX = trackpadRemainderX + dx * configuration.trackpadSensitivity
-        let accY = trackpadRemainderY + dy * configuration.trackpadSensitivity
-        let stepX = Int(accX.rounded())
-        let stepY = Int(accY.rounded())
-        trackpadRemainderX = accX - CGFloat(stepX)
-        trackpadRemainderY = accY - CGFloat(stepY)
+        emitRelativeMotion(dx: dx, dy: dy)
+    }
 
-        let clampedX = Int16(clamping: stepX)
-        let clampedY = Int16(clamping: stepY)
-        if clampedX != 0 || clampedY != 0 {
-            inputController.handleRawRelativeMouseMove(deltaX: clampedX, deltaY: clampedY)
-        }
+    private func emitRelativeMotion(dx: CGFloat, dy: CGFloat) {
+        guard dx.isFinite, dy.isFinite, dx != 0 || dy != 0 else { return }
+        let value = configuration.trackpadSensitivity
+        let speed = value.isFinite ? min(6, max(0.3, value)) : 1
+        let x = trackpadRemainder.x + dx * speed
+        let y = trackpadRemainder.y + dy * speed
+        guard x.isFinite, y.isFinite else { return }
+        // Java Math.round ties toward positive infinity, including negative
+        // halves. Keeping the residual avoids drift on slow diagonal moves.
+        let stepX = floor(x + 0.5)
+        let stepY = floor(y + 0.5)
+        trackpadRemainder = CGPoint(x: x - stepX, y: y - stepY)
+        guard stepX != 0 || stepY != 0 else { return }
+        inputController.handleRawRelativeMouseMove(
+            deltaX: Int16(min(CGFloat(Int16.max), max(CGFloat(Int16.min), stepX))),
+            deltaY: Int16(min(CGFloat(Int16.max), max(CGFloat(Int16.min), stepY)))
+        )
     }
 
     private func emitScrollDelta(from previous: CGPoint, to current: CGPoint) {
