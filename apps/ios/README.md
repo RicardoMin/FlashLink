@@ -71,14 +71,21 @@ xcodebuild build -project apps/ios/FlashLink.xcodeproj -scheme FlashLink \
 
 iPad 外接鼠标或触控板使用系统指针，独立于手指的「触控板」模式。当前映射移动、主键和副键、拖动及横纵滚动。只在前台活动窗口的画面内开始操作，黑边按下再进入画面不会触发点击。手指和指针不能同时控制光标。暂未映射中键和侧键。
 
-切到后台会取消查找和连接准备，已在播放的会话暂停媒体。返回前台后，仍存活的会话需要等新画面上屏才能继续操作。启动播放器或恢复画面时，前台等待超时（25 秒）会停止串流。断流后回到设备页，点「进入桌面」重新连接。当前仅支持单次局域网会话，自动发现、跨网、自动换路、会话内防窥与画质调整仍待接入。
+### 断线后恢复桌面
+
+设备页发起的局域网会话在首次显示桌面后，若发生可恢复的网络中断，会保留当前电脑和本次画质、电脑声音设置，自动尝试原地址。断线期间遮住桌面并暂停操作。界面显示重连进度和剩余时间，可以点「退出串流」、按 Esc 或使用旁白退出手势返回设备页。
+
+- 直连恢复窗口为 15 秒，包含播放器清理、重新验证、建流和等待首帧的时间。Rust 按 0.75、1.5、3、4 秒的间隔安排重试，后续间隔保持 4 秒。时间不足以再试一次时只等待到期。短暂恢复不会重置时限，连续稳定播放满 15 秒后再断线才获得新窗口。
+- 每次重新读取保存的配对，核对主机证书、电脑身份与授权，申请新的桌面会话参数。重连不会主动发起配对。首次连接未显示桌面、正常退出、主机主动结束、身份变化、授权撤销或本机解码错误时不自动重试。
+- 切到后台会取消查找和连接准备，暂停媒体和主动重试，后台时间计入恢复窗口。返回前台后，存活的会话等待新画面，已中断的会话按剩余时间继续。首次启动或未断线的前台恢复仍保留 25 秒画面等待上限。自动重连始终使用原截止时间。
+- 超时后回设备页查看原因，点「进入桌面」可重新连接。电脑换 IP 后需手动查找。当前没有跨网、自动换路、自动发现、会话内防窥和画质调整。
 
 ## 代码边界
 
 - [SwiftUI 入口](FlashLink/FlashLinkApp.swift) 协调[设备页](FlashLink/DeviceHome.swift)、[添加与配对](FlashLink/ConnectionSheets.swift)和[串流界面](FlashLink/StreamView.swift)。[设备状态检查](../../engines/apple-player/Sources/FlashLinkApplePlayer/AppleLANReachability.swift)只返回本轮结果，取消时丢弃未完成的检查。
 - [单播发现](../../engines/apple-player/Sources/FlashLinkApplePlayer/AppleLANDiscovery.swift) 将带随机数的回复交给 Rust 解析。[钥匙串适配](../../engines/apple-player/Sources/FlashLinkApplePlayer/AppleLANConnector.swift) 为每台电脑独立生成客户端身份，把私钥材料和对应记录原子写入仅本机、解锁后可用的 Keychain 项。新配对需要用户主动发起。已配对连接不会自动替换凭据。列表仅查询属性。
 - [Rust 入口](../../crates/client/src/lan_ffi.rs) 在后台线程调用与 Windows 共用的 [GameStream](../../crates/client/src/gamestream.rs) 和 [配对状态机](../../crates/client/src/pairing.rs)。授权提交后先保存，再做最终确认。重连核验固定主机证书、电脑 UUID 和授权状态，仅启动或恢复 Desktop。其他应用占用时返回忙碌。
-- [播放器协调](../../engines/apple-player/Sources/FlashLinkApplePlayer/AppleLANPlayback.swift) 从准备到退出共用同一请求和尝试编号。一次性会话使用 `.once` 和 `lan`，每次重新申请串流参数。上屏后才开放输入。切后台时暂停媒体，恢复时等待新画面。播放器清理完成后释放会话。媒体管线见 [共享 Apple 播放器](../../engines/apple-player/README.md)。
+- [播放器协调](../../engines/apple-player/Sources/FlashLinkApplePlayer/AppleLANPlayback.swift) 对设备页连接使用 `.direct` 和 `lan`。旧播放器完全停止后才按 Rust 返回的重试时间调度。整个会话保持同一请求，每次重连获取新的尝试编号，拒绝过期回调。仅提供启动参数的 `start` 入口仍使用 `.once`，不会重复使用一次性凭据。媒体管线见 [共享 Apple 播放器](../../engines/apple-player/README.md)。
 
 ## 验收记录
 
@@ -102,4 +109,7 @@ cargo test --locked -p flashlink-client --features gamestream
 | 点击四角、拖动窗口、右键、滚动、捏合、复位、中文输入、Ctrl 组合键 | 待测 | 待测 |
 | 外接鼠标和触控板移动、左右键、横纵滚动、黑边与缩放拖动，失焦后无卡键 | — | 待测 |
 | 旋转、安全区、窗口缩放、切后台再恢复，手势与按键无残留 | 待测 | 待测 |
+| 短时断网后恢复，验证静音、画质和地址保持，旧画面不可操作，新首帧后恢复输入 | 待测 | 待测 |
+| 恢复中退出、撤销授权、切后台超过 15 秒，确认停止重试、无配对弹窗，可再次手动连接 | 待测 | 待测 |
+| 恢复后短时间再次断网，剩余时限不重置。稳定播放 15 秒后再断网，获得完整时限 | 待测 | 待测 |
 | 无视频、断网、启动时取消、主动退出，连续进出 10 次，播放器与回调计数归零 | 待测 | 待测 |

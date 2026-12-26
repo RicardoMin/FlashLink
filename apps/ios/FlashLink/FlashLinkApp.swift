@@ -281,8 +281,11 @@ private struct ConnectionView: View {
 
 private extension AppleLANPlayback {
     var outcome: String? {
+        if let recoveryError { return recoveryError }
         if timedOut { return "等待桌面画面超时，请重新启动主机会话。" }
-        guard let failure = lastFailure else { return nil }
+        guard let failure = lastFailure else {
+            return recoveredConnections > 0 ? "上次串流已自动重连 \(recoveredConnections) 次。" : nil
+        }
         switch failure {
         case .connectionFailed(_, let code, _): return "建流失败（\(code)），请检查主机和本地网络权限。"
         case .noVideoTraffic: return "已连接，但没有收到视频。请检查网络和主机防火墙。"

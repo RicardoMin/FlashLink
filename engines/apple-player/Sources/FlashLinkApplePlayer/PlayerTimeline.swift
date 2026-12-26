@@ -8,10 +8,17 @@ public protocol MonotonicClock: Sendable {
 }
 
 public struct SystemMonotonicClock: MonotonicClock {
+    // Share a single epoch across the player, session adapter and retry timer.
+    // System sleep still consumes the recovery budget while timers are paused.
+    private static let source = ContinuousClock()
+    private static let origin = source.now
+
     public init() {}
 
     public func nowNanoseconds() -> UInt64 {
-        DispatchTime.now().uptimeNanoseconds
+        let start = Self.origin
+        let elapsed = start.duration(to: Self.source.now).components
+        return UInt64(elapsed.seconds) * 1_000_000_000 + UInt64(elapsed.attoseconds / 1_000_000_000)
     }
 }
 
