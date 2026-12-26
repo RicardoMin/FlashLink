@@ -12,6 +12,9 @@ final class FlashLinkAdaptiveBitrate {
     private static final long PROBE_FAILURE_MS = 15000;
     private static final long GAP_BACKOFF_MS = 30000;
     private static final long RETRY_MS = 16000;
+    // A smaller cut gets back to the known rate sooner. Do not spend that
+    // time repeatedly testing the same ceiling.
+    private static final long HIGH_RATE_RETRY_MS = 48000;
 
     private final FlashLinkLiveSetting bitrate;
     private boolean enabled, awaitingRecovery;
@@ -20,15 +23,16 @@ final class FlashLinkAdaptiveBitrate {
     private long cleanMinRttMs;
     private int cleanRtts;
     private long lastWindowAt, nextChangeAt;
-    private int congested, healthy;
+    private int congested, healthy, mildLoss;
     private final FlashLinkStreamMetrics.VideoWindow[] recent =
             new FlashLinkStreamMetrics.VideoWindow[RECOVERY_WINDOWS];
     private int measuredWindows;
     // The in-flight request keeps its origin through a lost reply and verification.
-    private enum Change { LOSS_CUT, RTT_CUT, CLEAN_RISE, GAP_RISE, RISE }
+    private enum Change { LOSS_CUT, PROBE_CUT, RTT_CUT, CLEAN_RISE, GAP_RISE, RISE }
     private Change pendingChange;
     private long requestedAt, appliedAt, gapBackoffUntil, retryDelay;
     private int probeFrom, stableKbps, failedKbps, cleanRises;
+    private long beforeProbeKbps;
     private boolean gapProbe, recoveringLoss;
     private int rises, cuts, reversals;
 
@@ -75,7 +79,7 @@ final class FlashLinkAdaptiveBitrate {
     }
 
     private void resetSamples() {
-        congested = healthy = cleanRtts = measuredWindows = 0;
+        congested = healthy = mildLoss = cleanRtts = measuredWindows = 0;
     }
 
     void updateRtt(long now, long packedRtt) {
@@ -90,7 +94,10 @@ final class FlashLinkAdaptiveBitrate {
     boolean onResult(long now, FlashLinkLiveSetting.Result result, int value) {
         boolean automatic = pendingKbps != 0;
         if (result == FlashLinkLiveSetting.Result.APPLIED) {
-            awaitingRecovery = automatic && pendingChange != null && value < confirmedKbps;
+            // A limited rollback must not mask fresh queueing if capacity
+            // keeps falling. A full cut still suppresses RTT-only repeats.
+            awaitingRecovery = automatic && pendingChange != null && pendingChange != Change.PROBE_CUT
+                    && value < confirmedKbps;
             if (automatic && pendingChange != null) confirmedChange(now, value);
             else clearRecovery();
             appliedAt = now;
@@ -127,14 +134,16 @@ final class FlashLinkAdaptiveBitrate {
         boolean reversed = probeFrom > 0 && requestedAt - appliedAt <= PROBE_FAILURE_MS;
         if (reversed) {
             reversals++;
-            retryDelay = failedKbps == 0 ? RETRY_MS : 2 * RETRY_MS;
+            if (pendingChange == Change.PROBE_CUT) retryDelay = HIGH_RATE_RETRY_MS;
+            else retryDelay = failedKbps == 0 ? RETRY_MS : 2 * RETRY_MS;
             stableKbps = probeFrom;
             failedKbps = confirmedKbps;
             if (gapProbe) gapBackoffUntil = now + GAP_BACKOFF_MS;
         }
         probeFrom = 0;
         cleanRises = 0;
-        recoveringLoss = pendingChange == Change.LOSS_CUT || (reversed && recoveringLoss);
+        recoveringLoss = pendingChange == Change.LOSS_CUT || pendingChange == Change.PROBE_CUT
+                || (reversed && recoveringLoss);
     }
 
     private int probeTarget(long now) {
@@ -210,13 +219,17 @@ final class FlashLinkAdaptiveBitrate {
 
         // A full local decoder queue can also cause frame number gaps.
         // Require corroboration in that case, and never count an RTT spike twice.
-        // Until recovery, a further cut requires frame loss.
+        // After a full cut, another cut requires frame loss until recovery.
         boolean pressure = (loss && (!slowDecoder || poor || queued))
                 || (!awaitingRecovery && queued && active && !slowDecoder);
         boolean stable = smooth && rttMs - minRttMs <= Math.max(15, minRttMs / 4);
         congested = pressure ? congested + 1 : 0;
         healthy = stable && window.lost == 0 ? healthy + 1 : 0;
         boolean measured = stable && newRtt && fps > 0 && window.decodeMs >= 0;
+        // Only ease a cut if the last two windows still delivered most of
+        // the pre-probe payload. A larger drop can mean capacity collapsed.
+        mildLoss = loss && measured && window.lost * 5L < window.received + (long) window.lost
+                && window.videoKbps * 5 >= beforeProbeKbps * 4 ? mildLoss + 1 : 0;
         boolean viaGap = isolatedGap(window, measured) && now >= gapBackoffUntil;
         // A late ACK can leave the first window without a post-ACK RTT. That
         // restarts measuredWindows, but does not invalidate previous rises.
@@ -233,10 +246,18 @@ final class FlashLinkAdaptiveBitrate {
         if (now < nextChangeAt) return 0;
 
         int target;
+        Change change;
         if (congested >= 2) {
             target = Math.max(MIN_KBPS, confirmedKbps * 3 / 5);
+            change = loss ? Change.LOSS_CUT : Change.RTT_CUT;
+            if (mildLoss >= 2 && !gapProbe && probeFrom * 4 >= ceilingKbps * 3
+                    && now - appliedAt <= PROBE_FAILURE_MS && probeFrom * 9 / 10 > target) {
+                target = probeFrom * 9 / 10;
+                change = Change.PROBE_CUT;
+            }
         } else if ((recovered || clean) && confirmedKbps < ceilingKbps) {
             target = probeTarget(now);
+            change = viaGap ? Change.GAP_RISE : clean ? Change.CLEAN_RISE : Change.RISE;
         } else {
             return 0;
         }
@@ -248,8 +269,8 @@ final class FlashLinkAdaptiveBitrate {
         if (enabled && bitrate.set(target)) {
             pendingKbps = target;
             requestedAt = now;
-            if (target < confirmedKbps) pendingChange = loss ? Change.LOSS_CUT : Change.RTT_CUT;
-            else pendingChange = viaGap ? Change.GAP_RISE : clean ? Change.CLEAN_RISE : Change.RISE;
+            pendingChange = change;
+            if (target > confirmedKbps) beforeProbeKbps = window.videoKbps;
         }
         return target;
     }

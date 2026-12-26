@@ -409,7 +409,7 @@ public final class FlashLinkAdaptiveBitrateTest {
         s.confirm(40000);
         VideoWindow frame = new VideoWindow(1000, 60, 60, 0, 120, 900000);
         long sample = 100;
-        int full = 0;
+        int full = 0, lowQualityWindows = 0;
         for (int t = -29; t <= 240; t++) {
             s.now = (t + 30) * 1000L;
             while (sample <= s.now) {
@@ -417,6 +417,7 @@ public final class FlashLinkAdaptiveBitrateTest {
                 sample += 1000;
             }
             boolean over = t > 0 && t <= 180 && s.auto.confirmed() > 36000;
+            if (t > 0 && t <= 180 && s.auto.confirmed() < 28800) lowQualityWindows++;
             VideoWindow window = over ? new VideoWindow(1000, 50, 50, 10, 120, 900000) : frame;
             int target = s.auto.onWindow(s.now, window, 60, false, false);
             if (target > 0) {
@@ -426,7 +427,65 @@ public final class FlashLinkAdaptiveBitrateTest {
             if (t == 180) assert s.auto.reversals() == 2;
             if (t > 180 && s.auto.confirmed() == 40000 && full == 0) full = t - 180;
         }
-        assert full == 28 && s.saved == 40000;
+        assert lowQualityWindows == 22; // Below 80% of capacity for 66 windows before limited rollback.
+        assert full == 16 && s.saved == 40000;
+    }
+
+    private static Session highProbe() {
+        Session s = new Session(40000, true);
+        s.confirm(36000);
+        rise(s, 8, 38000);
+        for (int i = 0; i < 2; i++) assert s.good() == 0;
+        return s;
+    }
+
+    private static void limitedRollback() {
+        Session s = highProbe();
+        assert s.loss() == 0 && s.loss() == 32400;
+        s.confirm(32400);
+        assert s.auto.reversals() == 1 && s.saved == 40000;
+        rise(s, 8, 34400);
+        rise(s, 8, 36000);
+        rise(s, 48, 38000); // Spend the hold at the last stable rate.
+
+        // Continuing loss or new queue pressure can still cause a full cut.
+        for (boolean queue : new boolean[]{true, false}) {
+            s = highProbe();
+            assert s.loss() == 0 && s.loss() == 32400;
+            s.confirm(32400);
+            for (int i = 1; i <= 4; i++) {
+                int target = queue ? s.window(90, 0, false) : s.loss();
+                assert target == (i == 4 ? 19440 : 0);
+            }
+        }
+
+        s = highProbe();
+        assert s.window(30, 12, false) == 0 && s.loss() == 22800; // 20% loss in either window.
+        s = highProbe();
+        assert s.loss() == 0 && s.window(90, 10, false) == 22800;
+        for (boolean poor : new boolean[]{true, false}) {
+            s = highProbe();
+            assert s.loss() == 0;
+            s.now += 1000;
+            if (poor) s.auto.updateRtt(s.now, 30L << 32);
+            VideoWindow loss = new VideoWindow(1000, 50, 50, 10, 120, 2400000);
+            assert s.auto.onWindow(s.now, loss, 60, poor, false) == 22800; // Warning or reused RTT.
+        }
+        s = highProbe();
+        assert s.loss() == 0;
+        s.now += 1000;
+        s.auto.updateRtt(s.now, 30L << 32);
+        VideoWindow drop = new VideoWindow(1000, 50, 50, 10, 120, 750000);
+        assert s.auto.onWindow(s.now, drop, 60, false, false) == 22800; // Payload collapsed.
+        s = highProbe();
+        for (int i = 0; i < 12; i++) assert s.window(30, 0, true) == 0;
+        assert s.loss() == 0 && s.loss() == 22800; // Outside the 15-second probe period.
+
+        s = new Session(40000, true);
+        s.confirm(36000);
+        assert s.window(30, 1, false) == 0;
+        rise(s, 7, 38000); // An isolated-gap probe never qualifies.
+        for (int i = 1; i <= 4; i++) assert s.loss() == (i == 4 ? 22800 : 0);
     }
 
     private static void stablePathChange() {
@@ -680,6 +739,7 @@ public final class FlashLinkAdaptiveBitrateTest {
         bottleneck(180, false);
         bottleneck(180, true);
         delayedRecovery();
+        limitedRollback();
         stablePathChange();
         lossOnSlowerPath();
         independentSignals();
