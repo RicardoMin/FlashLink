@@ -4,7 +4,9 @@ FlashLink 支持局域网和跨网串流。Windows 可作为被控端或控制�
 
 ## 运行时与代码入口
 
-[iOS / iPadOS 局域网控制端](../apps/ios/README.md)使用同一个 SwiftUI 工程，复用 [Apple 播放器](../engines/apple-player) 和 Rust 会话桥。手动地址与已保存的设备卡片都进入 [AppleLANPlayback](../engines/apple-player/Sources/FlashLinkApplePlayer/AppleLANPlayback.swift)。发现阶段仅提供地址提示。连接时，[Rust LAN 适配](../crates/client/src/lan_ffi.rs)调用与 Windows 控制端共用的 [GameStream 客户端](../crates/client/src/gamestream.rs)，执行首次授权或验证已保存的配对，再启动或恢复 Desktop。每台电脑的客户端身份与授权记录一起保存在本机钥匙串。首帧上屏后开放远端输入，断流后用户可点卡片发起新会话。
+[iOS / iPadOS 局域网控制端](../apps/ios/README.md)使用同一个 SwiftUI 工程，复用 [Apple 播放器](../engines/apple-player) 和 Rust 会话桥。[附近电脑](../engines/apple-player/Sources/FlashLinkApplePlayer/AppleLANNearby.swift)、手动地址与已保存的设备卡片都进入 [AppleLANPlayback](../engines/apple-player/Sources/FlashLinkApplePlayer/AppleLANPlayback.swift)。连接时，[Rust LAN 适配](../crates/client/src/lan_ffi.rs)调用与 Windows 控制端共用的 [GameStream 客户端](../crates/client/src/gamestream.rs)，执行首次授权或验证已保存的配对，再启动或恢复 Desktop。每台电脑的客户端身份与授权记录一起保存在本机钥匙串。首帧上屏后开放远端输入，断流后可在限时内自动重连原地址。
+
+[Windows 被控端](../crates/host-windows/src/bonjour.rs)在 UDP 发现服务就绪后，通过 [WinDNS](../crates/host-windows/src/bonjour_windows.cpp) 在专用网络的物理网卡上登记临时 `_flashlink._udp` 服务。iOS 使用系统 Bonjour 获取候选，在原接口上核对直连私网 IPv4 和 UDP 47980，然后复用带随机值的 FlashLink 单播查找。服务记录和 UDP 回复只用于发现，均不能授权连接。DNS-SD 不可用时可继续手动查找。
 
 下图以 Android 连接 Windows 主机为例。
 
