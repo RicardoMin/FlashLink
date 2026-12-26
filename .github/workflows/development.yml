@@ -159,7 +159,9 @@ jobs:
 
   macos:
     name: macOS host
-    runs-on: macos-15
+    # Run PRs (including the iOS 16 compiler checks) on the newer arm64 pool.
+    # Keep manual native builds on the same image as the Apple player job.
+    runs-on: ${{ github.event_name == 'pull_request' && 'macos-26' || 'macos-15' }}
     timeout-minutes: 15
     env:
       CARGO_PROFILE_TEST_DEBUG: '0'
