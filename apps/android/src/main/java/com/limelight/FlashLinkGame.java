@@ -20,6 +20,7 @@ import android.widget.FrameLayout;
 import android.widget.Toast;
 
 import com.limelight.binding.audio.AndroidAudioRenderer;
+import com.limelight.binding.video.OutputFrameQueue;
 import com.limelight.nvstream.NvConnection;
 import com.limelight.nvstream.StreamConfiguration;
 import com.limelight.nvstream.input.KeyboardPacket;
@@ -414,6 +415,8 @@ public final class FlashLinkGame extends Game {
     private void closeLiveSettings() {
         if (playback != null) {
             playback.adjustments(adaptiveBitrate);
+            OutputFrameQueue.Stats frames = frameQueueStats();
+            if (frames != null) playback.frameQueue(frames.evictions, frames.skips, frames.maxWaitMs);
             if (audioRenderer != null) playback.audio(audioRenderer.output());
             FlashLinkWanDiagnostics.finishPlayback(this, getIntent().getStringExtra(FlashLinkActivity.ID),
                     playback, SystemClock.elapsedRealtime());

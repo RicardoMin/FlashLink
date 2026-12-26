@@ -15,6 +15,7 @@ final class FlashLinkPlaybackReport {
     private String frameTiming = "player_first_frame_ms=unknown";
     private String adjustments = "";
     private String audio = "";
+    private String frameQueue = "";
     final int attempt;
     final String path;
 
@@ -107,11 +108,16 @@ final class FlashLinkPlaybackReport {
         if (output != null) audio = output.summary();
     }
 
+    void frameQueue(int evictions, int skips, long maxWaitMs) {
+        frameQueue = " video_queue_evictions=" + evictions + " video_stale_skips=" + skips
+                + " video_queue_max_wait_ms=" + maxWaitMs;
+    }
+
     String finish(long now) {
         observeGap(now);
         mark(now, "summary " + path + " " + frameTiming + " received=" + received + " frame_gaps=" + gaps
                 + " max_window_gap_ms=" + (longestWindowGap < 0 ? "unknown" : longestWindowGap)
-                + " audio_underruns_delta=" + (measuredAudio ? underruns : "unknown") + adjustments + audio);
+                + " audio_underruns_delta=" + (measuredAudio ? underruns : "unknown") + adjustments + audio + frameQueue);
         StringBuilder summary = new StringBuilder("FlashLink playback/1 dropped_events=").append(dropped);
         for (String event : events) summary.append('\n').append(event);
         return summary.toString();
