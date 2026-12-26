@@ -159,7 +159,10 @@ public class MediaCodecDecoderRenderer extends VideoDecoderRenderer implements C
     private PreferenceConfiguration prefs;
 
     private final OutputFrameQueue outputBufferQueue = new OutputFrameQueue();
-    private long lastRenderedFrameTimeNanos;
+
+    public OutputFrameQueue.Stats frameQueueStats() {
+        return prefs.framePacing == PreferenceConfiguration.FRAME_PACING_BALANCED ? outputBufferQueue.stats() : null;
+    }
     private HandlerThread choreographerHandlerThread;
     private Handler choreographerHandler;
 
@@ -1054,39 +1057,25 @@ public class MediaCodecDecoderRenderer extends VideoDecoderRenderer implements C
             frameTimeNanos -= activity.getWindowManager().getDefaultDisplay().getAppVsyncOffsetNanos();
         }
 
-        // Don't render unless a new frame is due. This prevents microstutter when streaming
-        // at a frame rate that doesn't match the display (such as 60 FPS on 120 Hz).
-        long actualFrameTimeDeltaNs = frameTimeNanos - lastRenderedFrameTimeNanos;
-        long expectedFrameTimeDeltaNs = 800000000 / refreshRate; // within 80% of the next frame
-        if (actualFrameTimeDeltaNs >= expectedFrameTimeDeltaNs) {
-            // Render up to one frame when in frame pacing mode.
-            //
-            // NB: Since the queue limit is 2, we won't starve the decoder of output buffers
-            // by holding onto them for too long. This also ensures we will have that 1 extra
-            // frame of buffer to smooth over network/rendering jitter.
-            long frame = outputBufferQueue.poll();
-            if (frame != OutputFrameQueue.EMPTY) {
-                int nextOutputBuffer = OutputFrameQueue.index(frame);
+        long frame = outputBufferQueue.poll(frameTimeNanos, System.nanoTime(), refreshRate);
+        if (frame != OutputFrameQueue.EMPTY) {
+            int skipped = outputBufferQueue.skippedIndex();
+            if (skipped >= 0) discardOutput(skipped);
+            int index = OutputFrameQueue.index(frame);
+            boolean submitted = false;
+            if (!stopping && codecRecoveryType.get() == CR_RECOVERY_TYPE_NONE) {
                 try {
-                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
-                        videoDecoder.releaseOutputBuffer(nextOutputBuffer, frameTimeNanos);
-                    }
-                    else {
-                        videoDecoder.releaseOutputBuffer(nextOutputBuffer, true);
-                    }
-
-                    lastRenderedFrameTimeNanos = frameTimeNanos;
-                    frameSubmitted(OutputFrameQueue.size(frame));
-                } catch (IllegalStateException ignored) {
-                    try {
-                        // Try to avoid leaking the output buffer by releasing it without rendering
-                        videoDecoder.releaseOutputBuffer(nextOutputBuffer, false);
-                    } catch (IllegalStateException e) {
-                        // This will leak nextOutputBuffer, but there's really nothing else we can do
-                        e.printStackTrace();
-                        handleDecoderException(e);
-                    }
+                    videoDecoder.releaseOutputBuffer(index, frameTimeNanos);
+                    submitted = true;
+                } catch (IllegalStateException e) {
+                    handleDecoderException(e);
                 }
+            }
+            if (submitted) {
+                outputBufferQueue.submitted();
+                frameSubmitted(OutputFrameQueue.size(frame));
+            } else {
+                discardOutput(index);
             }
         }
 
@@ -1096,6 +1085,14 @@ public class MediaCodecDecoderRenderer extends VideoDecoderRenderer implements C
 
         // Request another callback for next frame
         Choreographer.getInstance().postFrameCallback(this);
+    }
+
+    private void discardOutput(int index) {
+        try {
+            videoDecoder.releaseOutputBuffer(index, false);
+        } catch (IllegalStateException e) {
+            handleDecoderException(e);
+        }
     }
 
     private void startChoreographerThread() {
@@ -1203,7 +1200,7 @@ public class MediaCodecDecoderRenderer extends VideoDecoderRenderer implements C
                             else {
                                 // The Choreographer may stall. Drop the oldest frame only if both
                                 // slots are still occupied when we enqueue this one.
-                                int evicted = outputBufferQueue.offer(lastIndex, decoderOutputSize);
+                                int evicted = outputBufferQueue.offer(lastIndex, decoderOutputSize, System.nanoTime());
                                 if (evicted >= 0) videoDecoder.releaseOutputBuffer(evicted, false);
                             }
 

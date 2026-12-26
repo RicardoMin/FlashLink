@@ -538,6 +538,19 @@ public final class FlashLinkAdaptiveBitrateTest {
         assert s.auto.confirmed() == 20000 && s.saved == 20000;
     }
 
+    private static void displayBacklog() {
+        Session s = new Session(40000, true);
+        s.confirm(40000);
+        // Fewer display submissions do not create missing network frame numbers.
+        VideoWindow late = new VideoWindow(1000, 60, 29, 0, 120, 2000000);
+        for (int i = 1; i <= 12; i++) {
+            s.now = i * 1000L;
+            s.auto.updateRtt(s.now, 30L << 32);
+            assert !s.health.onWindow(s.now, late, 60, true, false, true, s.live, s.auto);
+        }
+        assert s.sets == 0 && s.health.recommended() == 0;
+    }
+
     private static void independentSignals() {
         Session s = new Session(40000, true);
         s.confirm(40000);
@@ -743,6 +756,7 @@ public final class FlashLinkAdaptiveBitrateTest {
         stablePathChange();
         lossOnSlowerPath();
         independentSignals();
+        displayBacklog();
         manualPriority();
         deferredEdits();
         decoderOverflowWithOneRttSpike();

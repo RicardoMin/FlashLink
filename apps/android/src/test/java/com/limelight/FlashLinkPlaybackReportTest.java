@@ -13,10 +13,12 @@ public final class FlashLinkPlaybackReportTest {
         first.sample(3500, 6, true);
         first.sample(4500, 0, true); // New audio track.
         first.sample(5500, 2, true);
+        first.frameQueue(4, 2, 38);
         assert first.loss(7300, true).equals("direct_degraded");
         String report = first.finish(7300);
         assert report.contains("audio_underruns_delta=3") && report.contains("max_window_gap_ms=5000");
         assert report.contains("frame_gaps=12") && report.contains("confirmed_kbps=24000");
+        assert report.contains("video_queue_evictions=4 video_stale_skips=2 video_queue_max_wait_ms=38");
 
         FlashLinkPlaybackReport retry = new FlashLinkPlaybackReport(first, request, true, 7600, "personal_turn", "quic-v2");
         assert retry.attempt == 2;
@@ -29,6 +31,7 @@ public final class FlashLinkPlaybackReportTest {
         assert all.contains(report.substring(report.indexOf('\n')));
         assert all.contains("attempt=3 path=personal_turn") && all.contains("recovery_first_frame_ms=1100");
         assert all.contains("audio_underruns_delta=unknown") && !all.contains(Long.toString(request));
+        assert !all.substring(all.lastIndexOf('\n')).contains("video_queue_");
 
         // Manual retry can reuse a request ID even minutes after recovery expired.
         FlashLinkPlaybackReport manual = new FlashLinkPlaybackReport(first, request, false, 99000, "lan", "native");
@@ -40,6 +43,7 @@ public final class FlashLinkPlaybackReportTest {
         assert bounded.split("\n").length == 65 && bounded.contains("dropped_events=39");
         assert bounded.contains("path=lan transport=native player_first_frame_ms=200");
         assert !bounded.contains("recovery_first_frame_ms") && !bounded.contains("ice_direct");
+        assert !bounded.contains("video_queue_");
         FlashLinkPlaybackReport other = new FlashLinkPlaybackReport(first, request + 1, true, 9000, "10.0.0.1", null);
         assert other.attempt == 1 && other.path.equals("path=unknown transport=unknown");
         assert !other.finish(9100).contains("10.0.0.1");

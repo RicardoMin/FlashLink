@@ -15,6 +15,7 @@ import com.limelight.binding.input.touch.TouchContext;
 import com.limelight.binding.input.virtual_controller.VirtualController;
 import com.limelight.binding.video.CrashListener;
 import com.limelight.binding.video.MediaCodecDecoderRenderer;
+import com.limelight.binding.video.OutputFrameQueue;
 import com.limelight.binding.video.MediaCodecHelper;
 import com.limelight.binding.video.PerfOverlayListener;
 import com.limelight.nvstream.NvConnection;
@@ -1206,6 +1207,10 @@ public class Game extends Activity implements SurfaceHolder.Callback,
     protected final void updateStreamBitrate(int kbps, boolean remember) {
         prefConfig.bitrate = kbps;
         if (remember) PreferenceConfiguration.saveStreamBitrate(this, kbps);
+    }
+
+    protected final OutputFrameQueue.Stats frameQueueStats() {
+        return decoderRenderer == null ? null : decoderRenderer.frameQueueStats();
     }
 
     protected final boolean supportsLiveSize(int width, int height, int fps) {

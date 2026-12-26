@@ -48,6 +48,8 @@
 
 **诊断口径**　「复制最近串流诊断」按设备保存最近播放的 64 条事件，自动恢复跨尝试保留，手动重试重新开始。只在播放器结束尝试时写入。每次尝试的摘要中，`auto_rises`、`auto_cuts`、`probe_reversals` 分别统计已确认的自动上调、自动降档和反转次数。时间从首个播放器启动算起，`player_first_frame_ms` 从当前播放器启动算起，`recovery_first_frame_ms` 从判定中断算起。视频窗最大间隔包含静态桌面，音频欠载增量无法直接推算断音时长。
 
+均衡帧同步的尝试摘要还包括 `video_queue_evictions`（入队时挤出的旧帧数）、`video_stale_skips`（显示回调取帧时跳过的旧帧数）和 `video_queue_max_wait_ms`（从解码输出入队到被取出或淘汰的最长等待）。这些计数与接收帧号缺口分开，不能用来估计从触摸到屏幕呈现的延迟。其他帧同步模式省略这些字段。
+
 在测试机执行 `python test/test_flashlink.py --mode field --android`，报告的 `android.playback` 分尝试列出实际路径、传输、码率和 RTT 采样。只读取对应应用和标签，旧日志和缺失字段按可用程度展示，日志时间可能受系统校时影响。复测应同时记录实际路径、运动片段、外部音频回采和点击到屏幕反馈。
 
 用同一台 Windows 主机、同一部 Android 手机和同一段持续运动的画面，固定路径，设置 40 Mbps，交替测试关闭和开启自动调节。链路按 **40 → 10 → 40 Mbps** 限速，分别记录降档和恢复用时、画面冻结总时长、音频欠载增量、控制超时率与 P95 延迟、点击到画面反馈时间。另测短时丢包和抖动。关闭浮窗复测，降档时手动改码率并断线重连，检查用户设置及桌面尺寸。
@@ -84,7 +86,7 @@
 | `checkbox_enable_hdr` | `Game` 检查 HDR10 屏幕及 10 位解码。需主机支持对应编码并已启用 HDR 显示，H.264 不支持该路径。 |
 | `checkbox_full_range` | `getPreferredColorRange` 通过 `encoderCscMode` 请求完整色阶，Sunshine 的 `video_colorspace.cpp` 读取范围标志。 |
 | `checkbox_stretch_video` | `Game` 允许画面铺满屏幕，宽高比不同时可能变形。 |
-| `frame_pacing` | `Game` 和 `MediaCodecDecoderRenderer` 调节限帧、丢帧与呈现时机，平衡延迟和流畅度。 |
+| `frame_pacing` | 默认「低延迟优先」。选择「均衡 · 适时丢帧」后，按目标帧周期安排画面提交，显示停顿后有新帧可用时可跳过过期的已解码帧。参见[均衡帧同步](../engines/android-player/README.md)。 |
 | `checkbox_reduce_refresh_rate` | 仅在均衡策略下改变 `Game.mayReduceRefreshRate` 的判断，允许请求较低的屏幕刷新率，最终由系统决定。 |
 | `checkbox_unlock_fps` | `FlashLinkQualityDialog` 放宽按屏幕刷新率过滤的帧率选项，屏幕物理刷新率不变。 |
 | `list_audio_config` | RTSP 协商立体声、5.1 或 7.1 声道，主机回环采集和 `AndroidAudioRenderer` 按声道数处理。环绕声需兼容的输出设备。 |
