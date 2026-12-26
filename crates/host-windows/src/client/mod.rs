@@ -1,5 +1,6 @@
 //! Windows streaming client backend: discovery, LAN/WAN pairing, routing, and player supervision.
 mod authorization;
+mod capabilities;
 pub mod discovery;
 pub mod gamestream;
 pub mod identity;
@@ -135,6 +136,7 @@ struct ClientInner {
     turn: Option<PersonalTurnConfig>,
     stream_settings: ClientStreamSettings,
     request: Option<Arc<Request>>,
+    refresh_capabilities: Option<mpsc::SyncSender<()>>,
     active_player_pid: Option<u32>,
     active_player_stdin: Option<ChildStdin>,
     appearance: (String, bool),
@@ -170,6 +172,7 @@ impl ClientManager {
                 turn,
                 stream_settings,
                 request: None,
+                refresh_capabilities: None,
                 active_player_pid: None,
                 active_player_stdin: None,
                 appearance: ("pink".to_owned(), false),
@@ -225,12 +228,11 @@ impl ClientManager {
 
     pub fn rename_paired(&self, id: &str, name: &str) -> Result<(), String> {
         let store = PairedHostStore::new(&self.client_dir);
-        let paired = store
-            .rename(id, name)
-            .map_err(|e| format!("重命名设备失败：{e}"))?;
         {
             let mut guard = self.state.lock().unwrap();
-            guard.paired = paired;
+            guard.paired = store
+                .rename(id, name)
+                .map_err(|e| format!("重命名设备失败：{e}"))?;
         }
         (self.on_change)();
         Ok(())
@@ -304,11 +306,13 @@ impl ClientManager {
                     match store.remove(&id) {
                         Ok(paired) => {
                             guard.paired = paired;
-                            if guard.session.host_id.as_deref() == Some(&id)
-                                && guard.session.phase == ClientSessionPhase::Failed
-                            {
-                                guard.retry = None;
-                                guard.session = ClientSessionInfo::default();
+                            if guard.session.host_id.as_deref() == Some(&id) {
+                                guard.refresh_capabilities = None;
+                                guard.session.device = None;
+                                if guard.session.phase == ClientSessionPhase::Failed {
+                                    guard.retry = None;
+                                    guard.session = ClientSessionInfo::default();
+                                }
                             }
                         }
                         Err(e) => {
@@ -386,6 +390,7 @@ impl ClientManager {
             if let Some(request) = guard.request.take() {
                 request.cancel();
             }
+            guard.refresh_capabilities = None;
             if guard.session.phase != ClientSessionPhase::Idle {
                 guard.session = ClientSessionInfo::default();
             }
@@ -435,6 +440,7 @@ impl ClientManager {
             if let Some(old) = guard.request.replace(request.clone()) {
                 old.cancel();
             }
+            guard.refresh_capabilities = None;
             guard.retry = Some(retry);
             guard.session = ClientSessionInfo {
                 phase: ClientSessionPhase::Connecting,
@@ -870,9 +876,10 @@ impl SessionContext {
             scale_mode: settings.scale_mode,
         };
 
-        self.run_player(player_exe, &payload, record, link, player, tunnel)
+        self.run_player(player_exe, &payload, record, link, player, tunnel, gs)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn run_player(
         &self,
         player_exe: &Path,
@@ -881,6 +888,7 @@ impl SessionContext {
         link: Link,
         player: &mut Playback<'_>,
         tunnel: Option<&wan_client::PairedTunnel>,
+        gs: &GameStreamClient<'_>,
     ) -> Result<(), Failure> {
         self.request.check()?;
         let job = KillOnClose::new()
@@ -936,6 +944,10 @@ impl SessionContext {
         });
 
         let attempt = player.id();
+        // Only this player loop can consume results for its attempt. Dropping
+        // the receiver discards an outstanding reply even on same-host recovery.
+        let (device_tx, device_rx) = mpsc::channel();
+        let mut start_probe = Some(device_tx);
         let presented = std::cell::Cell::new(false);
         let mut degradation = Degradation::default();
         let mut handle_event = |ev: PlayerEvent| {
@@ -974,11 +986,17 @@ impl SessionContext {
                             s.diagnostic = Some(tunnel.diagnostic_summary());
                         }
                         s.phase = ClientSessionPhase::Streaming;
+                        s.attempt_id = Some(attempt.generation());
                         paired::report(s, link);
                         s.stage = "点击串流画面使用键盘，移到顶部「操控」切换输入法。按 Alt + Enter 切换全屏。".into();
                     });
                 }
-                Some(Phase::Stopping) if lost && presented.get() => self.mark_interruption(link),
+                Some(Phase::Stopping) if presented.get() => {
+                    self.update_session(|s| s.device = None);
+                    if lost {
+                        self.mark_interruption(link);
+                    }
+                }
                 _ => {}
             }
         };
@@ -1028,7 +1046,17 @@ impl SessionContext {
             }
             match child.try_wait() {
                 Ok(Some(_status)) => break,
-                Ok(None) => thread::sleep(Duration::from_millis(60)),
+                Ok(None) => {
+                    if presented.get() {
+                        if let Some(tx) = start_probe.take() {
+                            self.watch_capabilities(gs, record, attempt, tx);
+                        }
+                        if let Ok(reply) = device_rx.try_recv() {
+                            self.apply_capabilities(record, attempt, reply);
+                        }
+                    }
+                    thread::sleep(Duration::from_millis(60));
+                }
                 Err(_) => break,
             }
         }
@@ -1057,6 +1085,9 @@ impl SessionContext {
             if guard.active_player_pid == Some(player_pid) {
                 guard.active_player_pid = None;
                 guard.active_player_stdin = None;
+                guard.refresh_capabilities = None;
+                guard.session.device = None;
+                guard.session.attempt_id = None;
             }
         }
 
@@ -1110,6 +1141,7 @@ fn build_snapshot(inner: &ClientInner) -> ClientSnapshot {
             port: lan.map_or(p.port, |d| d.port),
             last_route: p.last_route.clone(),
             online_lan: lan.is_some(),
+            device: p.device.clone(),
         })
         .collect();
     let mut session = inner.session.clone();
@@ -1119,16 +1151,29 @@ fn build_snapshot(inner: &ClientInner) -> ClientSnapshot {
         use flashlink_client::lifecycle::SessionPhase;
         if let Some(request) = &inner.request {
             let view = request.snapshot();
+            if view.phase != SessionPhase::Idle {
+                session.attempt_id = Some(view.id.generation());
+                session.step = Some(view.phase.name().to_owned());
+                session.retry_count = view.retry_count;
+                session.can_cancel = Some(view.can_cancel());
+            }
+            if view.phase != SessionPhase::Player(session::Phase::Playing)
+                || inner.session.attempt_id != Some(view.id.generation())
+            {
+                session.device = None;
+            }
             match view.phase {
                 SessionPhase::Player(phase) => {
                     if let Some(link) = view.link {
                         paired::report(&mut session, link);
                     }
-                    if phase == session::Phase::Playing {
-                        session.phase = ClientSessionPhase::Streaming;
-                    }
+                    session.phase = if phase == session::Phase::Playing {
+                        ClientSessionPhase::Streaming
+                    } else {
+                        ClientSessionPhase::Connecting
+                    };
                 }
-                SessionPhase::Backoff | SessionPhase::Switching(_) => {
+                SessionPhase::Backoff | SessionPhase::Switching(_) | SessionPhase::Releasing => {
                     session.phase = ClientSessionPhase::Connecting;
                     paired::clear_link(&mut session);
                 }
@@ -1311,6 +1356,7 @@ mod routing_tests {
                 port: 47989,
                 remote_address: None,
                 cert_pem: "invalid".into(),
+                device: None,
                 last_route: None,
                 last_path: None,
                 last_transport: None,

@@ -12,6 +12,7 @@ native-ice = ["flashlink-host-core/native-ice", "flashlink-client/native-ice", "
 no-legacy-bridge = ["native-ice"]
 
 [dependencies]
+flashlink-device = { path = "../device" }
 flashlink-host-core = { path = "../host-core" }
 aes = "0.8"
 if-addrs = "0.14"

@@ -1,6 +1,7 @@
 import 'dart:async';
 
 import 'package:flashlink/design.dart';
+import 'package:flashlink/remote.dart' show PlaybackPreferences;
 import 'package:flutter/material.dart';
 
 import '../controller.dart';
@@ -414,7 +415,12 @@ class _ClientStreamSettingsCardState extends State<ClientStreamSettingsCard>
                     ),
                     const SizedBox(height: 3),
                     Text(
-                      '${current.pixels} · ${settings.fps} FPS · 直连 ${directMbps.round()} Mbps / 中继 ${relayMbps.round()} Mbps',
+                      PlaybackPreferences(
+                        width: current.$1, height: current.$2, fps: settings.fps,
+                        bitrateKbps: settings.bitrateKbps,
+                        relayBitrateKbps: settings.relayBitrateKbps,
+                        compatibilityMode: settings.compatibilityMode,
+                      ).summary,
                       style: TextStyle(fontSize: 12.5, color: palette.muted),
                     ),
                   ],

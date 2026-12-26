@@ -1,7 +1,7 @@
 //! Both the Windows button and remote controls use one machine-wide display transaction.
 use super::{Event, PrivacyControl, PrivacySetup, SetupAction};
 use crate::{
-    lan::{Nearby, PrivacyOp, StreamOp, VirtualSize},
+    lan::{DeviceInfo, Nearby, PrivacyOp, PrivacyState, StreamOp, VirtualSize},
     management::{Api, MediaSession},
     privacy::{self, Guard},
     privacy_display::Topology,
@@ -79,6 +79,25 @@ fn heartbeat(nearby: &Nearby, session: &MediaSession) -> Option<Instant> {
     nearby
         .heartbeat(&session.owner)
         .filter(|t| *t >= session.started_by && t.elapsed() < STALE)
+}
+
+// A read never renews a lease or prepares the driver. ON and OFF both permit
+// the control, but only for this viewer with its own current heartbeat.
+fn privacy_capability(
+    locked: Option<bool>,
+    has_heartbeat: bool,
+    busy: bool,
+    status: Option<&str>,
+) -> DeviceInfo {
+    let (state, reason) = match locked {
+        None => (PrivacyState::Unknown, "unavailable"),
+        Some(true) => (PrivacyState::Unavailable, "locked"),
+        Some(false) if !has_heartbeat => (PrivacyState::Unavailable, "heartbeat_required"),
+        Some(false) if busy || status == Some("PREPARING") => (PrivacyState::Unavailable, "busy"),
+        Some(false) if matches!(status, Some("ON" | "OFF")) => (PrivacyState::Available, "none"),
+        Some(false) => (PrivacyState::Unavailable, "unavailable"),
+    };
+    DeviceInfo::windows(state, reason)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -477,11 +496,22 @@ impl<'a> PrivacySession<'a> {
                 }
                 let (online, single) = snapshot.as_mut().map_err(|e| e.clone())?;
                 let session = caller(online, request.owner, request.received_at)?;
-                if !matches!(request.op, StreamOp::Shortcut(..)) && privacy::locked() != Some(false)
+                if !matches!(request.op, StreamOp::Shortcut(..) | StreamOp::Capabilities)
+                    && privacy::locked() != Some(false)
                 {
                     return Err("请先在本机解锁 Windows。".into());
                 }
                 let op = match &request.op {
+                    StreamOp::Capabilities => {
+                        return Ok(privacy_capability(
+                            privacy::locked(),
+                            heartbeat(self.nearby, &session).is_some(),
+                            pairing
+                                || matches!(setup, PrivacySetup::New | PrivacySetup::Checking(..)),
+                            self.status(setup).ok(),
+                        )
+                        .response());
+                    }
                     StreamOp::Privacy(op) => *op,
                     StreamOp::Gamepad => return Ok(gamepad_reply.to_owned()),
                     StreamOp::Shortcut(op, token) => {
@@ -583,6 +613,12 @@ impl<'a> PrivacySession<'a> {
             let _ = request
                 .reply
                 .send(reply.unwrap_or_else(|e| match request.op {
+                    StreamOp::Capabilities if snapshot.is_err() => {
+                        DeviceInfo::windows(PrivacyState::Unknown, "unavailable").response()
+                    }
+                    StreamOp::Capabilities => {
+                        DeviceInfo::windows(PrivacyState::Unavailable, "stream_required").response()
+                    }
                     StreamOp::Shortcut(..) => shortcut_capture::UNAVAILABLE.into(),
                     StreamOp::Displays(_) => "DISPLAYS/1 UNAVAILABLE\n".to_owned(),
                     StreamOp::Desktop | StreamOp::VirtualDesktop(_) => {
@@ -628,6 +664,35 @@ impl<'a> PrivacySession<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn privacy_capability_is_current_viewer_specific_and_distinct_from_the_switch() {
+        for status in ["ON", "OFF"] {
+            assert_eq!(
+                privacy_capability(Some(false), true, false, Some(status)).response(),
+                "CAPABILITIES/1 windows host,client available none\n"
+            );
+            assert_eq!(
+                privacy_capability(Some(false), false, false, Some(status)),
+                DeviceInfo::windows(PrivacyState::Unavailable, "heartbeat_required")
+            );
+        }
+        for (locked, busy, status, reason) in [
+            (true, false, Some("OFF"), "locked"),
+            (false, true, Some("OFF"), "busy"),
+            (false, false, Some("PREPARING"), "busy"),
+            (false, false, None, "unavailable"),
+        ] {
+            assert_eq!(
+                privacy_capability(Some(locked), true, busy, status),
+                DeviceInfo::windows(PrivacyState::Unavailable, reason)
+            );
+        }
+        assert_eq!(
+            privacy_capability(None, true, false, Some("ON")).privacy,
+            PrivacyState::Unknown
+        );
+    }
 
     #[test]
     fn status_queries_and_departures_never_renew_privacy() {

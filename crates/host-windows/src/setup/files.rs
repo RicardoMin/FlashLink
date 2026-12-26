@@ -787,6 +787,7 @@ mod tests {
                         port: 47989,
                         remote_address: None,
                         cert_pem: "certificate".into(),
+                        device: None,
                         last_route: None,
                         last_path: None,
                         last_transport: None,

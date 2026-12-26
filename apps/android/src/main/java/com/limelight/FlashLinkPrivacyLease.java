@@ -138,6 +138,13 @@ final class FlashLinkPrivacyLease {
         return tls;
     }
 
+    FlashLinkCapabilities capabilities() throws Exception {
+        // One ordinary pinned connection. The live ALPN is reserved for heartbeats.
+        String reply = exchange(tls(), host, base, "FLASHLINK_CAPABILITIES/1 query",
+                FlashLinkDisplayControl::readLine, 1200, FlashLinkDiscovery.resolveBinding(app, route, host));
+        return FlashLinkCapabilities.parse(reply);
+    }
+
     FlashLinkPrivacyControl.Reply privacy(FlashLinkPrivacyControl.Action action) throws Exception {
         if (action == FlashLinkPrivacyControl.Action.QUERY) {
             synchronized (this) {

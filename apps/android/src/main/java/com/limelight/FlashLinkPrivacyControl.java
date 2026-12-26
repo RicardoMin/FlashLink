@@ -17,7 +17,7 @@ final class FlashLinkPrivacyControl {
 
     enum State {
         CHECKING("正在确认…"), OFF("已关闭"), PREPARING("正在切换…"), ON("已开启"),
-        UNAVAILABLE("暂不可用"), LEGACY("请更新 Windows 端"), LEAVING("正在断开…");
+        UNAVAILABLE("暂不可用"), LEGACY("请更新被控端"), LEAVING("正在断开…");
         final String label;
         State(String label) { this.label = label; }
     }
@@ -51,17 +51,57 @@ final class FlashLinkPrivacyControl {
     // Only a local toggle gets a burst of fast checks after the menu is closed.
     static final int MAX_HIDDEN_CHECKS = 8;
     private final Listener listener;
-    private boolean menu, closed, staleQuery;
+    private boolean menu, closed, staleReply, revoked;
     private Expectation expectation = Expectation.NONE;
     private boolean foreground = true;
     private int hiddenChecks;
     private Action pending;
     private State state = State.CHECKING;
     private String reason = "";
+    private FlashLinkCapabilities capabilities;
 
     FlashLinkPrivacyControl(Listener listener) { this.listener = listener; }
     State state() { return state; }
-    String reason() { return reason; }
+    // A capability is a permission to try. Only PRIVACY/1 confirms ON or OFF.
+    boolean capabilities(FlashLinkCapabilities current) {
+        // A timeout cannot undo explicit lack of support on this same authenticated stream.
+        if (closed || leaving() || (current == null && (capabilities == null || !supported()))) return false;
+        capabilities = current;
+        listener.changed();
+        return true;
+    }
+    void authorizationRevoked() {
+        if (closed || leaving()) return;
+        capabilities = null;
+        state = State.UNAVAILABLE;
+        revoked = true;
+        close();
+        listener.changed();
+    }
+    boolean revoked() { return revoked; }
+    boolean supported() {
+        return !revoked && (capabilities == null || !"unsupported".equals(capabilities.privacy));
+    }
+    private boolean temporarilyBlocked() {
+        return capabilities != null && "unavailable".equals(capabilities.privacy);
+    }
+    String reason() {
+        // The operation reply may include specific driver setup or restart instructions.
+        if (!temporarilyBlocked()) return reason;
+        if ("unavailable".equals(capabilities.reason) && !reason.isEmpty()) return reason;
+        return capabilities.privacyReason();
+    }
+    boolean canReenable() {
+        return supported() && !temporarilyBlocked() && notice().retry;
+    }
+    boolean needsCapabilityRefresh(State previous, long elapsedSinceReplyMs) {
+        if (!canPoll() || capabilities == null
+                || (state != State.ON && state != State.OFF && state != State.UNAVAILABLE)) return false;
+        if (previous != state) return previous != State.CHECKING || temporarilyBlocked();
+        // The host can finish pairing another viewer, or receive our first heartbeat,
+        // without changing ON/OFF. Use existing visible-menu status polls only.
+        return menu && temporarilyBlocked() && elapsedSinceReplyMs >= 4000;
+    }
     Notice notice() {
         if (!foreground || closed || leaving() || expectation == Expectation.NONE || state == State.ON)
             return Notice.NONE;
@@ -70,14 +110,15 @@ final class FlashLinkPrivacyControl {
         if (menu && state == State.PREPARING && expectation == Expectation.REQUESTED) return Notice.NONE;
         return Notice.UNCERTAIN;
     }
-    boolean canToggle() { return foreground && menu && !closed && pending != Action.ON && pending != Action.OFF
+    boolean canToggle() { return supported() && !temporarilyBlocked()
+            && foreground && menu && !closed && pending != Action.ON && pending != Action.OFF
             && (state == State.ON || state == State.OFF); }
     boolean leaving() { return pending != null && pending.leaving(); }
 
     void foreground(boolean active) {
         if (closed || foreground == active) return;
         foreground = active;
-        if (!active && pending == Action.QUERY) staleQuery = true;
+        if (!active && pending != null && !pending.leaving()) staleReply = true;
         if (active && state == State.ON) state = State.CHECKING;
         listener.changed();
     }
@@ -97,7 +138,7 @@ final class FlashLinkPrivacyControl {
     }
 
     boolean canPoll() {
-        return foreground && !closed && pending == null && state != State.LEGACY;
+        return supported() && foreground && !closed && pending == null && state != State.LEGACY;
     }
 
     int pollDelayMs() {
@@ -119,7 +160,7 @@ final class FlashLinkPrivacyControl {
     }
 
     void reenable() {
-        if (notice().retry) switchPrivacy(true);
+        if (canReenable()) switchPrivacy(true);
     }
 
     private void switchPrivacy(boolean on) {
@@ -142,7 +183,7 @@ final class FlashLinkPrivacyControl {
     }
 
     private void request(Action action) {
-        staleQuery = false;
+        staleReply = false;
         pending = action;
         listener.send(action);
     }
@@ -164,8 +205,8 @@ final class FlashLinkPrivacyControl {
             listener.disconnected(reply);
             return;
         }
-        if (staleQuery) {
-            // A read started before the Activity paused cannot confirm the resumed desktop.
+        if (staleReply) {
+            // Neither a status read nor a toggle sent before pause can confirm the resumed desktop.
             state = State.CHECKING;
             reason = "";
         } else if (reply == null || reply.state == State.LEAVING) {

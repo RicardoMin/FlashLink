@@ -4,7 +4,7 @@
 //! policy delegate directly to `crate::c_api` so Android and Apple/C callers
 //! share one unified implementation.
 use crate::c_api;
-use crate::lifecycle::{FailureKind, SessionPhase};
+use crate::lifecycle::FailureKind;
 use crate::pairing;
 use crate::session::{desktop, Desktop, Failure};
 use crate::transport;
@@ -13,6 +13,39 @@ use jni::sys::{jint, jlong, jobject, jstring};
 use jni::JNIEnv;
 use std::ffi::c_void;
 use std::net::Ipv4Addr;
+
+#[no_mangle]
+pub extern "system" fn Java_com_limelight_FlashLinkSession_parseCapabilities(
+    mut env: JNIEnv,
+    _: JClass,
+    response: JString,
+) -> jni::sys::jobjectArray {
+    (|| {
+        let line: String = env.get_string(&response).ok()?.into();
+        let info = flashlink_device::DeviceInfo::parse(&line)?;
+        let roles = info.roles.join(",");
+        let fields = [
+            info.platform.as_str(),
+            &roles,
+            info.privacy.as_str(),
+            &info.reason,
+        ];
+        let array = env
+            .new_object_array(
+                fields.len() as jint,
+                "java/lang/String",
+                jni::objects::JObject::null(),
+            )
+            .ok()?;
+        for (i, field) in fields.iter().enumerate() {
+            let value = env.new_string(*field).ok()?;
+            env.set_object_array_element(&array, i as jint, value)
+                .ok()?;
+        }
+        Some(array.into_raw())
+    })()
+    .unwrap_or(std::ptr::null_mut())
+}
 
 #[no_mangle]
 pub extern "system" fn Java_com_limelight_FlashLinkSession_prepare(
@@ -126,19 +159,7 @@ pub extern "system" fn Java_com_limelight_FlashLinkSession_snapshot(
     let Some((view, needs_code)) = c_api::session_snapshot_raw(request, attempt) else {
         return std::ptr::null_mut();
     };
-    let phase = match view.phase {
-        SessionPhase::Idle => "idle",
-        SessionPhase::Preparing => "preparing",
-        SessionPhase::Authorizing => "authorizing",
-        SessionPhase::Player(crate::session::Phase::Starting) => "starting",
-        SessionPhase::Player(crate::session::Phase::WaitingForFrame) => "waiting_for_frame",
-        SessionPhase::Player(crate::session::Phase::Playing) => "playing",
-        SessionPhase::Player(crate::session::Phase::Stopping) => "stopping",
-        SessionPhase::Releasing => "releasing",
-        SessionPhase::Switching(_) => "switching",
-        SessionPhase::Backoff => "backoff",
-        SessionPhase::Finished => "finished",
-    };
+    let phase = view.phase.name();
     let (path, carrier) = view
         .link
         .map_or(("", ""), |link| (link.path.name(), link.carrier.name()));

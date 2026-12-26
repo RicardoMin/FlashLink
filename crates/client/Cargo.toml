@@ -12,6 +12,7 @@ native-ice = ["flashlink-wan-tunnel/native-ice"]
 crate-type = ["cdylib", "staticlib", "rlib"]
 
 [dependencies]
+flashlink-device = { path = "../device" }
 # Also used by the host JVM session adapter in debug builds.
 jni = { version = "0.21.1", default-features = false }
 flashlink-wan-signaling = { path = "../wan-signaling" }

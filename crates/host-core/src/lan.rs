@@ -4,6 +4,7 @@ pub use crate::audio_wire;
 use crate::audio_wire::{Phase, PlaybackTarget, Report, Streams};
 use crate::lease::ClientAuth;
 use crate::wallpaper::{wire as wallpaper_wire, NoopWallpaperProvider, WallpaperProvider};
+pub use flashlink_device::{DeviceInfo, PrivacyState};
 use if_addrs::IfAddr;
 use rustls::pki_types::{pem::PemObject, CertificateDer, PrivateKeyDer};
 use rustls::{ServerConfig, ServerConnection, StreamOwned};
@@ -88,6 +89,7 @@ pub enum ShortcutOp {
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum StreamOp {
+    Capabilities,
     Privacy(PrivacyOp),
     Displays(Option<String>),
     Desktop,
@@ -98,6 +100,9 @@ pub enum StreamOp {
 
 impl StreamOp {
     fn parse(line: &[u8]) -> Option<Self> {
+        if line == flashlink_device::QUERY.as_bytes() {
+            return Some(Self::Capabilities);
+        }
         if let Some(op) = PrivacyOp::parse(line) {
             return Some(Self::Privacy(op));
         }
@@ -166,6 +171,8 @@ fn stream_response(
     let (reply, done) = mpsc::channel();
     let normal = now + Duration::from_millis(1500);
     let (deadline, busy) = match op {
+        // No platform or session data without a fresh response from the host.
+        StreamOp::Capabilities => (normal, "NO\n"),
         StreamOp::Displays(_) => (
             now + Duration::from_millis(4500),
             "DISPLAYS/1 UNAVAILABLE\n",
@@ -394,7 +401,20 @@ fn receive(
         return encrypted.flush();
     }
     if let Some(op) = StreamOp::parse(&line) {
+        let capabilities = op == StreamOp::Capabilities;
         let reply = stream_response(owner, op, received_at, &session.controls);
+        // The TLS verifier checked this certificate on admission. The host may
+        // have revoked it while the request was queued or the engine was polled.
+        if capabilities
+            && client.is_some_and(|cert| {
+                !session
+                    .paired_clients()
+                    .enabled()
+                    .is_ok_and(|list| list.contains(cert))
+            })
+        {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
         encrypted.write_all(reply.as_bytes())?;
         return encrypted.flush();
     }
@@ -910,6 +930,29 @@ mod wan_test;
 mod tests {
     use super::*;
     const TOKEN: &str = "281202ee7c001f0281202ee7c001f02a";
+
+    #[test]
+    fn capabilities_are_an_exact_authenticated_read() {
+        assert_eq!(
+            StreamOp::parse(b"FLASHLINK_CAPABILITIES/1 query\n"),
+            Some(StreamOp::Capabilities)
+        );
+        for invalid in [
+            "FLASHLINK_CAPABILITIES/1 query",
+            "FLASHLINK_CAPABILITIES/1 query\r\n",
+            "FLASHLINK_CAPABILITIES/1 query extra\n",
+            "FLASHLINK_CAPABILITIES/1 on\n",
+            "FLASHLINK_CAPABILITIES/2 query\n",
+        ] {
+            assert_eq!(StreamOp::parse(invalid.as_bytes()), None);
+        }
+        let (tx, rx) = mpsc::sync_channel(1);
+        assert_eq!(
+            stream_response(None, StreamOp::Capabilities, Instant::now(), &tx),
+            "NO\n"
+        );
+        assert!(rx.try_recv().is_err());
+    }
 
     #[test]
     fn shortcut_commands_require_an_authenticated_fresh_request_and_exact_token() {

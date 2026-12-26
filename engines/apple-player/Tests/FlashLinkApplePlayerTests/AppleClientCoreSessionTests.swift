@@ -195,6 +195,30 @@ final class AppleClientCoreSessionTests: XCTestCase {
 
     // MARK: - Unified Rust client core tests
 
+    func testCapabilitiesUseCanonicalRustFieldsAndConservativeFallbacks() throws {
+        func parse(_ line: String) -> AppleDeviceCapabilities? {
+            AppleRustClientCore.parseCapabilities(Data(line.utf8))
+        }
+        let pc = try XCTUnwrap(parse("CAPABILITIES/1 windows host,client available none\n"))
+        XCTAssertEqual(pc.platform, "windows")
+        XCTAssertEqual(pc.roles, ["host", "client"])
+        XCTAssertEqual(pc.privacy, .available)
+        let waiting = try XCTUnwrap(parse("CAPABILITIES/1 windows host unavailable heartbeat_required\r\n"))
+        XCTAssertEqual(waiting.privacy, .unavailable)
+        XCTAssertEqual(waiting.reason, "heartbeat_required")
+        XCTAssertEqual(parse("CAPABILITIES/1 macos host unsupported unsupported\n")?.privacy, .unsupported)
+        XCTAssertEqual(parse("CAPABILITIES/1 windows host")?.privacy, .unknown)
+        XCTAssertEqual(parse("CAPABILITIES/1 windows client available none\n")?.privacy, .unknown)
+        let future = try XCTUnwrap(parse("CAPABILITIES/1 other host,observer maybe later\n"))
+        XCTAssertEqual(future.platform, "unknown")
+        XCTAssertEqual(future.roles, ["host"])
+        XCTAssertEqual(future.privacy, .unknown)
+        XCTAssertNil(parse("NO\n"))
+        XCTAssertNil(parse("CAPABILITIES/1 windows host available none\nextra\n"))
+        XCTAssertNil(AppleRustClientCore.parseCapabilities(Data(repeating: 97, count: 257)))
+        XCTAssertNil(AppleRustClientCore.parseCapabilities(Data([0xff])))
+    }
+
     func testRustClientCoreABIVersionsAndSharedHelpers() throws {
         XCTAssertEqual(AppleRustClientCore.abiVersion, 1)
         XCTAssertEqual(AppleRustClientCore.sessionABIVersion, 1)
@@ -569,6 +593,9 @@ final class AppleClientCoreSessionTests: XCTestCase {
 
         let connected1 = expectation(description: "a1 connected")
         let finished1 = expectation(description: "a1 finished")
+        let queried1 = expectation(description: "a1 capability query")
+        typealias Reply = @Sendable (Data?) -> Void
+        let pending1 = LockedBox<Reply?>(nil)
         let action1 = LockedBox<AppleSessionAction?>(nil)
         adapter.setUpdateHandler { update in
             switch update {
@@ -580,15 +607,20 @@ final class AppleClientCoreSessionTests: XCTestCase {
             }
         }
 
-        _ = try adapter.startPlayback(
+        let player1 = try adapter.startPlayback(
             session: session,
             attempt: a1,
             route: .publicAddress,
             selectedPath: "public",
             relayAvailable: false,
-            nowMs: clock.nowMs
+            nowMs: clock.nowMs,
+            capabilityQuery: { command, reply in
+                XCTAssertEqual(command, Data("FLASHLINK_CAPABILITIES/1 query\n".utf8))
+                pending1.withLock { $0 = reply }
+                queried1.fulfill()
+            }
         ) { self.makeParams(attemptId: $0, address: "203.0.113.10") }
-        wait(for: [connected1], timeout: 2.0)
+        wait(for: [connected1, queried1], timeout: 2.0)
 
         clock.advance(ms: 20)
         backend.lock.lock()
@@ -609,6 +641,8 @@ final class AppleClientCoreSessionTests: XCTestCase {
         XCTAssertFalse(session.authorizing(attempt: a2), "Fallback attempt must never re-enter authorization")
 
         let connected2 = expectation(description: "a2 connected")
+        let pending2 = LockedBox<Reply?>(nil)
+        let queried2 = DispatchSemaphore(value: 0)
         let committed2 = expectation(description: "a2 committed")
         let finished2 = expectation(description: "a2 finished")
         let action2 = LockedBox<AppleSessionAction?>(nil)
@@ -627,19 +661,33 @@ final class AppleClientCoreSessionTests: XCTestCase {
             return .ok
         }
 
-        _ = try adapter.startPlayback(
+        let player2 = try adapter.startPlayback(
             session: session,
             attempt: a2,
             route: .bridge,
             selectedPath: "ice_direct",
             relayAvailable: true,
             immediateRelay: true,
-            nowMs: clock.nowMs
+            nowMs: clock.nowMs,
+            capabilityQuery: { _, reply in
+                pending2.withLock { $0 = reply }
+                queried2.signal()
+            }
         ) { self.makeParams(attemptId: $0, address: "127.0.0.1") }
         wait(for: [connected2], timeout: 2.0)
+        func nextReply() throws -> Reply {
+            XCTAssertEqual(queried2.wait(timeout: .now() + 2), .success)
+            return try XCTUnwrap(pending2.withLock { $0 })
+        }
+        let initial = try nextReply()
 
         // Late stale callbacks from attempt 1 must never disturb attempt 2 or Rust state.
         cb1?.onConnectionTerminated(tok1, FL_ML_ERROR_NO_VIDEO_TRAFFIC, true)
+        let available = Data("CAPABILITIES/1 windows host,client available none\n".utf8)
+        let stale = try XCTUnwrap(pending1.withLock { $0 })
+        stale(available)
+        XCTAssertFalse(adapter.refreshCapabilities(for: player1))
+        XCTAssertEqual(adapter.capabilities(for: player2), .unknown)
         XCTAssertEqual(session.snapshot(attempt: a2)?.phase, .waitingForFrame)
 
         backend.lock.lock()
@@ -651,6 +699,21 @@ final class AppleClientCoreSessionTests: XCTestCase {
         wait(for: [committed2], timeout: 2.0)
         XCTAssertEqual(session.snapshot(attempt: a2)?.phase, .playing)
         XCTAssertEqual(session.snapshot(attempt: a2)?.link, AppleSessionLink(path: .iceDirect, carrier: .quicV2))
+
+        // An unanswered capability query cannot hold up the first frame. A newer
+        // panel refresh takes precedence over the original same-attempt reply.
+        XCTAssertTrue(adapter.refreshCapabilities(for: player2))
+        let refreshed = try nextReply()
+        initial(Data("CAPABILITIES/1 macos host unsupported unsupported\n".utf8))
+        XCTAssertEqual(adapter.capabilities(for: player2), .unknown)
+        refreshed(available)
+        XCTAssertEqual(adapter.capabilities(for: player2).privacy, .available)
+        XCTAssertTrue(adapter.refreshCapabilities(for: player2))
+        let revoked = try nextReply()
+        adapter.invalidateCapabilities(for: player2)
+        revoked(available)
+        XCTAssertEqual(adapter.capabilities(for: player2), .unknown)
+        XCTAssertFalse(adapter.refreshCapabilities(for: player2))
 
         // Control stream lost at t = 1_000 ms -> 65_000 ms bridge recovery deadline = 66_000 ms.
         clock.set(ms: 1_000)

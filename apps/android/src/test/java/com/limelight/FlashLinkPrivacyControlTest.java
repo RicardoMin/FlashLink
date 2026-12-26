@@ -6,6 +6,7 @@ import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 import static com.limelight.FlashLinkPrivacyControl.Action;
 import static com.limelight.FlashLinkPrivacyControl.Notice;
 import static com.limelight.FlashLinkPrivacyControl.State;
@@ -193,7 +194,117 @@ public final class FlashLinkPrivacyControlTest {
         assert legacy.requests.size() == 1 && legacy.control.notice() == Notice.NONE;
     }
 
+    private static void authenticatedCapabilities() throws IOException {
+        // Parse via the Android JNI binding, including the no-newline form used by the TLS reader.
+        FlashLinkCapabilities available = FlashLinkCapabilities.parse("CAPABILITIES/1 windows host,client available none");
+        FlashLinkCapabilities blocked = FlashLinkCapabilities.parse(
+                "CAPABILITIES/1 windows host,client unavailable heartbeat_required\n");
+        assert available.identity().equals(blocked.identity());
+        assert FlashLinkCapabilities.deviceInfo(blocked.identity()).equals(
+                Map.of("platform", "windows", "roles", List.of("host", "client")));
+        assert FlashLinkCapabilities.deviceInfo("") == null;
+        assert FlashLinkCapabilities.parse("NO") == null;
+        assert FlashLinkCapabilities.parse("CAPABILITIES/1 windows") == null;
+        assert FlashLinkCapabilities.parse("CAPABILITIES/1 windows host").privacy.equals("unknown");
+        FlashLinkCapabilities future = FlashLinkCapabilities.parse("CAPABILITIES/1 future tv custom custom");
+        assert future.privacy.equals("unknown") && future.platform.equals("unknown");
+        assert future.sessionInfo().get("roles").equals(List.of());
+        assert FlashLinkCapabilities.parse("CAPABILITIES/1 windows client available none").privacy.equals("unknown");
+
+        Screen s = new Screen();
+        s.control.capabilities(available);
+        s.control.menu(true);
+        assert s.control.state() == State.CHECKING && !s.control.canToggle();
+        s.control.capabilities(blocked);
+        s.receive(Action.QUERY, "PRIVACY/1 OFF");
+        assert s.control.supported() && !s.control.canToggle();
+        assert s.control.reason().contains("等待") && s.control.needsCapabilityRefresh(State.CHECKING, 0);
+        assert !s.control.needsCapabilityRefresh(State.OFF, 0);
+        s.control.set(true);
+        assert s.requests.equals(List.of(Action.QUERY));
+        for (FlashLinkCapabilities fallback : new FlashLinkCapabilities[]{future, null, available}) {
+            s.control.capabilities(fallback);
+            assert s.control.canToggle() && s.control.state() == State.OFF;
+        }
+        s.control.set(true);
+        s.receive(Action.ON, "PRIVACY/1 UNAVAILABLE 电脑还没有准备好。");
+        s.control.capabilities(available);
+        assert s.control.state() == State.UNAVAILABLE && !s.control.canToggle();
+        s.control.poll();
+        s.receive(Action.QUERY, "PRIVACY/1 OFF");
+        s.control.capabilities(blocked);
+        s.control.reenable();
+        assert !s.control.canReenable() && s.requests.size() == 3;
+        s.control.poll();
+        s.control.authorizationRevoked();
+        s.control.capabilities(available);
+        s.receive(Action.QUERY, "PRIVACY/1 ON");
+        assert s.control.revoked() && !s.control.canToggle() && !s.control.canPoll();
+        assert s.control.state() == State.UNAVAILABLE;
+
+        Screen mac = new Screen();
+        mac.control.capabilities(FlashLinkCapabilities.parse("CAPABILITIES/1 macos host unsupported unsupported"));
+        mac.control.menu(true);
+        mac.control.capabilities(null); // Menu refresh timed out on the same Mac.
+        mac.control.poll();
+        mac.control.set(true);
+        assert !mac.control.supported() && !mac.control.canToggle() && mac.requests.isEmpty();
+        mac.control.close();
+        mac.control.capabilities(available);
+        assert !mac.control.canToggle() && !mac.control.canPoll();
+    }
+
+    private static void capabilityRefreshWhileOpen() throws IOException {
+        FlashLinkCapabilities ready = FlashLinkCapabilities.parse("CAPABILITIES/1 windows host available none");
+        for (String reason : List.of("busy", "heartbeat_required", "stream_required")) {
+            Screen s = new Screen();
+            s.control.menu(true);
+            s.receive(Action.QUERY, "PRIVACY/1 OFF");
+            // The earlier capability check finishes after the newer status request.
+            s.control.capabilities(FlashLinkCapabilities.parse(
+                    "CAPABILITIES/1 windows host unavailable " + reason));
+            s.control.poll();
+            s.receive(Action.QUERY, "PRIVACY/1 OFF");
+            assert !s.control.canToggle() && !s.control.needsCapabilityRefresh(State.OFF, 2000);
+            s.control.poll();
+            s.receive(Action.QUERY, "PRIVACY/1 OFF");
+            assert s.control.needsCapabilityRefresh(State.OFF, 4000);
+            s.control.menu(false);
+            assert !s.control.needsCapabilityRefresh(State.OFF, 8000);
+            s.control.menu(true);
+            s.receive(Action.QUERY, "PRIVACY/1 OFF");
+            s.control.capabilities(ready);
+            assert s.control.canToggle() && !s.control.needsCapabilityRefresh(State.OFF, 8000);
+            s.control.capabilities(null);
+            assert s.control.canToggle() && !s.control.needsCapabilityRefresh(State.OFF, 8000);
+        }
+        Screen setup = new Screen();
+        setup.control.menu(true);
+        setup.receive(Action.QUERY, "PRIVACY/1 UNAVAILABLE 驱动已安装，请先重启电脑。");
+        setup.control.capabilities(FlashLinkCapabilities.parse("CAPABILITIES/1 windows host unavailable unavailable"));
+        assert setup.control.reason().contains("重启电脑");
+
+        Screen paused = new Screen();
+        paused.control.menu(true);
+        paused.receive(Action.QUERY, "PRIVACY/1 OFF");
+        paused.control.set(true);
+        paused.control.foreground(false);
+        paused.control.foreground(true);
+        paused.receive(Action.ON, "PRIVACY/1 ON");
+        assert paused.control.state() == State.CHECKING && paused.control.notice() == Notice.UNCERTAIN;
+        paused.control.poll();
+        paused.receive(Action.QUERY, "PRIVACY/1 ON");
+        assert paused.control.state() == State.ON;
+        paused.control.leave(true);
+        paused.control.foreground(false);
+        paused.control.capabilities(ready);
+        paused.receive(Action.LEAVE_LOCK, "PRIVACY/1 LEAVING");
+        assert paused.exits == 1 && paused.confirmed && !paused.control.canPoll();
+    }
+
     public static void main(String[] args) throws IOException {
+        authenticatedCapabilities();
+        capabilityRefreshWhileOpen();
         checkHiddenPolling();
         firstEnableFailed();
         unexpectedRestore();

@@ -203,7 +203,7 @@ jobs:
           cmp -s crates/client/include/flashlink_client.h engines/apple-player/Sources/CFlashLinkClientCore/include/FlashLinkRustClient.h
           swift package --package-path engines/apple-player dump-package > /dev/null
           # Compare the merge result to its first parent, including earlier PR commits.
-          if git diff --quiet HEAD^1 HEAD -- crates/client engines/apple-player engines/client-core .github/workflows/development.yml .gitattributes; then
+          if git diff --quiet HEAD^1 HEAD -- crates/client crates/device engines/apple-player engines/client-core .github/workflows/development.yml .gitattributes; then
             echo "Apple player, Rust client core, and shared C core unchanged"
             exit 0
           fi

@@ -49,6 +49,12 @@ extern "C" {
     fn fl_client_phase() -> i32;
     fn fl_client_event(attempt: i64, event: i32) -> i32;
 
+    fn fl_client_parse_capabilities(
+        input: *const u8,
+        len: usize,
+        out: *mut u8,
+        capacity: usize,
+    ) -> i32;
     fn fl_client_parse_discovery(
         packet: *const u8,
         packet_len: usize,
@@ -567,5 +573,30 @@ fn c_abi_one_time_pair_code_enforces_single_use_and_commit_transition() {
         assert!(b2 > b1);
         assert_eq!(fl_client_session_cancel(req2, b2, 140), -3);
         assert_eq!(fl_client_event(req2, 2), 1);
+    }
+}
+
+#[test]
+fn capability_parser_rejects_truncated_and_legacy_replies_without_partial_output() {
+    let reply = b"CAPABILITIES/1 windows host,client available none\n";
+    let oversized = [b'x'; 257];
+    let mut out = [0xaa; 256];
+    unsafe {
+        for (ptr, len, cap) in [
+            (ptr::null(), 10, 256),
+            (reply.as_ptr(), reply.len(), 4),
+            (b"NO\n".as_ptr(), 3, 256),
+            (oversized.as_ptr(), oversized.len(), 256),
+        ] {
+            assert_eq!(
+                fl_client_parse_capabilities(ptr, len, out.as_mut_ptr(), cap),
+                -1
+            );
+            assert_eq!(out, [0xaa; 256]);
+        }
+        let n =
+            fl_client_parse_capabilities(reply.as_ptr(), reply.len(), out.as_mut_ptr(), out.len());
+        assert_eq!(n as usize, reply.len());
+        assert_eq!(&out[..reply.len()], reply);
     }
 }

@@ -549,6 +549,69 @@ mod tests {
     use super::*;
 
     #[test]
+    fn capability_probe_uses_the_pinned_host_and_current_client_grant() {
+        use super::super::gamestream::{random_hex, GameStreamClient};
+        use flashlink_device::DeviceInfo;
+        use flashlink_host_core::lan::{Nearby, StreamOp};
+        use sha2::{Digest, Sha256};
+        use std::{net::Ipv4Addr, sync::atomic::AtomicBool, thread, time::Duration};
+
+        let root = std::env::temp_dir().join(format!("flashlink-mtls-{}", random_hex(8).unwrap()));
+        let server = ClientIdentity::load_or_create(&root.join("server")).unwrap();
+        let client = ClientIdentity::load_or_create(&root.join("client")).unwrap();
+        let cert = root.join("host.pem");
+        let key = root.join("key.pem");
+        let roster = root.join("roster.json");
+        fs::write(&cert, server.cert_pem()).unwrap();
+        fs::write(&key, &server.key_pem).unwrap();
+        let grant = |enabled| {
+            let pem = std::str::from_utf8(client.cert_pem()).unwrap();
+            let record = serde_json::json!({"cert": pem, "enabled": enabled});
+            let data = serde_json::json!({"root": {"named_devices": [record]}});
+            fs::write(&roster, data.to_string()).unwrap();
+        };
+        grant(true);
+        // Port zero for both LAN sockets. Query the real room-specific sidecar.
+        let nearby = Nearby::listen(
+            Ipv4Addr::LOCALHOST, 8, 0, "PC", &cert, &key, &roster, Arc::new(|| false),
+        ).unwrap();
+        let owner = Sha256::digest(client.cert_der()).into();
+        let (room, base) = loop {
+            let room = nearby.session_controls.listen_quic(owner).unwrap();
+            if let Some(base) = room.port().unwrap().checked_add(8) {
+                break (room, base);
+            }
+        };
+        let exchange = |pin: &[u8], revoke: bool| {
+            let gs = GameStreamClient::new(&client, "127.0.0.1", base, Some(pin.to_vec()));
+            let probe = gs.capability_probe().unwrap();
+            let result = thread::spawn(move || probe(&AtomicBool::new(false)));
+            let mut received = false;
+            while !result.is_finished() {
+                room.accept();
+                for request in nearby.control_requests() {
+                    assert_eq!(request.op, StreamOp::Capabilities);
+                    assert_eq!(request.owner, owner);
+                    received = true;
+                    if revoke {
+                        grant(false);
+                    }
+                    request.reply.send(DeviceInfo::macos().response()).unwrap();
+                }
+                thread::sleep(Duration::from_millis(5));
+            }
+            (received, result.join().unwrap())
+        };
+        assert_eq!(exchange(client.cert_der(), false), (false, None));
+        assert_eq!(exchange(server.cert_der(), false), (true, Some(DeviceInfo::macos())));
+        assert_eq!(exchange(server.cert_der(), true), (true, None));
+        assert_eq!(exchange(server.cert_der(), false), (false, None));
+        drop(room);
+        drop(nearby);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn generates_valid_rsa_cert_and_signaling_identity() {
         let dir = std::env::temp_dir().join(format!("flashlink-client-id-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);

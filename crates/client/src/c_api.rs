@@ -647,6 +647,26 @@ pub extern "C" fn fl_client_session_abi_version() -> u32 {
 }
 
 /// # Safety
+/// The input must be readable for `len` bytes and output writable for `capacity` bytes.
+#[no_mangle]
+pub unsafe extern "C" fn fl_client_parse_capabilities(
+    input: *const u8,
+    len: usize,
+    out: *mut u8,
+    capacity: usize,
+) -> i32 {
+    let Some(info) =
+        (unsafe { read_str(input, len, 256) }).and_then(flashlink_device::DeviceInfo::parse)
+    else {
+        return -1;
+    };
+    match unsafe { write_bytes(info.response().as_bytes(), out, capacity) } {
+        0 => -1,
+        n => n,
+    }
+}
+
+/// # Safety
 /// Pointer arguments must be valid for their declared lengths (4 bytes for `source_ipv4`,
 /// writable `FlClientDiscoveredHost` for `out_host`) during this call.
 #[no_mangle]

@@ -10,17 +10,17 @@ use crate::{
 };
 use flashlink_host_core::management::PairedDevice;
 use flashlink_host_core::wan;
-#[cfg(any(target_os = "macos", test))]
-use flashlink_host_core::{
-    lan::StreamOp,
-    profile::{Profile, AUTOMATIC_PORTS},
-};
 #[cfg(target_os = "macos")]
 use flashlink_host_core::{
     lan::{Approval, Nearby},
     management::{Api, Credentials},
     profile::{check_ports, lan_address, log_note, ready, select_port, Options},
     wallpaper::NoopWallpaperProvider,
+};
+#[cfg(any(target_os = "macos", test))]
+use flashlink_host_core::{
+    lan::{DeviceInfo, StreamOp},
+    profile::{Profile, AUTOMATIC_PORTS},
 };
 use std::path::PathBuf;
 #[cfg(any(target_os = "macos", test))]
@@ -178,8 +178,9 @@ fn wait_for_unlocked_desktop(ui: &Sender<Event>, commands: &Receiver<Action>) ->
 }
 
 #[cfg(any(target_os = "macos", test))]
-fn stream_reply(op: StreamOp) -> &'static str {
+fn stream_reply(op: StreamOp) -> String {
     match op {
+        StreamOp::Capabilities => return DeviceInfo::macos().response(),
         StreamOp::Privacy(_) => "PRIVACY/1 UNAVAILABLE macOS 端暂不启用防窥模式\n",
         StreamOp::Gamepad => "GAMEPAD/1 UNAVAILABLE macOS 主机暂不支持虚拟手柄。\n",
         StreamOp::Shortcut(..) => "SHORTCUT/1 UNAVAILABLE\n",
@@ -188,6 +189,7 @@ fn stream_reply(op: StreamOp) -> &'static str {
         // nor the subsequent display request can make it available on macOS.
         StreamOp::Displays(_) => "DISPLAYS/1 UNAVAILABLE\n",
     }
+    .into()
 }
 
 #[cfg(any(target_os = "macos", test))]
@@ -399,7 +401,7 @@ fn supervise_engine(
         }
 
         for request in nearby.control_requests() {
-            let _ = request.reply.send(stream_reply(request.op).into());
+            let _ = request.reply.send(stream_reply(request.op));
         }
 
         if Instant::now() < next_poll {
@@ -456,6 +458,14 @@ fn supervise_engine(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn capabilities_report_macos_host_without_privacy_support() {
+        assert_eq!(
+            stream_reply(StreamOp::Capabilities),
+            "CAPABILITIES/1 macos host unsupported unsupported\n"
+        );
+    }
 
     #[test]
     fn display_queries_and_switches_are_unavailable_on_macos() {

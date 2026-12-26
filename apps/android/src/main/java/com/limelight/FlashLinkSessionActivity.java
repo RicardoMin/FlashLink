@@ -617,6 +617,22 @@ public final class FlashLinkSessionActivity extends Activity {
 
     // ---- Connection flow --------------------------------------------------
 
+    private String sessionHostId() {
+        return resolvedHostId != null ? resolvedHostId : getIntent().getStringExtra(FlashLinkActivity.ID);
+    }
+
+    private void publishSession(long id) {
+        FlashLinkActivity.publishSession(requestId, id, sessionHostId(), null);
+    }
+
+    private boolean beginAuthorization(long id) {
+        if (!FlashLinkSession.authorizing(requestId, id)) return false;
+        runOnUiThread(() -> {
+            if (ownsPreparation(id)) publishSession(id);
+        });
+        return true;
+    }
+
     private FlashLinkSession.Snapshot readRecovery() {
         FlashLinkSession.Snapshot view = FlashLinkSession.snapshot(requestId, generation);
         if (view == null) {
@@ -643,6 +659,7 @@ public final class FlashLinkSessionActivity extends Activity {
         generation = next;
         setupPending = true;
         if (readRecovery() == null) return;
+        publishSession(generation);
         armRecoveryTimeout();
         new Thread(() -> connect(next, requestedAt), "FlashLink Desktop").start();
     }
@@ -934,7 +951,7 @@ public final class FlashLinkSessionActivity extends Activity {
                     FlashLinkSession.commitPairing(requestId, id, digest, displayName);
                     saved = probed;
                 } else {
-                    if (!FlashLinkSession.authorizing(requestId, id)) {
+                    if (!beginAuthorization(id)) {
                         throw new UserVisibleError("当前会话无法发起配对，请重新连接。");
                     }
                     consent = new FlashLinkConsent(digest);
@@ -1136,6 +1153,8 @@ public final class FlashLinkSessionActivity extends Activity {
                                 long action = FlashLinkSession.preparationFailed(requestId, id,
                                         SystemClock.elapsedRealtime(), FlashLinkSession.AUTH_REVOKED);
                                 if (action != FlashLinkSession.STOP) return;
+                                FlashLinkWallpapers.forgetDevice(this, sessionHostId());
+                                publishSession(id);
                                 setupPending = false;
                                 offerPairing = true;
                                 retryButton.setText("重新配对");
@@ -1220,7 +1239,7 @@ public final class FlashLinkSessionActivity extends Activity {
             port = address.port;
             boolean newPairing = details == null;
             if (newPairing) {
-                if (!FlashLinkSession.authorizing(requestId, id)) {
+                if (!beginAuthorization(id)) {
                     throw new UserVisibleError("此电脑已取消配对。请从设备列表重新连接并授权。");
                 }
                 // A cached address alone cannot initiate pairing away from the original LAN.
@@ -1300,7 +1319,7 @@ public final class FlashLinkSessionActivity extends Activity {
                     hidePin();
                     hideRetry();
                     updatePhase(Phase.CONNECTING);
-                    setStatus("正在打开 Windows 桌面…");
+                    setStatus("正在打开远程桌面…");
                     setDetail("已配对 · 正在准备串流");
                 }
             });
@@ -1317,7 +1336,7 @@ public final class FlashLinkSessionActivity extends Activity {
             FlashLinkSession.DesktopChoice selected =
                     FlashLinkSession.selectDesktop(details.runningGameId, appIds, appNames);
             if (selected == null || selected.state == FlashLinkSession.DESKTOP_MISSING) {
-                throw new UserVisibleError("电脑未提供 Desktop 桌面，请检查 Windows 被控端。");
+                throw new UserVisibleError("电脑未提供 Desktop 桌面，请检查被控端。");
             }
             if (selected.state == FlashLinkSession.DESKTOP_BUSY) {
                 throw new UserVisibleError("电脑正在串流另一个应用，请先结束那次串流。");
@@ -1329,7 +1348,7 @@ public final class FlashLinkSessionActivity extends Activity {
                     break;
                 }
             }
-            if (desktop == null) throw new UserVisibleError("电脑未提供 Desktop 桌面，请检查 Windows 被控端。");
+            if (desktop == null) throw new UserVisibleError("电脑未提供 Desktop 桌面，请检查被控端。");
             Intent game = ServerHelper.createStartIntent(this, desktop, details, uid);
             if (rememberAddress && !newPairing)
                 FlashLinkWanSettings.deferAddressUpdate(getApplicationContext(), game, details);
@@ -1443,6 +1462,7 @@ public final class FlashLinkSessionActivity extends Activity {
         }
         setupPending = false;
         player = generation;
+        publishSession(player);
         FlashLinkActivity.putRequest(ready, requestId);
         ready.putExtra(FlashLinkGame.ATTEMPT, player);
         try {
@@ -1472,6 +1492,7 @@ public final class FlashLinkSessionActivity extends Activity {
         closeSetupResources();
         long action = FlashLinkSession.finished(requestId, player, SystemClock.elapsedRealtime(), resume,
                 recovery.immediateRelay(reason));
+        if (action != FlashLinkSession.IGNORED) publishSession(player);
         player = 0;
         return action;
     }
@@ -1514,6 +1535,8 @@ public final class FlashLinkSessionActivity extends Activity {
         long action = FlashLinkSession.preparationFailed(requestId, generation, SystemClock.elapsedRealtime(), kind);
         // A duplicate completion must leave an already scheduled retry intact.
         if (action == FlashLinkSession.IGNORED) return;
+        if (kind == FlashLinkSession.AUTH_REVOKED) FlashLinkWallpapers.forgetDevice(this, sessionHostId());
+        publishSession(generation);
         setupPending = false;
         if (action > 0) scheduleRecovery();
         else if (action == FlashLinkSession.EXPIRED) expireRecovery();
@@ -1584,6 +1607,7 @@ public final class FlashLinkSessionActivity extends Activity {
     private void expireRecovery() {
         if (stopped || isFinishing()) return;
         FlashLinkSession.event(requestId, generation, FlashLinkSession.SETUP_TIMEOUT, SystemClock.elapsedRealtime(), false);
+        publishSession(generation);
         Log.i(FlashLinkGame.LOG, "RETRY_EXHAUSTED");
         fail("自动重连已超时，请确认电脑和网络状态后重新连接。");
     }
@@ -1639,6 +1663,7 @@ public final class FlashLinkSessionActivity extends Activity {
         if (setupPending) {
             setupPending = false;
             FlashLinkSession.cancel(requestId, generation, SystemClock.elapsedRealtime());
+            publishSession(generation);
         }
     }
 

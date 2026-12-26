@@ -669,6 +669,40 @@ void main() {
     await tester.pumpWidget(const SizedBox());
   });
 
+  testWidgets('session hints track the authenticated host across window sizes',
+      (tester) async {
+    Snapshot live(String platform, String privacy, String reason) =>
+        sampleSnapshot(
+          client: ClientSnapshot.fromJson({
+            'session': {
+              'phase': 'streaming',
+              'host_id': platform,
+              'device': {
+                'platform': platform,
+                'roles': ['host'],
+                'privacy': privacy,
+                'reason': reason,
+              },
+            },
+          }),
+        );
+    final (_, bridge) = await _pumpConnected(
+      tester,
+      live('windows', 'unavailable', 'heartbeat_required'),
+    );
+    await tester.tap(find.byKey(const ValueKey<String>('nav-connect')));
+    await tester.pumpAndSettle();
+    expect(find.textContaining('防窥需要当前设备保持会话心跳'), findsOneWidget);
+    final commands = bridge.commands.length;
+    tester.view.physicalSize = const Size(820, 750);
+    bridge.emit(SnapshotMessage(snapshot: live('macos', 'unsupported', 'unsupported')));
+    await tester.pumpAndSettle();
+    expect(find.byTooltip('macOS · 被控端'), findsOneWidget);
+    expect(find.textContaining('防窥需要'), findsNothing);
+    expect(bridge.commands, hasLength(commands));
+    await tester.pumpWidget(const SizedBox());
+  });
+
   testWidgets('live QUIC diagnostics update and copy only the displayed metrics',
       (tester) async {
     Snapshot live(String? transport, String path, String metrics) =>

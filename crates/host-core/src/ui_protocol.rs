@@ -322,6 +322,9 @@ pub struct PairedHostInfo {
     pub port: u16,
     pub last_route: Option<String>,
     pub online_lan: bool,
+    /// Authenticated identity only. Availability belongs to the live session.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device: Option<flashlink_device::DeviceInfo>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -354,6 +357,16 @@ pub struct ClientSessionInfo {
     pub phase: ClientSessionPhase,
     pub host_id: Option<String>,
     pub host_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attempt_id: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub step: Option<String>,
+    #[serde(default)]
+    pub retry_count: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub can_cancel: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device: Option<flashlink_device::DeviceInfo>,
     pub route: Option<String>,
     #[serde(default)]
     pub actual_path: Option<String>,
@@ -376,6 +389,11 @@ impl Default for ClientSessionInfo {
             phase: ClientSessionPhase::Idle,
             host_id: None,
             host_name: None,
+            attempt_id: None,
+            step: None,
+            retry_count: 0,
+            can_cancel: None,
+            device: None,
             route: None,
             actual_path: None,
             transport: None,

@@ -24,6 +24,8 @@ public enum ApplePlayerSessionError: Error, Sendable, Equatable, CustomStringCon
 /// drives Rust's unified `lifecycle::Session` (#146).
 public enum ApplePlayerSessionUpdate: Sendable, Equatable {
     case playerConnected(attempt: Int64, snapshot: AppleSessionSnapshot?)
+    /// Re-read capabilities(for:) with this token when displaying an operation.
+    case capabilitiesChanged(playerAttemptId: UInt64, attempt: Int64)
     /// Emitted ONLY when `firstFramePresented` commits the route in Rust.
     case routeCommitted(attempt: Int64, snapshot: AppleSessionSnapshot?)
     /// Provisional action returned when `.failed` or a player recovery timeout is recorded;
@@ -80,9 +82,18 @@ public final class ApplePlayerSessionAdapter: @unchecked Sendable {
         let attempt: Int64
         let relayAvailable: Bool
         let immediateRelay: Bool
+        var capabilityQuery: AppleCapabilityQuery?
+        var pendingQuery: UUID?
+        var capabilities: AppleDeviceCapabilities = .unknown
         var recordedTerminalEvent = false
         var lastFailureWasNetwork = false
         var suppressResume = false
+
+        func acceptsCapabilities(for token: UInt64) -> Bool {
+            guard playerAttemptId == token, !recordedTerminalEvent, !suppressResume,
+                  let snapshot = session.snapshot(attempt: attempt) else { return false }
+            return snapshot.phase == .waitingForFrame || snapshot.phase == .playing
+        }
     }
 
     public let player: AppleStreamPlayer
@@ -128,6 +139,80 @@ public final class ApplePlayerSessionAdapter: @unchecked Sendable {
         return (binding.playerAttemptId, binding.session.requestId, binding.attempt)
     }
 
+    public func capabilities(for playerAttemptId: UInt64) -> AppleDeviceCapabilities {
+        lock.lock()
+        defer { lock.unlock() }
+        guard let binding = activeBinding, binding.acceptsCapabilities(for: playerAttemptId)
+        else { return .unknown }
+        return binding.capabilities
+    }
+
+    /// Refresh on panel open or after a rejected command. Every new query invalidates
+    /// earlier replies, even for the same attempt. Playback never waits on control I/O.
+    @discardableResult
+    public func refreshCapabilities(for playerAttemptId: UInt64) -> Bool {
+        lock.lock()
+        guard let binding = activeBinding, binding.acceptsCapabilities(for: playerAttemptId),
+              let query = binding.capabilityQuery else {
+            lock.unlock()
+            return false
+        }
+        let id = UUID()
+        activeBinding?.pendingQuery = id
+        activeBinding?.capabilities = .unknown
+        lock.unlock()
+
+        let queue = DispatchQueue.global(qos: .utility)
+        queue.async { [weak self] in
+            guard self?.isPendingQuery(id, for: playerAttemptId) == true else { return }
+            query(Data("FLASHLINK_CAPABILITIES/1 query\n".utf8)) { [weak self] reply in
+                self?.completeQuery(id, for: playerAttemptId, reply: reply)
+            }
+        }
+        queue.asyncAfter(deadline: .now() + 3) { [weak self] in
+            self?.completeQuery(id, for: playerAttemptId, reply: nil)
+        }
+        return true
+    }
+
+    /// Revoke the current link's capability source immediately on loss of authorization.
+    /// A new verified link must be admitted before further queries can run.
+    public func invalidateCapabilities(for playerAttemptId: UInt64) {
+        lock.lock()
+        guard let binding = activeBinding, binding.playerAttemptId == playerAttemptId else {
+            lock.unlock()
+            return
+        }
+        activeBinding?.pendingQuery = nil
+        activeBinding?.capabilityQuery = nil
+        activeBinding?.capabilities = .unknown
+        let observer = updateHandler
+        lock.unlock()
+        observer?(.capabilitiesChanged(playerAttemptId: playerAttemptId, attempt: binding.attempt))
+    }
+
+    private func isPendingQuery(_ id: UUID, for token: UInt64) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        guard let binding = activeBinding, binding.pendingQuery == id else { return false }
+        return binding.acceptsCapabilities(for: token)
+    }
+
+    private func completeQuery(_ id: UUID, for token: UInt64, reply: Data?) {
+        let info = reply.flatMap(AppleRustClientCore.parseCapabilities) ?? .unknown
+        lock.lock()
+        guard let binding = activeBinding, binding.pendingQuery == id,
+              binding.acceptsCapabilities(for: token) else {
+            lock.unlock()
+            return
+        }
+        activeBinding?.pendingQuery = nil
+        activeBinding?.capabilities = info
+        let observer = updateHandler
+        lock.unlock()
+        observer?(.capabilitiesChanged(playerAttemptId: token, attempt: binding.attempt))
+    }
+
     /// Admits a verified link in Rust and starts `AppleStreamPlayer` under a unique non-zero
     /// `playerAttemptId` bound to `(session.requestId, attempt)`.
     @discardableResult
@@ -139,6 +224,7 @@ public final class ApplePlayerSessionAdapter: @unchecked Sendable {
         relayAvailable: Bool = false,
         immediateRelay: Bool = false,
         nowMs: Int64? = nil,
+        capabilityQuery: AppleCapabilityQuery? = nil,
         makeLaunchParameters: (UInt64) -> AppleStreamLaunchParameters
     ) throws -> UInt64 {
         let admitNowMs = nowMs ?? Self.nanosToMillis(clock.nowNanoseconds())
@@ -155,7 +241,8 @@ public final class ApplePlayerSessionAdapter: @unchecked Sendable {
             session: session,
             attempt: attempt,
             relayAvailable: relayAvailable,
-            immediateRelay: immediateRelay
+            immediateRelay: immediateRelay,
+            capabilityQuery: capabilityQuery
         )
         activeBinding = binding
         lock.unlock()
@@ -293,6 +380,7 @@ public final class ApplePlayerSessionAdapter: @unchecked Sendable {
             )
             if action == .accepted {
                 let snap = binding.session.snapshot(attempt: binding.attempt)
+                refreshCapabilities(for: binding.playerAttemptId)
                 updateObserver?(.playerConnected(attempt: binding.attempt, snapshot: snap))
             }
 

@@ -12,13 +12,14 @@ import java.util.concurrent.TimeUnit;
 
 /** Bounded, conditional response from the paired Windows cover service. */
 final class FlashLinkCoverReply {
-    final boolean pending;
+    final boolean pending, denied;
     final String poster, motion;
     final byte[] posterBytes, motionBytes;
 
-    private FlashLinkCoverReply(boolean pending, String poster, byte[] posterBytes,
+    private FlashLinkCoverReply(boolean pending, boolean denied, String poster, byte[] posterBytes,
                                 String motion, byte[] motionBytes) {
         this.pending = pending;
+        this.denied = denied;
         this.poster = poster;
         this.posterBytes = posterBytes;
         this.motion = motion;
@@ -42,9 +43,10 @@ final class FlashLinkCoverReply {
         String line = header.toString();
         switch (line) {
             case "COVER/1 PENDING":
-                return new FlashLinkCoverReply(true, "-", null, "-", null);
-            case "COVER/1 EMPTY":
+                return new FlashLinkCoverReply(true, false, "-", null, "-", null);
             case "COVER/1 DENIED":
+                return new FlashLinkCoverReply(false, true, "-", null, "-", null);
+            case "COVER/1 EMPTY":
             case "NO": // Previous hosts reject unknown commands.
                 return empty();
             default:
@@ -55,12 +57,12 @@ final class FlashLinkCoverReply {
                 }
                 byte[] poster = asset(in, fields[2], fields[3], havePoster, 512 * 1024, start);
                 byte[] motion = asset(in, fields[4], fields[5], haveMotion, 2 * 1024 * 1024, start);
-                return new FlashLinkCoverReply(false, fields[2], poster, fields[4], motion);
+                return new FlashLinkCoverReply(false, false, fields[2], poster, fields[4], motion);
         }
     }
 
     static FlashLinkCoverReply empty() {
-        return new FlashLinkCoverReply(false, "-", null, "-", null);
+        return new FlashLinkCoverReply(false, false, "-", null, "-", null);
     }
 
     private static byte[] asset(InputStream in, String digest, String size, String have,
