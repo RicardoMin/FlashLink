@@ -44,6 +44,7 @@ public class AndroidAudioRenderer implements AudioRenderer {
 
     public synchronized void setMuted(boolean muted) {
         this.muted = muted;
+        if (output != null) output.setMuted(muted);
         if (track != null) {
             track.setVolume(muted ? 0f : 1f);
         }
@@ -145,7 +146,9 @@ public class AndroidAudioRenderer implements AudioRenderer {
         output = new FlashLinkAudioOutput(audioConfiguration.channelCount,
                 (pcm, offset, length, blocking) -> track.write(pcm, offset, length,
                         blocking ? AudioTrack.WRITE_BLOCKING : AudioTrack.WRITE_NON_BLOCKING),
-                () -> replaceTrack(channelConfig, sampleRate, bytesPerFrame));
+                () -> replaceTrack(channelConfig, sampleRate, bytesPerFrame),
+                System::nanoTime, () -> track.getPlaybackHeadPosition());
+        output.setMuted(muted);
         return 0;
     }
 
