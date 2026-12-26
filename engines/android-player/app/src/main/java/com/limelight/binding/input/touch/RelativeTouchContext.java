@@ -54,10 +54,15 @@ public class RelativeTouchContext implements TouchContext, FlashLinkTrackpadMoti
         }
     };
 
+    // Match direct touch: give polling apps time to see the press, without holding up
+    // controls that activate on mouse-up for another 50 ms.
+    private static final int TAP_HOLD_MS = 50;
     private boolean tapPressed;
     private final Runnable releaseTap = this::releaseTap;
 
     private void releaseTap() {
+        if (!tapPressed) return;
+        handler.removeCallbacks(releaseTap);
         tapPressed = false;
         conn.sendMouseButtonUp(getMouseButtonIndex());
     }
@@ -137,6 +142,10 @@ public class RelativeTouchContext implements TouchContext, FlashLinkTrackpadMoti
         originalTouchY = lastTouchY = eventY;
 
         if (isNewFinger) {
+            // A second tap or swipe can arrive before the timer runs. Send the
+            // prior UP now so the next press stays distinct and a swipe cannot
+            // carry the old click into a drag.
+            releaseTap();
             maxPointerCountInGesture = pointerCount;
             originalTouchTime = eventTime;
             cancelled = confirmedDrag = confirmedMove = confirmedScroll = false;
@@ -174,14 +183,10 @@ public class RelativeTouchContext implements TouchContext, FlashLinkTrackpadMoti
         }
         else if (isTap(eventTime))
         {
-            // Lower the mouse button
             conn.sendMouseButtonDown(buttonIndex);
 
-            // Release the mouse button in 100ms to allow for apps that use polling
-            // to detect mouse button presses.
             tapPressed = true;
-            handler.removeCallbacks(releaseTap);
-            handler.postDelayed(releaseTap, 100);
+            handler.postDelayed(releaseTap, TAP_HOLD_MS);
         }
     }
 
@@ -276,10 +281,7 @@ public class RelativeTouchContext implements TouchContext, FlashLinkTrackpadMoti
         // Cancel the drag timer
         cancelDragTimer();
 
-        if (tapPressed) {
-            handler.removeCallbacks(releaseTap);
-            releaseTap();
-        }
+        releaseTap();
         if (confirmedDrag) {
             confirmedDrag = false;
             conn.sendMouseButtonUp(getMouseButtonIndex());

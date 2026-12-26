@@ -25,14 +25,16 @@ public final class OutputFrameQueue {
     private long first = EMPTY;
     private long second = EMPTY;
     private long firstAt, secondAt;
+    private long firstTimestampUs, secondTimestampUs;
     private int evictions, skips;
     private long maxWaitNs;
 
     // Only the display thread selects and submits frames. The producer
     // never touches its selection, even if it refills both slots meanwhile.
     private int skipped = -1;
+    private long selectedTimestampUs;
     private int rate;
-    private long lastVsync, lastSubmit, nextDue, pendingDue;
+    private long lastVsync, lastSubmit, lastGap, nextDue, pendingDue;
     private boolean scheduled;
 
     static int index(long frame) {
@@ -43,12 +45,17 @@ public final class OutputFrameQueue {
         return (int) frame;
     }
 
+    int offer(int index, int size, long nowNs) {
+        return offer(index, size, nowNs, 0);
+    }
+
     /** Returns the index to release without rendering, or -1 if no frame was evicted. */
-    synchronized int offer(int index, int size, long nowNs) {
+    synchronized int offer(int index, int size, long nowNs, long enqueueUs) {
         long frame = ((long) index << 32) | (size & 0xffffffffL);
         if (first == EMPTY) {
             first = frame;
             firstAt = nowNs;
+            firstTimestampUs = enqueueUs;
             return -1;
         }
 
@@ -59,9 +66,11 @@ public final class OutputFrameQueue {
             maxWaitNs = Math.max(maxWaitNs, nowNs - firstAt);
             first = second;
             firstAt = secondAt;
+            firstTimestampUs = secondTimestampUs;
         }
         second = frame;
         secondAt = nowNs;
+        secondTimestampUs = enqueueUs;
         return evicted;
     }
 
@@ -73,6 +82,7 @@ public final class OutputFrameQueue {
      */
     synchronized long poll(long vsyncNs, long nowNs, int fps) {
         skipped = -1;
+        selectedTimestampUs = 0;
         if (fps <= 0) return EMPTY;
         long period = 1_000_000_000L / fps;
         if (rate != fps || vsyncNs < lastVsync) scheduled = false;
@@ -80,16 +90,26 @@ public final class OutputFrameQueue {
         lastVsync = vsyncNs;
         rate = fps;
         if (first == EMPTY) return EMPTY;
-        // Keep the 20% early tolerance, but never bunch two submissions
-        // within half a frame (allow 1% drift, e.g. 60 fps on 119.88 Hz).
-        if (scheduled && (vsyncNs < nextDue - period / 5
-                || vsyncNs - lastSubmit < period / 2 + period / 200)) return EMPTY;
+        long age = Math.max(0, nowNs - firstAt);
+        long late = vsyncNs - nextDue;
+        if (scheduled) {
+            long gap = vsyncNs - lastSubmit;
+            if (late < -period / 5 || gap <= period / 2) return EMPTY;
+            // At 119.88 Hz, always waiting two ticks for 60 fps builds up
+            // a full frame of delay every ~17 s. Permit one shorter interval
+            // only after a regular pair of ticks and with a frame already
+            // waiting. A missed tick must not cause a 3-tick / 1-tick pair.
+            if (gap < period / 2 + period / 200 && (late < 0 || age < period / 4
+                    || lastGap <= period || lastGap > period + period / 100)) return EMPTY;
+        }
 
-        // Carry a late vsync's fractional delay, but never penalize an
-        // early submission or try to catch up after a stall or idle screen.
-        boolean restart = !scheduled || stalled || vsyncNs - nextDue >= period;
-        pendingDue = (restart ? vsyncNs : Math.min(vsyncNs, nextDue)) + period;
-        long age = nowNs - firstAt;
+        // Carry only the portion of a late tick spent waiting for display.
+        // Catching up for decode jitter would rush the next frame and
+        // leave a longer gap after it. Restart after a stall or idle screen.
+        pendingDue = vsyncNs + period;
+        if (scheduled && !stalled && late > 0 && late < period) {
+            pendingDue -= Math.min(late, age);
+        }
         maxWaitNs = Math.max(maxWaitNs, age);
         // Keep the extra frame for ordinary jitter. After a missed callback
         // prefer a newer decoded frame, but always show a lone static frame.
@@ -97,11 +117,14 @@ public final class OutputFrameQueue {
             skipped = index(first);
             skips++;
             first = second;
+            firstTimestampUs = secondTimestampUs;
             second = EMPTY;
         }
         long frame = first;
+        selectedTimestampUs = firstTimestampUs;
         first = second;
         firstAt = secondAt;
+        firstTimestampUs = secondTimestampUs;
         second = EMPTY;
         return frame;
     }
@@ -109,7 +132,10 @@ public final class OutputFrameQueue {
     /** Display thread only, after poll and before its next callback. */
     int skippedIndex() { return skipped; }
 
+    long selectedTimestampUs() { return selectedTimestampUs; }
+
     void submitted() {
+        lastGap = scheduled ? lastVsync - lastSubmit : 0;
         lastSubmit = lastVsync;
         nextDue = pendingDue;
         scheduled = true;
@@ -123,6 +149,7 @@ public final class OutputFrameQueue {
     synchronized void clear() {
         first = second = EMPTY;
         skipped = -1;
+        selectedTimestampUs = 0;
         scheduled = false;
         rate = 0;
     }

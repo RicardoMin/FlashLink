@@ -2867,7 +2867,7 @@ public class Game extends Activity implements SurfaceHolder.Callback,
     }
 
     protected AndroidAudioRenderer createAudioRenderer() {
-        return new AndroidAudioRenderer(this, prefConfig.enableAudioFx);
+        return new AndroidAudioRenderer(this, prefConfig.enableAudioFx, decoderRenderer.playbackSync());
     }
 
     @Override

@@ -1,0 +1,8 @@
+<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="dev.flashlink.trackpadtest">
+    <uses-sdk android:minSdkVersion="29" android:targetSdkVersion="30"/>
+    <application android:allowBackup="false" android:hardwareAccelerated="true"
+        android:theme="@android:style/Theme.Material.NoActionBar.Fullscreen">
+        <activity android:name="com.limelight.TrackpadTest$Screen" android:exported="false"/>
+    </application>
+    <instrumentation android:name="com.limelight.TrackpadTest" android:targetPackage="dev.flashlink.trackpadtest"/>
+</manifest>

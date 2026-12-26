@@ -10,6 +10,7 @@ import android.media.audiofx.AudioEffect;
 import android.os.Build;
 
 import com.limelight.FlashLinkAudioOutput;
+import com.limelight.FlashLinkPlaybackSync;
 import com.limelight.LimeLog;
 import com.limelight.nvstream.av.audio.AudioRenderer;
 import com.limelight.nvstream.jni.MoonBridge;
@@ -18,6 +19,7 @@ public class AndroidAudioRenderer implements AudioRenderer {
 
     private final Context context;
     private final boolean enableAudioFx;
+    private final FlashLinkPlaybackSync playbackSync;
 
     private volatile AudioTrack track;
     private volatile FlashLinkAudioOutput output;
@@ -26,8 +28,13 @@ public class AndroidAudioRenderer implements AudioRenderer {
     private int effectSession, priorUnderruns, trackUnderruns;
 
     public AndroidAudioRenderer(Context context, boolean enableAudioFx) {
+        this(context, enableAudioFx, null);
+    }
+
+    public AndroidAudioRenderer(Context context, boolean enableAudioFx, FlashLinkPlaybackSync playbackSync) {
         this.context = context;
         this.enableAudioFx = enableAudioFx;
+        this.playbackSync = playbackSync;
     }
 
     public FlashLinkAudioOutput output() { return output; }
@@ -147,7 +154,8 @@ public class AndroidAudioRenderer implements AudioRenderer {
                 (pcm, offset, length, blocking) -> track.write(pcm, offset, length,
                         blocking ? AudioTrack.WRITE_BLOCKING : AudioTrack.WRITE_NON_BLOCKING),
                 () -> replaceTrack(channelConfig, sampleRate, bytesPerFrame),
-                System::nanoTime, () -> track.getPlaybackHeadPosition());
+                System::nanoTime, () -> track.getPlaybackHeadPosition(),
+                sampleRate == 48_000 ? playbackSync : null);
         output.setMuted(muted);
         return 0;
     }

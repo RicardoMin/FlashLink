@@ -23,7 +23,7 @@ final class FlashLinkAdaptiveBitrate {
     private long cleanMinRttMs;
     private int cleanRtts;
     private long lastWindowAt, nextChangeAt;
-    private int congested, healthy, mildLoss;
+    private int congested, healthy, mildLoss, loaded;
     private final FlashLinkStreamMetrics.VideoWindow[] recent =
             new FlashLinkStreamMetrics.VideoWindow[RECOVERY_WINDOWS];
     private int measuredWindows;
@@ -31,6 +31,7 @@ final class FlashLinkAdaptiveBitrate {
     private enum Change { LOSS_CUT, PROBE_CUT, RTT_CUT, CLEAN_RISE, GAP_RISE, RISE }
     private Change pendingChange;
     private long requestedAt, appliedAt, gapBackoffUntil, retryDelay;
+    private long widenedUntil, extraRetryMs;
     private int probeFrom, stableKbps, failedKbps, cleanRises;
     private long beforeProbeKbps;
     private boolean gapProbe, recoveringLoss;
@@ -51,6 +52,7 @@ final class FlashLinkAdaptiveBitrate {
     private void clearRecovery() {
         pendingChange = null;
         gapBackoffUntil = 0;
+        widenedUntil = 0;
         probeFrom = stableKbps = failedKbps = cleanRises = 0;
         recoveringLoss = false;
     }
@@ -79,7 +81,7 @@ final class FlashLinkAdaptiveBitrate {
     }
 
     private void resetSamples() {
-        congested = healthy = mildLoss = cleanRtts = measuredWindows = 0;
+        congested = healthy = mildLoss = loaded = cleanRtts = measuredWindows = 0;
     }
 
     void updateRtt(long now, long packedRtt) {
@@ -127,6 +129,13 @@ final class FlashLinkAdaptiveBitrate {
             rises++;
             probeFrom = confirmedKbps;
             gapProbe = pendingChange == Change.GAP_RISE;
+            if (value - confirmedKbps > Math.max(250, ceilingKbps / 20)) {
+                // A 1.5-step rise saves half a normal probe interval. If the
+                // link fails soon, spend that time at the last working rate.
+                if (now > widenedUntil) extraRetryMs = 0;
+                extraRetryMs = Math.min(RETRY_MS, extraRetryMs + FAST_WINDOWS * 500L);
+                widenedUntil = now + PROBE_FAILURE_MS;
+            }
             cleanRises = pendingChange == Change.CLEAN_RISE ? Math.min(2, cleanRises + 1) : 0;
             return;
         }
@@ -135,19 +144,28 @@ final class FlashLinkAdaptiveBitrate {
         if (reversed) {
             reversals++;
             if (pendingChange == Change.PROBE_CUT) retryDelay = HIGH_RATE_RETRY_MS;
-            else retryDelay = failedKbps == 0 ? RETRY_MS : 2 * RETRY_MS;
+            else if (failedKbps != 0) retryDelay = 2 * RETRY_MS;
+            else retryDelay = RETRY_MS + (requestedAt <= widenedUntil ? extraRetryMs : 0);
             stableKbps = probeFrom;
             failedKbps = confirmedKbps;
             if (gapProbe) gapBackoffUntil = now + GAP_BACKOFF_MS;
         }
+        widenedUntil = 0;
         probeFrom = 0;
         cleanRises = 0;
         recoveringLoss = pendingChange == Change.LOSS_CUT || pendingChange == Change.PROBE_CUT
                 || (reversed && recoveringLoss);
     }
 
-    private int probeTarget(long now) {
-        int step = Math.max(250, Math.min(ceilingKbps / 20, confirmedKbps / 5));
+    private int probeTarget(long now, boolean fast) {
+        // Raise the step from 5% to 7.5% of the ceiling only where it still
+        // fits the 20% growth cap and stays out of the high-rate probe range.
+        int widerStep = ceilingKbps * 3 / 40;
+        boolean widen = fast && loaded >= FAST_WINDOWS && failedKbps == 0
+                && widerStep <= confirmedKbps / 5
+                && (confirmedKbps + widerStep) * 4 <= ceilingKbps * 3;
+        int limit = widen ? widerStep : ceilingKbps / 20;
+        int step = Math.max(250, Math.min(limit, confirmedKbps / 5));
         if (failedKbps == 0) return confirmedKbps + step;
         // Restore up to the previous stable rate normally. Only slow down
         // the crossing that failed, never emergency cuts or relay decisions.
@@ -226,6 +244,11 @@ final class FlashLinkAdaptiveBitrate {
         congested = pressure ? congested + 1 : 0;
         healthy = stable && window.lost == 0 ? healthy + 1 : 0;
         boolean measured = stable && newRtt && fps > 0 && window.decodeMs >= 0;
+        // A successful SET alone says nothing about demand. Require more
+        // video than before the probe, high utilization and timely display.
+        loaded = measured && window.lost == 0 && window.rendered * 10L >= window.received * 9L
+                && window.videoKbps * 3 >= confirmedKbps * 2L && window.videoKbps > beforeProbeKbps
+                ? loaded + 1 : 0;
         // Only ease a cut if the last two windows still delivered most of
         // the pre-probe payload. A larger drop can mean capacity collapsed.
         mildLoss = loss && measured && window.lost * 5L < window.received + (long) window.lost
@@ -235,11 +258,11 @@ final class FlashLinkAdaptiveBitrate {
         // restarts measuredWindows, but does not invalidate previous rises.
         if (!stable || window.lost != 0) cleanRises = 0;
         boolean recovered = healthy >= RECOVERY_WINDOWS || viaGap;
-        if (failedKbps != 0 && confirmedKbps >= failedKbps && recovered)
-            failedKbps = 0;
         // Only speed up a loss recovery after two confirmed, clean rises.
         // Require the full observation period at the rate that failed.
         boolean fast = recoveringLoss && cleanRises >= 2 && confirmedKbps != failedKbps;
+        if (failedKbps != 0 && confirmedKbps >= failedKbps && recovered)
+            failedKbps = 0;
         int required = fast ? FAST_WINDOWS : RECOVERY_WINDOWS;
         boolean clean = measuredWindows >= FAST_WINDOWS && healthy >= required;
         if (healthy >= RECOVERY_WINDOWS) awaitingRecovery = false;
@@ -256,7 +279,7 @@ final class FlashLinkAdaptiveBitrate {
                 change = Change.PROBE_CUT;
             }
         } else if ((recovered || clean) && confirmedKbps < ceilingKbps) {
-            target = probeTarget(now);
+            target = probeTarget(now, fast);
             change = viaGap ? Change.GAP_RISE : clean ? Change.CLEAN_RISE : Change.RISE;
         } else {
             return 0;
