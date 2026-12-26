@@ -13,6 +13,7 @@ final class FlashLinkPlaybackReport {
     private int dropped, lastUnderruns = -1;
     private boolean measuredAudio;
     private String frameTiming = "player_first_frame_ms=unknown";
+    private String adjustments = "";
     final int attempt;
     final String path;
 
@@ -95,11 +96,17 @@ final class FlashLinkPlaybackReport {
         return reason;
     }
 
+    // Preserve per-attempt totals even after individual ACKs leave the event ring.
+    void adjustments(FlashLinkAdaptiveBitrate bitrate) {
+        adjustments = " auto_rises=" + bitrate.rises() + " auto_cuts=" + bitrate.cuts()
+                + " probe_reversals=" + bitrate.reversals();
+    }
+
     String finish(long now) {
         observeGap(now);
         mark(now, "summary " + path + " " + frameTiming + " received=" + received + " frame_gaps=" + gaps
                 + " max_window_gap_ms=" + (longestWindowGap < 0 ? "unknown" : longestWindowGap)
-                + " audio_underruns_delta=" + (measuredAudio ? underruns : "unknown"));
+                + " audio_underruns_delta=" + (measuredAudio ? underruns : "unknown") + adjustments);
         StringBuilder summary = new StringBuilder("FlashLink playback/1 dropped_events=").append(dropped);
         for (String event : events) summary.append('\n').append(event);
         return summary.toString();

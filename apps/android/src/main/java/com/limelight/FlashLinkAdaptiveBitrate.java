@@ -8,8 +8,10 @@ final class FlashLinkAdaptiveBitrate {
     private static final long COOLDOWN_MS = 4000;
     private static final long REJECT_BACKOFF_MS = 30000;
     private static final int RECOVERY_WINDOWS = 8;
+    private static final int FAST_WINDOWS = 5;
     private static final long PROBE_FAILURE_MS = 15000;
     private static final long GAP_BACKOFF_MS = 30000;
+    private static final long RETRY_MS = 16000;
 
     private final FlashLinkLiveSetting bitrate;
     private boolean enabled, awaitingRecovery;
@@ -22,7 +24,13 @@ final class FlashLinkAdaptiveBitrate {
     private final FlashLinkStreamMetrics.VideoWindow[] recent =
             new FlashLinkStreamMetrics.VideoWindow[RECOVERY_WINDOWS];
     private int measuredWindows;
-    private long gapProbeUntil, gapBackoffUntil;
+    // The in-flight request keeps its origin through a lost reply and verification.
+    private enum Change { LOSS_CUT, RTT_CUT, CLEAN_RISE, GAP_RISE, RISE }
+    private Change pendingChange;
+    private long requestedAt, appliedAt, gapBackoffUntil, retryDelay;
+    private int probeFrom, stableKbps, failedKbps, cleanRises;
+    private boolean gapProbe, recoveringLoss;
+    private int rises, cuts, reversals;
 
     FlashLinkAdaptiveBitrate(FlashLinkLiveSetting bitrate) {
         this.bitrate = bitrate;
@@ -32,8 +40,15 @@ final class FlashLinkAdaptiveBitrate {
         this.enabled = enabled;
         this.ceilingKbps = ceilingKbps;
         awaitingRecovery = false;
-        gapProbeUntil = gapBackoffUntil = 0;
+        clearRecovery();
         resetWindows();
+    }
+
+    private void clearRecovery() {
+        pendingChange = null;
+        gapBackoffUntil = 0;
+        probeFrom = stableKbps = failedKbps = cleanRises = 0;
+        recoveringLoss = false;
     }
 
     // Start from the persisted ceiling, including edits saved while the
@@ -50,8 +65,16 @@ final class FlashLinkAdaptiveBitrate {
     int ceiling() { return ceilingKbps; }
     int pending() { return pendingKbps; }
     int confirmed() { return confirmedKbps; }
+    int rises() { return rises; }
+    int cuts() { return cuts; }
+    int reversals() { return reversals; }
 
     void resetWindows() {
+        cleanRises = 0;
+        resetSamples();
+    }
+
+    private void resetSamples() {
         congested = healthy = cleanRtts = measuredWindows = 0;
     }
 
@@ -67,17 +90,63 @@ final class FlashLinkAdaptiveBitrate {
     boolean onResult(long now, FlashLinkLiveSetting.Result result, int value) {
         boolean automatic = pendingKbps != 0;
         if (result == FlashLinkLiveSetting.Result.APPLIED) {
-            awaitingRecovery = automatic && value < confirmedKbps;
+            awaitingRecovery = automatic && pendingChange != null && value < confirmedKbps;
+            if (automatic && pendingChange != null) confirmedChange(now, value);
+            else clearRecovery();
+            appliedAt = now;
+        } else {
+            cleanRises = 0;
+            if (pendingChange == Change.CLEAN_RISE) pendingChange = Change.RISE;
+            if (!automatic || (value > 0 && value != confirmedKbps)) clearRecovery();
         }
         if (value > 0) confirmedKbps = value;
-        resetWindows();
+        resetSamples();
         if (result != FlashLinkLiveSetting.Result.CURRENT) {
             boolean applied = result == FlashLinkLiveSetting.Result.APPLIED;
             if (applied && !automatic) ceilingKbps = value;
             nextChangeAt = now + (applied ? COOLDOWN_MS : REJECT_BACKOFF_MS);
-            if (bitrate.state() != FlashLinkLiveSetting.State.UNKNOWN) pendingKbps = 0;
+            if (bitrate.state() != FlashLinkLiveSetting.State.UNKNOWN) {
+                pendingKbps = 0;
+                pendingChange = null;
+            }
         }
         return automatic;
+    }
+
+    // A probe starts when the host confirms it. Charge a reversal only after
+    // the subsequent cut succeeds, even if either ACK required verification.
+    private void confirmedChange(long now, int value) {
+        if (value > confirmedKbps) {
+            rises++;
+            probeFrom = confirmedKbps;
+            gapProbe = pendingChange == Change.GAP_RISE;
+            cleanRises = pendingChange == Change.CLEAN_RISE ? Math.min(2, cleanRises + 1) : 0;
+            return;
+        }
+        cuts++;
+        boolean reversed = probeFrom > 0 && requestedAt - appliedAt <= PROBE_FAILURE_MS;
+        if (reversed) {
+            reversals++;
+            retryDelay = failedKbps == 0 ? RETRY_MS : 2 * RETRY_MS;
+            stableKbps = probeFrom;
+            failedKbps = confirmedKbps;
+            if (gapProbe) gapBackoffUntil = now + GAP_BACKOFF_MS;
+        }
+        probeFrom = 0;
+        cleanRises = 0;
+        recoveringLoss = pendingChange == Change.LOSS_CUT || (reversed && recoveringLoss);
+    }
+
+    private int probeTarget(long now) {
+        int step = Math.max(250, Math.min(ceilingKbps / 20, confirmedKbps / 5));
+        if (failedKbps == 0) return confirmedKbps + step;
+        // Restore up to the previous stable rate normally. Only slow down
+        // the crossing that failed, never emergency cuts or relay decisions.
+        if (confirmedKbps < stableKbps) return Math.min(stableKbps, confirmedKbps + step);
+        if (confirmedKbps == stableKbps && now - appliedAt < retryDelay) return confirmedKbps;
+        // Limit relative growth to 10% without halving an already small step near the ceiling.
+        int retryStep = Math.max(250, confirmedKbps / 10);
+        return Math.min(failedKbps, confirmedKbps + Math.min(step, retryStep));
     }
 
     // A route change can invalidate the session minimum. Use the low end
@@ -116,7 +185,8 @@ final class FlashLinkAdaptiveBitrate {
     // Called once per completed decoder window. A timer or a latched POOR
     // notification must never count the same loss burst twice.
     int onWindow(long now, FlashLinkStreamMetrics.VideoWindow window, int fps, boolean poor, boolean busy) {
-        boolean newRtt = rttAt > lastWindowAt;
+        // A sample may have arrived while the encoder change was still in flight.
+        boolean newRtt = rttAt > lastWindowAt && rttAt > appliedAt;
         if (now - lastWindowAt > MAX_GAP_MS) resetWindows();
         lastWindowAt = now;
         if (busy || bitrate.state() != FlashLinkLiveSetting.State.READY || confirmedKbps == 0
@@ -146,32 +216,40 @@ final class FlashLinkAdaptiveBitrate {
         boolean stable = smooth && rttMs - minRttMs <= Math.max(15, minRttMs / 4);
         congested = pressure ? congested + 1 : 0;
         healthy = stable && window.lost == 0 ? healthy + 1 : 0;
-        boolean viaGap = isolatedGap(window, stable && newRtt && fps > 0 && window.decodeMs >= 0)
-                && now >= gapBackoffUntil;
+        boolean measured = stable && newRtt && fps > 0 && window.decodeMs >= 0;
+        boolean viaGap = isolatedGap(window, measured) && now >= gapBackoffUntil;
+        // A late ACK can leave the first window without a post-ACK RTT. That
+        // restarts measuredWindows, but does not invalidate previous rises.
+        if (!stable || window.lost != 0) cleanRises = 0;
+        boolean recovered = healthy >= RECOVERY_WINDOWS || viaGap;
+        if (failedKbps != 0 && confirmedKbps >= failedKbps && recovered)
+            failedKbps = 0;
+        // Only speed up a loss recovery after two confirmed, clean rises.
+        // Require the full observation period at the rate that failed.
+        boolean fast = recoveringLoss && cleanRises >= 2 && confirmedKbps != failedKbps;
+        int required = fast ? FAST_WINDOWS : RECOVERY_WINDOWS;
+        boolean clean = measuredWindows >= FAST_WINDOWS && healthy >= required;
         if (healthy >= RECOVERY_WINDOWS) awaitingRecovery = false;
         if (now < nextChangeAt) return 0;
 
         int target;
         if (congested >= 2) {
             target = Math.max(MIN_KBPS, confirmedKbps * 3 / 5);
-        } else if ((healthy >= RECOVERY_WINDOWS || viaGap) && confirmedKbps < ceilingKbps) {
-            // Probe by 5% of the ceiling, with smaller jumps at low rates.
-            int step = Math.max(250, Math.min(ceilingKbps / 20, confirmedKbps / 5));
-            target = confirmedKbps + step;
+        } else if ((recovered || clean) && confirmedKbps < ceilingKbps) {
+            target = probeTarget(now);
         } else {
             return 0;
         }
         target = Math.min(ceilingKbps, target);
         if (target == confirmedKbps || !FlashLinkLiveSetting.Kind.BITRATE.valid(target)) return 0;
-        resetWindows();
+        resetSamples();
         // Fixed mode records recommendations only. Never go through the
         // editor's multi-setting transaction or its virtual display action.
         if (enabled && bitrate.set(target)) {
             pendingKbps = target;
-            // A quick reversal suggests a persistent bottleneck. Delay only
-            // further gap-tolerant probes, never a cut or loss-free recovery.
-            if (target < confirmedKbps && now < gapProbeUntil) gapBackoffUntil = now + GAP_BACKOFF_MS;
-            gapProbeUntil = viaGap ? now + PROBE_FAILURE_MS : 0;
+            requestedAt = now;
+            if (target < confirmedKbps) pendingChange = loss ? Change.LOSS_CUT : Change.RTT_CUT;
+            else pendingChange = viaGap ? Change.GAP_RISE : clean ? Change.CLEAN_RISE : Change.RISE;
         }
         return target;
     }
