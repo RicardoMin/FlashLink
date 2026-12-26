@@ -152,7 +152,8 @@ public final class FlashLinkAdaptiveBitrateTest {
         assert s.loss() == 0; // Restart the longer recovery interval.
         int current = 8640;
         while (current < 40000) {
-            for (int i = 0; i < 7; i++) assert s.good() == 0;
+            int required = s.auto.rises() < 2 ? 8 : 5;
+            for (int i = 1; i < required; i++) assert s.good() == 0;
             int probe = s.good();
             assert probe > current && probe <= current + 2000 && probe <= 40000;
             s.confirm(probe);
@@ -201,7 +202,7 @@ public final class FlashLinkAdaptiveBitrateTest {
     }
 
     private static void isolatedGapRecovery() {
-        recoveryTrace(0, 8, 128);
+        recoveryTrace(0, 8, 86);
         recoveryTrace(9, 8, 137);
         recoveryTrace(7, 9, 135);
         recoveryTrace(4, Integer.MAX_VALUE, Integer.MAX_VALUE);
@@ -254,6 +255,151 @@ public final class FlashLinkAdaptiveBitrateTest {
                 assert target == (i == retry ? 7464 : 0);
             }
         }
+    }
+
+    private static void rise(Session s, int seconds, int target) {
+        for (int i = 1; i < seconds; i++) assert s.good() == 0;
+        assert s.good() == target;
+        s.confirm(target);
+    }
+
+    private static Session accelerated() {
+        Session s = new Session(40000, true);
+        s.confirm(14400);
+        assert s.loss() == 0 && s.loss() == 8640;
+        s.confirm(8640);
+        rise(s, 8, 10368);
+        rise(s, 8, 12368);
+        return s;
+    }
+
+    private static void accelerationGuards() {
+        Session s = accelerated();
+        rise(s, 5, 14368);
+        assert s.window(30, 0, true) == 0; // Profile editor or another encoder operation.
+        rise(s, 8, 16368);
+
+        s = accelerated();
+        VideoWindow frame = new VideoWindow(1000, 60, 60, 0, 120, 900000);
+        s.now += 1000;
+        assert s.auto.onWindow(s.now, frame, 60, false, false) == 0; // No new RTT.
+        rise(s, 7, 14368); // A fresh but reused sample only counts for the normal 8.
+        s = accelerated();
+        for (int i = 0; i < 5; i++) s.good();
+        assert s.target == 14368 && s.live.waiting();
+        s.auto.updateRtt(s.now + 100, 30L << 32);
+        s.now += 900;
+        s.confirm(14368);
+        s.now += 100;
+        assert s.auto.onWindow(s.now, frame, 60, false, false) == 0; // RTT predates this ACK.
+        rise(s, 7, 16368);
+        s = accelerated();
+        s.now += 3000; // No feedback during a stalled video interval.
+        rise(s, 8, 14368);
+        s = accelerated();
+        assert s.window(30, 1, false) == 0;
+        rise(s, 7, 14368); // Isolated gap still requires eight windows.
+        s = accelerated();
+        s.auto.edit(false, 40000);
+        s.auto.edit(true, 40000);
+        rise(s, 8, 14368);
+        assert s.saved == 40000;
+    }
+
+    private static void confirmedProbeOnly() {
+        Session s = new Session(40000, true);
+        s.confirm(8640);
+        for (int i = 0; i < 8; i++) s.good();
+        assert s.target == 10368 && s.auto.rises() == 0;
+        s.live.timeout(s.id);
+        s.live.timeout(s.id);
+        s.now += 17000;
+        s.live.verifyAutomatic(s.now, true);
+        assert s.target == 0;
+        s.confirm(10368); // Late readback starts the observation period.
+        assert s.auto.rises() == 1 && s.saved == 40000;
+        for (int i = 1; i <= 4; i++) assert s.loss() == (i == 4 ? 6220 : 0);
+        assert s.auto.reversals() == 0;
+        s.confirm(6220);
+        assert s.auto.reversals() == 1 && s.auto.cuts() == 1;
+        rise(s, 8, 7464);
+        rise(s, 8, 8640); // No hold below the last working rate.
+        rise(s, 16, 9504);
+        rise(s, 8, 10368);
+        assert s.window(30, 1, false) == 0;
+        rise(s, 7, 12368); // Recovered even with sparse gaps at the former failed rate.
+        FlashLinkPlaybackReport report = new FlashLinkPlaybackReport(null, 1, false, 0, "lan", "native");
+        report.adjustments(s.auto);
+        assert report.finish(s.now).contains("auto_rises=6 auto_cuts=1 probe_reversals=1");
+
+        s = new Session(40000, true);
+        s.confirm(8640);
+        for (int i = 0; i < 8; i++) s.good();
+        s.live.response(s.id, 3, 8640); // A refused rise cannot be a reversal.
+        for (int i = 0; i < 30; i++) s.loss();
+        assert s.target == 5184;
+        s.confirm(5184);
+        assert s.auto.rises() == 0 && s.auto.reversals() == 0;
+    }
+
+    private static void recoveryBoundaries() {
+        Session s = new Session(750, true);
+        s.confirm(500);
+        rise(s, 8, 750);
+        for (int i = 1; i <= 4; i++) assert s.loss() == (i == 4 ? 500 : 0);
+        s.confirm(500);
+        rise(s, 16, 750); // At the floor, the cut already restored the stable rate.
+        for (int i = 1; i <= 4; i++) assert s.loss() == (i == 4 ? 500 : 0);
+        s.confirm(500);
+        rise(s, 32, 750);
+
+        s = accelerated();
+        for (int i = 1; i <= 4; i++) assert s.loss() == (i == 4 ? 7420 : 0);
+        s.confirm(7420);
+        for (int i = 1; i <= 4; i++) assert s.loss() == (i == 4 ? 4452 : 0);
+        s.confirm(4452); // A hold above the stable rate never blocks another cut.
+        s.auto.edit(false, 10000);
+        assert s.live.set(10000);
+        s.confirm(10000);
+        assert s.saved == 10000 && s.auto.rises() == 2 && s.auto.reversals() == 1;
+        s.auto.edit(true, 20000);
+        rise(s, 8, 11000); // The previous 10,368 kbps boundary no longer applies.
+
+        s = new Session(40000, true);
+        s.confirm(40000);
+        assert s.good() == 0 && s.window(80, 0, false) == 0 && s.window(80, 0, false) == 24000;
+        s.confirm(24000);
+        // A higher path RTT with recurring gaps is insufficient evidence to probe.
+        for (int i = 1; i <= 21; i++) assert s.window(80, i % 7 == 0 ? 1 : 0, false) == 0;
+        for (int i = 1; i <= 15; i++) assert s.window(80, 0, false) == (i == 15 ? 26000 : 0);
+    }
+
+    // Closed-loop stress model, not measured network capacity. Over 10 Mbps
+    // inject either frame loss or, after the initial cuts, only elevated RTT.
+    private static void bottleneck(int duration, boolean rttOnlyAfterCuts) {
+        Session s = new Session(40000, true);
+        s.confirm(40000);
+        int over = 0, full = 0;
+        for (int t = -29; t <= duration + 180; t++) {
+            s.now = (t + 29) * 1000L;
+            boolean constrained = t > 0 && t <= duration;
+            boolean overloaded = constrained && s.auto.confirmed() > 10000;
+            if (overloaded) over++;
+            boolean queued = overloaded && rttOnlyAfterCuts && t > 12;
+            int target = s.window(queued ? 90 : 30, overloaded && !queued ? 10 : 0, false);
+            if (target > 0) {
+                s.now += 50;
+                s.confirm(target);
+            }
+            if (t == duration) {
+                assert s.auto.reversals() == (duration == 30 ? 1 : 3);
+                assert over == (duration == 30 ? 17 : 27);
+            }
+            if (t > duration && s.auto.confirmed() == 40000 && full == 0) full = t - duration;
+            assert s.saved == 40000 && s.auto.confirmed() <= 40000;
+        }
+        assert full == (duration == 30 ? 114 : 104);
+        assert s.auto.confirmed() == 40000;
     }
 
     private static void stablePathChange() {
@@ -500,6 +646,12 @@ public final class FlashLinkAdaptiveBitrateTest {
         sustainedOverloadAndRecovery();
         isolatedGapRecovery();
         failedGapProbe();
+        accelerationGuards();
+        confirmedProbeOnly();
+        recoveryBoundaries();
+        bottleneck(30, false);
+        bottleneck(180, false);
+        bottleneck(180, true);
         stablePathChange();
         lossOnSlowerPath();
         independentSignals();

@@ -413,6 +413,7 @@ public final class FlashLinkGame extends Game {
 
     private void closeLiveSettings() {
         if (playback != null) {
+            playback.adjustments(adaptiveBitrate);
             FlashLinkWanDiagnostics.finishPlayback(this, getIntent().getStringExtra(FlashLinkActivity.ID),
                     playback, SystemClock.elapsedRealtime());
             playback = null;
