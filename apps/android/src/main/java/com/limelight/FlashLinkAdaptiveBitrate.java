@@ -144,8 +144,9 @@ final class FlashLinkAdaptiveBitrate {
         // the crossing that failed, never emergency cuts or relay decisions.
         if (confirmedKbps < stableKbps) return Math.min(stableKbps, confirmedKbps + step);
         if (confirmedKbps == stableKbps && now - appliedAt < retryDelay) return confirmedKbps;
-        int smaller = Math.max(250, (failedKbps - stableKbps) / 2);
-        return Math.min(failedKbps, confirmedKbps + Math.min(step, smaller));
+        // Limit relative growth to 10% without halving an already small step near the ceiling.
+        int retryStep = Math.max(250, confirmedKbps / 10);
+        return Math.min(failedKbps, confirmedKbps + Math.min(step, retryStep));
     }
 
     // A route change can invalidate the session minimum. Use the low end
@@ -217,15 +218,17 @@ final class FlashLinkAdaptiveBitrate {
         healthy = stable && window.lost == 0 ? healthy + 1 : 0;
         boolean measured = stable && newRtt && fps > 0 && window.decodeMs >= 0;
         boolean viaGap = isolatedGap(window, measured) && now >= gapBackoffUntil;
-        if (!measured || window.lost != 0) cleanRises = 0;
+        // A late ACK can leave the first window without a post-ACK RTT. That
+        // restarts measuredWindows, but does not invalidate previous rises.
+        if (!stable || window.lost != 0) cleanRises = 0;
         boolean recovered = healthy >= RECOVERY_WINDOWS || viaGap;
         if (failedKbps != 0 && confirmedKbps >= failedKbps && recovered)
             failedKbps = 0;
         // Only speed up a loss recovery after two confirmed, clean rises.
-        // Never accelerate solely because the RTT baseline moved to a new path.
-        boolean fast = recoveringLoss && failedKbps == 0 && cleanRises >= 2;
+        // Require the full observation period at the rate that failed.
+        boolean fast = recoveringLoss && cleanRises >= 2 && confirmedKbps != failedKbps;
         int required = fast ? FAST_WINDOWS : RECOVERY_WINDOWS;
-        boolean clean = measuredWindows >= required && healthy >= required;
+        boolean clean = measuredWindows >= FAST_WINDOWS && healthy >= required;
         if (healthy >= RECOVERY_WINDOWS) awaitingRecovery = false;
         if (now < nextChangeAt) return 0;
 

@@ -283,7 +283,7 @@ public final class FlashLinkAdaptiveBitrateTest {
         VideoWindow frame = new VideoWindow(1000, 60, 60, 0, 120, 900000);
         s.now += 1000;
         assert s.auto.onWindow(s.now, frame, 60, false, false) == 0; // No new RTT.
-        rise(s, 7, 14368); // A fresh but reused sample only counts for the normal 8.
+        rise(s, 5, 14368); // Still require five independent samples after the reused one.
         s = accelerated();
         for (int i = 0; i < 5; i++) s.good();
         assert s.target == 14368 && s.live.waiting();
@@ -292,7 +292,7 @@ public final class FlashLinkAdaptiveBitrateTest {
         s.confirm(14368);
         s.now += 100;
         assert s.auto.onWindow(s.now, frame, 60, false, false) == 0; // RTT predates this ACK.
-        rise(s, 7, 16368);
+        rise(s, 5, 16368);
         s = accelerated();
         s.now += 3000; // No feedback during a stalled video interval.
         rise(s, 8, 14368);
@@ -325,7 +325,7 @@ public final class FlashLinkAdaptiveBitrateTest {
         rise(s, 8, 7464);
         rise(s, 8, 8640); // No hold below the last working rate.
         rise(s, 16, 9504);
-        rise(s, 8, 10368);
+        rise(s, 5, 10368);
         assert s.window(30, 1, false) == 0;
         rise(s, 7, 12368); // Recovered even with sparse gaps at the former failed rate.
         FlashLinkPlaybackReport report = new FlashLinkPlaybackReport(null, 1, false, 0, "lan", "native");
@@ -398,8 +398,35 @@ public final class FlashLinkAdaptiveBitrateTest {
             if (t > duration && s.auto.confirmed() == 40000 && full == 0) full = t - duration;
             assert s.saved == 40000 && s.auto.confirmed() <= 40000;
         }
-        assert full == (duration == 30 ? 114 : 104);
+        assert full == (duration == 30 ? 111 : 79);
         assert s.auto.confirmed() == 40000;
+    }
+
+    // RTT is sampled 100 ms into every window. An 800 ms ACK always lands
+    // after that sample. Only the following windows can count toward five.
+    private static void delayedRecovery() {
+        Session s = new Session(40000, true);
+        s.confirm(40000);
+        VideoWindow frame = new VideoWindow(1000, 60, 60, 0, 120, 900000);
+        long sample = 100;
+        int full = 0;
+        for (int t = -29; t <= 240; t++) {
+            s.now = (t + 30) * 1000L;
+            while (sample <= s.now) {
+                s.auto.updateRtt(sample, 30L << 32);
+                sample += 1000;
+            }
+            boolean over = t > 0 && t <= 180 && s.auto.confirmed() > 36000;
+            VideoWindow window = over ? new VideoWindow(1000, 50, 50, 10, 120, 900000) : frame;
+            int target = s.auto.onWindow(s.now, window, 60, false, false);
+            if (target > 0) {
+                s.now += 800;
+                s.confirm(target);
+            }
+            if (t == 180) assert s.auto.reversals() == 2;
+            if (t > 180 && s.auto.confirmed() == 40000 && full == 0) full = t - 180;
+        }
+        assert full == 28 && s.saved == 40000;
     }
 
     private static void stablePathChange() {
@@ -652,6 +679,7 @@ public final class FlashLinkAdaptiveBitrateTest {
         bottleneck(30, false);
         bottleneck(180, false);
         bottleneck(180, true);
+        delayedRecovery();
         stablePathChange();
         lossOnSlowerPath();
         independentSignals();
