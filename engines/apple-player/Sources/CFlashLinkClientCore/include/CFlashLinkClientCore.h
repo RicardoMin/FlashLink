@@ -155,6 +155,13 @@ typedef void (*FLConnectionStartedFn)(void* context, uint64_t token);
 typedef void (*FLConnectionTerminatedFn)(void* context, uint64_t token, int32_t error_code, bool control_stream_lost);
 typedef void (*FLLogMessageFn)(void* context, uint64_t token, const char* message);
 
+// Local dispatch tags shared with AppleVideoSetting, not wire packet types.
+#define FL_VIDEO_SETTING_BITRATE     1
+#define FL_VIDEO_SETTING_FRAME_RATE  2
+#define FL_VIDEO_SETTING_RESOLUTION  3
+typedef void (*FLVideoSettingResultFn)(void* context, uint64_t token,
+                                       uint32_t kind, uint32_t id, uint32_t status, uint32_t value);
+
 typedef int32_t (*FLVideoSetupFn)(void* context, uint64_t token, int32_t video_format, int32_t width, int32_t height, int32_t redraw_rate);
 typedef void (*FLVideoStartFn)(void* context, uint64_t token);
 typedef void (*FLVideoStopFn)(void* context, uint64_t token);
@@ -190,6 +197,7 @@ typedef struct FLCoreCallbacks {
     FLAudioStopFn audio_stop;
     FLAudioCleanupFn audio_cleanup;
     FLAudioDecodeAndPlayFn audio_decode_and_play;
+    FLVideoSettingResultFn video_setting_result;
 } FLCoreCallbacks;
 
 // Connection lifecycle
@@ -200,6 +208,9 @@ void fl_core_interrupt_connection(void);
 void fl_core_stop_connection(void);
 void fl_core_detach_callbacks(uint64_t token);
 void fl_core_request_idr_frame(void);
+// Serialize with start/stop. Zero queries the current value. A successful send
+// only queues the request; video_setting_result reports the host response.
+int32_t fl_core_send_video_setting(uint64_t token, uint32_t kind, uint32_t id, uint32_t value);
 const char* fl_core_get_stage_name(int32_t stage);
 bool fl_core_abi_self_check(void);
 bool fl_core_has_active_callback_slot(void);
@@ -272,6 +283,7 @@ uint32_t fl_core_get_host_feature_flags(void);
 
 // Test helpers
 void fl_core_test_register_callbacks(uint64_t token, const FLCoreCallbacks* callbacks);
+void fl_core_test_dispatch_video_setting_result(uint32_t kind, uint32_t id, uint32_t status, uint32_t value);
 void fl_core_test_dispatch_stage_starting_with_hook(
     int32_t stage,
     void (*after_snapshot_before_callback)(void* hook_ctx),

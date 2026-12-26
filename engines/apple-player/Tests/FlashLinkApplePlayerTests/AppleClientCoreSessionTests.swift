@@ -59,12 +59,24 @@ final class AppleClientCoreSessionTests: XCTestCase {
         }
     }
 
-    private final class MockStreamingBackend: StreamingCoreBackend, @unchecked Sendable {
+    private final class MockStreamingBackend: VideoSettingBackend, @unchecked Sendable {
         let lock = NSLock()
         var startHandler: (@Sendable (UInt64, AppleStreamLaunchParameters, StreamingCoreCallbacks) -> Int32)?
         var lastToken: UInt64 = 0
         var lastCallbacks: StreamingCoreCallbacks?
         var stopCalls = 0
+
+        func sendVideoSetting(token: UInt64, kind: AppleVideoSetting, id: UInt32, value: UInt32) -> Bool {
+            let callback = lock.withLock { lastCallbacks?.onVideoSettingResult }
+            let initial: UInt32
+            switch kind {
+            case .resolution: initial = (1920 << 16) | 1080
+            case .bitrate: initial = 15000
+            case .frameRate: initial = 60
+            }
+            callback?(token, kind, id, 0, value == 0 ? initial : value)
+            return callback != nil
+        }
 
         func startConnection(
             token: UInt64,
@@ -648,6 +660,46 @@ final class AppleClientCoreSessionTests: XCTestCase {
             .sink { _ in ready.fulfill() }
         defer { listener.cancel() }
         await fulfillment(of: [ready], timeout: 2)
+    }
+
+    @MainActor
+    func testLANVideoSettingsAreBoundToAPresentedActiveDesktop() async throws {
+        let f = LANFixture()
+        let playback = AppleLANPlayback(player: f.player, clock: f.clock) { _, _, _, _, _ in try f.launch() }
+        let video = playback.desktopControls.video
+        try await playback.connect(to: recoveryHost, pairing: false)
+        defer { playback.stop() }
+        await awaitPhase(.waitingForFrame, on: playback)
+        video.setPanelVisible(true)
+        XCTAssertFalse(video.checking)
+        let first = expectation(description: "Actual frame reaches quality controls")
+        let frame = video.$presented.first(where: { $0 != nil }).sink { _ in first.fulfill() }
+        defer { frame.cancel() }
+        try f.submit(1)
+        f.presenter.triggerPresent()
+        await awaitPhase(.playing, on: playback)
+        await fulfillment(of: [first], timeout: 2)
+        let loaded = expectation(description: "Probed all three controls")
+        let current = video.$values.first(where: { $0.count == 3 }).sink { _ in loaded.fulfill() }
+        defer { current.cancel() }
+        video.setPanelVisible(true)
+        await fulfillment(of: [loaded], timeout: 2)
+        XCTAssertEqual(video.resolution, AppleVideoSize(width: 1920, height: 1080))
+        XCTAssertTrue(video.canSet(.resolution))
+        let changed = expectation(description: "Confirmed frame rate")
+        let updated = video.$values.first(where: { $0[.frameRate] == 30 }).sink { _ in changed.fulfill() }
+        defer { updated.cancel() }
+        video.setFrameRate(30)
+        await fulfillment(of: [changed], timeout: 2)
+        XCTAssertEqual(video.values[.frameRate], 30)
+        playback.enterInactive()
+        XCTAssertNil(video.presented)
+        XCTAssertTrue(video.values.isEmpty)
+        playback.enterForeground()
+        XCTAssertFalse(video.canSet(.frameRate))
+        playback.stop()
+        await awaitPhase(.idle, on: playback)
+        XCTAssertFalse(video.isBusy)
     }
 
     @MainActor

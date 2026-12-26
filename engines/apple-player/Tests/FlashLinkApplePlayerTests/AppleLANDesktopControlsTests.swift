@@ -34,6 +34,7 @@ final class AppleLANDesktopControlsTests: XCTestCase {
             case .off: return .off
             case .list, .select: return .displays(current: self.current, items: self.items)
             case .leaveLock, .leaveRestore: return .leaving
+            case .desktop, .virtual: return .legacy
             }
         }
 

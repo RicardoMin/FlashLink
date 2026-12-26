@@ -82,6 +82,19 @@ private final class PlayerSessionCoordinator: @unchecked Sendable {
         var isBackgroundSuspended = false
         var backgroundEpoch: UInt64 = 0
         var awaitingResumeFirstFrame = false
+        var lastPresentedSize: AppleVideoSize?
+        var videoRequests: [AppleVideoSetting: UInt32] = [:]
+        var videoEpoch: UInt64 = 0
+        var canChangeVideo: Bool {
+            phase == .established && !stopRequested && !isBackgroundSuspended &&
+                !awaitingResumeFirstFrame && timeline.firstFramePresentedAtNs != nil
+        }
+
+        func cancelVideoSettings() {
+            videoEpoch &+= 1
+            videoRequests.removeAll()
+            lastPresentedSize = nil
+        }
         let completionGroup = DispatchGroup()
 
         init(token: UInt64, params: AppleStreamLaunchParameters, startedAtNs: UInt64) {
@@ -114,6 +127,7 @@ private final class PlayerSessionCoordinator: @unchecked Sendable {
     var completedSessionsCount: UInt64 = 0
     var activeSession: ActiveSession?
     var eventHandler: (@Sendable (PlayerEvent) -> Void)?
+    private var videoFeedbackHandler: (@Sendable (AppleVideoFeedback) -> Void)?
 
     init(
         backend: StreamingCoreBackend,
@@ -137,6 +151,78 @@ private final class PlayerSessionCoordinator: @unchecked Sendable {
         stateLock.lock()
         eventHandler = handler
         stateLock.unlock()
+    }
+
+    func setVideoFeedbackHandler(_ handler: (@Sendable (AppleVideoFeedback) -> Void)?) {
+        stateLock.withLock {
+            videoFeedbackHandler = handler
+            activeSession?.cancelVideoSettings()
+        }
+    }
+
+    func cancelVideoSettings() {
+        stateLock.withLock {
+            activeSession?.cancelVideoSettings()
+        }
+    }
+
+    /// A successful return only accepts work. The start queue keeps requests
+    /// behind LiStartConnection even when presentation raced its return.
+    func sendVideoSetting(_ kind: AppleVideoSetting, id: UInt32, value: UInt32) -> Bool {
+        guard id != 0, value == 0 || kind.accepts(value), let sender = backend as? VideoSettingBackend else {
+            return false
+        }
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        guard let session = activeSession, session.canChangeVideo, videoFeedbackHandler != nil else { return false }
+        let epoch = session.videoEpoch
+        session.videoRequests[kind] = id
+        startQueue.async { [self] in
+            // Stop joins C callback threads. Only take the media lock on this
+            // worker, never from a reply callback, and unlock state before C.
+            mediaControlLock.lock()
+            defer { mediaControlLock.unlock() }
+            let current = stateLock.withLock {
+                guard activeSession === session, session.canChangeVideo, session.videoEpoch == epoch,
+                      session.videoRequests[kind] == id else { return false }
+                // A query, resize or rollback can need a fresh presentation of
+                // the same dimensions, even when the format never changed.
+                if kind == .resolution { session.lastPresentedSize = nil }
+                return true
+            }
+            guard current else { return }
+            if !sender.sendVideoSetting(token: session.token, kind: kind, id: id, value: value) {
+                videoSettingResult(token: session.token, kind: kind, id: id, status: 3, value: 0)
+            }
+        }
+        return true
+    }
+
+    private func videoSettingResult(token: UInt64, kind: AppleVideoSetting, id: UInt32, status: UInt32, value: UInt32) {
+        guard status <= 3, status != 0 || kind.accepts(value) else { return }
+        stateLock.lock()
+        guard let session = activeSession, session.token == token, session.canChangeVideo,
+              session.videoRequests[kind] == id else {
+            stateLock.unlock()
+            return
+        }
+        session.videoRequests[kind] = nil
+        let epoch = session.videoEpoch
+        stateLock.unlock()
+        emitVideoFeedback(.result(kind, id: id, status: status, value: value), token: token, epoch: epoch)
+    }
+
+    private func emitVideoFeedback(_ feedback: AppleVideoFeedback, token: UInt64, epoch: UInt64) {
+        eventQueue.async { [weak self] in
+            guard let self else { return }
+            self.stateLock.lock()
+            let session = self.activeSession
+            let current = session?.token == token && session?.videoEpoch == epoch &&
+                session?.stopRequested == false && session?.isBackgroundSuspended == false
+            let handler = self.videoFeedbackHandler
+            self.stateLock.unlock()
+            if current { handler?(feedback) }
+        }
     }
 
     var lifecycleState: PlayerLifecycleState {
@@ -235,6 +321,7 @@ private final class PlayerSessionCoordinator: @unchecked Sendable {
            !session.stopRequested,
            !session.isBackgroundSuspended {
             session.isBackgroundSuspended = true
+            session.cancelVideoSettings()
             session.acceptingInput = false
             session.awaitingResumeFirstFrame = false
             session.backgroundEpoch &+= 1
@@ -597,7 +684,7 @@ private final class PlayerSessionCoordinator: @unchecked Sendable {
         let token = session.token
         let attemptId = session.params.attemptId
 
-        return StreamingCoreCallbacks(
+        var callbacks = StreamingCoreCallbacks(
             onStageStarting: { [weak self] cbToken, stage, stageName in
                 guard let self, self.isTokenCurrentAndActive(cbToken) else { return }
                 let isNet = ConnectionFailureClassifier.isNetworkStage(stage)
@@ -791,6 +878,10 @@ private final class PlayerSessionCoordinator: @unchecked Sendable {
                 self.audioRenderer.decodeAndPlay(packet: packet)
             }
         )
+        callbacks.onVideoSettingResult = { [weak self] cbToken, kind, id, status, value in
+            self?.videoSettingResult(token: cbToken, kind: kind, id: id, status: status, value: value)
+        }
+        return callbacks
     }
 
     private func handleDecodedFrame(token: UInt64, attemptId: UInt64, frame: DecodedVideoFrame) {
@@ -847,6 +938,8 @@ private final class PlayerSessionCoordinator: @unchecked Sendable {
                 let presentNow = self.clock.nowNanoseconds()
                 var firstPresentElapsedMs: Double?
                 var resumedFirstFrame = false
+                let size = AppleVideoSize(width: presentedWidth, height: presentedHeight)
+                var sizeEpoch: UInt64?
 
                 self.stateLock.lock()
                 if let active = self.activeSession,
@@ -854,6 +947,10 @@ private final class PlayerSessionCoordinator: @unchecked Sendable {
                    !active.stopRequested,
                    !active.isBackgroundSuspended {
                     firstPresentElapsedMs = active.timeline.recordFramePresented(at: presentNow)
+                    if self.videoFeedbackHandler != nil, active.lastPresentedSize != size {
+                        active.lastPresentedSize = size
+                        sizeEpoch = active.videoEpoch
+                    }
                     if firstPresentElapsedMs != nil {
                         active.awaitingResumeFirstFrame = false
                     } else if active.awaitingResumeFirstFrame {
@@ -878,6 +975,9 @@ private final class PlayerSessionCoordinator: @unchecked Sendable {
                         height: presentedHeight,
                         timestampNs: presentNow
                     ))
+                }
+                if let sizeEpoch {
+                    self.emitVideoFeedback(.presented(size), token: token, epoch: sizeEpoch)
                 }
             }
         )
@@ -976,6 +1076,7 @@ public final class AppleStreamPlayer: @unchecked Sendable {
 
     deinit {
         coordinator.setEventHandler(nil)
+        coordinator.setVideoFeedbackHandler(nil)
         coordinator.stopAndWait()
     }
 
@@ -1027,6 +1128,18 @@ public final class AppleStreamPlayer: @unchecked Sendable {
 
     public func setEventHandler(_ handler: (@Sendable (PlayerEvent) -> Void)?) {
         coordinator.setEventHandler(handler)
+    }
+
+    func setVideoFeedbackHandler(_ handler: (@Sendable (AppleVideoFeedback) -> Void)?) {
+        coordinator.setVideoFeedbackHandler(handler)
+    }
+
+    func cancelVideoSettings() {
+        coordinator.cancelVideoSettings()
+    }
+
+    func sendVideoSetting(_ kind: AppleVideoSetting, id: UInt32, value: UInt32) -> Bool {
+        coordinator.sendVideoSetting(kind, id: id, value: value)
     }
 
     public var lifecycleState: PlayerLifecycleState {

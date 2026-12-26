@@ -411,9 +411,12 @@ void fl_client_lan_cancel(int64_t request, int64_t attempt);
  * same protected identity and record used to launch, and 32768 output bytes.
  * The required synchronous callback returns nonzero to cancel. No callback or
  * buffer is retained. Returns JSON bytes written or a negative LAN error.
- * Input: {id,address,port,action,display_id?}. Only select takes display_id.
- * Actions: heartbeat, query, on, off, leave_restore, leave_lock, list, select.
- * Output: {status,reason?,current?,displays?:[{id,name}]}. */
+ * Input: {id,address,port,action,display_id?,width?,height?}. Only select
+ * takes display_id. Only virtual takes width and height, both required.
+ * Actions: heartbeat, query, on, off, leave_restore, leave_lock, list,
+ * select, desktop (query the Windows primary), virtual (resize in privacy).
+ * Output: {status,reason?,current?,displays?:[{id,name}],desktop?}.
+ * A desktop is {size,isVirtual,modes:[...]}. Each size is {width,height}. */
 typedef int32_t (*FlLanCancelled)(void *context);
 int32_t fl_client_lan_control(
     int64_t request, int64_t attempt, const uint8_t *input, size_t input_len,

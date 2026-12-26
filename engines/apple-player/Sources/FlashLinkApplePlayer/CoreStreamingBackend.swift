@@ -11,6 +11,7 @@ public struct StreamingCoreCallbacks: Sendable {
     public var onConnectionStarted: @Sendable (_ token: UInt64) -> Void
     public var onConnectionTerminated: @Sendable (_ token: UInt64, _ errorCode: Int32, _ controlStreamLost: Bool) -> Void
     public var onLogMessage: @Sendable (_ token: UInt64, _ message: String) -> Void
+    var onVideoSettingResult: (@Sendable (UInt64, AppleVideoSetting, UInt32, UInt32, UInt32) -> Void)?
 
     public var onVideoSetup: @Sendable (_ token: UInt64, _ videoFormat: Int32, _ width: Int32, _ height: Int32, _ redrawRate: Int32) -> Int32
     public var onVideoStart: @Sendable (_ token: UInt64) -> Void
@@ -79,6 +80,18 @@ public protocol StreamingCoreBackend: Sendable {
 
 public extension StreamingCoreBackend {
     var callbackBridgeStatus: CoreCallbackBridgeStatus { .unobserved }
+}
+
+/// Optional capability. PlayerSessionCoordinator serializes calls with the
+/// tokenless LiStartConnection and LiStopConnection operations.
+protocol VideoSettingBackend: StreamingCoreBackend {
+    func sendVideoSetting(token: UInt64, kind: AppleVideoSetting, id: UInt32, value: UInt32) -> Bool
+}
+
+extension ClientCoreStreamingBackend: VideoSettingBackend {
+    func sendVideoSetting(token: UInt64, kind: AppleVideoSetting, id: UInt32, value: UInt32) -> Bool {
+        fl_core_send_video_setting(token, kind.rawValue, id, value) == 0
+    }
 }
 
 /// Production backend backed directly by `engines/client-core` through `CFlashLinkClientCore`.
@@ -248,6 +261,11 @@ public final class ClientCoreStreamingBackend: StreamingCoreBackend, @unchecked 
             guard let ctx, let msgPtr else { return }
             let box = Unmanaged<CallbackBox>.fromOpaque(ctx).takeUnretainedValue()
             box.callbacks.onLogMessage(tok, String(cString: msgPtr))
+        }
+        cCallbacks.video_setting_result = { ctx, tok, tag, id, status, value in
+            guard let ctx, let kind = AppleVideoSetting(rawValue: tag), id != 0 else { return }
+            let box = Unmanaged<CallbackBox>.fromOpaque(ctx).takeUnretainedValue()
+            box.callbacks.onVideoSettingResult?(tok, kind, id, status, value)
         }
         cCallbacks.video_setup = { ctx, tok, format, width, height, redrawRate in
             guard let ctx else { return -1 }

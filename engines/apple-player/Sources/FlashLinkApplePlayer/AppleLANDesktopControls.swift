@@ -18,6 +18,8 @@ public final class AppleLANDesktopControls: ObservableObject {
 
     typealias Send = @MainActor (LANControlAction, LANControlTarget) async throws -> LANControlReply
 
+    public let video = AppleLANVideoControls()
+
     @Published public private(set) var privacy: Privacy = .checking
     @Published public private(set) var displays: Displays = .idle
     @Published public private(set) var switchingDisplay: String?
@@ -54,7 +56,7 @@ public final class AppleLANDesktopControls: ObservableObject {
     }
 
     public var canTogglePrivacy: Bool {
-        target != nil && showingPanel && hasHeartbeat && !isLeaving && !changingPrivacy
+        target != nil && showingPanel && hasHeartbeat && !isLeaving && !changingPrivacy && !video.isBusy
             && switchingDisplay == nil && (privacy == .on || privacy == .off)
     }
 
@@ -75,15 +77,17 @@ public final class AppleLANDesktopControls: ObservableObject {
         return "防窥状态待确认，电脑旁的人可能看到桌面。"
     }
 
-    func activate(_ next: LANControlTarget) {
+    func activate(_ next: LANControlTarget, sendVideo: @escaping AppleLANVideoControls.Send = { _, _, _ in false }) {
         guard target != next else { return }
         suspend()
         target = next
+        video.activate(send: sendVideo) { [send] action in try await send(action, next) }
         heartbeat()
         requestPrivacy(.query)
     }
 
     func suspend() {
+        video.suspend()
         target = nil
         showingPanel = false
         heartbeatTask?.cancel()
@@ -145,6 +149,7 @@ public final class AppleLANDesktopControls: ObservableObject {
         expected = true
         requestedOff = !enabled
         changingPrivacy = true
+        video.setVirtualAccess(false)
         privacy = .preparing
         blockPhysicalDisplays()
         requestPrivacy(enabled ? .on : .off)
@@ -156,7 +161,7 @@ public final class AppleLANDesktopControls: ObservableObject {
     }
 
     public func selectDisplay(_ id: String) {
-        guard target != nil, showingPanel, !isLeaving, !usesVirtualDisplay, switchingDisplay == nil,
+        guard target != nil, showingPanel, !isLeaving, !usesVirtualDisplay, !video.isBusy, switchingDisplay == nil,
               case .ready(let current, let items) = displays,
               current != id, items.contains(where: { $0.id == id }) else { return }
         switchingDisplay = id
@@ -185,6 +190,7 @@ public final class AppleLANDesktopControls: ObservableObject {
         hasHeartbeat = alive
         guard !isLeaving, !changingPrivacy else { return }
         if !alive && privacy == .on {
+            video.setVirtualAccess(false)
             privacy = .unavailable("未能确认与电脑的连接。")
         } else if alive && expected && privacy != .on {
             requestPrivacy(.query)
@@ -253,6 +259,7 @@ public final class AppleLANDesktopControls: ObservableObject {
             next = .unavailable("未能确认电脑的防窥状态。")
         }
         if privacy != next { privacy = next }
+        video.setVirtualAccess(next == .on && hasHeartbeat)
         if usesVirtualDisplay {
             blockPhysicalDisplays()
         } else if showingPanel && (wasSwitching || displays == .privateDisplay) {
@@ -319,6 +326,7 @@ public final class AppleLANDesktopControls: ObservableObject {
         guard let target, privacy != .legacy else { completion(false); return }
         let action: LANControlAction = !lock && canRestoreOnExit ? .leaveRestore : .leaveLock
         isLeaving = true
+        video.suspend()
         privacyTask?.cancel()
         displayTask?.cancel()
         leaveTask = Task { [weak self, send] in
