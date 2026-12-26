@@ -166,12 +166,18 @@ struct OperationGuide: View {
                 }
                 Section("触控板") {
                     Label("单指移动光标，轻点左键，双指轻点右键。", systemImage: "cursorarrow")
-                    Label("长按后移动手指可以拖动窗口。", systemImage: "hand.point.up.left")
+                    Label("长按后移动手指，或用三指一起滑动来拖动窗口。", systemImage: "hand.point.up.left")
+                    Label("点浮动闪电调整指针速度，点回转箭头恢复到 1.0×。", systemImage: "slider.horizontal.3")
                 }
                 Section("画面和输入") {
                     Label("双指捏合缩放。双指滑动可以滚动，放大后改为平移画面。", systemImage: "arrow.up.left.and.arrow.down.right")
-                    Label("轻点浮动闪电，切换触控模式、复位视图或打开键盘。拖动闪电可调整位置。", systemImage: "bolt")
+                    Label("轻点浮动闪电切换触控模式或复位视图。拖动闪电可调整位置。", systemImage: "bolt")
                     Label("连接鼠标或触控板后，可用指针移动、点击、右键、拖动和滚动。", systemImage: "computermouse")
+                }
+                Section("键盘和中文输入") {
+                    Label("三指轻点可切换文字输入。也可点浮动闪电，选择「输入文字」，用本机输入法选字。", systemImage: "keyboard")
+                    Text("外接键盘默认控制电脑。⌘ 对应 Win，⌥ 对应 Alt，Ctrl 对应 Ctrl。系统保留的快捷键可能由本机处理。")
+                    Text("文字输入期间，外接键盘用于本机输入法。结束输入后恢复按键控制。可在串流控制中关闭外接键盘转发。")
                 }
                 Section("连接电脑") {
                     Text("下拉刷新只检查已配对的电脑。未响应时仍可直接连接，电脑地址变化后请点加号重新查找。")

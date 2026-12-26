@@ -19,6 +19,8 @@ public struct AppleStreamHostingConfiguration: Sendable, Equatable {
     public var respectSafeAreaForVideo: Bool
     public var initialInteractionMode: ApplePointerInteractionMode
     public var gestureConfiguration: MobileGestureConfiguration
+    /// Opt in to forwarding physical key positions while the video has focus.
+    public var forwardHardwareKeyboard: Bool
 
     public init(
         prefersLandscapeOnPhone: Bool = true,
@@ -27,7 +29,8 @@ public struct AppleStreamHostingConfiguration: Sendable, Equatable {
         keepScreenAwake: Bool = true,
         respectSafeAreaForVideo: Bool = false,
         initialInteractionMode: ApplePointerInteractionMode = .directTouch,
-        gestureConfiguration: MobileGestureConfiguration = MobileGestureConfiguration()
+        gestureConfiguration: MobileGestureConfiguration = MobileGestureConfiguration(),
+        forwardHardwareKeyboard: Bool = false
     ) {
         self.prefersLandscapeOnPhone = prefersLandscapeOnPhone
         self.deferSystemEdges = deferSystemEdges
@@ -36,6 +39,7 @@ public struct AppleStreamHostingConfiguration: Sendable, Equatable {
         self.respectSafeAreaForVideo = respectSafeAreaForVideo
         self.initialInteractionMode = initialInteractionMode
         self.gestureConfiguration = gestureConfiguration
+        self.forwardHardwareKeyboard = forwardHardwareKeyboard
     }
 }
 
@@ -46,6 +50,7 @@ import UIKit
 /// empty-buffer Backspace/Return keystrokes to `VirtualKeyboardBridge`.
 internal final class RemoteKeyboardInputField: UITextField, UITextFieldDelegate {
     private let bridge: VirtualKeyboardBridge
+    var onEndEditing: (() -> Void)?
 
     init(bridge: VirtualKeyboardBridge) {
         self.bridge = bridge
@@ -76,6 +81,9 @@ internal final class RemoteKeyboardInputField: UITextField, UITextFieldDelegate 
     override var hasText: Bool {
         true
     }
+
+    // Reserve three-finger taps for the streaming surface while composing.
+    override var editingInteractionConfiguration: UIEditingInteractionConfiguration { .none }
 
     override func deleteBackward() {
         guard isEnabled, isFirstResponder else { return }
@@ -109,6 +117,7 @@ internal final class RemoteKeyboardInputField: UITextField, UITextFieldDelegate 
     func textFieldDidEndEditing(_ textField: UITextField) {
         text = ""
         bridge.releaseLatchedModifiers()
+        onEndEditing?()
     }
 }
 
@@ -280,6 +289,9 @@ public final class AppleStreamPlayerViewController: UIViewController {
     public let displayHostView: DisplayLayerHostUIView
     public var configuration: AppleStreamHostingConfiguration {
         didSet {
+            if configuration.forwardHardwareKeyboard != oldValue.forwardHardwareKeyboard {
+                displayHostView.forwardHardwareKeyboard = streamVisible && configuration.forwardHardwareKeyboard
+            }
             if configuration.gestureConfiguration != oldValue.gestureConfiguration {
                 displayHostView.gestureConfiguration = configuration.gestureConfiguration
             }
@@ -297,6 +309,7 @@ public final class AppleStreamPlayerViewController: UIViewController {
     private var activeConstraints: [NSLayoutConstraint] = []
     private var previousIdleTimerDisabled: Bool?
     private var pendingKeyboardShow = false
+    private var streamVisible = false
     nonisolated(unsafe) private var keyboardWillShowObserver: NSObjectProtocol?
     nonisolated(unsafe) private var keyboardWillHideObserver: NSObjectProtocol?
 
@@ -317,6 +330,18 @@ public final class AppleStreamPlayerViewController: UIViewController {
             onViewportTransformChanged: onViewportTransformChanged
         )
         super.init(nibName: nil, bundle: nil)
+        displayHostView.onKeyboardToggle = { [weak self] in
+            guard let self, self.streamVisible, self.displayHostView.allowsRemoteInput else { return }
+            let visible = !self.displayHostView.isOnScreenKeyboardActive
+            self.setKeyboardVisible(visible)
+            if visible && self.displayHostView.isOnScreenKeyboardActive {
+                self.onKeyboardVisibilityChanged?(true, 0)
+            }
+        }
+        displayHostView.onTextInputEnded = { [weak self] in
+            guard let self, !self.pendingKeyboardShow else { return }
+            self.onKeyboardVisibilityChanged?(false, 0)
+        }
     }
 
     @available(*, unavailable)
@@ -365,6 +390,8 @@ public final class AppleStreamPlayerViewController: UIViewController {
 
     public override func viewDidAppear(_ animated: Bool) {
         super.viewDidAppear(animated)
+        streamVisible = true
+        displayHostView.forwardHardwareKeyboard = configuration.forwardHardwareKeyboard
         if configuration.keepScreenAwake {
             previousIdleTimerDisabled = UIApplication.shared.isIdleTimerDisabled
             UIApplication.shared.isIdleTimerDisabled = true
@@ -374,13 +401,14 @@ public final class AppleStreamPlayerViewController: UIViewController {
         setNeedsUpdateOfSupportedInterfaceOrientations()
         requestPreferredOrientationIfNeeded(enteringStream: true)
         if pendingKeyboardShow {
-            pendingKeyboardShow = false
-            _ = displayHostView.showOnScreenKeyboard()
+            setKeyboardVisible(true)
         }
     }
 
     public override func viewWillDisappear(_ animated: Bool) {
         super.viewWillDisappear(animated)
+        streamVisible = false
+        displayHostView.forwardHardwareKeyboard = false
         pendingKeyboardShow = false
         displayHostView.hideOnScreenKeyboard()
         displayHostView.cancelActiveInputs()
@@ -399,7 +427,13 @@ public final class AppleStreamPlayerViewController: UIViewController {
 
     public func setKeyboardVisible(_ visible: Bool) {
         if visible && displayHostView.allowsRemoteInput {
-            pendingKeyboardShow = !displayHostView.showOnScreenKeyboard()
+            pendingKeyboardShow = !streamVisible
+            if streamVisible && !displayHostView.showOnScreenKeyboard() {
+                Task { @MainActor [weak self] in
+                    guard let self, !self.displayHostView.isOnScreenKeyboardActive else { return }
+                    self.onKeyboardVisibilityChanged?(false, 0)
+                }
+            }
         } else {
             pendingKeyboardShow = false
             displayHostView.hideOnScreenKeyboard()
@@ -473,7 +507,11 @@ public final class AppleStreamPlayerViewController: UIViewController {
             queue: .main
         ) { [weak self] _ in
             Task { @MainActor [weak self] in
-                self?.onKeyboardVisibilityChanged?(false, 0)
+                // An accessory can remain active with a hardware keyboard.
+                // Only the field's own end-editing callback can end text mode.
+                guard let self, self.displayHostView.isOnScreenKeyboardActive,
+                      self.displayHostView.allowsRemoteInput else { return }
+                self.onKeyboardVisibilityChanged?(true, 0)
             }
         }
     }
@@ -519,6 +557,7 @@ public struct AppleIOSStreamContainerView: UIViewControllerRepresentable {
     @MainActor
     public final class Coordinator {
         var lastZoomResetTrigger: Int
+        var lastKeyboardRequest = false
         var onKeyboardHeightChanged: ((CGFloat) -> Void)?
 
         init(zoomResetTrigger: Int, onKeyboardHeightChanged: ((CGFloat) -> Void)?) {
@@ -548,6 +587,7 @@ public struct AppleIOSStreamContainerView: UIViewControllerRepresentable {
         let keyboardBinding = $isKeyboardPresented
         let coordinator = context.coordinator
         controller.onKeyboardVisibilityChanged = { visible, height in
+            coordinator.lastKeyboardRequest = visible
             if keyboardBinding.wrappedValue != visible {
                 keyboardBinding.wrappedValue = visible
             }
@@ -568,7 +608,10 @@ public struct AppleIOSStreamContainerView: UIViewControllerRepresentable {
             uiViewController.setInteractionMode(interactionMode)
         }
         let showKeyboard = allowsRemoteInput && isKeyboardPresented
-        if uiViewController.displayHostView.isOnScreenKeyboardActive != showKeyboard {
+        // Act only on a new request. UIKit may already have dismissed the
+        // field while its async end-editing callback is waiting to run.
+        if context.coordinator.lastKeyboardRequest != showKeyboard {
+            context.coordinator.lastKeyboardRequest = showKeyboard
             uiViewController.setKeyboardVisible(showKeyboard)
         }
         if context.coordinator.lastZoomResetTrigger != zoomResetTrigger {

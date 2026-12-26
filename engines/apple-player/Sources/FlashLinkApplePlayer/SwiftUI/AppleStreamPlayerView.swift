@@ -26,6 +26,15 @@ public final class DisplayLayerHostUIView: UIView {
     private let pointer: ApplePointerAdapter?
     private let pointerScrollFilter = PointerScrollFilter()
     private let keyboardBridge: VirtualKeyboardBridge?
+    private let hardwareKeyboard: AppleHardwareKeyboard?
+    var onKeyboardToggle: (() -> Void)?
+    var onTextInputEnded: (() -> Void)?
+    // Only the mounted full-screen controller opts into first-responder status.
+    var forwardHardwareKeyboard = false {
+        didSet {
+            if oldValue != forwardHardwareKeyboard { updateKeyboardFocus() }
+        }
+    }
     private let onMappedTouch: ((MappedVideoPoint) -> Void)?
     private let onViewportTransformChanged: ((VideoViewportTransform) -> Void)?
     private let feedbackProxy = GestureFeedbackProxy()
@@ -36,6 +45,7 @@ public final class DisplayLayerHostUIView: UIView {
     private var longPressTask: Task<Void, Never>?
     private var keyboardField: RemoteKeyboardInputField?
     private var accessoryBar: RemoteKeyboardAccessoryBar?
+    private var focusSuspended = false
 
     // The player owns its session input gate. This view additionally blocks local
     // gestures and keyboard callbacks while covered or awaiting a visible frame.
@@ -47,6 +57,7 @@ public final class DisplayLayerHostUIView: UIView {
                 cancelActiveInputs()
             }
             isUserInteractionEnabled = allowsRemoteInput
+            updateKeyboardFocus()
         }
     }
 
@@ -71,10 +82,12 @@ public final class DisplayLayerHostUIView: UIView {
             self.gestureEngine = engine
             self.pointer = ApplePointerAdapter(input: inputController)
             self.keyboardBridge = VirtualKeyboardBridge(inputController: inputController)
+            self.hardwareKeyboard = AppleHardwareKeyboard(inputController: inputController)
         } else {
             self.gestureEngine = nil
             self.pointer = nil
             self.keyboardBridge = nil
+            self.hardwareKeyboard = nil
         }
 
         super.init(frame: .zero)
@@ -116,11 +129,100 @@ public final class DisplayLayerHostUIView: UIView {
         keyboardField?.isFirstResponder ?? false
     }
 
+    private var acceptsForegroundInput: Bool {
+        !focusSuspended && allowsRemoteInput && window?.isKeyWindow == true &&
+            window?.windowScene?.activationState == .foregroundActive && inputController?.isInputEnabled == true
+    }
+
+    public override var canBecomeFirstResponder: Bool {
+        forwardHardwareKeyboard && acceptsForegroundInput && keyboardField?.isEnabled != true
+    }
+
+    public override var editingInteractionConfiguration: UIEditingInteractionConfiguration { .none }
+
+    public override func resignFirstResponder() -> Bool {
+        let resigned = super.resignFirstResponder()
+        if resigned { hardwareKeyboard?.reset() }
+        return resigned
+    }
+
+    private func updateKeyboardFocus() {
+        if canBecomeFirstResponder {
+            if !isFirstResponder { _ = becomeFirstResponder() }
+        } else {
+            hardwareKeyboard?.reset()
+            if isFirstResponder { _ = resignFirstResponder() }
+        }
+    }
+
+    public override func pressesBegan(_ presses: Set<UIPress>, with event: UIPressesEvent?) {
+        guard canBecomeFirstResponder, isFirstResponder, let hardwareKeyboard else {
+            super.pressesBegan(presses, with: event)
+            return
+        }
+        var unhandled = presses
+        for press in orderedPresses(presses, modifiersFirst: true) {
+            guard let key = press.key else { continue }
+            let flags = key.modifierFlags
+            var modifiers: RemoteKeyModifiers = []
+            if flags.contains(.shift) { modifiers.insert(.shift) }
+            if flags.contains(.control) { modifiers.insert(.ctrl) }
+            if flags.contains(.alternate) { modifiers.insert(.alt) }
+            if flags.contains(.command) { modifiers.insert(.meta) }
+            if hardwareKeyboard.press(
+                id: ObjectIdentifier(press), usage: Int(key.keyCode.rawValue), modifiers: modifiers
+            ) {
+                unhandled.remove(press)
+            }
+        }
+        if !unhandled.isEmpty { super.pressesBegan(unhandled, with: event) }
+    }
+
+    public override func pressesEnded(_ presses: Set<UIPress>, with event: UIPressesEvent?) {
+        let unhandled = releaseHardwareKeys(presses)
+        if !unhandled.isEmpty { super.pressesEnded(unhandled, with: event) }
+    }
+
+    public override func pressesCancelled(_ presses: Set<UIPress>, with event: UIPressesEvent?) {
+        let unhandled = releaseHardwareKeys(presses)
+        if !unhandled.isEmpty { super.pressesCancelled(unhandled, with: event) }
+    }
+
+    private func releaseHardwareKeys(_ presses: Set<UIPress>) -> Set<UIPress> {
+        guard let hardwareKeyboard else { return presses }
+        var unhandled = presses
+        for press in orderedPresses(presses, modifiersFirst: false) {
+            if hardwareKeyboard.release(id: ObjectIdentifier(press)) { unhandled.remove(press) }
+        }
+        return unhandled
+    }
+
+    // UIKit delivers a Set. A chord must press modifiers before the main key
+    // and lift them last, even when all changes arrive in one event.
+    private func orderedPresses(_ presses: Set<UIPress>, modifiersFirst: Bool) -> [UIPress] {
+        func isModifier(_ press: UIPress) -> Bool {
+            guard let key = press.key else { return false }
+            return AppleHardwareKeyboard.isModifier(usage: Int(key.keyCode.rawValue))
+        }
+        return presses.sorted { left, right in
+            let lhs = isModifier(left), rhs = isModifier(right)
+            if lhs != rhs { return lhs == modifiersFirst }
+            return left.timestamp < right.timestamp
+        }
+    }
+
     @discardableResult
     public func showOnScreenKeyboard() -> Bool {
-        guard allowsRemoteInput, let keyboardField else { return false }
+        guard acceptsForegroundInput, let keyboardField else { return false }
+        // UIKit owns the whole text editing session, including unmarked
+        // hardware input before a Pinyin candidate is created.
+        hardwareKeyboard?.reset()
         keyboardField.isEnabled = true
         let shown = keyboardField.becomeFirstResponder()
+        if !shown {
+            keyboardField.isEnabled = false
+            updateKeyboardFocus()
+        }
         accessoryBar?.isUserInteractionEnabled = shown
         return shown
     }
@@ -133,6 +235,7 @@ public final class DisplayLayerHostUIView: UIView {
         keyboardField?.resignFirstResponder()
         keyboardField?.text = ""
         keyboardBridge?.releaseLatchedModifiers()
+        updateKeyboardFocus()
     }
 
     @discardableResult
@@ -150,6 +253,7 @@ public final class DisplayLayerHostUIView: UIView {
         cancelLongPressTimer()
         touchPointerIds.removeAll()
         pointer?.cancel()
+        hardwareKeyboard?.reset()
         gestureEngine?.cancelAllGestures()
         keyboardBridge?.releaseLatchedModifiers()
         inputController?.releaseAllInputs()
@@ -159,7 +263,10 @@ public final class DisplayLayerHostUIView: UIView {
         super.willMove(toWindow: newWindow)
         if let window, window !== newWindow {
             NotificationCenter.default.removeObserver(self, name: UIWindow.didResignKeyNotification, object: window)
+            NotificationCenter.default.removeObserver(self, name: UIWindow.didBecomeKeyNotification, object: window)
             NotificationCenter.default.removeObserver(self, name: UIScene.willDeactivateNotification, object: window.windowScene)
+            NotificationCenter.default.removeObserver(self, name: UIScene.didActivateNotification, object: window.windowScene)
+            focusSuspended = true
             hideOnScreenKeyboard()
             cancelActiveInputs()
         }
@@ -168,18 +275,31 @@ public final class DisplayLayerHostUIView: UIView {
     public override func didMoveToWindow() {
         super.didMoveToWindow()
         guard let window, pointer != nil else { return }
+        focusSuspended = false
         // A Stage Manager window can lose key status while its scene remains active.
         let center = NotificationCenter.default
         center.addObserver(self, selector: #selector(lostInputFocus(_:)),
                            name: UIWindow.didResignKeyNotification, object: window)
+        center.addObserver(self, selector: #selector(regainedInputFocus(_:)),
+                           name: UIWindow.didBecomeKeyNotification, object: window)
         if let scene = window.windowScene {
             center.addObserver(self, selector: #selector(lostInputFocus(_:)),
                                name: UIScene.willDeactivateNotification, object: scene)
+            center.addObserver(self, selector: #selector(regainedInputFocus(_:)),
+                               name: UIScene.didActivateNotification, object: scene)
         }
+        updateKeyboardFocus()
     }
 
     @objc private func lostInputFocus(_ notification: Notification) {
+        focusSuspended = true
+        hideOnScreenKeyboard()
         cancelActiveInputs()
+    }
+
+    @objc private func regainedInputFocus(_ notification: Notification) {
+        focusSuspended = false
+        updateKeyboardFocus()
     }
 
     public override func layoutSubviews() {
@@ -200,9 +320,9 @@ public final class DisplayLayerHostUIView: UIView {
     }
 
     public override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {
-        guard allowsRemoteInput, let gestureEngine else { return }
-        let now = ProcessInfo.processInfo.systemUptime
-        for touch in touches {
+        guard acceptsForegroundInput, let gestureEngine else { return }
+        if canBecomeFirstResponder && !isFirstResponder { updateKeyboardFocus() }
+        for touch in touches.sorted(by: { $0.timestamp < $1.timestamp }) {
             let key = ObjectIdentifier(touch)
             if touch.type == .indirectPointer {
                 guard acceptsPointerInput else { continue }
@@ -222,14 +342,14 @@ public final class DisplayLayerHostUIView: UIView {
             touchPointerIds[key] = pointerId
 
             let loc = touch.location(in: self)
-            gestureEngine.touchBegan(id: pointerId, at: loc, timestamp: now)
+            gestureEngine.touchBegan(id: pointerId, at: loc, timestamp: touch.timestamp)
         }
         syncLongPressTimer()
     }
 
     public override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent?) {
-        guard allowsRemoteInput, let gestureEngine else { return }
-        let now = ProcessInfo.processInfo.systemUptime
+        guard acceptsForegroundInput, let gestureEngine else { return }
+        var sampleTime: TimeInterval = 0
         var updates: [(id: UInt32, point: CGPoint)] = []
         updates.reserveCapacity(touches.count)
         for touch in touches {
@@ -240,9 +360,10 @@ public final class DisplayLayerHostUIView: UIView {
             }
             guard let pointerId = touchPointerIds[key] else { continue }
             updates.append((id: pointerId, point: touch.location(in: self)))
+            sampleTime = max(sampleTime, touch.timestamp)
         }
         guard !updates.isEmpty else { return }
-        gestureEngine.touchesMoved(updates, timestamp: now)
+        gestureEngine.touchesMoved(updates, timestamp: sampleTime)
         syncLongPressTimer()
     }
 
@@ -256,28 +377,27 @@ public final class DisplayLayerHostUIView: UIView {
 
     private func finishTouches(_ touches: Set<UITouch>, cancelled: Bool) {
         guard allowsRemoteInput, let gestureEngine else { return }
-        let now = ProcessInfo.processInfo.systemUptime
-        for touch in touches {
+        let abort = cancelled || !acceptsForegroundInput
+        for touch in touches.sorted(by: { $0.timestamp < $1.timestamp }) {
             let key = ObjectIdentifier(touch)
             if touch.type == .indirectPointer {
-                let point: CGPoint? = cancelled || !acceptsPointerInput ? nil : touch.location(in: self)
+                let point: CGPoint? = abort || !acceptsPointerInput ? nil : touch.location(in: self)
                 pointer?.end(key, at: point)
                 continue
             }
             guard let pointerId = touchPointerIds.removeValue(forKey: key) else { continue }
             let loc = touch.location(in: self)
-            if cancelled {
-                gestureEngine.touchCancelled(id: pointerId, at: loc, timestamp: now)
+            if abort {
+                gestureEngine.touchCancelled(id: pointerId, at: loc, timestamp: touch.timestamp)
             } else {
-                gestureEngine.touchEnded(id: pointerId, at: loc, timestamp: now)
+                gestureEngine.touchEnded(id: pointerId, at: loc, timestamp: touch.timestamp)
             }
         }
         syncLongPressTimer()
     }
 
     private var acceptsPointerInput: Bool {
-        allowsRemoteInput && touchPointerIds.isEmpty && window?.isKeyWindow == true &&
-            window?.windowScene?.activationState == .foregroundActive
+        acceptsForegroundInput && touchPointerIds.isEmpty
     }
 
     private func setupPointerInput() {
@@ -322,6 +442,18 @@ public final class DisplayLayerHostUIView: UIView {
     private func setupKeyboardInputIfNeeded() {
         guard let keyboardBridge else { return }
         let field = RemoteKeyboardInputField(bridge: keyboardBridge)
+        field.onEndEditing = { [weak self] in
+            guard let self else { return }
+            self.accessoryBar?.isUserInteractionEnabled = false
+            // Resigning and changing the SwiftUI binding may be synchronous.
+            // Ignore a delayed dismissal if a new edit has already begun.
+            Task { @MainActor [weak self] in
+                guard let self, !self.isOnScreenKeyboardActive else { return }
+                self.keyboardField?.isEnabled = false
+                self.onTextInputEnded?()
+                self.updateKeyboardFocus()
+            }
+        }
         let bar = RemoteKeyboardAccessoryBar(
             bridge: keyboardBridge,
             onDismiss: { [weak self] in
@@ -363,7 +495,7 @@ public final class DisplayLayerHostUIView: UIView {
             if delay > 0 {
                 try? await Task.sleep(nanoseconds: UInt64((delay * 1_000_000_000).rounded()))
             }
-            guard !Task.isCancelled, let self, self.allowsRemoteInput else { return }
+            guard !Task.isCancelled, let self, self.acceptsForegroundInput else { return }
             self.gestureEngine?.checkLongPress(at: ProcessInfo.processInfo.systemUptime)
             self.syncLongPressTimer()
         }
@@ -390,6 +522,14 @@ public final class DisplayLayerHostUIView: UIView {
 
     private final class GestureFeedbackProxy: MobileGestureFeedbackDelegate {
         weak var owner: DisplayLayerHostUIView?
+
+        func mobileGestureDidRequestKeyboardToggle() {
+            let target = owner
+            MainActor.assumeIsolated {
+                guard let target, target.acceptsForegroundInput else { return }
+                target.onKeyboardToggle?()
+            }
+        }
 
         func mobileGestureDidUpdateViewport(_ transform: VideoViewportTransform) {
             let target = owner
