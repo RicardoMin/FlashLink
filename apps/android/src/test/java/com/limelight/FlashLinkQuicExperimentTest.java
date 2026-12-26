@@ -37,6 +37,11 @@ public final class FlashLinkQuicExperimentTest {
             assert policy.mayRetrySilentIce("ice_no_response", turn, false, 100, 101) == !relay;
             assert !policy.mayRetrySilentIce("ice_no_response", turn, true, 100, 101);
             assert !policy.mayRetrySilentIce("ice_no_response", turn, false, 101, 101);
+            for (String error : new String[]{"ice_no_response", "network", "timeout"}) {
+                assert FlashLinkQuicExperiment.pairFailureMessage(error, turn, -1)
+                        .contains("始终使用个人中继") == (turn != null && !turn.relayOnly);
+                assert !FlashLinkQuicExperiment.pairFailureMessage(error, turn, 0).contains("中继");
+            }
             if (turn == optional || turn == optional6) {
                 FlashLinkQuicExperiment retry = policy.personalRelay(turn);
                 assert retry.wire == FlashLinkQuicDescription.Wire.TURN;
@@ -58,16 +63,20 @@ public final class FlashLinkQuicExperimentTest {
             assert !Arrays.equals(scope(policy), scope(null));
             for (boolean nativeIce : new boolean[]{false, true}) {
                 for (int channels : new int[]{2, 6, 8}) {
-                    String reason = policy.bridgeReason(nativeIce, channels);
-                    if (channels == 8) assert "quic_audio_limit".equals(reason);
-                    else if (!nativeIce) assert "quic_ice_unavailable".equals(reason);
-                    else assert reason == null;
+                    for (boolean audio : new boolean[]{false, true}) {
+                        String reason = policy.bridgeReason(nativeIce, channels, audio);
+                        if (channels == 8 && !audio) assert "quic_audio_limit".equals(reason);
+                        else if (!nativeIce) assert "quic_ice_unavailable".equals(reason);
+                        else assert reason == null;
+                    }
                 }
             }
             for (String status : new String[]{"no_response", "identity", "binding", "revoked", "network",
                     "timeout", "protocol", "cancelled", "closed", null}) {
                 assert !policy.maySwitch(status, false, 100, 101);
                 assert !policy.mayRetrySilentIce(status, turn, false, 100, 101);
+                if (!"network".equals(status) && !"timeout".equals(status))
+                    assert !FlashLinkQuicExperiment.pairFailureMessage(status, turn, -1).contains("中继");
             }
         }
     }

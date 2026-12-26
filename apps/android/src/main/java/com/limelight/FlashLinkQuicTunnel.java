@@ -19,6 +19,10 @@ final class FlashLinkQuicTunnel {
     static native String connectIceForSession(long handle, String offer, String answer, String expectedSession,
                                               String hostFingerprint, int localBase, byte[] clientCertDer,
                                               FlashLinkQuicSigner signer, boolean backup);
+    static native String connectPairIce(long handle, String offer, String answer, String expectedSession,
+                                        String hostFingerprint, int localBase, byte[] clientCertDer,
+                                        FlashLinkQuicSigner signer, String code);
+    static native boolean supportsAudioFragments(long handle);
     static native int iceNominationMillis(long handle);
     static native int quicHandshakeMillis(long handle);
     static native int videoPacketSize(long handle);

@@ -333,6 +333,29 @@ impl QuicTunnel {
         identity: Identity,
         backup: bool,
     ) -> Result<Link, TunnelError> {
+        self.connect_ice_inner(params, identity, backup, None)
+    }
+
+    /// A pairing code grants a fresh, temporary control-only channel. Neither
+    /// the endpoints nor the signed transcript can be reused for streaming.
+    #[cfg(feature = "native-ice")]
+    pub fn connect_pair_ice(
+        &self,
+        params: IceConnect<'_>,
+        identity: Identity,
+        code: &str,
+    ) -> Result<Link, TunnelError> {
+        self.connect_ice_inner(params, identity, false, Some(code))
+    }
+
+    #[cfg(feature = "native-ice")]
+    fn connect_ice_inner(
+        &self,
+        params: IceConnect<'_>,
+        identity: Identity,
+        backup: bool,
+        code: Option<&str>,
+    ) -> Result<Link, TunnelError> {
         let offer = params.offer.clone();
         let answer = params.answer.clone();
         let nonce = params.nonce.to_owned();
@@ -352,14 +375,26 @@ impl QuicTunnel {
             } else {
                 flashlink_wan_tunnel::NetworkIce::verify
             };
-            let pair = verify(
-                &offer,
-                &answer,
-                &nonce,
-                &host,
-                identity.fingerprint(),
-                remote_base,
-            )?;
+            let pair = if let Some(code) = code {
+                flashlink_wan_tunnel::NetworkIce::verify_pair(
+                    &offer,
+                    &answer,
+                    &nonce,
+                    &host,
+                    identity.fingerprint(),
+                    remote_base,
+                    code,
+                )?
+            } else {
+                verify(
+                    &offer,
+                    &answer,
+                    &nonce,
+                    &host,
+                    identity.fingerprint(),
+                    remote_base,
+                )?
+            };
             let started = std::time::Instant::now();
             let (session, path) = pair.nominate(agent, &identity).await?;
             nomination_ms.store(
@@ -452,6 +487,13 @@ impl QuicTunnel {
             }
             _ => None,
         }
+    }
+
+    pub fn supports_audio_fragments(&self) -> bool {
+        self.phase.try_lock().is_ok_and(|phase| {
+            matches!(&*phase, Phase::Ready(bridge, _) if !*self.stop.borrow()
+                    && bridge.close_reason().is_none() && bridge.supports_audio_fragments())
+        })
     }
 
     pub fn path_metrics(&self) -> Option<String> {

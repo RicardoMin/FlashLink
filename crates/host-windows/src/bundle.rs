@@ -217,7 +217,7 @@ fn bridge_digest() -> io::Result<Option<&'static str>> {
     if !LEGACY_BRIDGE_ENABLED {
         return Err(io::Error::new(
             io::ErrorKind::Unsupported,
-            "此版本的跨网连接仅支持 QUIC。请先在局域网配对，并使用支持 QUIC 的主机和自动连接模式。",
+            "此版本的跨网连接仅支持 QUIC。请使用支持 QUIC 的主机和自动连接模式。",
         ));
     }
     Ok(BRIDGE_HASH)

@@ -169,6 +169,42 @@ fn authenticate_before_ice_and_reject_mixed_transcripts() {
 
 #[cfg(feature = "native-ice")]
 #[test]
+fn temporary_ice_binds_code_identity_nonce_and_purpose() {
+    use flashlink_wan_signaling::ice::{offer_data, pair_answer_data, pair_offer_data};
+    use flashlink_wan_tunnel::NetworkIce;
+    let remote = ice(31001, "aBCd").replace("127.0.0.1", "192.0.2.1");
+    let local = ice(31002, "xyz+")
+        .replace("127.0.0.1", "192.0.2.2")
+        .replace("0123456789", "9876543210");
+    let data = offer_data(&remote).unwrap();
+    let code = "ABCD2345";
+    let h = host().signing.id();
+    let c = client().signing.id();
+    let offer = sign("pair-offer", &pair_offer_data(code, &data).unwrap());
+    let answer = sign(
+        "pair-answer",
+        &pair_answer_data(&offer.data, &local, BASE).unwrap(),
+    );
+    let verify = |a: &Envelope, b: &Envelope, code: &str| {
+        NetworkIce::verify_pair(a, b, SESSION, h, c, BASE, code).map(|_| ())
+    };
+    assert!(verify(&offer, &answer, code).is_ok());
+    assert!(NetworkIce::verify(&offer, &answer, SESSION, h, c, BASE).is_err());
+    assert!(NetworkIce::verify_pair_offer(&offer, SESSION, c, h, code).is_err());
+    assert!(NetworkIce::verify_pair_offer(&offer, &"b".repeat(32), h, c, code).is_err());
+    assert!(NetworkIce::verify_pair(&offer, &answer, SESSION, h, c, BASE + 1, code).is_err());
+    assert!(verify(&sign("offer", &offer.data), &answer, code).is_err());
+    assert!(verify(&offer, &sign("answer", &answer.data), code).is_err());
+    assert!(verify(&offer, &answer, "ABCD2346").is_err());
+    let changed = sign("pair-offer", &pair_offer_data("ABCD2346", &data).unwrap());
+    assert!(verify(&changed, &answer, "ABCD2346").is_err());
+    let mut modified = answer.clone();
+    modified.data = modified.data.replace("31002", "31012");
+    assert_eq!(verify(&offer, &modified, code), Err(TunnelError::Identity));
+}
+
+#[cfg(feature = "native-ice")]
+#[test]
 fn network_ice_requires_paired_pins_and_an_unmodified_offer_and_answer() {
     use flashlink_wan_signaling::ice::{answer_data, offer_data};
     use flashlink_wan_tunnel::NetworkIce;
@@ -491,6 +527,7 @@ async fn nominated_sockets_carry_tcp_and_bounded_udp_until_revocation() {
     let (base, sink) = (27000..28000)
         .find_map(|base| {
             StdUdp::bind((IP, UdpRoute::Video.port(base))).ok()?;
+            StdUdp::bind((IP, UdpRoute::Audio.port(base))).ok()?;
             StdUdp::bind((IP, UdpRoute::Control.port(base)))
                 .ok()
                 .map(|s| (base, s))
@@ -554,6 +591,7 @@ async fn nominated_sockets_carry_tcp_and_bounded_udp_until_revocation() {
         let n = player.recv(&mut buffer).await.unwrap();
         assert_eq!(&buffer[..n], b"pong");
         assert_eq!(viewer.telemetry().control.dropped_oversize, 1);
+        audio_roundtrip(&server, &viewer, base, local_base).await;
         video::downlink(&server, base, local_base, 1152, true).await;
 
         permit.send(false).unwrap();
@@ -566,4 +604,42 @@ async fn nominated_sockets_carry_tcp_and_bounded_udp_until_revocation() {
     .unwrap();
     viewer.shutdown().await;
     server.shutdown().await;
+}
+
+// Exercise the 1200-byte ICE path, including encrypted 7.1 (1280 bytes
+// of Opus + a full AES padding block + RTP) and its larger parity packets.
+async fn audio_roundtrip(host: &HostBridge, viewer: &ClientBridge, base: u16, local: u16) {
+    assert!(viewer.supports_audio_fragments());
+    let source = UdpSocket::bind((IP, UdpRoute::Audio.port(base)))
+        .await
+        .unwrap();
+    let player = UdpSocket::bind((IP, 0)).await.unwrap();
+    let target = (IP, UdpRoute::Audio.port(local));
+    let limit = viewer.connection().max_datagram_size().unwrap() - 1;
+    assert!(limit < 1280);
+    let mut buf = [0; 1500];
+    // Outside the supported audio budget, keep the original oversize drop.
+    player.send_to(&[0; 1401], target).await.unwrap();
+    while viewer.telemetry().audio.dropped_oversize == 0 {
+        tokio::task::yield_now().await;
+    }
+    let sizes = [24, limit, limit + 1, 1292, 1308, 1320, 1400, 32];
+    for size in sizes {
+        let data: Vec<u8> = (0..size).map(|i| (i ^ size) as u8).collect();
+        player.send_to(&data, target).await.unwrap();
+        let (n, peer) = source.recv_from(&mut buf).await.unwrap();
+        assert_eq!(&buf[..n], data);
+        source.send_to(&buf[..n], peer).await.unwrap();
+        let n = player.recv(&mut buf).await.unwrap();
+        assert_eq!(&buf[..n], data);
+    }
+    // End-user statistics count logical UDP packets, not individual fragments.
+    for route in [host.telemetry().audio, viewer.telemetry().audio] {
+        assert_eq!(route.sent_packets as usize, sizes.len());
+        assert_eq!(route.recv_packets as usize, sizes.len());
+        assert_eq!(route.sent_bytes as usize, sizes.iter().sum::<usize>());
+        assert_eq!(route.recv_bytes as usize, sizes.iter().sum::<usize>());
+    }
+    assert_eq!(host.telemetry().audio.dropped_oversize, 0);
+    assert_eq!(viewer.telemetry().audio.dropped_oversize, 1);
 }

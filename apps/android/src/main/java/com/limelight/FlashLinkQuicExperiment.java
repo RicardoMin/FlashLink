@@ -140,15 +140,23 @@ final class FlashLinkQuicExperiment {
         return automaticDirectIce(turn) && "ice_no_response".equals(error) && !closed && now < deadline;
     }
 
-    String bridgeReason(boolean nativeIce, int channels) {
-        if (!automatic || !ice) return null;
-        if (channels > 6) return "quic_audio_limit";
-        return nativeIce ? null : "quic_ice_unavailable";
+    static String pairFailureMessage(String error, FlashLinkTurn turn, int nominationMillis) {
+        // The code is spent. Never suggest a new path for a failure after
+        // ICE nomination, when even a timeout could hide a TLS rejection.
+        if (turn != null && !turn.relayOnly && nominationMillis < 0
+                && ("network".equals(error) || "timeout".equals(error) || "ice_no_response".equals(error)))
+            return "跨网配对未能直连。可改为始终使用个人中继后，重新获取配对码。";
+        return "无法建立本次 QUIC 配对通道。请检查网络和配对授权后重新获取配对码。";
+    }
+
+    String bridgeReason(boolean nativeIce, int channels, boolean audioFragments) {
+        if (channels > 6 && !(automatic && ice && audioFragments)) return "quic_audio_limit";
+        return ice && !nativeIce ? "quic_ice_unavailable" : null;
     }
 
     static String withoutBridgeMessage(String reason) {
         if ("quic_audio_limit".equals(reason))
-            return "QUIC 跨网连接暂不支持 7.1 声道。请改用立体声或 5.1 声道。";
+            return "当前连接不支持 7.1 声道分包。请更新电脑和信令服务，或改用立体声、5.1 声道。";
         if ("quic_ice_unavailable".equals(reason))
             return "此版本缺少 QUIC 跨网组件，请更新手机端。";
         if ("quic_description_host_unavailable".equals(reason))

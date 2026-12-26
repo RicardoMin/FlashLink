@@ -23,13 +23,17 @@ impl wan::BridgeSpawner for TestBridge {
     }
 }
 
-fn echo(base: u16) -> io::Result<()> {
-    for port in [base - 5, base + 21] {
+fn echo(base: u16, pairing: bool) -> io::Result<()> {
+    for port in [base - 5, base + 21]
+        .into_iter()
+        .chain(pairing.then_some(base))
+    {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, port))?;
         thread::spawn(move || {
             for stream in listener.incoming().flatten() {
-                if stream.peer_addr().map(|p| p.ip()).ok()
-                    != Some(Ipv4Addr::new(127, 0, 0, 2).into())
+                let peer = stream.peer_addr().map(|p| p.ip()).ok();
+                if !(peer == Some(Ipv4Addr::new(127, 0, 0, 2).into()) && port != base
+                    || pairing && port != base + 21 && peer == Some(Ipv4Addr::LOCALHOST.into()))
                 {
                     continue;
                 }
@@ -63,10 +67,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
     // Keep the legacy fixture incapable of ICE even in a native-ice build.
     env::set_var("FLASHLINK_QUIC_ICE", "0");
+    let pairing = bridge
+        .iter()
+        .any(|s| matches!(s.as_str(), "--pair-ice" | "pair-legacy" | "pair-compat"));
     let (bridge, stun, direct, alternate) = match bridge {
         [] => (None, 3478, true, None),
         [mode, stun, extra @ ..]
-            if mode == "--ice" && cfg!(feature = "native-ice") && extra.len() <= 1 =>
+            if matches!(mode.as_str(), "--ice" | "--pair-ice")
+                && cfg!(feature = "native-ice")
+                && extra.len() <= 1 =>
         {
             env::remove_var("FLASHLINK_QUIC_ICE");
             (
@@ -77,7 +86,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             )
         }
         // The compatibility preference must also work on a dual-capable host.
-        [path, stun, mode] if mode == "compat" && cfg!(feature = "native-ice") => {
+        [path, stun, mode]
+            if matches!(mode.as_str(), "compat" | "pair-compat")
+                && cfg!(feature = "native-ice") =>
+        {
             env::remove_var("FLASHLINK_QUIC_ICE");
             (
                 Some(fs::canonicalize(path)?),
@@ -86,7 +98,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 None,
             )
         }
-        [path, stun, mode] if matches!(mode.as_str(), "fallback" | "legacy") => (
+        [path, stun, mode] if matches!(mode.as_str(), "fallback" | "legacy" | "pair-legacy") => (
             Some(fs::canonicalize(path)?),
             stun.parse::<u16>()?,
             mode == "fallback",
@@ -109,10 +121,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     fs::copy(folder.join("host.key"), &key)?;
     let client = fs::read_to_string(folder.join("client.pem"))?;
     let roster = dir.join("devices.json");
-    fs::write(
-        &roster,
-        json!({"root":{"named_devices":[{"cert":client}]}}).to_string(),
-    )?;
+    let authorized = json!({"root":{"named_devices":[{"cert":client}]}}).to_string();
+    fs::write(&roster, if pairing { "{}" } else { &authorized })?;
     let server = fs::read_to_string(folder.join("server.pem"))?;
     let pin = fingerprint(CertificateDer::from_pem_slice(server.as_bytes())?.as_ref());
     let profile = dir.join("local.json");
@@ -129,7 +139,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if direct {
         fs::write(dir.join("quic-listen.txt"), endpoint.to_string())?;
     }
-    echo(base)?;
+    echo(base, pairing)?;
     let nearby = Nearby::listen(
         Ipv4Addr::LOCALHOST,
         base,
@@ -165,19 +175,33 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         },
     )
     .ok_or("could not start host worker")?;
-    // Exercise the supervisor directly so a platform UI guard cannot hide a
-    // pairing slot that would be unusable without a bridge.
-    if bridge.is_none() {
-        assert!(host.open_pair_code());
-        let info = pair_rx
-            .recv_timeout(std::time::Duration::from_secs(5))?
-            .ok_or("missing pairing refusal")?;
-        assert!(
-            info.code.is_empty() && info.expires_in_secs == 0 && info.status.contains("兼容桥")
-        );
-    }
     for line in io::stdin().lock().lines() {
         match line?.trim() {
+            "pair" if pairing => {
+                if !host.open_pair_code() {
+                    return Err("no supervisor".into());
+                }
+                while let Some(info) = pair_rx.recv_timeout(std::time::Duration::from_secs(8))? {
+                    if !info.code.is_empty() {
+                        println!("pair {}", info.code.replace('-', ""));
+                        break;
+                    }
+                    if !info.status.starts_with("正在生成") {
+                        println!("pair unavailable");
+                        break;
+                    }
+                }
+            }
+            "close-pair" if pairing => {
+                host.close_pair_code();
+                while pair_rx
+                    .recv_timeout(std::time::Duration::from_secs(8))?
+                    .is_some()
+                {}
+                println!("pair closed");
+            }
+            "authorize" if pairing => fs::write(&roster, &authorized)?,
+            "bad-roster" if pairing => fs::write(&roster, b"{")?,
             "revoke" => fs::write(&roster, b"{}")?,
             "quit" => break,
             _ => return Err("unexpected input".into()),

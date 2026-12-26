@@ -230,6 +230,78 @@ pub extern "system" fn Java_com_limelight_FlashLinkQuicTunnel_connectIceForSessi
     signer: JObject,
     backup: jboolean,
 ) -> jstring {
+    connect_ice(
+        &mut env,
+        id,
+        offer,
+        answer,
+        nonce,
+        host_pin,
+        base,
+        cert,
+        signer,
+        backup == JNI_TRUE,
+        None,
+    )
+}
+
+#[cfg(feature = "native-ice")]
+#[no_mangle]
+pub extern "system" fn Java_com_limelight_FlashLinkQuicTunnel_connectPairIce(
+    mut env: JNIEnv,
+    _: JClass,
+    id: jlong,
+    offer: JString,
+    answer: JString,
+    nonce: JString,
+    host_pin: JString,
+    base: jint,
+    cert: JByteArray,
+    signer: JObject,
+    code: JString,
+) -> jstring {
+    connect_ice(
+        &mut env,
+        id,
+        offer,
+        answer,
+        nonce,
+        host_pin,
+        base,
+        cert,
+        signer,
+        false,
+        Some(code),
+    )
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_limelight_FlashLinkQuicTunnel_supportsAudioFragments(
+    _: JNIEnv,
+    _: JClass,
+    id: jlong,
+) -> jboolean {
+    SHARED_SEAT
+        .lookup(id)
+        .is_some_and(|attempt| attempt.supports_audio_fragments())
+        .into()
+}
+
+#[cfg(feature = "native-ice")]
+#[allow(clippy::too_many_arguments)]
+fn connect_ice(
+    env: &mut JNIEnv,
+    id: jlong,
+    offer: JString,
+    answer: JString,
+    nonce: JString,
+    host_pin: JString,
+    base: jint,
+    cert: JByteArray,
+    signer: JObject,
+    backup: bool,
+    code: Option<JString>,
+) -> jstring {
     let result = (|| {
         let attempt = SHARED_SEAT.lookup(id).ok_or(TunnelError::Cancelled)?;
         let mut read = |s: &JString| -> Result<String, TunnelError> {
@@ -242,23 +314,24 @@ pub extern "system" fn Java_com_limelight_FlashLinkQuicTunnel_connectIceForSessi
         let nonce = read(&nonce)?;
         let host = read(&host_pin)?;
         let base = u16::try_from(base).map_err(|_| TunnelError::Local)?;
-        let identity = identity(&mut env, cert, signer)?;
-        attempt.connect_ice_for_session(
-            IceConnect {
-                offer: &offer,
-                answer: &answer,
-                nonce: &nonce,
-                host_pin: &host,
-                remote_base: base,
-                local_base: base,
-            },
-            identity,
-            backup == JNI_TRUE,
-        )
+        let code = code.as_ref().map(read).transpose()?;
+        let identity = identity(env, cert, signer)?;
+        let params = IceConnect {
+            offer: &offer,
+            answer: &answer,
+            nonce: &nonce,
+            host_pin: &host,
+            remote_base: base,
+            local_base: base,
+        };
+        match code {
+            Some(code) => attempt.connect_pair_ice(params, identity, &code),
+            None => attempt.connect_ice_for_session(params, identity, backup),
+        }
     })();
     match result {
         Ok(_) => std::ptr::null_mut(),
-        Err(error) => java_string(&mut env, error_category(error)),
+        Err(error) => java_string(env, error_category(error)),
     }
 }
 

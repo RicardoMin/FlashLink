@@ -7,6 +7,7 @@
 //! control, DPLPMTUD, strict `Control > Audio > Video` priority scheduling, and
 //! lock-free structured telemetry.
 
+mod audio;
 pub mod auth;
 mod binding;
 pub mod bridge;

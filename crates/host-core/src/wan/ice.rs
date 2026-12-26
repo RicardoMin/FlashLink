@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-only
-//! Paired ICE/QUIC only. Gathering cannot stall the roster supervisor and
+//! Gathering cannot stall the roster supervisor and
 //! the signing identity never leaves that supervisor.
 use super::{direct, Backend, BridgePurpose, Session, SessionControls, Trace};
 use flashlink_wan_signaling::{fingerprint, ice, Envelope, Operation};
@@ -90,12 +90,16 @@ impl Endpoint {
         trace: Trace,
         wake: std::sync::mpsc::Sender<super::WanCommand>,
     ) -> Result<Session, TunnelError> {
-        let identity = self.identity.clone();
         let verify_offer = match mode {
             Mode::Direct => NetworkIce::verify_offer,
             Mode::PersonalTurn => NetworkIce::verify_turn_offer,
         };
-        let remote = verify_offer(offer, &offer.session, identity.fingerprint(), &offer.client)?;
+        let remote = verify_offer(
+            offer,
+            &offer.session,
+            self.identity.fingerprint(),
+            &offer.client,
+        )?;
         if !controls.paired_clients().enabled().is_ok_and(|clients| {
             clients
                 .iter()
@@ -103,10 +107,74 @@ impl Endpoint {
         }) {
             return Err(TunnelError::Revoked);
         }
+        self.spawn(
+            offer,
+            mode,
+            remote,
+            controls,
+            trace,
+            wake,
+            BridgePurpose::Paired,
+            None,
+        )
+    }
+
+    pub(super) fn start_pair(
+        &self,
+        offer: &Envelope,
+        grant: &super::ActivePair,
+        known: bool,
+        controls: &SessionControls,
+        trace: Trace,
+        wake: std::sync::mpsc::Sender<super::WanCommand>,
+    ) -> Result<Session, TunnelError> {
+        if !grant.quic || Instant::now() >= grant.expires {
+            return Err(TunnelError::Revoked);
+        }
+        let (remote, relay) = NetworkIce::verify_pair_offer(
+            offer,
+            &offer.session,
+            self.identity.fingerprint(),
+            &offer.client,
+            &grant.code,
+        )?;
+        let mode = if relay {
+            Mode::PersonalTurn
+        } else {
+            Mode::Direct
+        };
+        self.spawn(
+            offer,
+            mode,
+            remote,
+            controls,
+            trace,
+            wake,
+            BridgePurpose::for_code(grant.seq, known),
+            Some(grant.code.clone()),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn spawn(
+        &self,
+        offer: &Envelope,
+        mode: Mode,
+        remote: &str,
+        controls: &SessionControls,
+        trace: Trace,
+        wake: std::sync::mpsc::Sender<super::WanCommand>,
+        purpose: BridgePurpose,
+        code: Option<String>,
+    ) -> Result<Session, TunnelError> {
+        let identity = self.identity.clone();
         let owner = parse_fingerprint(&offer.client).map_err(|_| TunnelError::Identity)?;
-        let listener = controls
-            .listen_quic(owner)
-            .map_err(|_| TunnelError::Local)?;
+        let listener = match purpose {
+            BridgePurpose::Pair(_) => controls.listen_for_pairing(),
+            BridgePurpose::Restore(_) => controls.listen(owner),
+            BridgePurpose::Paired => controls.listen_quic(owner),
+        }
+        .map_err(|_| TunnelError::Local)?;
         let sidecar_port = listener.port().map_err(|_| TunnelError::Local)?;
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(flashlink_wan_tunnel::runtime_worker_threads(2))
@@ -150,9 +218,10 @@ impl Endpoint {
                     diagnostics.record(&format!("ice_mapping={}", agent.mapping()));
                     diagnostics.record(&format!("router_mapping={mapping}"));
                 }
-                let payload = match mode {
-                    Mode::Direct => ice::answer_data(&offer.data, &local, base),
-                    Mode::PersonalTurn => ice::turn_answer_data(&offer.data, &local, base),
+                let payload = match (code.is_some(), mode) {
+                    (true, _) => ice::pair_answer_data(&offer.data, &local, base),
+                    (_, Mode::Direct) => ice::answer_data(&offer.data, &local, base),
+                    (_, Mode::PersonalTurn) => ice::turn_answer_data(&offer.data, &local, base),
                 }
                 .map_err(|_| TunnelError::Protocol)?;
                 generated
@@ -164,15 +233,32 @@ impl Endpoint {
                     Mode::Direct => NetworkIce::verify,
                     Mode::PersonalTurn => NetworkIce::verify_turn,
                 };
-                let pair = verify(
-                    &offer,
-                    &answer,
-                    &offer.session,
-                    identity.fingerprint(),
-                    &offer.client,
-                    base,
-                )?;
+                let pair = if let Some(code) = &code {
+                    NetworkIce::verify_pair(
+                        &offer,
+                        &answer,
+                        &offer.session,
+                        identity.fingerprint(),
+                        &offer.client,
+                        base,
+                        code,
+                    )?
+                } else {
+                    verify(
+                        &offer,
+                        &answer,
+                        &offer.session,
+                        identity.fingerprint(),
+                        &offer.client,
+                        base,
+                    )?
+                };
                 let (binding, path) = pair.nominate(agent, &identity).await?;
+                let binding = if matches!(purpose, BridgePurpose::Restore(_)) {
+                    binding.restrict_to_restore()?
+                } else {
+                    binding
+                };
                 diagnostics.record("ice_nominated");
                 let config = HostBridgeConfig {
                     base_port: base,
@@ -180,7 +266,11 @@ impl Endpoint {
                     bind_addr: path.local_addr().map_err(|_| TunnelError::Local)?,
                     expected_client_fingerprint: offer.client,
                     tuning: TransportTuning {
-                        host_loopback_source: direct::WAN_SOURCE,
+                        host_loopback_source: if matches!(purpose, BridgePurpose::Pair(_)) {
+                            std::net::Ipv4Addr::LOCALHOST
+                        } else {
+                            direct::WAN_SOURCE
+                        },
                         require_host_loopback_source: true,
                         ..TransportTuning::paired_streaming()
                     },
@@ -207,7 +297,7 @@ impl Endpoint {
         Ok(Session {
             trace,
             client,
-            purpose: BridgePurpose::Paired,
+            purpose,
             drain_until: None,
             listener,
             backend: Backend::Quic(Box::new(direct::Bridge::gathering(

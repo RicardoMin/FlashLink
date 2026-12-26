@@ -28,8 +28,8 @@ use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use store::{PairedHost, PairedHostStore};
-use turn::{ClientConfigStore, ClientStreamSettings, PersonalTurnConfig};
-use wan_client::{WanBridgeSession, WanErrorKind};
+use turn::{ClientConfigStore, ClientStreamSettings, PersonalTurnConfig, PersonalTurnPublic};
+use wan_client::{PairTunnel, WanErrorKind};
 
 pub use flashlink_host_core::ui_protocol::{
     ClientSessionInfo, ClientSessionPhase, ClientSnapshot, DiscoveredHostInfo, FailureCategory,
@@ -133,7 +133,7 @@ struct ClientInner {
     discovered: Vec<FoundHost>,
     paired: Vec<PairedHost>,
     session: ClientSessionInfo,
-    turn: Option<PersonalTurnConfig>,
+    turn: PersonalTurnPublic,
     stream_settings: ClientStreamSettings,
     request: Option<Arc<Request>>,
     refresh_capabilities: Option<mpsc::SyncSender<()>>,
@@ -158,7 +158,13 @@ impl ClientManager {
         let store = PairedHostStore::new(&client_dir);
         let paired = store.load().unwrap_or_default();
         let cfg_store = ClientConfigStore::new(&client_dir);
-        let turn = cfg_store.load_turn().ok().flatten();
+        // Cache only the redacted UI view. Keep Clear available for an
+        // unreadable file, whose relay-only policy cannot be established.
+        let turn = match cfg_store.load_turn() {
+            Ok(Some(config)) => config.to_public(),
+            Ok(None) => PersonalTurnPublic::default(),
+            Err(_) => PersonalTurnPublic { configured: true, ..Default::default() },
+        };
         let stream_settings = cfg_store.load_stream_settings();
         let own_host_id = load_own_host_id(&host_dir);
         let device_name = client_device_name();
@@ -198,7 +204,7 @@ impl ClientManager {
         let saved = store.save_turn_input(address, username, password, enabled, relay_only)?;
         {
             let mut guard = self.state.lock().unwrap();
-            guard.turn = Some(saved);
+            guard.turn = saved.to_public();
         }
         (self.on_change)();
         Ok(())
@@ -209,7 +215,7 @@ impl ClientManager {
         store.clear_turn().map_err(|e| format!("移除个人中继配置失败：{e}"))?;
         {
             let mut guard = self.state.lock().unwrap();
-            guard.turn = None;
+            guard.turn = PersonalTurnPublic::default();
         }
         (self.on_change)();
         Ok(())
@@ -584,8 +590,12 @@ impl SessionContext {
         self.state.lock().unwrap().device_name.clone()
     }
 
-    fn turn_config(&self) -> Option<PersonalTurnConfig> {
-        self.state.lock().unwrap().turn.clone()
+    fn turn_config(&self) -> Result<Option<PersonalTurnConfig>, Failure> {
+        // Only a missing file means no policy. A damaged file might have
+        // required relay-only, so fail before probing even a saved address.
+        ClientConfigStore::new(&self.client_dir).load_turn().map_err(|_| {
+            Failure::Setup("无法读取个人中继设置。请重新保存或清除配置后再连接。".into())
+        })
     }
 
     fn stream_settings(&self) -> ClientStreamSettings {
@@ -606,10 +616,6 @@ impl SessionContext {
     fn resolve_bridge(&self) -> Result<PathBuf, String> {
         crate::bundle::prepare_bridge(self.sunshine_override.as_deref())
             .map_err(|e| format!("无法准备跨网组件 wan_bridge.exe：{e}"))
-    }
-
-    fn resolve_tools(&self) -> Result<(PathBuf, PathBuf), String> {
-        Ok((self.resolve_bridge()?, self.resolve_player()?))
     }
 
     fn connect_manual(&self, address: &str, port: Option<u16>) {
@@ -711,7 +717,13 @@ impl SessionContext {
     ) -> bool {
         self.connection_started.set(Instant::now());
         self.interrupted.set(None);
-        let turn_cfg = self.turn_config();
+        let turn_cfg = match self.turn_config() {
+            Ok(config) => config,
+            Err(error) => {
+                self.session_failed(error);
+                return false;
+            }
+        };
         let force_relay = turn_cfg.as_ref().is_some_and(|t| t.enabled && t.relay_only);
         let plan = ConnectionPlan::new(after_pairing, force_relay);
         let direct = DirectOptions {
@@ -731,17 +743,12 @@ impl SessionContext {
     }
 
     fn pair_wan_code(&self, code: OneTimeCode) {
-        if !crate::bundle::LEGACY_BRIDGE_ENABLED {
-            return self.fail(
-                None,
-                None,
-                FailureCategory::ConnectionSetupFailed,
-                "跨网配对需要兼容桥。请先在局域网配对，或使用完整版本。",
-                None,
-            );
-        }
+        let turn_cfg = match self.turn_config() {
+            Ok(config) => config,
+            Err(error) => return self.session_failed(error),
+        };
         self.update_session(|s| {
-            s.route = None;
+            paired::clear_link(s);
             s.stage = "正在使用配对码查找被控电脑…".into();
         });
         let identity = match self.load_identity() {
@@ -751,33 +758,25 @@ impl SessionContext {
                 return;
             }
         };
-        let (bridge_exe, _) = match self.resolve_tools() {
-            Ok(pair) => pair,
-            Err(e) => {
-                self.fail(None, None, FailureCategory::ConnectionSetupFailed, e, None);
-                return;
-            }
-        };
+        if let Err(e) = self.resolve_player() {
+            return self.session_failed(Failure::Setup(e));
+        }
 
-        let turn_cfg = self.turn_config();
-        let (located, bridge) = match code.redeem(|code| {
+        let (located, tunnel) = match code.redeem(|code| {
             wan_client::open_pairing_session(
                 &self.client_dir,
                 &self.host_dir,
-                &bridge_exe,
+                || self.resolve_bridge(),
                 &identity,
                 code,
                 turn_cfg.as_ref(),
+                self.stream_settings().compatibility_mode,
                 &self.request,
                 &|stage| self.update_session(|s| s.stage = stage.into()),
             )
         }) {
             Ok(pair) => pair,
-            Err(err) => {
-                let category = wan_category(err.kind);
-                self.fail(None, None, category, err.message, Some(err.detail));
-                return;
-            }
+            Err(err) => return self.session_failed(err),
         };
 
         if self.cancelled() {
@@ -788,8 +787,8 @@ impl SessionContext {
             &located.host_id,
             &located.host_name,
             "127.0.0.1",
-            bridge.local_base,
-            Some((bridge, located.host_cert_der)),
+            tunnel.local_base,
+            Some((tunnel, located.host_cert_der)),
         );
     }
 
@@ -1182,9 +1181,7 @@ fn build_snapshot(inner: &ClientInner) -> ClientSnapshot {
         }
     }
     let failed = session.phase == ClientSessionPhase::Failed;
-    session.needs_pair_code = failed
-        && crate::bundle::LEGACY_BRIDGE_ENABLED
-        && matches!(inner.retry, Some(Retry::EnterNewCode));
+    session.needs_pair_code = failed && matches!(inner.retry, Some(Retry::EnterNewCode));
     session.can_retry = failed && matches!(inner.retry, Some(Retry::Connect(_)));
     ClientSnapshot {
         device_name: inner.device_name.clone(),
@@ -1192,11 +1189,7 @@ fn build_snapshot(inner: &ClientInner) -> ClientSnapshot {
         discovered,
         paired,
         session,
-        turn: inner
-            .turn
-            .as_ref()
-            .map(PersonalTurnConfig::to_public)
-            .unwrap_or_default(),
+        turn: inner.turn.clone(),
         stream_settings: inner.stream_settings.clone(),
     }
 }
@@ -1249,6 +1242,44 @@ fn now_unix() -> u64 {
 #[cfg(test)]
 mod routing_tests {
     use super::*;
+
+    #[test]
+    fn unreadable_relay_policy_stops_both_code_and_saved_connections_before_any_probe() {
+        let root = std::env::temp_dir().join(format!("flashlink-policy-{}", random_hex(8).unwrap()));
+        let path = root.join("Client").join(turn::TURN_FILE);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, "{").unwrap();
+        let (tx, rx) = mpsc::channel();
+        let manager = ClientManager::new(root.join("DemoHost"), None, move || {
+            let _ = tx.send(());
+        });
+        assert!(manager.snapshot().turn.configured);
+        let check = |action| {
+            manager.dispatch(action);
+            loop {
+                rx.recv_timeout(Duration::from_secs(5)).unwrap();
+                let session = manager.snapshot().session;
+                if session.phase == ClientSessionPhase::Failed {
+                    assert_eq!(session.failure_category, FailureCategory::ConnectionSetupFailed);
+                    assert!(session.error_message.unwrap().contains("重新保存或清除"));
+                    assert!(session.route.is_none());
+                    break;
+                }
+            }
+        };
+        check(ClientAction::PairWanCode(OneTimeCode::new("ABCD2345".into())));
+        assert!(!manager.client_dir.join(identity::IDENTITY_FILE).exists());
+        manager.clear_personal_turn().unwrap();
+        assert!(!manager.snapshot().turn.configured);
+        manager.save_personal_turn("relay.example.org", "test", Some("pw"), true, true).unwrap();
+        assert!(manager.snapshot().turn.relay_only);
+        // Losing a policy field while running must not default to direct.
+        let mut saved: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        saved.as_object_mut().unwrap().remove("relay_only");
+        std::fs::write(&path, saved.to_string()).unwrap();
+        check(ClientAction::Connect(Target::Paired { id: "pc".into() }));
+        std::fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn only_presented_direct_quic_with_a_backup_can_report_degradation() {
@@ -1313,7 +1344,7 @@ mod routing_tests {
     }
 
     #[test]
-    fn wan_code_retry_requires_a_bridge_and_commit_only_retries_the_saved_id() {
+    fn wan_code_retry_requires_new_input_and_commit_only_retries_the_saved_id() {
         let root = std::env::temp_dir().join(format!("flashlink-code-{}", random_hex(8).unwrap()));
         let (tx, rx) = mpsc::channel();
         let manager = ClientManager::new(root.join("DemoHost"), None, move || {
@@ -1333,16 +1364,7 @@ mod routing_tests {
         };
         let failed = wait_for_failure();
         assert!(!failed.can_retry);
-        if crate::bundle::LEGACY_BRIDGE_ENABLED {
-            assert!(failed.needs_pair_code);
-        } else {
-            assert!(!failed.needs_pair_code);
-            assert!(failed
-                .error_message
-                .as_deref()
-                .unwrap()
-                .contains("局域网配对"));
-        }
+        assert!(failed.needs_pair_code);
         assert!(!serde_json::to_string(&failed).unwrap().contains("ABCD2345"));
         manager.retry(None);
         assert_eq!(manager.snapshot().session, failed);

@@ -13,6 +13,7 @@ use tokio::sync::oneshot;
 pub(crate) type Reply = Result<Option<Bytes>, StatusCode>;
 
 struct Host {
+    audio: bool,
     base: u16,
     registration: Operation,
     clients: BTreeSet<String>,
@@ -276,6 +277,9 @@ impl Directory {
             if host.registration == Operation::PollQuicOnly {
                 response["pairedQuicOnlyV1"] = true.into();
             }
+            if host.audio {
+                response["pairedQuicAudioV1"] = true.into();
+            }
             if host.registration.supports_client_turn() {
                 response["relaySupported"] = true.into();
                 response["clientTurnSupported"] = true.into();
@@ -394,12 +398,21 @@ impl Directory {
     }
 
     fn poll(&mut self, op: Operation, message: Envelope, now: Instant, unix: u64) -> Reply {
-        let (base, clients) = roster(&message.data, self.limits.max_clients_per_host)?;
+        let audio_roster = message
+            .data
+            .rsplit_once('\n')
+            .filter(|(_, flag)| op.supports_quic_relay() && *flag == ice::AUDIO_CAPABILITY);
+        let audio = audio_roster.is_some();
+        let data = audio_roster.map_or(message.data.as_str(), |(data, _)| data);
+        let (base, clients) = roster(data, self.limits.max_clients_per_host)?;
         let previous = self.hosts.get(&message.host);
         if let Some(host) = previous {
             if message.time < host.signed_at
                 || (message.time == host.signed_at
-                    && (host.clients != clients || host.base != base || host.registration != op))
+                    && (host.clients != clients
+                        || host.base != base
+                        || host.registration != op
+                        || host.audio != audio))
             {
                 return Err(StatusCode::CONFLICT);
             }
@@ -428,6 +441,7 @@ impl Directory {
             message.host.clone(),
             Host {
                 base,
+                audio,
                 registration: op,
                 clients,
                 signed_at: message.time,

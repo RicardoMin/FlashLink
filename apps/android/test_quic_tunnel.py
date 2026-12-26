@@ -21,6 +21,10 @@ Use --compat-mode with --legacy-bridge or --compare-ice to test an explicitly
 selected bridge on a host supporting both transports.
 Use --silent-bridge with a local private IPv4 address and wan_bridge to drop
 all signed direct ICE checks, with no TURN configured.
+Use --surround 1320 with --ice or --turn for 7.1 audio echoes, or with
+--legacy-service against an ICE coordinator without audio fragmentation.
+Add --pair-code to exercise cancellation, code rotation, the pinned consent
+sidecar, then simulate authorization by registering the emulator certificate.
 Use --legacy-service with wan_bridge and a pre-QUIC coordinator binary to
 check the default on a dual-capable host behind an old self-hosted service.
 For --live-heartbeats use an API 29+ emulator and a pre-ALPN QUIC host.
@@ -220,6 +224,29 @@ def silent_answer(fixture, service, sink, base):
     return offer["session"][:12]
 
 
+def pair_codes(listener, host, events):
+    # No code or credential in adb arguments, output, or logs.
+    with listener.accept()[0] as control:
+        control.settimeout(90)
+        for action, request, response in [(b"C", "close-pair", "pair closed"), (b"A", "authorize", "registered")]:
+            host.stdin.write("pair\n")
+            host.stdin.flush()
+            match = re.fullmatch(r"pair ([A-Z2-9]{8})", next(events))
+            if not match:
+                raise AssertionError("host did not return a fresh one-time code")
+            control.sendall(match[1].encode("ascii"))
+            if control.recv(1) != action:
+                raise AssertionError("client did not confirm pairing route")
+            host.stdin.write(request + "\n")
+            host.stdin.flush()
+            if next(events) != response:
+                raise AssertionError("host did not apply pairing lifecycle change")
+            control.sendall(b"1")
+            # Keep the emulator's loopback proxy alive until the last byte is received.
+            if control.recv(1) != b"1":
+                raise AssertionError("client did not receive host status")
+
+
 def exercise(adb, args, folder, offset=0, packet_size=None, live=None):
     if args.check_live and args.ice:
         live = "persistent"
@@ -267,12 +294,13 @@ def exercise(adb, args, folder, offset=0, packet_size=None, live=None):
             # an automatic QUIC connection. Only bridge marks its actual use.
             bridge = args.fallback_bridge or args.legacy_bridge
             if args.compat_mode or args.legacy_service or args.silent_bridge:
-                command.extend([(bridge or args.compare_ice).resolve(strict=True), str(stun), "compat"])
+                command.extend([(bridge or args.compare_ice).resolve(strict=True), str(stun),
+                                "pair-compat" if args.pair_code else "compat"])
             elif bridge:
-                host_mode = "fallback" if args.fallback_bridge else "legacy"
+                host_mode = "fallback" if args.fallback_bridge else "pair-legacy" if args.pair_code else "legacy"
                 command.extend([bridge.resolve(strict=True), str(stun), host_mode])
             elif args.ice:
-                command.extend(["--ice", str(stun)])
+                command.extend(["--pair-ice" if args.pair_code else "--ice", str(stun)])
                 if args.mixed:
                     command.append(str(alternate))
             host_cmd = command
@@ -286,7 +314,15 @@ def exercise(adb, args, folder, offset=0, packet_size=None, live=None):
             with ExitStack() as rooms:
                 previous_ids = set()
                 previous_trace = ""
-                if silent:
+                if args.pair_code:
+                    windows, events = rooms.enter_context(process(host_cmd))
+                    if next(events) != "listening":
+                        raise RuntimeError("Unpaired host did not start")
+                    listener = rooms.enter_context(socket.socket())
+                    listener.bind(("127.0.0.1", 0))
+                    listener.listen(1)
+                    listener.settimeout(30)
+                elif silent:
                     sink = rooms.enter_context(socket.socket(socket.AF_INET, socket.SOCK_DGRAM))
                     sink.bind((args.silent_bridge[0] if args.silent_bridge else ip, 0))
                     silent.port, silent.now = port, int(time.time()) - 3
@@ -298,7 +334,7 @@ def exercise(adb, args, folder, offset=0, packet_size=None, live=None):
                 if offset:
                     time.sleep(offset)
                 modes = [("badpin", "rejected")]
-                if turn_args and not args.mixed:
+                if turn_args and not args.mixed and not args.pair_code:
                     modes.append(("unsupported" if bridge else "badturn", "rejected"))
                 if args.silent_bridge:
                     modes.append(("ice_silent", "bridge"))
@@ -308,9 +344,11 @@ def exercise(adb, args, folder, offset=0, packet_size=None, live=None):
                     modes.append(("mixed", "revoked"))
                 else:
                     modes.append(("turn" if turn_args else "ice" if args.ice else "direct", "revoked"))
-                if args.legacy_bridge and not turn_args and not (args.compat_mode or args.silent_bridge):
+                if (args.legacy_bridge and not turn_args and not (args.compat_mode or args.silent_bridge)
+                        and not (args.legacy_service and args.surround)):
                     # Run this negative case after timing the connection. Forced ICE
-                    # must stop without creating a second room on an old host.
+                    # must stop on an old host. The pre-audio service can still
+                    # negotiate ICE with a stereo client.
                     modes.append(("unsupported", "rejected"))
                 for mode, expected in modes:
                     command = [*runner, mode, "-e", "port", device, "-e", "quic", str(quic), "-e", "base",
@@ -333,8 +371,19 @@ def exercise(adb, args, folder, offset=0, packet_size=None, live=None):
                         command.extend(["-e", "compatMode", "1"])
                     if live and expected == "revoked":
                         command.extend(["-e", "live", live])
+                    pairing = args.pair_code and expected in ("revoked", "bridge")
+                    if pairing:
+                        command.extend(["-e", "pairPort", str(listener.getsockname()[1])])
+                    if args.surround and expected in ("revoked", "bridge"):
+                        command.extend(["-e", "surround", str(args.surround)])
                     command.append(component)
                     with process(command) as (probe, lines):
+                        if pairing:
+                            try:
+                                pair_codes(listener, windows, events)
+                            except Exception:
+                                print([line for line in lines if line.startswith("INSTRUMENTATION_RESULT: error=")])
+                                raise
                         if silent and mode in ("mixed", "ice_silent"):
                             previous_ids.add(silent_answer(fixture, silent, sink, base))
                             if counts["requests"]:
@@ -343,6 +392,8 @@ def exercise(adb, args, folder, offset=0, packet_size=None, live=None):
                         seen = []
                         for line in lines:
                             seen.append(line)
+                            if line.startswith("INSTRUMENTATION_STATUS: pair="):
+                                print(line, flush=True)
                             if line == "INSTRUMENTATION_STATUS: cut=direct":
                                 if args.mixed != "direct_lost" or previous_ids or counts["requests"]:
                                     raise AssertionError("unexpected interruption or early allocation")
@@ -381,6 +432,18 @@ def exercise(adb, args, folder, offset=0, packet_size=None, live=None):
                 if windows.wait(timeout=10):
                     raise RuntimeError("Host did not exit cleanly")
                 trace = (folder / f"probe-{windows.pid}" / "wan-diagnostics.log").read_text(encoding="utf-8")
+                if args.pair_code:
+                    temporary = {line.split(" id=")[1].split()[0] for line in trace.splitlines()
+                                 if "event=pair_offer_verified" in line}
+                    if len(temporary) != 2 or (not bridge and "transport=bridge-v1" in trace):
+                        raise AssertionError("expected two independent pairing rooms")
+                    if not bridge:
+                        pair_path = "personal_turn" if turn_args else "ice_direct"
+                        if any(f" id={room} event=bridge_ready path={pair_path} transport=quic-v2" not in trace
+                               for room in temporary):
+                            raise AssertionError("pairing room did not use the requested QUIC path")
+                    trace = "\n".join(line for line in trace.splitlines()
+                                      if not any(f" id={room} " in line for room in temporary))
                 ids = {line.split(" id=")[1].split()[0] for line in trace.splitlines() if "offer_verified" in line}
                 switched = bool(silent) or args.mixed in ("direct_degraded", "direct_lost")
                 if ids & previous_ids or len(ids | previous_ids) != (2 if args.fallback_bridge or switched else 1):
@@ -533,6 +596,10 @@ def main():
                         help="use the paired automatic setting with signed ICE or a legacy bridge")
     parser.add_argument("--check-live", action="store_true",
                         help="check persistent heartbeats in the final ICE or personal TURN room")
+    parser.add_argument("--pair-code", action="store_true",
+                        help="exercise cancellation, fresh code, sidecar and a separate paired room")
+    parser.add_argument("--surround", type=int, choices=(1308, 1320, 1400),
+                        help="select 7.1 audio and check 100 large audio packet echoes")
     parser.add_argument("--compat-mode", action="store_true",
                         help="use explicit compatibility mode on a dual-capable host with --legacy-bridge or --compare-ice")
     bridge = parser.add_mutually_exclusive_group()
@@ -549,7 +616,7 @@ def main():
                         help="drop all initial ICE checks and require one new bridge room without TURN")
     bridge.add_argument("--legacy-bridge", type=Path, help="use this local wan_bridge with no QUIC registration")
     bridge.add_argument("--legacy-service", type=Path, metavar="WAN_BRIDGE",
-                        help="expect the bridge on a dual-capable host with a pre-QUIC coordinator")
+                        help="expect the bridge on a dual-capable host with an older coordinator")
     bridge.add_argument("--live-heartbeats", type=Path, metavar="OLD_HOST",
                         help="compare paired heartbeat reuse with a host lacking the live ALPN")
     bridge.add_argument("--compare-ice", type=Path, help="alternate --ice and --legacy-bridge with this wan_bridge")
@@ -567,6 +634,10 @@ def main():
                         help="run one --compare-wait pair per extra delay after registration, skip mixed versions")
     args = parser.parse_args()
     args.mixed = None
+    if args.pair_code or args.surround:
+        if not (args.ice or args.turn or args.legacy_service or args.legacy_bridge) or args.compat_mode:
+            parser.error("choose --ice, --turn, --legacy-service or --legacy-bridge with automatic transport")
+        args.auto_route = True
     if args.check_quic_only_host and not args.ice:
         parser.error("--check-quic-only-host requires --ice")
     if args.ipv6_turn and not args.turn:
@@ -577,7 +648,7 @@ def main():
         parser.error("--check-live requires --ice, --turn, --mixed-turn, --compare-turn or --compare-mixed")
     if args.compat_mode and (args.auto_route or not (args.legacy_bridge or args.compare_ice)):
         parser.error("--compat-mode requires --legacy-bridge or --compare-ice without --auto-route")
-    if args.auto_route and not (args.ice or args.legacy_bridge or args.compare_ice or args.compare_turn or args.compare_mixed):
+    if args.auto_route and not (args.ice or args.legacy_bridge or args.legacy_service or args.compare_ice or args.compare_turn or args.compare_mixed):
         parser.error("--auto-route requires --ice, --turn, --mixed-turn, --legacy-bridge or a bridge comparison")
     if args.silent_bridge:
         try:

@@ -11,6 +11,8 @@ import java.util.function.Function;
 /** Direct UDP uses an explicitly saved address. ICE uses the authenticated native agent only. */
 final class FlashLinkQuicDescription {
     static final String OFFER = "FlashLink-QUIC/1 offer quic-v2 direct";
+    static final String PAIR_MARKER = "pair-quic-v1\n";
+    enum PairTransport { QUIC, BRIDGE, UNAVAILABLE }
     enum Wire {
         DIRECT("paired-transport-v2", "pairedTransportV2", "direct_udp"),
         ICE("paired-quic-ice-v1", "pairedQuicIceV1", "ice_direct"),
@@ -68,9 +70,23 @@ final class FlashLinkQuicDescription {
         boolean turn = optionalFlag(field.apply(Wire.TURN.flag));
         boolean relay = hostRelay(field.apply("clientTurnSupported"), field.apply("relaySupported"));
         boolean only = optionalFlag(field.apply("pairedQuicOnlyV1"));
-        if (only && !(ice && turn && relay))
-            throw new IllegalArgumentException("Incomplete QUIC-only host capabilities");
+        boolean audio = optionalFlag(field.apply("pairedQuicAudioV1"));
+        if ((only || audio) && !(ice && turn && relay))
+            throw new IllegalArgumentException("Incomplete QUIC host capabilities");
         return only;
+    }
+
+    // A single-use code allows exactly one offer. Select before gathering;
+    // an unsuccessful QUIC attempt cannot be retried as SDP.
+    static PairTransport pairing(Function<String, Object> field, boolean nativeIce, boolean bridge,
+                                 boolean compatibility) {
+        boolean quic = optionalFlag(field.apply("pairQuicV1"));
+        boolean only = optionalFlag(field.apply("pairQuicOnlyV1"));
+        boolean turn = hostRelay(field.apply("clientTurnSupported"), field.apply("relaySupported"));
+        if ((only && !quic) || (quic && !turn))
+            throw new IllegalArgumentException("Incomplete pairing capabilities");
+        if (nativeIce && quic && !compatibility) return PairTransport.QUIC;
+        return bridge && !only ? PairTransport.BRIDGE : PairTransport.UNAVAILABLE;
     }
 
     static String endpoint(InetSocketAddress known) {
@@ -115,6 +131,11 @@ final class FlashLinkQuicDescription {
     static void checkAnswer(String answer, String offerHash, String endpoint, int base) {
         String expected = "FlashLink-QUIC/1 answer quic-v2 direct " + offerHash + " " + endpoint + " " + base;
         if (!expected.equals(answer)) throw new IllegalArgumentException("Mismatched signed QUIC answer");
+    }
+
+    static void checkPairAnswer(String answer, String offerHash, int base, Wire wire) {
+        if (!answer.startsWith(PAIR_MARKER)) throw new IllegalArgumentException("Expected pairing answer");
+        checkIceAnswer(answer.substring(PAIR_MARKER.length()), offerHash, base, wire);
     }
 
     // Check the signed transcript binding here. Native code parses the complete

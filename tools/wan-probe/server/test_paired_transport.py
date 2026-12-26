@@ -86,9 +86,10 @@ class Exchange:
         signer = self.host if not session or op in ("answer", "pair-answer") else self.client
         peer = self.client[0] if session else ""
         stamp = self.now + offset
-        body = f"FlashLink-WAN/2\n{op}\n{self.host[0]}\n{peer}\n{session}\n{stamp}\n{digest(data)}"
+        host = "0" * 64 if op == "pair-locate" else self.host[0]
+        body = f"FlashLink-WAN/2\n{op}\n{host}\n{peer}\n{session}\n{stamp}\n{digest(data)}"
         sig = subprocess.check_output(["openssl", "dgst", "-sha256", "-sign", signer[2]], input=body.encode())
-        return dict(op=op, host=self.host[0], client=peer, session=session, time=stamp, data=data,
+        return dict(op=op, host=host, client=peer, session=session, time=stamp, data=data,
                     cert=signer[1], sig=base64.b64encode(sig).decode())
 
     def request(self, method, path, expected, message=None, headers=None):
@@ -247,6 +248,59 @@ def quic_only(service, require_current):
     post(queued, 404)
     post(signed("offer", BRIDGE, secrets.token_hex(16)), 204)
     print("Signed QUIC-only registration, SDP withdrawal and dual-carrier restore OK")
+
+
+def pair_quic(service, require_current):
+    features = service.capabilities()
+    if "pair-quic-v1" not in features or "paired-quic-audio-v1" not in features:
+        if require_current:
+            raise AssertionError("missing temporary QUIC or audio capability")
+        return
+    signed, post = service.signed, service.post
+    session = secrets.token_hex(16)
+    original = service.roster
+    service.roster += "\npaired-quic-audio-v1"
+    service.poll(POLL_ONLY)
+    if post(signed("locate", "", session), 200).get("pairedQuicAudioV1") is not True:
+        raise AssertionError("missing signed audio capability")
+    service.roster = original
+    service.poll(POLL_RELAY)
+    if "pairedQuicAudioV1" in post(signed("locate", "", session), 200):
+        raise AssertionError("stale audio capability")
+    for seq, (code, desc, mode) in enumerate((("ABCD2345", ICE, "only"),
+                                              ("ABCD2346", RELAY, "dual")), 1):
+        opening = f"47989\n{code}\nTest PC\nturn\n{seq}\nquic={mode}"
+        post(signed("pair-open", opening), 204)
+        token = secrets.token_hex(16)
+        location = post(signed("pair-locate", code, token), 200)
+        if (location.get("pairQuicV1") is not True or
+                location.get("pairQuicOnlyV1", False) is not (mode == "only")):
+            raise AssertionError("incorrect temporary transport")
+        post(signed("pair-open", opening.replace("47989", "47990")), 409)
+        if mode == "only":
+            post(signed("pair-offer", code + "\n" + SDP, token), 400)
+        post(signed("pair-offer", code + "\n" + desc, token), 400)
+        data = f"{code}\npair-quic-v1\n{desc}"
+        post(signed("offer", data, token), 400)
+        proposal = signed("pair-offer", data, token)
+        post(dict(proposal, data=data.replace("45000", "45001").replace("51000", "51001")), 401)
+        post(proposal, 204)
+        post(proposal, 204)
+        post(signed("pair-offer", data, secrets.token_hex(16)), 404)
+        if post(signed("pair-open", opening), 200) != proposal:
+            raise AssertionError("offer delivery")
+        raw = ice_answer(desc)
+        reply = "pair-quic-v1\n" + raw.replace(digest(desc), digest(data))
+        for wrong in (SDP, raw, "pair-quic-v1\n" + raw, reply.replace("47989", "47990")):
+            post(signed("pair-answer", wrong, token), 400)
+        answer = signed("pair-answer", reply, token)
+        post(answer, 204)
+        if post(signed("pair-read", "", token), 200) != answer:
+            raise AssertionError("answer delivery")
+        post(signed("pair-close", code), 204)
+        post(signed("pair-read", "", token), 404)
+        post(signed("pair-open", opening), 410)
+    print("Scoped QUIC pairing, replay, closure, TURN and audio capability OK")
 
 
 def boundaries(service, require_current):
@@ -537,7 +591,7 @@ def run_case(binary, check, require_current):
 def run(binary, require_current=False):
     # The 25 signed peer combinations and negative cases together exceed
     # the per-source request budget. Keep the production limits intact.
-    for check in (peer_matrix, quic_only, boundaries):
+    for check in (peer_matrix, quic_only, pair_quic, boundaries):
         run_case(binary, check, require_current)
 
 

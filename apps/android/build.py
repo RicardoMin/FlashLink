@@ -368,9 +368,9 @@ def main():
     parser.add_argument("--wan-config", type=Path, metavar="FILE",
                         help="Embed a separate coordinator and STUN configuration in an --output build.")
     parser.add_argument("--quic-ice", action=argparse.BooleanOptionalAction, default=True,
-                        help="Include the paired QUIC adapter (default).")
+                        help="Include the QUIC adapter (default).")
     parser.add_argument("--no-legacy-bridge", action="store_true",
-                        help="Build a debug APK for paired QUIC without the compatibility bridge.")
+                        help="Build a debug APK for QUIC pairing and streaming without the compatibility bridge.")
     args = parser.parse_args()
     if args.no_legacy_bridge and (args.release or args.sign_verification_apk or not args.quic_ice):
         parser.error("--no-legacy-bridge requires a debug build with --quic-ice.")

@@ -26,6 +26,8 @@ pub const SERVER_CAPABILITIES: &[&str] = &[
     ice::CAPABILITY,
     ice::TURN_CAPABILITY,
     ice::ONLY_CAPABILITY,
+    ice::PAIR_CAPABILITY,
+    ice::AUDIO_CAPABILITY,
 ];
 pub const PAIR_CODE_ALPHABET: &[u8] = b"23456789ABCDEFGHJKLMNPQRSTUVWXYZ";
 pub const PAIR_CODE_LEN: usize = 8;

@@ -10,6 +10,8 @@ pub const CAPABILITY: &str = "paired-quic-ice-v1";
 pub const TURN_CAPABILITY: &str = "paired-quic-ice-turn-v1";
 /// An ICE + personal TURN host that cannot accept compatibility SDP.
 pub const ONLY_CAPABILITY: &str = "paired-quic-only-v1";
+pub const PAIR_CAPABILITY: &str = "pair-quic-v1";
+pub const AUDIO_CAPABILITY: &str = "paired-quic-audio-v1";
 pub const MAX_CANDIDATES: usize = 16;
 const OFFER: &str = "FlashLink-QUIC/1 offer quic-v2 ice-udp\r\n";
 const ANSWER: &str = "FlashLink-QUIC/1 answer quic-v2 ice-udp ";
@@ -165,6 +167,16 @@ fn answer_header(
     description: &str,
     base: u16,
 ) -> Result<String, &'static str> {
+    bound_header(route, offer_data, description, base, offer_data)
+}
+
+fn bound_header(
+    route: Route,
+    offer_data: &str,
+    description: &str,
+    base: u16,
+    signed_data: &str,
+) -> Result<String, &'static str> {
     let (host_pwd, host_addrs) = parse(description)?;
     let (prefix, client_pwd) = match route {
         Route::Direct => (ANSWER, parse(offer_data.strip_prefix(OFFER).ok_or(BAD)?)?.0),
@@ -183,7 +195,7 @@ fn answer_header(
     }
     Ok(format!(
         "{prefix}{} {base}\r\n",
-        fingerprint(offer_data.as_bytes())
+        fingerprint(signed_data.as_bytes())
     ))
 }
 
@@ -219,6 +231,55 @@ pub fn parse_turn_answer<'a>(
     let (_, description) = data.split_once("\r\n").ok_or(BAD)?;
     let header = answer_header(Route::ClientRelay, offer_data, description, base)?;
     data.strip_prefix(&header).ok_or(BAD)
+}
+
+/// Temporary pairing binds the code and purpose in addition to the entire
+/// ICE offer. A normal stream offer cannot be replayed as a pairing offer.
+pub fn pair_offer_data(code: &str, payload: &str) -> Result<String, &'static str> {
+    let data = format!("{code}\n{PAIR_CAPABILITY}\n{payload}");
+    parse_pair_offer(&data)?;
+    Ok(data)
+}
+
+/// Returns the canonical code, signed ICE description and client TURN policy.
+pub fn parse_pair_offer(data: &str) -> Result<(&str, &str, bool), &'static str> {
+    let (code, rest) = data.split_once('\n').ok_or(BAD)?;
+    if crate::normalize_pair_code(code).as_deref() != Some(code) {
+        return Err(BAD);
+    }
+    let (mode, payload) = rest.split_once('\n').ok_or(BAD)?;
+    if mode != PAIR_CAPABILITY {
+        return Err(BAD);
+    }
+    if let Ok(d) = parse_offer(payload) {
+        Ok((code, d, false))
+    } else {
+        Ok((code, parse_turn_offer(payload)?, true))
+    }
+}
+
+pub fn pair_answer_data(offer: &str, description: &str, base: u16) -> Result<String, &'static str> {
+    let (_, _, turn) = parse_pair_offer(offer)?;
+    let payload = offer.splitn(3, '\n').nth(2).ok_or(BAD)?;
+    let route = if turn {
+        Route::ClientRelay
+    } else {
+        Route::Direct
+    };
+    let header = bound_header(route, payload, description, base, offer)?;
+    Ok(format!("{PAIR_CAPABILITY}\n{header}{description}"))
+}
+
+pub fn parse_pair_answer<'a>(
+    offer: &str,
+    answer: &'a str,
+    base: u16,
+) -> Result<&'a str, &'static str> {
+    let (_, description) = answer.split_once("\r\n").ok_or(BAD)?;
+    if pair_answer_data(offer, description, base)? != answer {
+        return Err(BAD);
+    }
+    Ok(description)
 }
 
 #[cfg(test)]

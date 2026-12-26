@@ -168,16 +168,40 @@ fn bind_client_udp_routes(base_port: u16, buf_size: usize) -> io::Result<[Arc<Ud
     Ok(sockets.try_into().expect("exactly 3 UDP routes"))
 }
 
-fn bind_client_tcp_listeners(base_port: u16) -> io::Result<[TcpListener; 3]> {
+// HTTP exists only in the temporary pairing dialect. Both endpoints construct
+// their allowlist from the authenticated transcript, never a caller preference.
+const PAIR_HTTP: [u8; 2] = [WIRE_VERSION, 3];
+type TcpRoutes = [([u8; 2], u16); 3];
+
+fn tcp_routes(base: u16, sidecar: u16, pairing: bool) -> TcpRoutes {
+    [
+        (TcpRoute::Session.encode_header(), sidecar),
+        (TcpRoute::Https.encode_header(), TcpRoute::Https.port(base)),
+        if pairing {
+            (PAIR_HTTP, base)
+        } else {
+            (TcpRoute::Rtsp.encode_header(), TcpRoute::Rtsp.port(base))
+        },
+    ]
+}
+
+fn host_target(routes: &TcpRoutes, header: [u8; 2], allow_http: bool) -> Option<u16> {
+    if header == PAIR_HTTP && !allow_http {
+        return None;
+    }
+    routes
+        .iter()
+        .find(|(allowed, _)| *allowed == header)
+        .map(|(_, port)| *port)
+}
+
+fn bind_client_tcp_listeners(routes: &TcpRoutes) -> io::Result<[TcpListener; 3]> {
     let mut listeners = Vec::with_capacity(3);
-    for route in TcpRoute::ALL {
+    for &(_, port) in routes {
         let sock = TcpSocket::new_v4()?;
         #[cfg(not(windows))]
         sock.set_reuseaddr(true)?;
-        sock.bind(SocketAddr::V4(SocketAddrV4::new(
-            Ipv4Addr::LOCALHOST,
-            route.port(base_port),
-        )))?;
+        sock.bind(SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, port)))?;
         listeners.push(sock.listen(32)?);
     }
     Ok(listeners.try_into().expect("exactly 3 TCP routes"))
@@ -327,6 +351,8 @@ fn spawn_datagram_tx_scheduler(
         let mut pacer = crate::pacing::VideoPacer::new(Instant::now());
         let mut control: Option<QueuedDatagram> = None;
         let mut audio: Option<QueuedDatagram> = None;
+        let mut audio_parts =
+            crate::audio::Sender::new(crate::auth::audio_fragments_negotiated(&conn));
         let mut video: Option<QueuedDatagram> = None;
         loop {
             let pending = control
@@ -346,6 +372,7 @@ fn spawn_datagram_tx_scheduler(
                 pkt = audio_rx.recv(), if control.is_none() && audio.is_none() => {
                     let Some(pkt) = pkt else { break };
                     telemetry.audio.observe_depth(1 + audio_rx.len());
+                    audio_parts.prepare(&pkt.packet, conn.max_datagram_size());
                     audio = Some(pkt);
                 }
                 pkt = next_video(&mut video_rx, &telemetry), if pending.is_none() => {
@@ -355,7 +382,7 @@ fn spawn_datagram_tx_scheduler(
                 }
                 result = async {
                     let (route, item) = pending.unwrap();
-                    let packet = &item.packet;
+                    let packet = audio_parts.packet(route, &item.packet);
                     let send = conn.send_datagram_wait(packet.clone());
                     if route == UdpRoute::Video {
                         let budget = pacer.queue_age(tuning.video_max_queue_age, Instant::now());
@@ -372,6 +399,10 @@ fn spawn_datagram_tx_scheduler(
                     let counters = telemetry.route(route);
                     match result {
                         Some(Ok(())) => {
+                            if route == UdpRoute::Audio && audio_parts.advance() {
+                                // Poll control traffic before sending the second part.
+                                continue;
+                            }
                             counters.observe_wait(item.enqueued_at.elapsed());
                             if route == UdpRoute::Video {
                                 pacer.on_sent(&conn, packet.len());
@@ -536,12 +567,18 @@ impl HostBridge {
             ));
         }
         let local_addr = endpoint.local_addr()?;
-        let (udp_routes, loopback_source) = bind_host_udp_routes(
-            config.base_port,
-            config.tuning.host_loopback_source,
-            config.tuning.loopback_udp_buf_size,
-        )
-        .await?;
+        let pairing = admission.as_ref().is_some_and(|a| a.session.is_pairing());
+        let (udp_routes, loopback_source) = if pairing {
+            (None, config.tuning.host_loopback_source)
+        } else {
+            let (sockets, source) = bind_host_udp_routes(
+                config.base_port,
+                config.tuning.host_loopback_source,
+                config.tuning.loopback_udp_buf_size,
+            )
+            .await?;
+            (Some(sockets), source)
+        };
         if config.tuning.require_host_loopback_source
             && loopback_source != config.tuning.host_loopback_source
         {
@@ -700,7 +737,7 @@ async fn admit_peer(
 
 struct HostWorker {
     endpoint: quinn::Endpoint,
-    udp_routes: [Arc<UdpSocket>; 3],
+    udp_routes: Option<[Arc<UdpSocket>; 3]>,
     loopback_source: Ipv4Addr,
     config: HostBridgeConfig,
     telemetry: Arc<Telemetry>,
@@ -708,35 +745,13 @@ struct HostWorker {
     admission: Option<Admission>,
 }
 
-async fn run_host_loop(
-    worker: HostWorker,
-    mut shutdown: watch::Receiver<bool>,
-) -> Result<(), TunnelError> {
-    let HostWorker {
-        endpoint,
-        udp_routes,
-        loopback_source,
-        config,
-        telemetry,
-        active_conn,
-        mut admission,
-    } = worker;
-    let conn = tokio::select! {
-        biased;
-        _ = shutdown.changed() => return Ok(()),
-        res = admit_peer(&endpoint, &mut admission) => res?,
-    };
-    if admission.is_some() {
-        // The only stream advertised during admission is BIND. Grant the
-        // normal flow budget only after the transcript and permit match.
-        conn.set_max_concurrent_bi_streams(config.tuning.streaming_bidi_limit());
-    }
-
-    {
-        let mut slot = active_conn.write().expect("conn lock poisoned");
-        *slot = Some(conn.clone());
-    }
-
+fn spawn_host_datagrams(
+    udp_routes: [Arc<UdpSocket>; 3],
+    config: &HostBridgeConfig,
+    conn: &quinn::Connection,
+    telemetry: &Arc<Telemetry>,
+    shutdown: &watch::Receiver<bool>,
+) -> impl Iterator<Item = JoinHandle<()>> {
     let queues = PriorityQueues::new(&config.tuning);
     let tx_handles = [
         spawn_host_video_reader(udp_routes[0].clone(), queues.video_tx, shutdown.clone()),
@@ -771,6 +786,8 @@ async fn run_host_loop(
     let rx_tel = telemetry.clone();
     let mut rx_shutdown = shutdown.clone();
     let rx_handle = tokio::spawn(async move {
+        let mut decoder =
+            crate::audio::Decoder::new(crate::auth::audio_fragments_negotiated(&rx_conn));
         loop {
             tokio::select! {
                 changed = rx_shutdown.changed() => {
@@ -780,23 +797,62 @@ async fn run_host_loop(
                 }
                 dgram = rx_conn.read_datagram() => {
                     let Ok(bytes) = dgram else { break; };
-                    if bytes.len() < 2 || bytes.len() > MAX_UDP_DATAGRAM + 1 {
-                        rx_tel.unknown_datagrams.fetch_add(1, Ordering::Relaxed);
-                        continue;
-                    }
-                    let Some(route) = UdpRoute::from_wire(bytes[0]) else {
-                        rx_tel.unknown_datagrams.fetch_add(1, Ordering::Relaxed);
-                        continue;
+                    let (route, payload) = match decoder.decode(bytes) {
+                        Ok(Some(packet)) => packet,
+                        Ok(None) => continue,
+                        Err(()) => {
+                            rx_tel.unknown_datagrams.fetch_add(1, Ordering::Relaxed);
+                            continue;
+                        }
                     };
-                    let payload = &bytes[1..];
                     let counters = rx_tel.route(route);
                     counters.recv_packets.fetch_add(1, Ordering::Relaxed);
                     counters.recv_bytes.fetch_add(payload.len() as u64, Ordering::Relaxed);
-                    let _ = rx_routes[route as usize].send(payload).await;
+                    let _ = rx_routes[route as usize].send(&payload).await;
                 }
             }
         }
     });
+
+    tx_handles.into_iter().chain([sched_handle, rx_handle])
+}
+
+async fn run_host_loop(
+    worker: HostWorker,
+    mut shutdown: watch::Receiver<bool>,
+) -> Result<(), TunnelError> {
+    let HostWorker {
+        endpoint,
+        udp_routes,
+        loopback_source,
+        config,
+        telemetry,
+        active_conn,
+        mut admission,
+    } = worker;
+    let conn = tokio::select! {
+        biased;
+        _ = shutdown.changed() => return Ok(()),
+        res = admit_peer(&endpoint, &mut admission) => res?,
+    };
+    if admission.is_some() {
+        // The only stream advertised during admission is BIND. Grant the
+        // normal flow budget only after the transcript and permit match.
+        conn.set_max_concurrent_bi_streams(config.tuning.streaming_bidi_limit());
+    }
+
+    {
+        let mut slot = active_conn.write().expect("conn lock poisoned");
+        *slot = Some(conn.clone());
+    }
+
+    let pairing = admission.as_ref().is_some_and(|a| a.session.is_pairing());
+    let allow_http = admission
+        .as_ref()
+        .is_some_and(|a| a.session.permits_pair_http());
+    let routes = tcp_routes(config.base_port, config.sidecar_port, pairing);
+    let datagrams = udp_routes
+        .map(|sockets| spawn_host_datagrams(sockets, &config, &conn, &telemetry, &shutdown));
 
     // The benchmark protocol predates the authenticated BIND/READY exchange.
     if admission.is_none() {
@@ -840,24 +896,19 @@ async fn run_host_loop(
                 };
                 let flow_conn = conn.clone();
                 let tel = telemetry.clone();
-                let base_port = config.base_port;
-                let sidecar_port = config.sidecar_port;
                 flows.spawn(async move {
                     let _permit = permit;
                     let mut header = [0u8; 2];
                     let read_res = tokio::time::timeout(HEADER_READ_TIMEOUT, recv.read_exact(&mut header)).await;
-                    let Some(route) = read_res.ok().and_then(|r| r.ok()).and_then(|_| TcpRoute::decode_header(header)) else {
+                    let Some(target_port) = read_res.ok().and_then(|r| r.ok())
+                        .and_then(|_| host_target(&routes, header, allow_http)) else {
                         tel.tcp_streams_rejected.fetch_add(1, Ordering::Relaxed);
                         return;
                     };
-                    if route == TcpRoute::Session && send.set_priority(1).is_err() {
+                    if header == TcpRoute::Session.encode_header() && send.set_priority(1).is_err() {
                         tel.tcp_streams_rejected.fetch_add(1, Ordering::Relaxed);
                         return;
                     }
-                    let target_port = match route {
-                        TcpRoute::Session => sidecar_port,
-                        TcpRoute::Https | TcpRoute::Rtsp => route.port(base_port),
-                    };
                     let Ok(tcp) = connect_host_tcp(loopback_source, target_port).await else {
                         tel.tcp_streams_rejected.fetch_add(1, Ordering::Relaxed);
                         return;
@@ -870,7 +921,7 @@ async fn run_host_loop(
 
     conn.close(CLOSE_CODE_SHUTDOWN.into(), b"closed");
     flows.shutdown().await;
-    for task in tx_handles.into_iter().chain([sched_handle, rx_handle]) {
+    for task in datagrams.into_iter().flatten() {
         task.abort();
         let _ = task.await;
     }
@@ -1014,7 +1065,7 @@ impl ClientBridge {
             ));
         }
 
-        Self::forward(config, endpoint, connection, None)
+        Self::forward(config, endpoint, connection, None, false)
     }
 
     /// Connect using an authenticated direct-UDP transcript. Dropping this future
@@ -1140,29 +1191,31 @@ impl ClientBridge {
         )
         .await
         .map_err(|_| TunnelError::Timeout)??;
-        Self::forward(config, endpoint, connection, Some(size)).map_err(|_| TunnelError::Local)
+        Self::forward(
+            config,
+            endpoint,
+            connection,
+            Some(size),
+            session.is_pairing(),
+        )
+        .map_err(|_| TunnelError::Local)
     }
 
-    fn forward(
-        config: ClientBridgeConfig,
-        endpoint: quinn::Endpoint,
-        connection: quinn::Connection,
-        video_packet_size: Option<u16>,
-    ) -> io::Result<Self> {
-        let tcp_listeners = bind_client_tcp_listeners(config.base_port)?;
+    fn spawn_client_datagrams(
+        config: &ClientBridgeConfig,
+        connection: &quinn::Connection,
+        telemetry: &Arc<Telemetry>,
+        shutdown_rx: &watch::Receiver<bool>,
+        tasks: &mut Vec<JoinHandle<()>>,
+    ) -> io::Result<JoinHandle<()>> {
         let udp_routes =
             bind_client_udp_routes(config.base_port, config.tuning.loopback_udp_buf_size)?;
-
-        let telemetry = Arc::new(Telemetry::default());
-        let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let queues = PriorityQueues::new(&config.tuning);
         let peer_addrs: [Arc<RwLock<Option<SocketAddr>>>; 3] = [
             Arc::new(RwLock::new(None)),
             Arc::new(RwLock::new(None)),
             Arc::new(RwLock::new(None)),
         ];
-
-        let mut tasks = Vec::new();
 
         // Spawn UDP readers for Video, Control, Audio.
         {
@@ -1251,6 +1304,8 @@ impl ClientBridge {
             let tel = telemetry.clone();
             let mut sd = shutdown_rx.clone();
             tokio::spawn(async move {
+                let mut decoder =
+                    crate::audio::Decoder::new(crate::auth::audio_fragments_negotiated(&conn));
                 loop {
                     tokio::select! {
                         changed = sd.changed() => {
@@ -1260,22 +1315,21 @@ impl ClientBridge {
                         }
                         dgram = conn.read_datagram() => {
                             let Ok(bytes) = dgram else { break; };
-                            if bytes.len() < 2 || bytes.len() > MAX_UDP_DATAGRAM + 1 {
-                                tel.unknown_datagrams.fetch_add(1, Ordering::Relaxed);
-                                continue;
-                            }
-                            let Some(route) = UdpRoute::from_wire(bytes[0]) else {
-                                tel.unknown_datagrams.fetch_add(1, Ordering::Relaxed);
-                                continue;
+                            let (route, payload) = match decoder.decode(bytes) {
+                                Ok(Some(packet)) => packet,
+                                Ok(None) => continue,
+                                Err(()) => {
+                                    tel.unknown_datagrams.fetch_add(1, Ordering::Relaxed);
+                                    continue;
+                                }
                             };
                             let idx = route as usize;
                             let target = *peer_addrs[idx].read().expect("peer addr lock poisoned");
-                            let payload = &bytes[1..];
                             let counters = tel.route(route);
                             counters.recv_packets.fetch_add(1, Ordering::Relaxed);
                             counters.recv_bytes.fetch_add(payload.len() as u64, Ordering::Relaxed);
                             if let Some(addr) = target {
-                                let _ = udp_routes[idx].send_to(payload, addr).await;
+                                let _ = udp_routes[idx].send_to(&payload, addr).await;
                             }
                         }
                     }
@@ -1283,9 +1337,41 @@ impl ClientBridge {
             })
         };
 
-        // Event-driven TCP accept loops for Session (-8), Https (-5), Rtsp (+21).
+        Ok(rx_task)
+    }
+
+    fn forward(
+        config: ClientBridgeConfig,
+        endpoint: quinn::Endpoint,
+        connection: quinn::Connection,
+        video_packet_size: Option<u16>,
+        pairing: bool,
+    ) -> io::Result<Self> {
+        let routes = tcp_routes(
+            config.base_port,
+            TcpRoute::Session.port(config.base_port),
+            pairing,
+        );
+        let tcp_listeners = bind_client_tcp_listeners(&routes)?;
+        let video_packet_size = if pairing { None } else { video_packet_size };
+        let telemetry = Arc::new(Telemetry::default());
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let mut tasks = Vec::new();
+        let rx_task = if pairing {
+            None
+        } else {
+            Some(Self::spawn_client_datagrams(
+                &config,
+                &connection,
+                &telemetry,
+                &shutdown_rx,
+                &mut tasks,
+            )?)
+        };
+
+        // Only a paired stream has an RTSP listener.
         let permits = Arc::new(Semaphore::new(config.tuning.max_tcp_flows));
-        for (route, listener) in TcpRoute::ALL.into_iter().zip(tcp_listeners) {
+        for ((header, _), listener) in routes.into_iter().zip(tcp_listeners) {
             let conn = connection.clone();
             let permits = permits.clone();
             let tel = telemetry.clone();
@@ -1317,8 +1403,8 @@ impl ClientBridge {
                                 };
                                 // Prefer the room's sidecar over HTTPS/RTSP backlog. Set
                                 // priority on each send half before its first write.
-                                if (route == TcpRoute::Session && send.set_priority(1).is_err())
-                                    || send.write_all(&route.encode_header()).await.is_err()
+                                if (header == TcpRoute::Session.encode_header() && send.set_priority(1).is_err())
+                                    || send.write_all(&header).await.is_err()
                                 {
                                     tel.tcp_streams_rejected.fetch_add(1, Ordering::Relaxed);
                                     return;
@@ -1340,8 +1426,10 @@ impl ClientBridge {
             conn.closed().await;
             let _ = shutdown_tx.send(true);
             // The dispatcher may be blocked in a loopback send_to().
-            rx_task.abort();
-            let _ = rx_task.await;
+            if let Some(task) = rx_task {
+                task.abort();
+                let _ = task.await;
+            }
             for task in tasks {
                 let _ = task.await;
             }
@@ -1361,6 +1449,12 @@ impl ClientBridge {
     /// have an authenticated downlink budget (legacy peers retain 1024).
     pub fn video_packet_size(&self) -> Option<u16> {
         self.video_packet_size
+    }
+
+    /// The peer authenticated with the two-part audio DATAGRAM protocol.
+    pub fn supports_audio_fragments(&self) -> bool {
+        self.video_packet_size.is_some()
+            && crate::auth::audio_fragments_negotiated(&self.connection)
     }
 
     pub fn connection(&self) -> &quinn::Connection {
@@ -1405,6 +1499,33 @@ impl Drop for ClientBridge {
         // Workers keep Connection clones. Dropping our handle alone cannot
         // signal shutdown while an idle TCP flow is still alive.
         self.cancel();
+    }
+}
+
+#[cfg(test)]
+mod route_tests {
+    use super::*;
+
+    #[test]
+    fn a_remote_stream_header_cannot_expand_the_local_grant() {
+        let session = TcpRoute::Session.encode_header();
+        let https = TcpRoute::Https.encode_header();
+        let rtsp = TcpRoute::Rtsp.encode_header();
+        for (temporary, http) in [(true, true), (true, false), (false, false)] {
+            let routes = tcp_routes(47989, 41000, temporary);
+            for code in 0..=u8::MAX {
+                let header = [WIRE_VERSION, code];
+                let expected = match header {
+                    h if h == session => Some(41000),
+                    h if h == https => Some(47984),
+                    h if h == rtsp && !temporary => Some(48010),
+                    PAIR_HTTP if http => Some(47989),
+                    _ => None,
+                };
+                assert_eq!(host_target(&routes, header, http), expected);
+                assert_eq!(host_target(&routes, [0, code], http), None);
+            }
+        }
     }
 }
 
