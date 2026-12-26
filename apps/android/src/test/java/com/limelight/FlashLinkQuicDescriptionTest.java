@@ -47,11 +47,64 @@ public final class FlashLinkQuicDescriptionTest {
         rejects(() -> FlashLinkQuicDescription.hostQuicOnly(fields::get));
         fields.remove("pairedQuicOnlyV1");
         assert !FlashLinkQuicDescription.hostQuicOnly(fields::get);
+        fields.put("pairedQuicAudioV1", "true");
+        rejects(() -> FlashLinkQuicDescription.hostQuicOnly(fields::get));
+        fields.put("pairedQuicAudioV1", true);
+        assert !FlashLinkQuicDescription.hostQuicOnly(fields::get);
+        for (String key : required) {
+            fields.remove(key);
+            rejects(() -> FlashLinkQuicDescription.hostQuicOnly(fields::get));
+            fields.put(key, true);
+        }
         fields.put("relaySupported", "false");
         rejects(() -> FlashLinkQuicDescription.hostQuicOnly(fields::get));
     }
 
+    private static void pairing() {
+        HashMap<String, Object> fields = new HashMap<>();
+        for (boolean bridge : new boolean[] {true, false}) {
+            fields.clear();
+            assert FlashLinkQuicDescription.pairing(fields::get, true, bridge, false)
+                    == (bridge ? FlashLinkQuicDescription.PairTransport.BRIDGE
+                               : FlashLinkQuicDescription.PairTransport.UNAVAILABLE);
+            fields.put("pairQuicOnlyV1", true);
+            String[] flags = {"pairQuicV1", "clientTurnSupported", "relaySupported"};
+            for (String key : flags) {
+                rejects(() -> FlashLinkQuicDescription.pairing(fields::get, true, bridge, false));
+                fields.put(key, true);
+            }
+            assert FlashLinkQuicDescription.pairing(fields::get, true, bridge, false)
+                    == FlashLinkQuicDescription.PairTransport.QUIC;
+            assert FlashLinkQuicDescription.pairing(fields::get, false, bridge, false)
+                    == FlashLinkQuicDescription.PairTransport.UNAVAILABLE;
+            assert FlashLinkQuicDescription.pairing(fields::get, true, bridge, true)
+                    == FlashLinkQuicDescription.PairTransport.UNAVAILABLE;
+            fields.remove("pairQuicOnlyV1");
+            assert FlashLinkQuicDescription.pairing(fields::get, true, bridge, false)
+                    == FlashLinkQuicDescription.PairTransport.QUIC;
+            assert FlashLinkQuicDescription.pairing(fields::get, true, bridge, true)
+                    == (bridge ? FlashLinkQuicDescription.PairTransport.BRIDGE
+                               : FlashLinkQuicDescription.PairTransport.UNAVAILABLE);
+            for (String key : new String[]{"pairQuicOnlyV1", "pairQuicV1", "clientTurnSupported", "relaySupported"}) {
+                fields.put(key, "true");
+                rejects(() -> FlashLinkQuicDescription.pairing(fields::get, true, bridge, true));
+                fields.put(key, true);
+            }
+        }
+        for (Wire wire : new Wire[]{Wire.ICE, Wire.TURN}) {
+            String token = wire == Wire.TURN ? "ice-turn-udp" : "ice-udp";
+            String answer = "FlashLink-QUIC/1 answer quic-v2 " + token + " " + HASH + " 47989\r\nICE";
+            String temporary = "pair-quic-v1\n" + answer;
+            FlashLinkQuicDescription.checkPairAnswer(temporary, HASH, 47989, wire);
+            rejects(() -> FlashLinkQuicDescription.checkPairAnswer(answer, HASH, 47989, wire));
+            rejects(() -> FlashLinkQuicDescription.checkIceAnswer(temporary, HASH, 47989, wire));
+            rejects(() -> FlashLinkQuicDescription.checkPairAnswer(temporary, HASH, 48000, wire));
+            rejects(() -> FlashLinkQuicDescription.checkPairAnswer(temporary, "0".repeat(64), 47989, wire));
+        }
+    }
+
     public static void main(String[] args) throws Exception {
+        pairing();
         quicOnlyHost();
         InetSocketAddress known = new InetSocketAddress(InetAddress.getByName("192.0.2.22"), 443);
         FlashLinkTurn forced = new FlashLinkTurn("turn.example", 3478, "user", "password", true);

@@ -46,6 +46,15 @@ impl<'a> NetworkIce<'a> {
         if offer.op != "offer" {
             return Err(TunnelError::Protocol);
         }
+        Self::check_identity(offer, nonce, host, client)
+    }
+
+    fn check_identity(
+        offer: &Envelope,
+        nonce: &str,
+        host: &str,
+        client: &str,
+    ) -> Result<(), TunnelError> {
         if offer.host != host
             || offer.client != client
             || host == UNPAIRED_HOST_SENTINEL
@@ -105,7 +114,12 @@ impl<'a> NetworkIce<'a> {
     }
 
     fn check_answer(offer: &Envelope, answer: &Envelope) -> Result<(), TunnelError> {
-        if answer.op != "answer" {
+        let op = if offer.op == "pair-offer" {
+            "pair-answer"
+        } else {
+            "answer"
+        };
+        if answer.op != op {
             return Err(TunnelError::Protocol);
         }
         answer
@@ -118,6 +132,54 @@ impl<'a> NetworkIce<'a> {
             return Err(TunnelError::Binding);
         }
         Ok(())
+    }
+
+    /// Only the active code owner may authorize this temporary session.
+    /// Never accept the ordinary streaming dialect on this entry point.
+    pub fn verify_pair_offer(
+        offer: &'a Envelope,
+        nonce: &str,
+        host: &str,
+        client: &str,
+        code: &str,
+    ) -> Result<(&'a str, bool), TunnelError> {
+        if offer.op != "pair-offer" {
+            return Err(TunnelError::Protocol);
+        }
+        Self::check_identity(offer, nonce, host, client)?;
+        let (expected, remote, relay) =
+            ice::parse_pair_offer(&offer.data).map_err(|_| TunnelError::Protocol)?;
+        if code != expected {
+            return Err(TunnelError::Binding);
+        }
+        Ok((remote, relay))
+    }
+
+    pub fn verify_pair(
+        offer: &'a Envelope,
+        answer: &'a Envelope,
+        nonce: &str,
+        host: &str,
+        client: &str,
+        base: u16,
+        code: &str,
+    ) -> Result<Self, TunnelError> {
+        let (client, turn) = Self::verify_pair_offer(offer, nonce, host, client, code)?;
+        Self::check_answer(offer, answer)?;
+        let host = ice::parse_pair_answer(&offer.data, &answer.data, base)
+            .map_err(|_| TunnelError::Binding)?;
+        let relay = turn
+            .then(|| ice::relay_candidate(client))
+            .transpose()
+            .map_err(|_| TunnelError::Protocol)?;
+        Ok(Self {
+            offer,
+            answer,
+            base,
+            client,
+            host,
+            relay,
+        })
     }
 
     // A peer-reflexive NAT mapping need not have appeared in the initial

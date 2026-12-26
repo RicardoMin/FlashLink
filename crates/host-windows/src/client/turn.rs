@@ -23,9 +23,7 @@ pub struct PersonalTurnConfig {
     pub port: u16,
     pub username: String,
     pub password: String,
-    #[serde(default)]
     pub enabled: bool,
-    #[serde(default)]
     pub relay_only: bool,
 }
 
@@ -60,6 +58,9 @@ impl PersonalTurnConfig {
     }
 
     pub fn validate(&self) -> Result<(), String> {
+        if self.relay_only && !self.enabled {
+            return Err("强制中继需要启用个人中继。".into());
+        }
         validate_host(&self.host)?;
         if self.port == 0 {
             return Err("TURN 端口须在 1 至 65535 之间。".into());

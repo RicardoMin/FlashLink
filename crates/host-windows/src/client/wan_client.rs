@@ -1,5 +1,7 @@
 //! Client-side WAN signaling for paired streaming and one-time WAN pairing.
+mod pair;
 mod paired;
+pub(super) use pair::{open_pairing_session, PairTunnel};
 pub(super) use paired::{open_paired_session, PairedRequest, PairedTunnel};
 use super::identity::ClientIdentity;
 use super::turn::PersonalTurnConfig;
@@ -26,8 +28,28 @@ pub struct WanLocatedPair {
     pub host_id: String,
     pub host_cert_der: Vec<u8>,
     pub host_name: String,
-    #[allow(dead_code)]
     pub remote_base: u16,
+}
+
+enum Backend {
+    Bridge(WanBridgeSession),
+    #[cfg(feature = "native-ice")]
+    Quic(Arc<flashlink_client::quic_tunnel::QuicTunnel>),
+}
+
+impl Backend {
+    fn diagnostic_summary(&self) -> String {
+        match self {
+            Self::Bridge(session) => session.diagnostic_summary(),
+            #[cfg(feature = "native-ice")]
+            Self::Quic(tunnel) => format!(
+                "{} ice_mapping={} {}",
+                tunnel.stats(),
+                tunnel.ice_mapping(),
+                tunnel.path_metrics().unwrap_or_default()
+            ),
+        }
+    }
 }
 
 pub struct WanBridgeSession {
@@ -328,18 +350,23 @@ fn signed_answer(
     })
 }
 
-/// Locate an unpaired host by its 8-character temporary pairing code, and open a temporary pairing bridge.
-#[allow(clippy::too_many_arguments)]
-pub fn open_pairing_session(
-    state_dir: &Path,
+// Retain the nonce only for this redemption. A retry after claiming the code
+// cannot change the transport, client identity or signed session.
+struct PairLocation {
+    host: WanLocatedPair,
+    response: serde_json::Value,
+    code: String,
+    session_id: String,
+    coordinator: Coordinator,
+    wan_id: flashlink_wan_signaling::Identity,
+}
+
+fn locate_pair(
     signal_config_dir: &Path,
-    bridge_exe: &Path,
     identity: &ClientIdentity,
     raw_code: &str,
-    turn: Option<&PersonalTurnConfig>,
     cancel: &Request,
-    progress: &dyn Fn(&str),
-) -> Result<(WanLocatedPair, WanBridgeSession), WanError> {
+) -> Result<PairLocation, WanError> {
     let code = normalize_pair_code(raw_code).ok_or_else(|| {
         WanError::new(
             WanErrorKind::PairCodeInvalid,
@@ -443,32 +470,34 @@ pub fn open_pairing_session(
             )
         })?;
 
-    let active_turn = resolve_personal_turn(&locate_body, turn)?;
-
-    let session = negotiate_bridge(
-        state_dir,
-        bridge_exe,
-        &coordinator,
-        &wan_id,
-        &host_id,
-        &host_cert_der,
-        &session_id,
-        remote_base,
-        Some(&code),
-        active_turn,
-        cancel,
-        progress,
-    )?;
-
-    Ok((
-        WanLocatedPair {
+    Ok(PairLocation {
+        host: WanLocatedPair {
             host_id,
             host_cert_der,
             host_name,
             remote_base,
         },
-        session,
-    ))
+        response: locate_body,
+        code,
+        session_id,
+        coordinator,
+        wan_id,
+    })
+}
+
+// Missing keys indicate pre-extension peers. A malformed declaration never
+// authorizes changing the carrier, even during a single-use pairing exchange.
+fn capability_flag(
+    location: &serde_json::Value,
+    name: &str,
+) -> Result<bool, flashlink_client::session::Failure> {
+    match location.get(name) {
+        None => Ok(false),
+        Some(serde_json::Value::Bool(value)) => Ok(*value),
+        _ => Err(flashlink_client::session::Failure::Protocol(
+            "信令服务器返回的传输能力无效。".into(),
+        )),
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

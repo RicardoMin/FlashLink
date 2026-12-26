@@ -109,6 +109,7 @@ enum Path {
 /// The caller supplies an independently remembered nonce and paired pins.
 /// Host admission and replay protection remain with the roster owner.
 pub struct PairedSession {
+    scope: Scope,
     host: String,
     client: String,
     path: Path,
@@ -117,6 +118,13 @@ pub struct PairedSession {
     expires: u64,
     admission_deadline: Option<Instant>,
     host_datagram_limit: u16,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Scope {
+    Streaming,
+    Pairing,
+    Restore,
 }
 
 impl PairedSession {
@@ -175,8 +183,12 @@ impl PairedSession {
         // Fixed-width decoded pins, 32 ASCII nonce bytes and two full payload hashes.
         // Both payloads include the purpose, protocol version and path policy.
         let mut digest = Sha256::new();
+        let pairing = offer.op == "pair-offer";
         match path {
             Path::Direct(_) => digest.update(b"FlashLink-WAN/2 paired-quic binding 1\0"),
+            Path::Ice { .. } if pairing => {
+                digest.update(b"FlashLink-WAN/2 temporary-pair-ice binding 1\0")
+            }
             Path::Ice { .. } => digest.update(b"FlashLink-WAN/2 paired-quic-ice binding 1\0"),
         }
         digest.update(parse_fingerprint(&offer.host).map_err(|_| TunnelError::Identity)?);
@@ -185,6 +197,11 @@ impl PairedSession {
         digest.update(Sha256::digest(offer.data.as_bytes()));
         digest.update(Sha256::digest(answer.data.as_bytes()));
         Ok(Self {
+            scope: if pairing {
+                Scope::Pairing
+            } else {
+                Scope::Streaming
+            },
             host: offer.host.clone(),
             client: offer.client.clone(),
             path,
@@ -194,6 +211,24 @@ impl PairedSession {
             admission_deadline: None,
             host_datagram_limit: FLOOR_DATAGRAM,
         })
+    }
+
+    /// A known client restoring a record only needs the authenticated APIs.
+    /// Never grant HTTP or turn a code into a streaming session.
+    pub fn restrict_to_restore(mut self) -> Result<Self, TunnelError> {
+        if self.scope != Scope::Pairing {
+            return Err(TunnelError::Protocol);
+        }
+        self.scope = Scope::Restore;
+        Ok(self)
+    }
+
+    pub(crate) fn is_pairing(&self) -> bool {
+        self.scope != Scope::Streaming
+    }
+
+    pub(crate) fn permits_pair_http(&self) -> bool {
+        self.scope == Scope::Pairing
     }
 
     /// With an independent engine packet cap, don't increase the remote
@@ -377,6 +412,7 @@ mod tests {
     #[tokio::test]
     async fn ready_format_is_bound_to_tls_and_cannot_downgrade_on_error() {
         let new_room = || PairedSession {
+            scope: Scope::Streaming,
             host: String::new(),
             client: String::new(),
             path: Path::Direct(([127, 0, 0, 1], 1234).into()),

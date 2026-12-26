@@ -221,7 +221,7 @@ def main():
     parser.add_argument("--wan-build", type=pathlib.Path,
                         help="CMake build directory for the Windows x64 WAN components")
     parser.add_argument("--no-legacy-bridge", action="store_true",
-                        help="Test package with native ICE for paired QUIC only. Requires --output.")
+                        help="Test package with native ICE for QUIC pairing and streaming. Requires --output.")
     parser.add_argument("--player-build", type=pathlib.Path, default=ROOT / "target/win-player-build",
                         help="CMake build directory for the Windows x64 streaming player")
     parser.add_argument("--wan-config", type=pathlib.Path,

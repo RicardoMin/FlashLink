@@ -505,6 +505,7 @@ impl NativeBridge {
 }
 
 enum Event {
+    PairCapabilities(u64, io::Result<PairedCapabilities>),
     Discovered(PairedCapabilities),
     Reply(Reply),
 }
@@ -633,6 +634,7 @@ impl OfferWait {
 }
 
 struct ActivePair {
+    quic: bool,
     seq: u64,
     code: String,
     expires: Instant,
@@ -655,6 +657,7 @@ impl ActivePair {
         Self {
             seq,
             code,
+            quic: false,
             expires: now + Duration::from_secs(120),
             next_poll: now,
             polling: false,
@@ -823,7 +826,7 @@ fn supervise<S: BridgeSpawner, F: Fn(Status), P: Fn(Option<WanPairInfo>)>(
     let bridge = match bridge {
         Ok(exe) => Some(exe),
         Err(_) if ice_enabled || direct.is_some() => {
-            note(dir, "兼容桥不可用，仅接受已配对的 QUIC 连接。");
+            note(dir, "兼容桥不可用，仅使用 QUIC 跨网连接。");
             None
         }
         Err(e) => return Err(e),
@@ -878,7 +881,10 @@ fn supervise<S: BridgeSpawner, F: Fn(Status), P: Fn(Option<WanPairInfo>)>(
                 waiting = None;
                 // Revoke before waiting for unrelated native children to exit.
                 for session in sessions.values() {
-                    if !current.contains(&session.client) {
+                    if !current.contains(&session.client)
+                        && (!matches!(session.purpose, BridgePurpose::Pair(_))
+                            || session.drain_until.is_some())
+                    {
                         if let Backend::Quic(bridge) = &session.backend {
                             bridge.revoke();
                         }
@@ -911,7 +917,13 @@ fn supervise<S: BridgeSpawner, F: Fn(Status), P: Fn(Option<WanPairInfo>)>(
                             session.drain_until = Some(now + Duration::from_secs(3));
                         }
                         BridgePurpose::Restore(seq) if seq == pair.seq => {
-                            session.purpose = BridgePurpose::Paired;
+                            if matches!(session.backend, Backend::Quic(_)) {
+                                // A restore is also a temporary grant. Never promote its routes.
+                                session.purpose = BridgePurpose::Pair(seq);
+                                session.drain_until = Some(now + Duration::from_secs(3));
+                            } else {
+                                session.purpose = BridgePurpose::Paired;
+                            }
                         }
                         _ => {}
                     }
@@ -974,6 +986,25 @@ fn supervise<S: BridgeSpawner, F: Fn(Status), P: Fn(Option<WanPairInfo>)>(
         let mut discovered = None;
         for event in replies.try_iter() {
             let event = match event {
+                Event::PairCapabilities(seq, result) => {
+                    if let Some(pair) = active_pair.as_mut().filter(|p| p.seq == seq) {
+                        pair.polling = false;
+                        match result {
+                            Ok(caps) if caps.pair => pair.quic = true,
+                            Ok(_) if bridge.is_some() => (),
+                            Ok(_) => pair.state = PairState::Failed(
+                                "信令服务尚不支持 QUIC 配对。请先在局域网配对，或更新信令服务。"
+                                    .into(),
+                            ),
+                            Err(_) => {
+                                pair.state = PairState::Failed(
+                                    "无法验证信令服务的配对能力，请检查连接后重试。".into(),
+                                )
+                            }
+                        }
+                    }
+                    continue;
+                }
                 Event::Discovered(supported) => {
                     polling = false;
                     discovered = Some(supported);
@@ -1006,7 +1037,7 @@ fn supervise<S: BridgeSpawner, F: Fn(Status), P: Fn(Option<WanPairInfo>)>(
                                 crate::wan_http::failure_category(&e)
                             ));
                             // Never retry a rejected selection, identity or revoked room.
-                            if event.op == Some(Operation::Answer)
+                            if matches!(event.op, Some(Operation::Answer | Operation::PairAnswer))
                                 && matches!(
                                     crate::wan_http::http_status(&e),
                                     Some(400 | 401 | 403 | 404 | 409)
@@ -1025,7 +1056,6 @@ fn supervise<S: BridgeSpawner, F: Fn(Status), P: Fn(Option<WanPairInfo>)>(
                 continue;
             }
             if event.op == Some(Operation::PairOpen) {
-                let Some(bridge) = &bridge else { continue };
                 let matches_active = active_pair
                     .as_ref()
                     .is_some_and(|pair| Some(pair.seq) == event.pair_seq);
@@ -1043,53 +1073,90 @@ fn supervise<S: BridgeSpawner, F: Fn(Status), P: Fn(Option<WanPairInfo>)>(
                                 "无法处理跨网配对请求，请取消并重新生成配对码。".into(),
                             );
                             let offer = response.offer();
-                            if sessions.len() < MAX_SESSIONS
-                                && seen.len() < 256
-                                && !seen.contains_key(&offer.session)
-                                && offer.op == "pair-offer"
-                                && offer.host == id.id()
-                                && offer.verify(unix_time()).is_ok()
+                            if sessions.len() >= MAX_SESSIONS
+                                || seen.len() >= 256
+                                || seen.contains_key(&offer.session)
+                                || offer.op != "pair-offer"
+                                || offer.host != id.id()
+                                || offer.verify(unix_time()).is_err()
+                                || !roster_readable
+                                || now >= pair.expires
                             {
-                                if let Some((raw_code, sdp)) = offer.data.split_once('\n') {
-                                    if raw_code == pair.code
-                                        && valid_sdp(sdp.as_bytes(), uses_personal_turn(sdp))
+                                continue;
+                            }
+                            let Some((raw_code, description)) = offer.data.split_once('\n') else {
+                                continue;
+                            };
+                            if raw_code != pair.code {
+                                continue;
+                            }
+                            seen.insert(
+                                offer.session.clone(),
+                                now + Duration::from_secs(2 * CLOCK_SKEW_SECS + 1),
+                            );
+                            let Some(trace) = Trace::new(dir, &offer.session) else {
+                                continue;
+                            };
+                            let known = allowed.contains(&offer.client);
+                            trace.record("pair_offer_verified");
+                            // The outer code has been claimed. No failure after
+                            // this point can retry this offer on another carrier.
+                            let session =
+                                if description.split_once('\n').is_some_and(|(mode, _)| {
+                                    mode == flashlink_wan_signaling::ice::PAIR_CAPABILITY
+                                }) {
+                                    #[cfg(not(feature = "native-ice"))]
                                     {
-                                        seen.insert(
-                                            offer.session.clone(),
-                                            now + Duration::from_secs(2 * CLOCK_SKEW_SECS + 1),
-                                        );
-                                        if let Some(trace) = Trace::new(dir, &offer.session) {
-                                            trace.record("pair_offer_verified");
-                                            match Session::start(
-                                                dir,
-                                                bridge,
-                                                base,
-                                                &server,
-                                                &controls,
-                                                &spawner,
-                                                &offer.client,
-                                                sdp,
-                                                BridgePurpose::for_code(
-                                                    pair.seq,
-                                                    allowed.contains(&offer.client),
-                                                ),
-                                                trace.clone(),
-                                            ) {
-                                                Ok(session) => {
-                                                    pair.claim(offer.client.clone());
-                                                    sessions.insert(offer.session.clone(), session);
-                                                }
-                                                Err(e) => {
-                                                    trace.record("bridge_start_failed");
-                                                    note(
-                                                        dir,
-                                                        &format!("创建跨网配对会话失败：{e}"),
-                                                    );
-                                                }
-                                            }
-                                        }
+                                        continue;
                                     }
-                                }
+                                    #[cfg(feature = "native-ice")]
+                                    {
+                                        let Some(endpoint) = &ice else { continue };
+                                        endpoint
+                                            .start_pair(
+                                                offer,
+                                                pair,
+                                                known,
+                                                &controls,
+                                                trace.clone(),
+                                                send.wake.clone(),
+                                            )
+                                            .map_err(|error| {
+                                                trace.record(&format!(
+                                                    "pair_quic_start_failed reason={error:?}"
+                                                ))
+                                            })
+                                            .ok()
+                                    }
+                                } else {
+                                    let Some(bridge) = &bridge else { continue };
+                                    if !valid_sdp(
+                                        description.as_bytes(),
+                                        uses_personal_turn(description),
+                                    ) {
+                                        continue;
+                                    }
+                                    Session::start(
+                                        dir,
+                                        bridge,
+                                        base,
+                                        &server,
+                                        &controls,
+                                        &spawner,
+                                        &offer.client,
+                                        description,
+                                        BridgePurpose::for_code(pair.seq, known),
+                                        trace.clone(),
+                                    )
+                                    .map_err(|e| {
+                                        trace.record("bridge_start_failed");
+                                        note(dir, &format!("创建跨网配对会话失败：{e}"));
+                                    })
+                                    .ok()
+                                };
+                            if let Some(session) = session {
+                                pair.claim(offer.client.clone());
+                                sessions.insert(offer.session.clone(), session);
                             }
                         }
                         Err(e) => match classify_pair_open_error(
@@ -1264,10 +1331,17 @@ fn supervise<S: BridgeSpawner, F: Fn(Status), P: Fn(Option<WanPairInfo>)>(
         }
         if let Some(pair) = active_pair.as_mut() {
             if pair.should_poll(now) {
-                let data = format!(
+                let mut data = format!(
                     "{base}\n{}\n{clean_host_name}\nturn\n{}",
                     pair.code, pair.seq
                 );
+                if pair.quic {
+                    data.push_str(if bridge.is_some() {
+                        "\nquic=dual"
+                    } else {
+                        "\nquic=only"
+                    });
+                }
                 let sent = id
                     .sign("pair-open", id.id(), "", "", &data)
                     .map_err(io::Error::other)
@@ -1321,6 +1395,10 @@ fn supervise<S: BridgeSpawner, F: Fn(Status), P: Fn(Option<WanPairInfo>)>(
                         data.push('\n');
                         data.push_str(peer);
                     }
+                }
+                if op.supports_quic_relay() && discovered.is_some_and(|caps| caps.audio) {
+                    data.push('\n');
+                    data.push_str(flashlink_wan_signaling::ice::AUDIO_CAPABILITY);
                 }
                 if !op.supports_transport_v2() {
                     reserved = None;
@@ -1414,9 +1492,9 @@ fn supervise<S: BridgeSpawner, F: Fn(Status), P: Fn(Option<WanPairInfo>)>(
             },
         )) {
             Ok(WanCommand::OpenPairCode) => {
-                if bridge.is_none() {
+                if bridge.is_none() && !ice_enabled {
                     on_pair(Some(WanPairInfo::status_only(
-                        "跨网配对需要兼容桥。请先在局域网配对，或使用完整版本。",
+                        "缺少配对所需的跨网组件。请先在局域网配对，或使用完整版本。",
                     )));
                     continue;
                 }
@@ -1428,7 +1506,22 @@ fn supervise<S: BridgeSpawner, F: Fn(Status), P: Fn(Option<WanPairInfo>)>(
                 if let Ok(code) = generate_pair_code() {
                     let seq = next_pair_seq;
                     next_pair_seq = next_pair_seq.wrapping_add(1).max(1);
-                    active_pair = Some(ActivePair::new(seq, code, Instant::now()));
+                    let mut pair = ActivePair::new(seq, code, Instant::now());
+                    if ice_enabled {
+                        // First use has an empty roster. Discover separately from the
+                        // paired heartbeat and discard stale completions by generation.
+                        pair.polling = true;
+                        let (coordinator, output) = (server.clone(), send.clone());
+                        thread::Builder::new()
+                            .name("FlashLink pairing capabilities".into())
+                            .spawn(move || {
+                                output.send(Event::PairCapabilities(
+                                    seq,
+                                    coordinator.paired_capabilities(),
+                                ))
+                            })?;
+                    }
+                    active_pair = Some(pair);
                 } else {
                     on_pair(Some(WanPairInfo::status_only(
                         "生成配对码失败，请取消后重试。",
@@ -1516,12 +1609,14 @@ mod tests {
             ice: true,
             relay: false,
             quic_only: false,
+            ..Default::default()
         });
         let new_service = Some(PairedCapabilities {
             direct: true,
             ice: true,
             relay: true,
             quic_only: true,
+            ..Default::default()
         });
         let relay_alone = Some(PairedCapabilities {
             relay: true,
@@ -1575,6 +1670,7 @@ mod tests {
             ice: true,
             relay: true,
             quic_only: true,
+            ..Default::default()
         };
         assert_eq!(
             presence(true, false, true, Some(caps), false),

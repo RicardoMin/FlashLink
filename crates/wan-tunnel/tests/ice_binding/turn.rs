@@ -203,6 +203,7 @@ async fn personal_turn(ipv6: bool, local_base: u16) {
     let (base, sink) = (28000..29000)
         .find_map(|base| {
             std::net::UdpSocket::bind((IP, UdpRoute::Video.port(base))).ok()?;
+            std::net::UdpSocket::bind((IP, UdpRoute::Audio.port(base))).ok()?;
             std::net::UdpSocket::bind((IP, UdpRoute::Control.port(base)))
                 .ok()
                 .map(|s| (base, s))
@@ -291,6 +292,7 @@ async fn personal_turn(ipv6: bool, local_base: u16) {
             assert_eq!(&buf[..n], bytes);
         }
         assert_eq!(viewer.telemetry().control.dropped_oversize, 1);
+        super::audio_roundtrip(&host, &viewer, base, local_base).await;
         super::video::downlink(&host, base, local_base, 1152, true).await;
         permit.send(false).unwrap();
         host.wait_closed().await;

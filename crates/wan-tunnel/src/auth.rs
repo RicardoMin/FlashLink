@@ -25,16 +25,25 @@ use std::{fmt, io};
 
 const BOUND_ALPN: &[u8] = b"flashlink-wan/2-bound-1";
 const BUDGET_ALPN: &[u8] = b"flashlink-wan/2-bound-2";
-const PAIRED_PROTOCOLS: &[&[u8]] = &[BUDGET_ALPN, BOUND_ALPN];
+// bound-3 retains bound-2's READY and adds a two-part audio DATAGRAM.
+const AUDIO_ALPN: &[u8] = b"flashlink-wan/2-bound-3";
+const PAIRED_PROTOCOLS: &[&[u8]] = &[AUDIO_ALPN, BUDGET_ALPN, BOUND_ALPN];
+
+fn negotiated_protocol(conn: &quinn::Connection) -> Option<Vec<u8>> {
+    conn.handshake_data()?
+        .downcast::<quinn::crypto::rustls::HandshakeData>()
+        .ok()?
+        .protocol
+}
+
+pub(crate) fn audio_fragments_negotiated(conn: &quinn::Connection) -> bool {
+    negotiated_protocol(conn).as_deref() == Some(AUDIO_ALPN)
+}
 
 /// Only a negotiated, authenticated paired ALPN determines the READY format.
 pub(crate) fn budget_negotiated(conn: &quinn::Connection) -> Result<bool, crate::TunnelError> {
-    let tls = conn
-        .handshake_data()
-        .and_then(|data| data.downcast::<quinn::crypto::rustls::HandshakeData>().ok())
-        .ok_or(crate::TunnelError::Protocol)?;
-    match tls.protocol.as_deref() {
-        Some(BUDGET_ALPN) => Ok(true),
+    match negotiated_protocol(conn).as_deref() {
+        Some(BUDGET_ALPN | AUDIO_ALPN) => Ok(true),
         Some(BOUND_ALPN) => Ok(false),
         _ => Err(crate::TunnelError::Protocol),
     }
@@ -464,6 +473,20 @@ pub(super) mod tests {
         old_host: bool,
         old_client: bool,
     ) -> (quinn::Connection, quinn::Connection) {
+        let protocols = |old| {
+            if old {
+                &[BOUND_ALPN][..]
+            } else {
+                PAIRED_PROTOCOLS
+            }
+        };
+        with_protocols(protocols(old_host), protocols(old_client)).await
+    }
+
+    async fn with_protocols(
+        host_protocols: &[&[u8]],
+        client_protocols: &[&[u8]],
+    ) -> (quinn::Connection, quinn::Connection) {
         let identity = || {
             let cert = rcgen::generate_simple_self_signed(vec!["host.test".into()]).unwrap();
             Identity::from_pem(
@@ -474,17 +497,8 @@ pub(super) mod tests {
         };
         let (host, client) = (identity(), identity());
         let tuning = TransportTuning::default();
-        let protocols = |old| {
-            if old {
-                &[BOUND_ALPN][..]
-            } else {
-                PAIRED_PROTOCOLS
-            }
-        };
-        let listen =
-            server_config(&host, client.fingerprint(), &tuning, protocols(old_host)).unwrap();
-        let dial =
-            client_config(&client, host.fingerprint(), &tuning, protocols(old_client)).unwrap();
+        let listen = server_config(&host, client.fingerprint(), &tuning, host_protocols).unwrap();
+        let dial = client_config(&client, host.fingerprint(), &tuning, client_protocols).unwrap();
         let addr = (std::net::Ipv4Addr::LOCALHOST, 0).into();
         let listener = quinn::Endpoint::server(listen, addr).unwrap();
         let caller = quinn::Endpoint::client(addr).unwrap();
@@ -497,6 +511,25 @@ pub(super) mod tests {
         })
         .await
         .expect("bound handshake stalled")
+    }
+
+    #[tokio::test]
+    async fn audio_extension_needs_both_peers_and_keeps_legacy_ready_formats() {
+        let old = &[BOUND_ALPN][..];
+        let budget = &[BUDGET_ALPN, BOUND_ALPN][..];
+        for (host, client, audio, ready_budget) in [
+            (PAIRED_PROTOCOLS, PAIRED_PROTOCOLS, true, true),
+            (PAIRED_PROTOCOLS, budget, false, true),
+            (budget, PAIRED_PROTOCOLS, false, true),
+            (PAIRED_PROTOCOLS, old, false, false),
+            (old, PAIRED_PROTOCOLS, false, false),
+        ] {
+            let (a, b) = with_protocols(host, client).await;
+            for conn in [&a, &b] {
+                assert_eq!(audio_fragments_negotiated(conn), audio);
+                assert_eq!(budget_negotiated(conn), Ok(ready_budget));
+            }
+        }
     }
 
     #[tokio::test]

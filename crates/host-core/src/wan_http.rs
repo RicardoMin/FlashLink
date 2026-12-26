@@ -519,6 +519,8 @@ pub struct PairedCapabilities {
     pub ice: bool,
     pub relay: bool,
     pub quic_only: bool,
+    pub pair: bool,
+    pub audio: bool,
 }
 
 fn paired_capabilities(response: io::Result<Option<Vec<u8>>>) -> io::Result<PairedCapabilities> {
@@ -562,6 +564,8 @@ fn paired_capabilities(response: io::Result<Option<Vec<u8>>>) -> io::Result<Pair
         ice: has(ice::CAPABILITY),
         relay: has(ice::TURN_CAPABILITY),
         quic_only: has(ice::ONLY_CAPABILITY),
+        pair: has(ice::PAIR_CAPABILITY),
+        audio: has(ice::AUDIO_CAPABILITY),
     })
 }
 
@@ -797,6 +801,8 @@ mod tests {
             (ice::CAPABILITY, false, true, false),
             (ice::TURN_CAPABILITY, false, false, true),
             (ice::ONLY_CAPABILITY, false, false, false),
+            (ice::PAIR_CAPABILITY, false, false, false),
+            (ice::AUDIO_CAPABILITY, false, false, false),
         ] {
             let payload = format!(r#"{{"protocol":2,"capabilities":["{name}"]}}"#);
             assert_eq!(
@@ -805,7 +811,9 @@ mod tests {
                     direct,
                     ice,
                     relay,
-                    quic_only: name == ice::ONLY_CAPABILITY
+                    quic_only: name == ice::ONLY_CAPABILITY,
+                    pair: name == ice::PAIR_CAPABILITY,
+                    audio: name == ice::AUDIO_CAPABILITY,
                 }
             );
         }

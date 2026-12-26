@@ -7,7 +7,7 @@
 use crate::config::Limits;
 use crate::paired::{json, trace_session, Reply};
 use crate::rooms::valid_sdp;
-use flashlink_wan_signaling::{transport::is_plain, Envelope, Operation};
+use flashlink_wan_signaling::{ice, transport::is_plain, Envelope, Operation};
 use hyper::StatusCode;
 use std::collections::{BTreeMap, HashMap};
 use std::time::{Duration, Instant};
@@ -25,6 +25,8 @@ struct PairingSlot {
     host_name: String,
     base: u16,
     relay_supported: bool,
+    quic: bool,
+    quic_only: bool,
     platform: Option<String>,
     expires: Instant,
     signed_at: u64,
@@ -198,6 +200,12 @@ impl PairingDirectory {
         // future cross-platform hosts to advertise attributes without breaking v1.2/Win-to-Win.
         let metadata = parse_metadata(lines)?;
         let platform = metadata.get("platform").cloned();
+        let (quic, quic_only) = match metadata.get("quic").map(String::as_str) {
+            None => (false, false),
+            Some("dual") if relay_supported => (true, false),
+            Some("only") if relay_supported => (true, true),
+            _ => return Err(StatusCode::BAD_REQUEST),
+        };
 
         if self
             .early_closes
@@ -213,6 +221,16 @@ impl PairingDirectory {
                 return Err(StatusCode::GONE);
             }
             if (message.time, seq) < (slot.signed_at, slot.seq) {
+                return Err(StatusCode::CONFLICT);
+            }
+            // A code is a single grant. Changing the transport or target
+            // of a QUIC grant requires a new code, even before it is claimed.
+            if (slot.quic || quic)
+                && (slot.quic != quic
+                    || slot.quic_only != quic_only
+                    || slot.base != base
+                    || slot.seq != seq)
+            {
                 return Err(StatusCode::CONFLICT);
             }
             slot.signed_at = message.time;
@@ -283,6 +301,8 @@ impl PairingDirectory {
                 host_name: host_name.to_owned(),
                 base,
                 relay_supported,
+                quic,
+                quic_only,
                 platform,
                 expires: now + self.limits.pair_ttl,
                 signed_at: message.time,
@@ -350,6 +370,12 @@ impl PairingDirectory {
         if let Some(platform) = &slot.platform {
             response["platform"] = platform.clone().into();
         }
+        if slot.quic {
+            response["pairQuicV1"] = true.into();
+        }
+        if slot.quic_only {
+            response["pairQuicOnlyV1"] = true.into();
+        }
         json(&response)
     }
 
@@ -368,7 +394,9 @@ impl PairingDirectory {
             .ok_or(StatusCode::NOT_FOUND)?;
         let client_turn =
             slot.relay_supported && flashlink_wan_signaling::uses_personal_turn(sdp);
-        if !is_plain(sdp) || !valid_sdp(sdp.as_bytes(), client_turn) {
+        if !(slot.quic && ice::parse_pair_offer(&message.data).is_ok()
+            || !slot.quic_only && is_plain(sdp) && valid_sdp(sdp.as_bytes(), client_turn))
+        {
             return Err(StatusCode::BAD_REQUEST);
         }
         if let Some(existing) = &slot.offer {
@@ -387,14 +415,20 @@ impl PairingDirectory {
     }
 
     fn pair_answer(&mut self, message: Envelope, now: Instant, unix: u64) -> Reply {
-        if !is_plain(&message.data) || !valid_sdp(message.data.as_bytes(), false) {
-            return Err(StatusCode::BAD_REQUEST);
-        }
         let slot = self
             .slots
             .values_mut()
             .find(|s| s.accepts_reply(&message, now))
             .ok_or(StatusCode::NOT_FOUND)?;
+        let offer = &slot.offer.as_ref().ok_or(StatusCode::NOT_FOUND)?.data;
+        let valid = if slot.quic && ice::parse_pair_offer(offer).is_ok() {
+            ice::parse_pair_answer(offer, &message.data, slot.base).is_ok()
+        } else {
+            is_plain(&message.data) && valid_sdp(message.data.as_bytes(), false)
+        };
+        if !valid {
+            return Err(StatusCode::BAD_REQUEST);
+        }
         if let Some(answer) = &slot.answer {
             if answer.data != message.data {
                 return Err(StatusCode::CONFLICT);

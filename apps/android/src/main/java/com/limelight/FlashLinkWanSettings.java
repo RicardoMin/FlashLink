@@ -235,7 +235,7 @@ final class FlashLinkWanSettings {
         ScrollView scroll = new ScrollView(context);
         scroll.addView(layout);
         String help = bridge ? "自动模式优先使用 QUIC，旧版电脑或信令服务不支持时使用兼容通道。"
-                : "此版本只支持 QUIC 跨网通道，请先在局域网内配对，并确认电脑和信令服务支持 QUIC。";
+                : "此版本只支持 QUIC 跨网通道。使用跨网配对码时，电脑和信令服务都需要支持 QUIC 配对。";
         if (available)
             help += "启用备用个人 TURN 后，直连不通、断线或持续严重丢帧时会尝试通过该中继重新连接，画面会短暂中断。";
         else help = bridge ? "此版本的自动模式使用兼容通道。仅在电脑已开启 QUIC 时填写它的 UDP 地址。"

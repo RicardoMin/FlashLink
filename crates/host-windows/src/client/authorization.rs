@@ -1,4 +1,4 @@
-//! Windows pairing I/O. A temporary WAN bridge is dropped before connecting
+//! Windows pairing I/O. A temporary WAN tunnel is dropped before connecting
 //! with the saved identity. No offer code is retained here.
 use super::*;
 use pairing::{Channel, Consent, Next, Platform};
@@ -11,7 +11,7 @@ struct Authorization<'a> {
     name: &'a str,
     address: &'a str,
     port: u16,
-    bridge: Option<&'a WanBridgeSession>,
+    tunnel: Option<&'a PairTunnel>,
     gs: GameStreamClient<'a>,
     token: String,
     pin: String,
@@ -25,7 +25,7 @@ impl SessionContext {
         name: &str,
         address: &str,
         port: u16,
-        temporary: Option<(WanBridgeSession, Vec<u8>)>,
+        temporary: Option<(PairTunnel, Vec<u8>)>,
     ) {
         if self.cancelled() {
             return;
@@ -33,12 +33,11 @@ impl SessionContext {
         self.update_session(|s| {
             s.host_id = Some(id.into());
             s.host_name = Some(name.into());
-            s.route = Some(
-                temporary
-                    .as_ref()
-                    .map_or(LAN_ROUTE, |(b, _)| paired::label(b.path))
-                    .into(),
-            );
+            if let Some((tunnel, _)) = &temporary {
+                paired::report(s, tunnel.link);
+            } else {
+                s.route = Some(LAN_ROUTE.into());
+            }
             s.stage = "正在校验设备身份…".into();
         });
         let saved = if temporary.is_some() {
@@ -56,13 +55,13 @@ impl SessionContext {
                 return self.session_failed(error);
             }
         }
-        let (channel, bridge, cert) = match &temporary {
-            Some((bridge, cert)) => (
+        let (channel, tunnel, cert) = match &temporary {
+            Some((tunnel, cert)) => (
                 Channel::TemporaryBridge {
                     certificate: cert,
                     saved_uuid: saved.as_ref().map(|host| host.uuid.as_str()),
                 },
-                Some(bridge),
+                Some(tunnel),
                 Some(cert.clone()),
             ),
             None => (Channel::Lan, None, None),
@@ -74,7 +73,7 @@ impl SessionContext {
             name,
             address,
             port,
-            bridge,
+            tunnel,
             gs: GameStreamClient::new(identity, address, port, cert).with_request(&self.request),
             token: String::new(),
             pin: String::new(),
@@ -87,12 +86,14 @@ impl SessionContext {
                     None,
                     FailureCategory::PairingFailed,
                     format!("配对未完成：{reason}"),
-                    bridge.map(WanBridgeSession::diagnostic_summary),
+                    tunnel.map(PairTunnel::diagnostic_summary),
                 );
                 return;
             }
             Err(error) => return self.session_failed(error),
         };
+        // Also applies when a device restores a saved grant without a new PIN.
+        // The temporary transcript must never reach the player.
         drop(temporary);
         self.update_session(|s| {
             s.phase = ClientSessionPhase::Connecting;
@@ -114,12 +115,12 @@ impl Authorization<'_> {
             id: self.id.into(),
             name: self.name.into(),
             uuid: info.unique_id.clone(),
-            address: if self.bridge.is_some() {
+            address: if self.tunnel.is_some() {
                 lan_address(info.local_ip.as_deref())
             } else {
                 self.address.into()
             },
-            port: self.bridge.map_or(self.port, |b| b.remote_base),
+            port: self.tunnel.map_or(self.port, |b| b.remote_base),
             remote_address: info.external_ip.clone(),
             cert_pem: String::from_utf8(encode_cert_pem(cert)).expect("PEM is ASCII"),
             device: None,
@@ -149,6 +150,9 @@ impl Platform for Authorization<'_> {
     }
 
     fn consent(&mut self) -> Result<Consent, Failure> {
+        if let Some(tunnel) = self.tunnel {
+            tunnel.check_grant()?;
+        }
         self.token =
             random_hex(16).map_err(|e| Failure::Setup(format!("生成配对令牌失败：{e}")))?;
         self.pin = random_pin().map_err(|e| Failure::Setup(format!("无法生成配对 PIN：{e}")))?;
@@ -179,6 +183,9 @@ impl Platform for Authorization<'_> {
     }
 
     fn authorize(&mut self, certificate: &[u8]) -> Result<PairedHost, Failure> {
+        if let Some(tunnel) = self.tunnel {
+            tunnel.check_grant()?;
+        }
         let info = self.gs.server_info_http(Duration::from_secs(6))?;
         let record = self.record(&info, certificate);
         self.gs.authorize(

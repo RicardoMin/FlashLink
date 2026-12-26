@@ -12,12 +12,6 @@ use flashlink_client::transport::{Carrier, Channel, Link};
 use flashlink_wan_tunnel::TunnelError;
 use wan_http::PairedCapabilities;
 
-enum Backend {
-    Bridge(WanBridgeSession),
-    #[cfg(feature = "native-ice")]
-    Quic(Arc<QuicTunnel>),
-}
-
 pub(in crate::client) struct PairedTunnel {
     pub local_base: u16,
     pub port_offset: i32,
@@ -32,16 +26,7 @@ impl PairedTunnel {
     }
 
     pub fn diagnostic_summary(&self) -> String {
-        let trace = match &self.backend {
-            Backend::Bridge(session) => session.diagnostic_summary(),
-            #[cfg(feature = "native-ice")]
-            Backend::Quic(tunnel) => format!(
-                "{} ice_mapping={} {}",
-                tunnel.stats(),
-                tunnel.ice_mapping(),
-                tunnel.path_metrics().unwrap_or_default()
-            ),
-        };
+        let trace = self.backend.diagnostic_summary();
         match self.first_frame.get() {
             Some(frame) => format!("{} {trace} {frame}", self.selection),
             None => format!("{} {trace}", self.selection),
@@ -107,16 +92,14 @@ fn plan(
     handoff: bool,
     capabilities: impl FnOnce() -> Result<PairedCapabilities, Failure>,
 ) -> Result<Plan, Failure> {
-    let flag = |key: &str| match location.get(key) {
-        None => Ok(false),
-        Some(serde_json::Value::Bool(value)) => Ok(*value),
-        _ => Err(Failure::Protocol("信令服务器返回的传输能力无效。".into())),
-    };
+    let flag = |name| capability_flag(location, name);
     let ice = flag("pairedQuicIceV1")?;
     let relay = flag("pairedQuicIceTurnV1")?;
     let client_turn = flag("clientTurnSupported")?;
     let host_turn = flag("relaySupported")?;
-    if flag("pairedQuicOnlyV1")? && !(ice && relay && client_turn && host_turn) {
+    let only = flag("pairedQuicOnlyV1")?;
+    let audio = flag("pairedQuicAudioV1")?;
+    if (only || audio) && !(ice && relay && client_turn && host_turn) {
         return Err(Failure::Protocol("主机的 QUIC 能力声明不完整。".into()));
     }
     if handoff && turn.is_none() {
@@ -564,6 +547,7 @@ mod tests {
             ice: true,
             relay: true,
             quic_only: true,
+            ..Default::default()
         })
     }
 
@@ -680,6 +664,8 @@ mod tests {
     #[test]
     fn invalid_capabilities_or_rejections_do_not_select_a_bridge() {
         for field in [
+            "pairedQuicAudioV1",
+            "pairedQuicOnlyV1",
             "pairedQuicIceV1",
             "pairedQuicIceTurnV1",
             "clientTurnSupported",

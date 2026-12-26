@@ -261,7 +261,7 @@ impl Transport for SessionContext {
                 "正在通过信令服务器查找被控电脑…".into()
             };
         });
-        let mut turn = self.turn_config().filter(|t| t.enabled);
+        let mut turn = self.turn_config()?.filter(|t| t.enabled);
         if options.relay_only {
             let config = turn.as_mut().ok_or_else(|| {
                 Failure::Setup("个人中继设置已改变，请重新连接。".into())

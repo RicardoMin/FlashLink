@@ -103,6 +103,87 @@ public final class FlashLinkQuicTunnelTest extends Instrumentation {
         return FlashLinkTurn.fromInput(args.getString("turn"), "flashlink-test", password, !args.containsKey("mixed"));
     }
 
+    // Keep codes on a one-use loopback control socket. The host fixture starts
+    // with no trusted clients. It cancels the first code and adds our temporary
+    // certificate to its roster only after a second, independently verified offer.
+    private void pairing(LimelightCryptoProvider identity, X509Certificate host,
+                         FlashLinkSignalProfile profile, FlashLinkTurn turn, int base) throws Exception {
+        String pin = FlashLinkConsent.fingerprint(host);
+        stage = "pair-control";
+        try (Socket control = new Socket()) {
+            control.connect(new InetSocketAddress("10.0.2.2", Integer.parseInt(args.getString("pairPort"))), 3000);
+            control.setSoTimeout(20000);
+            DataInputStream input = new DataInputStream(control.getInputStream());
+            if (turn != null) FlashLinkTurnStore.save(getTargetContext(), pin, turn, true);
+            for (boolean authorize : new boolean[]{false, true}) {
+                stage = "pair-code";
+                byte[] bytes = new byte[8];
+                input.readFully(bytes);
+                String code = new String(bytes, StandardCharsets.US_ASCII);
+                FlashLinkWanRoute pair = new FlashLinkWanRoute(getTargetContext(), identity, new FlashLinkReconnect());
+                try (FlashLinkWanRoute temporary = pair) {
+                    stage = "pair-open";
+                    long start = SystemClock.elapsedRealtime();
+                    FlashLinkWanRoute.LocatedPair located = temporary.openPairing(code, profile, ignored -> {});
+                    long elapsed = SystemClock.elapsedRealtime() - start;
+                    check(located.remoteBase == base && located.hostId.equals(pin) && located.hostCert.equals(host)
+                            && located.address.address.equals("127.0.0.1") && located.address.port == base);
+                    boolean quic = !args.getString("mode").equals("legacy");
+                    String path = quic ? (turn == null ? "ice_direct" : "personal_turn") : "bridge";
+                    check(temporary.usingQuic() == quic);
+                    if (quic) check(path.equals(temporary.selectedPath()));
+                    stage = "pair-isolation";
+                    check(!temporary.canStartPlayback());
+                    try {
+                        FlashLinkWanRoute.beginPlayback(temporary);
+                        throw new AssertionError("pairing admitted playback");
+                    } catch (IllegalStateException expected) { }
+                    tcp(base, 1);
+                    tcp(base - 5, 1);
+                    if (quic) {
+                        try (Socket rtsp = new Socket()) {
+                            rtsp.connect(new InetSocketAddress("127.0.0.1", base + 21), 1000);
+                            throw new AssertionError("unexpected RTSP listener");
+                        } catch (java.net.ConnectException expected) { }
+                        for (int offset : new int[]{9, 10, 11}) {
+                            try (DatagramSocket free = new DatagramSocket(new InetSocketAddress("127.0.0.1", base + offset))) {
+                                check(free.isBound());
+                            }
+                        }
+                    }
+                    if (authorize) {
+                        stage = "pair-consent";
+                        check(host.equals(new FlashLinkConsent(pin).queue("127.0.0.1", base)));
+                    }
+                    check(!FlashLinkWanDiagnostics.latest(getTargetContext(), pin).contains(code));
+                    Bundle event = new Bundle();
+                    event.putString("pair", "path=" + path + " ready_ms=" + elapsed
+                            + " consent=" + (authorize ? "1" : "0"));
+                    sendStatus(1, event);
+                    stage = "pair-host-event";
+                    control.getOutputStream().write(authorize ? 'A' : 'C');
+                    check(input.read() == '1');
+                    control.getOutputStream().write('1');
+                    if (!authorize && quic) {
+                        stage = "pair-close";
+                        long deadline = SystemClock.elapsedRealtime() + 8000;
+                        while (!temporary.quicTerminal() && SystemClock.elapsedRealtime() < deadline)
+                            SystemClock.sleep(50);
+                        check(temporary.quicTerminal());
+                    }
+                }
+                if (!pair.usingQuic()) continue;
+                stage = "pair-release";
+                long end = SystemClock.elapsedRealtime() + 5000;
+                while (!pair.quicStats().equals("state=closed") && SystemClock.elapsedRealtime() < end)
+                    SystemClock.sleep(50);
+                check(pair.quicStats().equals("state=closed"));
+            }
+        } finally {
+            if (turn != null) FlashLinkTurnStore.clear(getTargetContext(), pin);
+        }
+    }
+
     private String exercise(LimelightCryptoProvider identity) throws Exception {
         stage = "configuration";
         checkDefaultStream(null);
@@ -121,18 +202,16 @@ public final class FlashLinkQuicTunnelTest extends Instrumentation {
             check(FlashLinkWanRoute.hasLegacyBridge(getTargetContext()));
             checkCompatibilityRejected(host, identity, profile, "host_legacy_bridge_unavailable");
         } else if (mode.equals("badpin") && !FlashLinkWanRoute.hasLegacyBridge(getTargetContext())) {
-            // A null profile proves neither legacy-only request reached signaling.
+            // A null profile proves that compatibility mode stops before signaling.
             checkCompatibilityRejected(host, identity, null, "legacy_bridge_unavailable");
-            try (FlashLinkWanRoute pairing =
-                         new FlashLinkWanRoute(getTargetContext(), identity, new FlashLinkReconnect())) {
-                pairing.openPairing("12345678", null, ignored -> {});
-                throw new AssertionError("missing pairing bridge");
-            } catch (FlashLinkWanRoute.Rejected rejected) {
-                check(FlashLinkWanRoute.PAIRING_UNAVAILABLE.equals(rejected.getMessage()));
-            }
         }
         stage = "local-turn-settings";
         FlashLinkTurn turn = personalTurn(mode);
+        if (args.containsKey("pairPort")) pairing(identity, host, profile, turn, base);
+        if (args.containsKey("surround")) {
+            check(android.preference.PreferenceManager.getDefaultSharedPreferences(getTargetContext())
+                    .edit().putString("list_audio_config", "71").commit());
+        }
         stage = "route-setting";
         boolean ice = "1".equals(args.getString("ice"));
         boolean auto = args.containsKey("autoRoute");
@@ -294,6 +373,7 @@ public final class FlashLinkQuicTunnelTest extends Instrumentation {
                     FlashLinkWanRoute.playbackEvent(id, "probe_echo");
                     String diagnostic = FlashLinkWanDiagnostics.latest(getTargetContext(), pin);
                     check(!diagnostic.contains("first_frame_ms="));
+                    if (args.containsKey("surround")) check(diagnostic.contains("quic_audio_fragments"));
                     if (live == null) check(!diagnostic.contains(" quic_live "));
                     else samples += liveReport(diagnostic, live.isPersistent());
                     Matcher recovered = Pattern.compile("(?m) recovery_tunnel_ms=([0-9]+)$").matcher(diagnostic);
@@ -397,6 +477,10 @@ public final class FlashLinkQuicTunnelTest extends Instrumentation {
             }
         } finally {
             if (replacement[0] != null) replacement[0].close();
+            if (args.containsKey("surround")) {
+                check(android.preference.PreferenceManager.getDefaultSharedPreferences(getTargetContext())
+                        .edit().remove("list_audio_config").commit());
+            }
             if (auto || compatible) {
                 check(settings.edit().remove(modeKey).remove(addressKey).commit() && !override.exists());
             } else if (ice) check(override.delete());
@@ -615,7 +699,8 @@ public final class FlashLinkQuicTunnelTest extends Instrumentation {
                         && diagnostic.contains("previous_ice_mapping=") && diagnostic.contains("transport_fallback=ice_no_response")
                         && !diagnostic.contains("quic_ready") && !diagnostic.contains("quic_metrics"));
             } else if (args.containsKey("autoRoute")) {
-                String reason = FlashLinkQuicExperiment.supportsIce() ? "quic_description_host_unavailable" : "quic_ice_unavailable";
+                String reason = args.containsKey("surround") ? "quic_audio_limit"
+                        : FlashLinkQuicExperiment.supportsIce() ? "quic_description_host_unavailable" : "quic_ice_unavailable";
                 check(legacy && sink == null && flight[0] == 0 && diagnostic.contains("transport_preference=auto")
                         && diagnostic.contains("quic_auto_requested")
                         && diagnostic.contains("transport=bridge-v1 fallback=" + reason)
@@ -692,8 +777,10 @@ public final class FlashLinkQuicTunnelTest extends Instrumentation {
         stage = "udp10";
         String control = percentiles("control", udp(base + 10, 80, 1));
         stage = "udp11";
-        udp(base + 11, 80, 1);
-        return rtsp + control + (packets == 1 ? "" : " packets_per_frame=" + packets + percentiles("frame", video));
+        int audioSize = Integer.parseInt(args.getString("surround", "80"));
+        long[] audio = udp(base + 11, audioSize, 1);
+        return rtsp + control + (audioSize == 80 ? "" : " audio_bytes=" + audioSize + percentiles("audio", audio))
+                + (packets == 1 ? "" : " packets_per_frame=" + packets + percentiles("frame", video));
     }
 
     private static String percentiles(String name, long[] nanos) {
@@ -735,6 +822,7 @@ public final class FlashLinkQuicTunnelTest extends Instrumentation {
             DatagramPacket reply = new DatagramPacket(new byte[size + 1], size + 1);
             for (int sequence = 0; sequence < 100; sequence++) {
                 sent[0] = (byte) sequence;
+                sent[size - 1] = (byte) ~sequence;
                 long start = SystemClock.elapsedRealtimeNanos();
                 for (int i = 0; i < packets; i++) {
                     // Same synthetic frame, no parity. Model the encrypted video layout:
