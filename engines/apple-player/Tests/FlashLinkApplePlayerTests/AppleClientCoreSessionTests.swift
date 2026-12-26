@@ -433,6 +433,14 @@ final class AppleClientCoreSessionTests: XCTestCase {
                 """)
         }
 
+        func wanLaunch(local: Int) throws -> AppleLANLaunch {
+            try AppleLANLaunch(data: Data("""
+                {"address":"127.0.0.1","rtsp_url":"rtspenc://127.0.0.1:48010",
+                 "wan":true,"local_base":\(local),"remote_base":47989,"port_offset":\(local - 47989),
+                 "aes_key_hex":"0123456789abcdef0123456789abcdef","aes_iv_u32":1}
+                """.utf8), wan: true)
+        }
+
         func connection() throws -> (UInt64, StreamingCoreCallbacks) {
             backend.lock.lock()
             let token = backend.lastToken
@@ -823,6 +831,88 @@ final class AppleClientCoreSessionTests: XCTestCase {
             XCTAssertEqual(AppleClientSession.currentSeatPhase, .idle)
             XCTAssertNil(f.gate.currentAttemptId)
         }
+    }
+
+    @MainActor
+    func testWANPlaybackBindsControlsAndRetryToThePairedHostAndDirectTunnel() async throws {
+        let f = LANFixture()
+        var attempts: [LANControlTarget] = []
+        var heartbeat: LANControlTarget?
+        let controls = AppleLANDesktopControls { action, target in
+            switch action {
+            case .heartbeat:
+                heartbeat = target
+                return .heartbeat
+            case .query: return .on
+            default: return .legacy
+            }
+        }
+        let playback = AppleLANPlayback(player: f.player, clock: f.clock, controls: controls) {
+            target, request, attempt, pairing, _ in
+            XCTAssertTrue(target.wan)
+            XCTAssertFalse(pairing)
+            XCTAssertEqual(target.host, self.recoveryHost)
+            attempts.append(LANControlTarget(host: target.host, request: request, attempt: attempt))
+            return try f.wanLaunch(local: 47000 + attempts.count)
+        }
+        try await playback.connect(to: recoveryHost, pairing: false, wan: true) {
+            XCTFail("A WAN presentation must never update the saved LAN address")
+        }
+        defer { playback.stop() }
+        for frame: Int32 in 1...2 {
+            await awaitPhase(.waitingForFrame, on: playback)
+            XCTAssertTrue(playback.isWAN)
+            XCTAssertNil(playback.confirmationCode)
+            try f.submit(frame)
+            f.presenter.triggerPresent()
+            await awaitPhase(.playing, on: playback)
+            await awaitDesktopControls(controls)
+            let target = try XCTUnwrap(attempts.last)
+            XCTAssertEqual(heartbeat, target)
+            var raw = FlClientSessionSnapshot()
+            XCTAssertEqual(fl_client_session_snapshot(target.request, target.attempt, &raw), 1)
+            XCTAssertEqual(AppleSessionSnapshot(raw: raw).link, AppleSessionLink(path: .iceDirect, carrier: .quicV2))
+            if frame == 1 {
+                let (token, callbacks) = try f.connection()
+                callbacks.onConnectionTerminated(token, ECONNRESET, true)
+                await awaitPhase(.recovering, on: playback)
+                XCTAssertTrue(playback.isWAN)
+                XCTAssertEqual(playback.recovery?.remainingSeconds, 65)
+                f.clock.advance(ms: 750)
+                playback.updateRecovery()
+            }
+        }
+        XCTAssertEqual(attempts.count, 2)
+        XCTAssertEqual(attempts.first?.request, attempts.last?.request)
+        XCTAssertNotEqual(attempts.first?.attempt, attempts.last?.attempt)
+        XCTAssertEqual(playback.recoveredConnections, 1)
+        playback.stop()
+        await awaitPhase(.idle, on: playback)
+        XCTAssertFalse(playback.isWAN)
+        XCTAssertEqual(AppleClientSession.currentSeatPhase, .idle)
+    }
+
+    @MainActor
+    func testWANRejectsPairingReplayAndLANFallback() async throws {
+        let f = LANFixture()
+        let playback = AppleLANPlayback(player: f.player, clock: f.clock) { target, _, _, pairing, _ in
+            XCTAssertTrue(target.wan)
+            XCTAssertFalse(pairing)
+            return try f.launch()
+        }
+        XCTAssertThrowsError(try playback.start(f.wanLaunch(local: 47000)))
+        do {
+            try await playback.connect(to: recoveryHost, pairing: true, wan: true)
+            XCTFail("WAN must not initiate pairing")
+        } catch LANFailure.invalid {}
+        do {
+            try await playback.connect(to: recoveryHost, pairing: false, wan: true)
+            XCTFail("WAN must not open a LAN link")
+        } catch LANFailure.protocolError {}
+        XCTAssertEqual(playback.phase, .idle)
+        XCTAssertFalse(playback.isWAN)
+        XCTAssertNil(f.gate.currentAttemptId)
+        XCTAssertEqual(AppleClientSession.currentSeatPhase, .idle)
     }
 
     @MainActor

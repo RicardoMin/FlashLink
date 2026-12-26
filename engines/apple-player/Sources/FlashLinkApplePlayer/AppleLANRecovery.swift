@@ -18,6 +18,7 @@ public struct AppleLANRecoveryProgress: Equatable, Sendable {
 struct LANPlaybackTarget: Sendable {
     let host: AppleDiscoveredHost
     let settings: AppleLANStreamSettings
+    let wan: Bool
 }
 
 typealias LANPrepare = @MainActor (
@@ -63,7 +64,7 @@ extension LANFailure {
     // must not be converted into transient network errors.
     var recoveryKind: ApplePreparationFailureKind {
         switch self {
-        case .network: return .transport
+        case .network, .wanDirect, .wanOffline: return .transport
         case .identity: return .identity
         case .revoked: return .revoked
         default: return .setup

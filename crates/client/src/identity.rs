@@ -164,13 +164,13 @@ impl ClientIdentity {
         signing_key.sign(data).to_bytes().to_vec()
     }
 
-    #[cfg(windows)]
+    #[cfg(any(windows, feature = "apple-wan"))]
     pub fn wan_identity(&self) -> io::Result<flashlink_wan_signaling::Identity> {
         flashlink_wan_signaling::Identity::from_pem(&self.cert_pem, &self.key_pem)
             .map_err(io::Error::other)
     }
 
-    #[cfg(all(windows, feature = "native-ice"))]
+    #[cfg(any(all(windows, feature = "native-ice"), feature = "apple-wan"))]
     pub fn tunnel_identity(&self) -> io::Result<flashlink_wan_tunnel::Identity> {
         flashlink_wan_tunnel::Identity::from_pem(&self.cert_pem, &self.key_pem)
     }

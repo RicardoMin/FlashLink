@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-only
-//! Single-request, paired LAN control. The persistent live ALPN belongs to WAN.
+//! Paired, single-request control over the active LAN endpoint or QUIC bridge.
 use super::*;
 use rustls::{pki_types::ServerName, ClientConnection, StreamOwned};
 use serde_json::{json, Value};
@@ -229,7 +229,13 @@ fn read_reply(kind: Reply, stream: impl Read) -> Result<Value, i32> {
     Ok(response)
 }
 
-fn playing(request: i64, attempt: i64, address: &str, peer: &Peer) -> Result<(), i32> {
+fn playing(
+    request: i64,
+    attempt: i64,
+    address: &str,
+    peer: &Peer,
+    ip: Ipv4Addr,
+) -> Result<SocketAddr, i32> {
     let client = CLIENT.lock().map_err(|_| BUSY)?;
     let seat = client
         .active
@@ -250,7 +256,12 @@ fn playing(request: i64, attempt: i64, address: &str, peer: &Peer) -> Result<(),
     if seat.host != address || pending.peer.get() != Some(peer) {
         return Err(IDENTITY);
     }
-    Ok(())
+    #[cfg(feature = "apple-wan")]
+    if let Some(bridge) = pending.bridge.get() {
+        pending.channel_result().map_err(status)?;
+        return Ok((Ipv4Addr::LOCALHOST, bridge.local_base - 8).into());
+    }
+    Ok((ip, peer.port - 8).into())
 }
 
 fn exchange(
@@ -320,8 +331,8 @@ fn control(
         uuid: saved.uuid,
         client_id: saved.client_id,
     };
-    let check = || playing(request, attempt, &input.address, &peer);
-    check()?;
+    let check = || playing(request, attempt, &input.address, &peer, ip);
+    let destination = check()?;
     let config = client
         .tls_config_pinned(saved.certificate, true)
         .map_err(|_| IDENTITY)?;
@@ -331,7 +342,7 @@ fn control(
     if retired() {
         return Err(CANCELLED);
     }
-    let response = exchange((ip, input.port - 8).into(), tls, kind, &command, &retired)
+    let response = exchange(destination, tls, kind, &command, &retired)
         .and_then(|value| serde_json::to_vec(&value).map_err(|_| PROTOCOL));
     if retired() {
         return Err(CANCELLED);

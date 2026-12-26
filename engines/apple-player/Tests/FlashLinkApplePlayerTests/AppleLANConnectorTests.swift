@@ -213,6 +213,30 @@ final class AppleLANConnectorTests: XCTestCase {
         }
     }
 
+    func testWANOnlyReusesThePairedHostAndOriginalAddress() async throws {
+        let request = try AppleLANConnector.requestData(
+            host: first, pairing: false, device: "iPad", settings: .init(), wan: true
+        )
+        let fields = try XCTUnwrap(JSONSerialization.jsonObject(with: request) as? [String: Any])
+        XCTAssertEqual(fields["id"] as? String, first.id)
+        XCTAssertEqual(fields["address"] as? String, first.address)
+        XCTAssertEqual(fields["port"] as? Int, Int(first.port))
+        XCTAssertEqual(fields["pairing"] as? Bool, false)
+        XCTAssertEqual(fields["wan"] as? Bool, true)
+        let lan = try AppleLANConnector.requestData(host: first, pairing: false, device: "iPad", settings: .init())
+        let original = try XCTUnwrap(JSONSerialization.jsonObject(with: lan) as? [String: Any])
+        XCTAssertNil(original["wan"])
+        XCTAssertThrowsError(try AppleLANConnector.requestData(
+            host: first, pairing: true, device: "iPad", settings: .init(), wan: true
+        ))
+        do {
+            _ = try await AppleLANConnector.prepare(
+                host: first, requestID: 1, attempt: 1, pairing: true, wan: true
+            ) { _ in XCTFail("WAN never pairs") }
+            XCTFail("WAN pairing must be rejected before reading the Keychain")
+        } catch LANFailure.invalid {}
+    }
+
     func testRustErrorMapping() {
         let failures: [LANFailure] = [.invalid, .identity, .revoked, .network, .authorization, .keychain, .desktop, .busy]
         for (index, expected) in failures.enumerated() {
@@ -220,5 +244,12 @@ final class AppleLANConnectorTests: XCTestCase {
         }
         XCTAssertTrue(LANFailure.from(-9) is CancellationError)
         XCTAssertEqual(LANFailure.from(-10) as? LANFailure, .protocolError)
+        XCTAssertEqual(LANFailure.from(-4, wan: true) as? LANFailure, .wanDirect)
+        XCTAssertEqual(LANFailure.from(-11) as? LANFailure, .wanUnavailable)
+        XCTAssertEqual(LANFailure.from(-12) as? LANFailure, .wanDirect)
+        XCTAssertEqual(LANFailure.from(-13) as? LANFailure, .wanOffline)
+        XCTAssertEqual(LANFailure.wanUnavailable.recoveryKind, .setup)
+        XCTAssertEqual(LANFailure.wanDirect.recoveryKind, .transport)
+        XCTAssertEqual(LANFailure.wanOffline.recoveryKind, .transport)
     }
 }

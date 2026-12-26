@@ -20,6 +20,7 @@ struct DeviceHome: View {
     @Binding var settings: AppleLANStreamSettings
     let add: () -> Void
     let connect: (AppleDiscoveredHost) -> Void
+    let connectWAN: (AppleDiscoveredHost) -> Void
     let forget: (AppleDiscoveredHost) -> Void
     let refresh: () async -> Void
     let guide: () -> Void
@@ -214,37 +215,61 @@ struct DeviceHome: View {
                     }
                 }
                 Spacer(minLength: 48)
-                Button {
-                    if let current, status != .differentHost { connect(current) }
-                    else { add() }
-                } label: {
-                    HStack(spacing: 9) {
-                        if current == nil {
-                            Image(systemName: "plus")
-                            Text("添加电脑")
-                        } else if status == .differentHost {
-                            Text("重新查找")
-                            Image(systemName: "magnifyingglass")
-                        } else {
-                            Image(systemName: "play.fill").font(.subheadline)
-                            Text("进入桌面")
-                        }
-                    }
-                    .font(.body.weight(.semibold))
-                    .foregroundStyle(Color(red: 0.10, green: 0.15, blue: 0.31))
-                    .padding(.horizontal, 22).frame(minHeight: 48)
-                    .background(.white, in: Capsule())
+                ViewThatFits(in: .horizontal) {
+                    HStack(spacing: 10) { actions(status: status) }
+                        .fixedSize(horizontal: true, vertical: false)
+                    VStack(alignment: .leading, spacing: 8) { actions(status: status) }
                 }
-                .buttonStyle(.plain)
             }
             .padding(22)
             .frame(maxWidth: .infinity, minHeight: 224, alignment: .leading)
             .background(DeviceCover())
             .clipShape(RoundedRectangle(cornerRadius: 24, style: .continuous))
+            if current != nil {
+                Text("跨网直连使用默认信令服务，可能消耗蜂窝数据。")
+                    .font(.footnote).foregroundStyle(.secondary)
+            }
             if status == .differentHost {
                 Text("这个地址上的电脑身份已变化。请核对 Windows 端的地址后重新查找。")
                     .font(.footnote).foregroundStyle(.secondary)
             }
+        }
+    }
+
+    @ViewBuilder
+    private func actions(status: AppleLANReachability?) -> some View {
+        Button {
+            if let current, status != .differentHost { connect(current) }
+            else { add() }
+        } label: {
+            HStack(spacing: 9) {
+                if current == nil {
+                    Image(systemName: "plus")
+                    Text("添加电脑")
+                } else if status == .differentHost {
+                    Text("重新查找")
+                    Image(systemName: "magnifyingglass")
+                } else {
+                    Image(systemName: "play.fill").font(.subheadline)
+                    Text("进入桌面")
+                }
+            }
+            .font(.body.weight(.semibold))
+            .foregroundStyle(Color(red: 0.10, green: 0.15, blue: 0.31))
+            .padding(.horizontal, 18).frame(minHeight: 48)
+            .background(.white, in: Capsule())
+        }
+        .buttonStyle(.plain)
+        if let current {
+            Button { connectWAN(current) } label: {
+                Label("跨网直连", systemImage: "globe")
+                    .font(.body.weight(.semibold))
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 16).frame(minHeight: 48)
+                    .background(Color(red: 0.12, green: 0.18, blue: 0.40).opacity(0.88), in: Capsule())
+            }
+            .buttonStyle(.plain)
+            .accessibilityHint("使用默认信令服务直连已配对的电脑，可能消耗蜂窝数据")
         }
     }
 

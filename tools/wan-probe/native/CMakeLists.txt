@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: GPL-3.0-only
 cmake_minimum_required(VERSION 3.24)
 project(flashlink_wan_probe LANGUAGES C CXX)
+option(FLASHLINK_ICE_ONLY "Build only the ICE transport, without router mapping or probes" OFF)
 
 include(FetchContent)
 # Package the ICE dependencies as static libraries.
@@ -12,6 +13,15 @@ FetchContent_Declare(libjuice
     GIT_REPOSITORY https://github.com/paullouisageneau/libjuice.git
     GIT_TAG 9924b454794e00237192c799b7d07d9c7b00af2e)
 FetchContent_MakeAvailable(libjuice)
+if(IOS)
+    # The pinned upstream treats all Apple builds as macOS. Never resolve iOS
+    # SDK headers through the build machine's Homebrew include directory.
+    foreach(target IN ITEMS juice juice-static)
+        get_target_property(juice_includes ${target} INCLUDE_DIRECTORIES)
+        list(REMOVE_ITEM juice_includes "/usr/local/include")
+        set_property(TARGET ${target} PROPERTY INCLUDE_DIRECTORIES "${juice_includes}")
+    endforeach()
+endif()
 set(juice_src "${libjuice_SOURCE_DIR}")
 include(stun-observer.cmake)
 get_target_property(juice_dir juice BINARY_DIR)
@@ -26,6 +36,15 @@ target_link_libraries(ice_lab PRIVATE LibJuice::LibJuice)
 if(DISABLE_CONSENT_FRESHNESS)
     target_compile_definitions(ice_lab PRIVATE JUICE_DISABLE_CONSENT_FRESHNESS=1)
 endif()
+
+# Stage the notices even when the consumer needs only the ICE archives.
+set(notices "${CMAKE_BINARY_DIR}/wan-licenses")
+configure_file("${juice_src}/LICENSE" "${notices}/libjuice.txt" COPYONLY)
+configure_file(libjuice-stun-observer.patch "${notices}/libjuice-stun-observer.patch" COPYONLY)
+if(IOS OR FLASHLINK_ICE_ONLY)
+    return()
+endif()
+
 add_executable(test_turn_server EXCLUDE_FROM_ALL tests/turn_server.cpp)
 target_compile_features(test_turn_server PRIVATE cxx_std_17)
 target_link_libraries(test_turn_server PRIVATE LibJuice::LibJuice)
@@ -78,8 +97,3 @@ if(WIN32 OR APPLE)
     endif()
     configure_file("${libplum_SOURCE_DIR}/LICENSE" "${CMAKE_BINARY_DIR}/wan-licenses/libplum.txt" COPYONLY)
 endif()
-
-# Both application packagers ship the notices matching the actual native build.
-set(notices "${CMAKE_BINARY_DIR}/wan-licenses")
-configure_file("${juice_src}/LICENSE" "${notices}/libjuice.txt" COPYONLY)
-configure_file(libjuice-stun-observer.patch "${notices}/libjuice-stun-observer.patch" COPYONLY)

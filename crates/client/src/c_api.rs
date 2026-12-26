@@ -7,7 +7,7 @@
 
 use crate::discovery::{parse_response, FoundHost, Scan};
 use crate::lifecycle::{
-    FailureKind, Fallback, Next, PlaybackRoute, Session, SessionAction as Action,
+    FailureKind, Fallback, Next, PlaybackRoute, SessionAction as Action,
     SessionEvent as Input, SessionPhase, SessionSnapshot,
 };
 use crate::pairing::{self, BridgeProbe, OneTimeCode, Retry, Target};
@@ -153,7 +153,12 @@ pub(crate) fn millis(at: Duration) -> i64 {
     i64::try_from(at.as_millis()).unwrap_or(i64::MAX)
 }
 
-fn with_session<T>(request: i64, attempt: i64, invalid: T, f: impl FnOnce(&mut Session) -> T) -> T {
+fn with_seat<T>(
+    request: i64,
+    attempt: i64,
+    invalid: T,
+    f: impl FnOnce(&mut crate::Attempt) -> T,
+) -> T {
     let Ok(mut client) = CLIENT.lock() else {
         return invalid;
     };
@@ -163,20 +168,20 @@ fn with_session<T>(request: i64, attempt: i64, invalid: T, f: impl FnOnce(&mut S
     if u64::try_from(attempt) != Ok(seat.session.id().generation()) {
         return invalid;
     }
-    f(&mut seat.session)
+    f(seat)
 }
 
 fn timed(
     request: i64,
     attempt: i64,
     now: i64,
-    f: impl FnOnce(&mut Session, Duration) -> i64,
+    f: impl FnOnce(&mut crate::Attempt, Duration) -> i64,
 ) -> i64 {
     let Ok(ms) = u64::try_from(now) else {
         return IGNORED;
     };
-    with_session(request, attempt, IGNORED, |s| {
-        f(s, Duration::from_millis(ms))
+    with_seat(request, attempt, IGNORED, |seat| {
+        f(seat, Duration::from_millis(ms))
     })
 }
 
@@ -207,7 +212,14 @@ fn fallback_to_code(fallback: Fallback) -> i32 {
     }
 }
 
-fn released(s: &mut Session, now: Duration, immediate: bool, allow_address: bool) -> i64 {
+fn released(seat: &mut crate::Attempt, now: Duration, immediate: bool, allow_address: bool) -> i64 {
+    let s = &mut seat.session;
+    // Both preparation and player teardown pass here. Retire the bridge before
+    // entering backoff, even when the foreground cannot schedule another retry.
+    #[cfg(feature = "apple-wan")]
+    if let Some(pending) = seat.lan.take() {
+        s.reconcile_channel(&pending.channel_result());
+    }
     match s.handle(s.id(), Input::Released { immediate }, now) {
         Action::Switch(path) => switch_code(path, allow_address),
         Action::ScheduleRetry { deadline, .. } => millis(deadline),
@@ -251,7 +263,8 @@ pub(crate) fn session_prepare(request: i64, previous: i64, mode: i32, now: i64) 
 }
 
 pub(crate) fn session_authorizing(request: i64, attempt: i64) -> bool {
-    with_session(request, attempt, false, |s| {
+    with_seat(request, attempt, false, |seat| {
+        let s = &mut seat.session;
         s.handle(s.id(), Input::Authorize, Duration::ZERO) == Action::RequestAuthorization
     })
 }
@@ -300,7 +313,8 @@ pub(crate) fn session_open_link(
         ),
         _ => return IGNORED,
     };
-    timed(request, attempt, now, |s, now| {
+    timed(request, attempt, now, |seat, now| {
+        let s = &mut seat.session;
         match s.open(s.id(), route, Link { path, carrier }, now) {
             Action::StartPlayer => ACCEPTED,
             Action::CloseChannel => EXPIRED,
@@ -320,7 +334,8 @@ pub(crate) fn session_preparation_failed(
     let Some(alternative) = fallback_from_code(alternative) else {
         return IGNORED;
     };
-    timed(request, attempt, now, |s, now| {
+    timed(request, attempt, now, |seat, now| {
+        let s = &mut seat.session;
         let error = match kind {
             1 => Failure::Setup(String::new()),
             2 => Failure::Transport(String::new()),
@@ -333,12 +348,13 @@ pub(crate) fn session_preparation_failed(
         if s.handle(s.id(), failed, now) != Action::CloseChannel {
             return IGNORED;
         }
-        released(s, now, false, allow_address)
+        released(seat, now, false, allow_address)
     })
 }
 
 pub(crate) fn session_cancel(request: i64, attempt: i64, now: i64) -> i64 {
-    timed(request, attempt, now, |s, now| {
+    timed(request, attempt, now, |seat, now| {
+        let s = &mut seat.session;
         // The preparation owner has closed its resources. An admitted player
         // acknowledges teardown separately via finished.
         match s.phase() {
@@ -352,7 +368,7 @@ pub(crate) fn session_cancel(request: i64, attempt: i64, now: i64) -> i64 {
             _ => return IGNORED,
         }
         if s.phase() == SessionPhase::Releasing {
-            return released(s, now, false, false);
+            return released(seat, now, false, false);
         }
         STOP
     })
@@ -365,7 +381,8 @@ pub(crate) fn session_event(
     now: i64,
     relay: bool,
 ) -> i64 {
-    timed(request, attempt, now, |s, now| {
+    timed(request, attempt, now, |seat, now| {
+        let s = &mut seat.session;
         // A late child timer cannot expire its parent's backoff after teardown.
         if (kind == 6 && matches!(s.phase(), SessionPhase::Player(_)))
             || (kind == 7 && matches!(s.phase(), SessionPhase::Backoff | SessionPhase::Preparing))
@@ -404,7 +421,8 @@ pub(crate) fn session_event(
 }
 
 pub(crate) fn session_active(request: i64, attempt: i64) -> bool {
-    with_session(request, attempt, false, |s| {
+    with_seat(request, attempt, false, |seat| {
+        let s = &mut seat.session;
         matches!(s.phase(), SessionPhase::Player(_))
     })
 }
@@ -417,7 +435,8 @@ pub(crate) fn session_finished(
     immediate: bool,
     allow_address: bool,
 ) -> i64 {
-    timed(request, attempt, now, |s, now| {
+    timed(request, attempt, now, |seat, now| {
+        let s = &mut seat.session;
         if !matches!(s.phase(), SessionPhase::Player(_)) {
             return IGNORED;
         }
@@ -427,7 +446,7 @@ pub(crate) fn session_finished(
         if s.handle(s.id(), Input::Stopped(None), now) != Action::CloseChannel {
             return IGNORED;
         }
-        released(s, now, immediate, allow_address)
+        released(seat, now, immediate, allow_address)
     })
 }
 

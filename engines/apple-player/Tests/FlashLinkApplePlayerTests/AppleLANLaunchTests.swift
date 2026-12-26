@@ -10,6 +10,58 @@ final class AppleLANLaunchTests: XCTestCase {
      "aes_key_hex":"00112233445566778899AaBbCcDdEeFf","aes_iv_u32":4294967295}
     """
 
+    private let tunnel = """
+    {"address":"127.0.0.1","rtsp_url":"rtspenc://127.0.0.1:48010",
+     "wan":true,"local_base":47000,"remote_base":47989,"port_offset":-989,
+     "width":1920,"height":1080,"fps":60,"bitrate_kbps":15000,
+     "aes_key_hex":"00112233445566778899AaBbCcDdEeFf","aes_iv_u32":123}
+    """
+
+    func testExplicitWANLaunchMapsOnlyTheRTSPPortAndKeepsMediaOffset() throws {
+        let host = AppleDiscoveredHost(
+            id: String(repeating: "a", count: 64), name: "PC", address: "192.168.1.8", port: 47989
+        )
+        for (scheme, local) in [("rtspenc", 47000), ("rtsp", 47989), ("rtspenc", 65514)] {
+            let json = tunnel.replacingOccurrences(of: "rtspenc:", with: "\(scheme):")
+                .replacingOccurrences(of: "47000", with: String(local))
+                .replacingOccurrences(of: "-989", with: String(local - 47989))
+            let data = Data(json.utf8)
+            let launch = try AppleLANConnector.verifiedLaunch(data: data, host: host, settings: .init(), wan: true)
+            XCTAssertTrue(launch.isWAN)
+            let parameters = launch.parameters(attemptId: 1)
+            XCTAssertEqual(parameters.address, "127.0.0.1")
+            XCTAssertEqual(parameters.rtspSessionURL, "\(scheme)://127.0.0.1:\(local + 21)")
+            XCTAssertEqual(parameters.portOffset, Int32(local - 47989))
+            XCTAssertEqual(parameters.packetSize, 1024)
+            XCTAssertEqual(parameters.streamingMode, .remote)
+            XCTAssertNoThrow(try parameters.validate())
+            XCTAssertThrowsError(try AppleLANLaunch(json: json))
+            XCTAssertThrowsError(try AppleLANConnector.verifiedLaunch(data: data, host: host, settings: .init()))
+            XCTAssertThrowsError(try AppleLANConnector.verifiedLaunch(
+                data: data, host: host, settings: .init(quality: .economy), wan: true
+            ))
+        }
+    }
+
+    func testWANRejectsLANResponsesAndMismatchedTunnelEndpoints() {
+        XCTAssertThrowsError(try AppleLANLaunch(data: Data(minimal.utf8), wan: true))
+        for (before, after) in [
+            ("true", "false"), (#""wan":true,"#, ""), ("127.0.0.1", "127.0.0.2"),
+            ("127.0.0.1", "192.168.1.8"), ("rtspenc:", "https:"),
+            ("48010", "47021"), ("48010", "48010/session"), ("48010", "48010?x=1"),
+            (#""port_offset":-989,"#, ""), ("-989", "989"), ("47000", "65536"),
+            ("47000", "null"), ("47989", "null")
+        ] {
+            let data = Data(tunnel.replacingOccurrences(of: before, with: after).utf8)
+            XCTAssertThrowsError(try AppleLANLaunch(data: data, wan: true))
+        }
+        for local in [1031, 65515] {
+            let json = tunnel.replacingOccurrences(of: "47000", with: String(local))
+                .replacingOccurrences(of: "-989", with: String(local - 47989))
+            XCTAssertThrowsError(try AppleLANLaunch(data: Data(json.utf8), wan: true))
+        }
+    }
+
     func testWindowsPayloadAndBigEndianIV() throws {
         let json = """
         {"watch_direct":false,"address":"172.16.0.12","rtsp_url":"rtsp://172.16.0.12:51021/session",
@@ -86,6 +138,7 @@ final class AppleLANLaunchTests: XCTestCase {
             XCTAssertThrowsError(try AppleLANLaunch(json: minimal.replacingOccurrences(of: "4294967295", with: value)))
         }
         for field in ["\"port_offset\":1", "\"port_offset\":-3", "\"watch_direct\":true",
+                      "\"wan\":true", "\"local_base\":47989", "\"remote_base\":47989",
                       "\"width\":2147483648", "\"height\":0", "\"fps\":24", "\"bitrate_kbps\":80001",
                       "\"server_codec_mode_support\":2", "\"server_codec_mode_support\":-1",
                       "\"app_version\":\"7.1.431.0\"", "\"gfe_version\":\"3.23.0.74\\u0000\""] {
