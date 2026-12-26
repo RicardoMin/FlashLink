@@ -16,7 +16,7 @@ public struct AppleLANLaunch: Sendable, CustomStringConvertible, CustomReflectab
         try self.init(data: Data(json.utf8))
     }
 
-    init(data: Data) throws {
+    init(data: Data, expectedSettings: AppleLANStreamSettings? = nil) throws {
         // Bound the one-shot handoff and never forward Foundation errors containing input.
         guard data.count <= 8192,
               let payload = try? JSONDecoder().decode(Payload.self, from: data) else {
@@ -35,6 +35,14 @@ public struct AppleLANLaunch: Sendable, CustomStringConvertible, CustomReflectab
             throw InvalidLaunch.key
         }
 
+        // FFI replies must explicitly describe the complete requested mode.
+        // Independent JSON consumers can still use the legacy defaults.
+        if let settings = expectedSettings {
+            guard payload.width == settings.width, payload.height == settings.height,
+                  payload.fps == settings.fps, payload.bitrate_kbps == settings.bitrateKbps else {
+                throw InvalidLaunch.video
+            }
+        }
         let width = payload.width ?? 1920
         let height = payload.height ?? 1080
         let fps = payload.fps ?? 60

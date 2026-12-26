@@ -502,7 +502,9 @@ final class AppleClientCoreSessionTests: XCTestCase {
         let target = AppleDiscoveredHost(id: "", name: "PC", address: "192.168.1.8", port: 47989)
         for pairing in [true, false] {
             do {
-                try await playback.connect(to: target, pairing: pairing)
+                try await playback.connect(to: target, pairing: pairing) {
+                    XCTFail("Invalid credentials cannot commit a new address")
+                }
                 XCTFail("Invalid discovery identity should fail")
             } catch {
                 XCTAssertFalse(error is AppleClientBeginError)
@@ -522,7 +524,8 @@ final class AppleClientCoreSessionTests: XCTestCase {
         let f = LANFixture()
         let playback = AppleLANPlayback(player: f.player, clock: f.clock)
         let launch = try f.launch()
-        try playback.start(launch)
+        var presentations = 0
+        try playback.start(launch) { presentations += 1 }
         defer { playback.stop() }
         XCTAssertEqual(playback.phase, .connecting)
         XCTAssertThrowsError(try playback.start(launch)) {
@@ -536,9 +539,11 @@ final class AppleClientCoreSessionTests: XCTestCase {
         XCTAssertNotNil(f.player.currentTimeline?.firstFrameEnqueuedAtNs)
         XCTAssertNil(f.player.currentTimeline?.firstFramePresentedAtNs)
         XCTAssertEqual(playback.phase, .waitingForFrame)
+        XCTAssertEqual(presentations, 0)
         f.clock.advance(ms: 10)
         f.presenter.triggerPresent()
         await awaitPhase(.playing, on: playback)
+        XCTAssertEqual(presentations, 1)
 
         playback.enterBackground()
         XCTAssertEqual(playback.phase, .suspended)
@@ -550,6 +555,7 @@ final class AppleClientCoreSessionTests: XCTestCase {
         XCTAssertEqual(playback.phase, .resuming)
         f.presenter.triggerPresent()
         await awaitPhase(.playing, on: playback)
+        XCTAssertEqual(presentations, 1)
         playback.stop()
         playback.stop()
         XCTAssertEqual(playback.phase, .stopping)
@@ -574,7 +580,9 @@ final class AppleClientCoreSessionTests: XCTestCase {
         XCTAssertEqual(AppleClientSession.currentSeatPhase, .idle)
         XCTAssertEqual(playback.phase, .idle)
         f.gate.release(attemptId: 91)
-        try playback.start(f.launch())
+        try playback.start(f.launch()) {
+            XCTFail("A stopped session must not commit the next session's address")
+        }
         defer { playback.stop() }
         await awaitPhase(.waitingForFrame, on: playback)
         let (oldToken, oldCallbacks) = try f.connection()

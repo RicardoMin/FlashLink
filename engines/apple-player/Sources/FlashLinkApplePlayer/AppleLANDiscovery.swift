@@ -19,6 +19,12 @@ public enum AppleLANDiscoveryError: LocalizedError, Equatable, Sendable {
 public enum AppleLANDiscovery {
     /// Probe one explicit UDP endpoint. The response is only a hint for later TLS verification.
     public static func lookup(address: String) async throws -> AppleDiscoveredHost {
+        try await lookup(address: address, startupTimeout: .seconds(10), timeout: .seconds(3))
+    }
+
+    static func lookup(
+        address: String, startupTimeout: DispatchTimeInterval, timeout: DispatchTimeInterval
+    ) async throws -> AppleDiscoveredHost {
         try Task.checkCancellation()
         let address = address.trimmingCharacters(in: .whitespacesAndNewlines)
         guard isPrivateIPv4(address), let ip = IPv4Address(address) else {
@@ -28,7 +34,9 @@ public enum AppleLANDiscovery {
         parameters.prohibitedInterfaceTypes = [.cellular]
         // Connected UDP filters both sender address and source port before receiveMessage.
         let connection = NWConnection(host: .ipv4(ip), port: 47980, using: parameters)
-        return try await LANLookup(address: address, socket: connection).run()
+        return try await LANLookup(
+            address: address, socket: connection, startupTimeout: startupTimeout, timeout: timeout
+        ).run()
     }
 
     static func isPrivateIPv4(_ address: String) -> Bool {

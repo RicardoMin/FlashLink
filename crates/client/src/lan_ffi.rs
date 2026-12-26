@@ -35,17 +35,84 @@ fn status(err: Failure) -> i32 {
     }
 }
 
+// Settings are selected by the native client. Neither a discovery packet nor
+// arbitrary resolution/bitrate values can override these LAN profiles.
+struct StreamSettings {
+    video: (u32, u32, u32, u32),
+    play_local_audio: bool,
+}
+
+impl StreamSettings {
+    const BALANCED: (u32, u32, u32, u32) = (1920, 1080, 60, 15_000);
+}
+
+impl Default for StreamSettings {
+    fn default() -> Self {
+        Self {
+            video: Self::BALANCED,
+            play_local_audio: true,
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for StreamSettings {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        // deserialize_map rejects positional arrays. Require both fields when
+        // settings are supplied; only an omitted object uses legacy defaults.
+        struct SettingsVisitor;
+        impl<'de> serde::de::Visitor<'de> for SettingsVisitor {
+            type Value = StreamSettings;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a LAN stream settings object")
+            }
+
+            fn visit_map<M: serde::de::MapAccess<'de>>(
+                self,
+                map: M,
+            ) -> Result<Self::Value, M::Error> {
+                #[derive(Deserialize)]
+                #[serde(deny_unknown_fields)]
+                struct Fields {
+                    quality: String,
+                    play_local_audio: bool,
+                }
+
+                let fields =
+                    Fields::deserialize(serde::de::value::MapAccessDeserializer::new(map))?;
+                let video = match fields.quality.as_str() {
+                    "economy" => (1280, 720, 30, 5_000),
+                    "balanced" => StreamSettings::BALANCED,
+                    "clarity" => (1920, 1080, 60, 30_000),
+                    _ => return Err(serde::de::Error::custom("invalid LAN quality")),
+                };
+                Ok(StreamSettings {
+                    video,
+                    play_local_audio: fields.play_local_audio,
+                })
+            }
+        }
+        deserializer.deserialize_map(SettingsVisitor)
+    }
+}
+
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Target {
     id: String,
     address: String,
     port: u16,
     device_name: String,
     pairing: bool,
+    #[serde(default)]
+    settings: StreamSettings,
 }
 
 impl Target {
     fn parse(bytes: &[u8], has_record: bool) -> Result<Self, i32> {
+        if bytes.iter().find(|b| !b.is_ascii_whitespace()) != Some(&b'{') {
+            return Err(INVALID);
+        }
         let t: Target = serde_json::from_slice(bytes).map_err(|_| INVALID)?;
         let ip: Ipv4Addr = t.address.parse().map_err(|_| INVALID)?;
         if !(ip.is_private() || cfg!(test) && ip == Ipv4Addr::LOCALHOST)
@@ -274,13 +341,24 @@ fn prepare(
     getrandom::fill(&mut iv).map_err(|_| Failure::Identity)?;
     let iv = u32::from_be_bytes(iv);
     pending.check()?;
-    let launch = gs.launch_or_resume(resume, id, 1920, 1080, 60, &key, iv, true, 0)?;
+    let (width, height, fps, bitrate_kbps) = target.settings.video;
+    let launch = gs.launch_or_resume(
+        resume,
+        id,
+        width,
+        height,
+        fps,
+        &key,
+        iv,
+        target.settings.play_local_audio,
+        0,
+    )?;
     pending.check()?;
     serde_json::to_vec(&serde_json::json!({
         "address": target.address, "rtsp_url": launch.rtsp_session_url,
         "app_version": info.app_version, "gfe_version": info.gfe_version,
         "server_codec_mode_support": info.server_codec_mode_support,
-        "width": 1920, "height": 1080, "fps": 60, "bitrate_kbps": 15000,
+        "width": width, "height": height, "fps": fps, "bitrate_kbps": bitrate_kbps,
         "aes_key_hex": gamestream::hex_upper(&key), "aes_iv_u32": iv,
     }))
     .map_err(|_| Failure::Protocol("launch metadata".into()))
