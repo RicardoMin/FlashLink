@@ -22,10 +22,12 @@ public final class FlashLinkAudioOutput {
     private final BooleanSupplier rebuild;
     private final LongSupplier clock;
     private final IntSupplier playbackHead;
+    private final FlashLinkPlaybackSync sync;
+    private volatile long shortenedMs;
     private final short[] last, scratch;
     private int submittedFrames, lastRoute;
     private long lastBlockNs;
-    private boolean gap, haveLast;
+    private boolean gap, haveLast, quietBlock;
     private volatile int route; // Odd while muted. A mute/unmute pair also invalidates the old tail.
     private boolean boundaryTried, dead;
     private long lastAttemptNs;
@@ -43,6 +45,12 @@ public final class FlashLinkAudioOutput {
 
     public FlashLinkAudioOutput(int channels, Writer writer, BooleanSupplier rebuild, LongSupplier clock,
                                 IntSupplier playbackHead) {
+        this(channels, writer, rebuild, clock, playbackHead, null);
+    }
+
+    public FlashLinkAudioOutput(int channels, Writer writer, BooleanSupplier rebuild, LongSupplier clock,
+                                IntSupplier playbackHead, FlashLinkPlaybackSync sync) {
+        this.sync = sync;
         this.channels = channels;
         this.writer = writer;
         this.rebuild = rebuild;
@@ -117,6 +125,36 @@ public final class FlashLinkAudioOutput {
         return !expired(pendingMs, lastAttemptNs - blockStartNs);
     }
 
+    private boolean shortenPause(short[] pcm, int pendingMs, long nowNs, int currentRoute) {
+        if (sync == null) return false;
+        boolean alreadyQuiet = quietBlock;
+        quietBlock = false;
+        if (gap || dead || !haveLast || currentRoute != lastRoute || playbackHead == null
+                || pendingMs >= LIMIT_MS) {
+            sync.resetAudio();
+            return false;
+        }
+        int frames = pcm.length / channels;
+        if (!sync.canShortenPause(nowNs, pendingMs, frames)) return false;
+        // Inside a pause only. Even a single transient in a surround channel
+        // must survive. Peak 32/32768 is about -60 dBFS.
+        for (short value : pcm) if (Math.abs((int) value) > 32) return false;
+        // Keep the entire first quiet block, including short pauses between
+        // transients that happen to have ended on a zero crossing.
+        quietBlock = true;
+        if (!alreadyQuiet) return false;
+        try {
+            int queued = submittedFrames - playbackHead.getAsInt();
+            if (queued < frames || queued > 48_000 || currentRoute != route) return false;
+        } catch (IllegalStateException unavailable) {
+            return false;
+        }
+        sync.resetAudio();
+        shortenedMs += frames / 48;
+        unwrittenFrames += frames;
+        return true;
+    }
+
     public void play(short[] pcm, int pendingMs) {
         if (stopped) return;
         if (pendingMs > peakMs) peakMs = pendingMs;
@@ -138,6 +176,7 @@ public final class FlashLinkAudioOutput {
         // offsets count interleaved shorts, even across a track change.
         long blockStartNs = clock.getAsLong();
         int currentRoute = route;
+        if (shortenPause(pcm, pendingMs, blockStartNs, currentRoute)) return;
         short[] data = gap && !dead ? resume(pcm, blockStartNs, currentRoute) : pcm;
         int offset = 0;
         boolean replaced = false;
@@ -153,6 +192,8 @@ public final class FlashLinkAudioOutput {
             if (written == DEAD_OBJECT) {
                 errors++;
                 dead = true;
+                if (sync != null) sync.resetAudio();
+                quietBlock = false;
                 submittedFrames = 0;
                 haveLast = false;
                 data = pcm;
@@ -193,7 +234,7 @@ public final class FlashLinkAudioOutput {
 
     // Read at player teardown. These counters describe writes, not audible gaps.
     String summary() {
-        return " audio_smoothed_splices=" + smoothed
+        return " audio_sync_trimmed_ms=" + shortenedMs + " audio_smoothed_splices=" + smoothed
                 + " audio_track_rebuilds=" + rebuilds + " audio_rebuild_failures=" + failures
                 + " audio_pending_peak_ms=" + peakMs + " audio_backlog_skips=" + skips
                 + " audio_boundary_saved=" + rescued + " audio_short_writes=" + shortWrites

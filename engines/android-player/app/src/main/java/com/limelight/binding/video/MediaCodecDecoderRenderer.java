@@ -15,6 +15,7 @@ import org.jcodec.codecs.h264.io.model.VUIParameters;
 import com.limelight.BuildConfig;
 import com.limelight.FlashLinkDecoderBounds;
 import com.limelight.FlashLinkFrameRate;
+import com.limelight.FlashLinkPlaybackSync;
 import com.limelight.LimeLog;
 import com.limelight.R;
 import com.limelight.nvstream.av.video.VideoDecoderRenderer;
@@ -78,7 +79,7 @@ public class MediaCodecDecoderRenderer extends VideoDecoderRenderer implements C
     private boolean reportedCrash;
     private int consecutiveCrashCount;
     private String glRenderer;
-    private boolean foreground = true;
+    private volatile boolean foreground = true;
     private PerfOverlayListener perfListener;
 
     private static final int CR_MAX_TRIES = 10;
@@ -159,6 +160,9 @@ public class MediaCodecDecoderRenderer extends VideoDecoderRenderer implements C
     private PreferenceConfiguration prefs;
 
     private final OutputFrameQueue outputBufferQueue = new OutputFrameQueue();
+    private final FlashLinkPlaybackSync playbackSync = new FlashLinkPlaybackSync();
+
+    public FlashLinkPlaybackSync playbackSync() { return playbackSync; }
 
     public OutputFrameQueue.Stats frameQueueStats() {
         return prefs.framePacing == PreferenceConfiguration.FRAME_PACING_BALANCED ? outputBufferQueue.stats() : null;
@@ -502,6 +506,7 @@ public class MediaCodecDecoderRenderer extends VideoDecoderRenderer implements C
 
     public void notifyVideoBackground() {
         foreground = false;
+        playbackSync.invalidateVideo();
     }
 
     public int getActiveVideoFormat() {
@@ -809,6 +814,7 @@ public class MediaCodecDecoderRenderer extends VideoDecoderRenderer implements C
                 nextInputBuffer = null;
                 nextInputBufferIndex = -1;
                 outputBufferQueue.clear();
+                playbackSync.invalidateVideo();
 
                 // If we just need a flush, do so now with all threads quiesced.
                 if (codecRecoveryType.get() == CR_RECOVERY_TYPE_FLUSH) {
@@ -1073,7 +1079,7 @@ public class MediaCodecDecoderRenderer extends VideoDecoderRenderer implements C
             }
             if (submitted) {
                 outputBufferQueue.submitted();
-                frameSubmitted(OutputFrameQueue.size(frame));
+                frameSubmitted(OutputFrameQueue.size(frame), outputBufferQueue.selectedTimestampUs());
             } else {
                 discardOutput(index);
             }
@@ -1131,7 +1137,8 @@ public class MediaCodecDecoderRenderer extends VideoDecoderRenderer implements C
         LimeLog.info("New output format: " + outputFormat);
     }
 
-    private void frameSubmitted(int size) {
+    private void frameSubmitted(int size, long enqueueUs) {
+        if (foreground && !stopping) playbackSync.submitted(enqueueUs, System.nanoTime());
         activeWindowVideoStats.totalFramesRendered++;
         if (size == 0) size = (initialWidth << 16) | initialHeight;
         int previous = presentedSize;
@@ -1193,14 +1200,14 @@ public class MediaCodecDecoderRenderer extends VideoDecoderRenderer implements C
                                     }
                                 }
 
-                                frameSubmitted(decoderOutputSize);
+                                frameSubmitted(decoderOutputSize, presentationTimeUs);
                                 // Draining the queue above may also have consumed a format-change notification.
                                 if (outIndex == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) updateOutputSize();
                             }
                             else {
                                 // The Choreographer may stall. Drop the oldest frame only if both
                                 // slots are still occupied when we enqueue this one.
-                                int evicted = outputBufferQueue.offer(lastIndex, decoderOutputSize, System.nanoTime());
+                                int evicted = outputBufferQueue.offer(lastIndex, decoderOutputSize, System.nanoTime(), presentationTimeUs);
                                 if (evicted >= 0) videoDecoder.releaseOutputBuffer(evicted, false);
                             }
 
@@ -1320,6 +1327,7 @@ public class MediaCodecDecoderRenderer extends VideoDecoderRenderer implements C
     public void prepareForStop() {
         // Let the decoding code know to ignore codec exceptions now
         stopping = true;
+        playbackSync.invalidateVideo();
 
         // Halt the rendering thread
         if (rendererThread != null) {

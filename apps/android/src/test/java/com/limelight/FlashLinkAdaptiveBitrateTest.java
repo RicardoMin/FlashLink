@@ -306,6 +306,60 @@ public final class FlashLinkAdaptiveBitrateTest {
         assert s.saved == 40000;
     }
 
+    private static int motion(Session s, int kbps, int rendered) {
+        s.now += 1000;
+        s.auto.updateRtt(s.now, 30L << 32);
+        VideoWindow video = new VideoWindow(1000, 60, rendered, 0, 120, kbps * 125L);
+        return s.auto.onWindow(s.now, video, 60, false, false);
+    }
+
+    private static void loadedRise(Session s, int seconds, int target) {
+        int payload = s.auto.confirmed() * 3 / 4;
+        for (int i = 1; i <= seconds; i++)
+            assert motion(s, payload, 60) == (i == seconds ? target : 0);
+        s.confirm(target);
+    }
+
+    private static Session midRecovery() {
+        Session s = accelerated();
+        loadedRise(s, 5, 14368);
+        loadedRise(s, 5, 16368); // A 3 Mbps probe would exceed 20% below this rate.
+        return s;
+    }
+
+    private static void sustainedDemand() {
+        Session s = midRecovery();
+        for (int target : new int[]{19368, 22368, 25368, 28368, 30368, 32368})
+            loadedRise(s, 5, target); // No widened step into or above the upper quarter.
+        assert s.auto.ceiling() == 40000 && s.saved == 40000;
+
+        // One weak window invalidates the larger step, not the normal rise.
+        for (boolean lowPayload : new boolean[]{false, true}) {
+            s = midRecovery();
+            assert motion(s, 12000, 60) == 0;
+            assert motion(s, lowPayload ? 10911 : 12000, lowPayload ? 60 : 53) == 0;
+            loadedRise(s, 3, 18368);
+        }
+        s = accelerated();
+        rise(s, 5, 14368);
+        for (int i = 1; i <= 5; i++) assert motion(s, 12000, 60) == (i == 5 ? 16368 : 0);
+        s.confirm(16368);
+        // Payload is high but has not grown since the last SET.
+        for (int i = 1; i <= 5; i++) assert motion(s, 12000, 60) == (i == 5 ? 18368 : 0);
+
+        s = midRecovery();
+        loadedRise(s, 5, 19368);
+        for (int i = 1; i <= 4; i++) assert s.loss() == (i == 4 ? 11620 : 0);
+        s.confirm(11620);
+        loadedRise(s, 8, 13620);
+        loadedRise(s, 8, 15620);
+        loadedRise(s, 5, 16368);
+        loadedRise(s, 19, 18004); // 16 s + 2.5 s at the last stable rate.
+        loadedRise(s, 5, 19368);
+        loadedRise(s, 8, 21368); // Observe the failed rate before widening again.
+        assert s.auto.reversals() == 1 && s.saved == 40000;
+    }
+
     private static void confirmedProbeOnly() {
         Session s = new Session(40000, true);
         s.confirm(8640);
@@ -746,6 +800,7 @@ public final class FlashLinkAdaptiveBitrateTest {
         isolatedGapRecovery();
         failedGapProbe();
         accelerationGuards();
+        sustainedDemand();
         confirmedProbeOnly();
         recoveryBoundaries();
         bottleneck(30, false);
