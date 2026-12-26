@@ -46,7 +46,7 @@ pub(super) async fn run(
     let start = Instant::now();
     let client_agent = Agent::gather()?;
     let client_addr = client_agent.local_addr();
-    // Like the legacy benchmark, fix the offerer as the proxy's "server".
+    // Fix the offerer as the proxy's "server".
     // Substitute the two simulated mappings BEFORE signing. No direct
     // candidate is retained and the agents check both selected addresses.
     let proxy = if let Some(profile) = args.network_profile() {

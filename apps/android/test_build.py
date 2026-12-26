@@ -33,27 +33,14 @@ class PlayerInputs(unittest.TestCase):
         for name, source in expected.items():
             self.assertEqual((assets / "licenses" / name).read_bytes(), source.read_bytes())
 
-    def test_quic_adapter_is_packaged_by_default_with_an_explicit_opt_out(self):
-        for flags, enabled in [([], True), (["--quic-ice"], True), (["--no-quic-ice"], False)]:
-            with self.subTest(flags=flags), mock.patch.object(build, "build") as package, \
-                    mock.patch("sys.argv", ["build.py", "--output", str(self.output), *flags]):
-                build.main()
-                self.assertIs(package.call_args.args[-1], enabled)
-                self.assertTrue(package.call_args.kwargs["legacy_bridge"])
-
-    def test_bridge_free_debug_requires_quic(self):
-        with mock.patch.object(build, "build") as package, \
-                mock.patch("sys.argv", ["build.py", "--no-legacy-bridge"]):
-            build.main()
-            self.assertFalse(package.call_args.kwargs["legacy_bridge"])
-        for flags in (["--no-quic-ice"], ["--release"], ["--sign-verification-apk", "test.apk"]):
-            with self.subTest(flags=flags), contextlib.redirect_stderr(io.StringIO()), \
-                    mock.patch("sys.argv", ["build.py", "--no-legacy-bridge", *flags]), \
-                    self.assertRaises(SystemExit) as error:
+    def test_retired_build_flags_are_rejected(self):
+        for flag in ("--quic-ice", "--no-quic-ice", "--no-legacy-bridge"):
+            with self.subTest(flag=flag), contextlib.redirect_stderr(io.StringIO()), \
+                    mock.patch("sys.argv", ["build.py", flag]), self.assertRaises(SystemExit) as error:
                 build.main()
             self.assertEqual(error.exception.code, 2)
 
-    def test_bridge_free_staging_does_not_reuse_default_libraries_or_licenses(self):
+    def test_incremental_build_removes_retired_libraries_and_notices(self):
         default = build.prepare(self.output, "arm64-v8a", "debug")
         stale = default / "generated/jniLibs/arm64-v8a/libwan_bridge.so"
         stale.parent.mkdir(parents=True)
@@ -62,13 +49,10 @@ class PlayerInputs(unittest.TestCase):
         legacy.parent.mkdir()
         legacy.write_bytes(b"old notice")
         with mock.patch("sys.argv", ["build.py", "--output", str(self.output),
-                                     "--no-legacy-bridge", "--prepare-only"]), contextlib.redirect_stdout(io.StringIO()):
+                                     "--prepare-only"]), contextlib.redirect_stdout(io.StringIO()):
             build.main()
-        solo = self.output / "no-legacy-bridge/player/arm64-v8a/debug/generated"
-        self.assertTrue((solo / "assets/licenses").is_dir())
-        self.assertFalse((solo / "assets/licenses/wan").exists())
-        self.assertFalse((solo / "jniLibs").exists())
-        self.assertTrue(stale.is_file())
+        self.assertFalse(legacy.exists())
+        self.assertFalse(stale.exists())
 
     def test_incremental_config_is_isolated_by_output_abi_and_variant(self):
         config = self.root / "custom.json"
@@ -89,13 +73,10 @@ class PlayerInputs(unittest.TestCase):
     def test_native_libraries_match_one_abi(self):
         apk = mock.Mock()
         libs = [f"lib/arm64-v8a/lib{name}.so" for name in
-                ("app", "flutter", "flashlink_client", "wan_bridge", "moonlight-core")]
+                ("app", "flutter", "flashlink_client", "moonlight-core")]
         apk.namelist.return_value = libs
         build.check_native_libraries(apk, "arm64-v8a")
-        with self.assertRaisesRegex(ValueError, "libwan_bridge"):
-            build.check_native_libraries(apk, "arm64-v8a", legacy_bridge=False)
-        apk.namelist.return_value = [entry for entry in libs if not entry.endswith("/libwan_bridge.so")]
-        build.check_native_libraries(apk, "arm64-v8a", legacy_bridge=False)
+        apk.namelist.return_value = libs + ["lib/arm64-v8a/libwan_bridge.so"]
         with self.assertRaisesRegex(ValueError, "libwan_bridge"):
             build.check_native_libraries(apk, "arm64-v8a")
         apk.namelist.return_value = libs[:-1]

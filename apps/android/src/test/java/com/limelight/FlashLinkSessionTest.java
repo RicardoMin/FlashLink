@@ -13,7 +13,7 @@ public final class FlashLinkSessionTest {
 
     private static long open(long request, long attempt, int route, long now) {
         return openLink(request, attempt, route, now,
-                route == BRIDGE ? "direct" : route == PUBLIC ? "public" : "lan");
+                route == BRIDGE ? "ice_direct" : route == PUBLIC ? "public" : "lan");
     }
 
     private static long setupFailed(long request, long attempt, long now, boolean network) {
@@ -387,6 +387,8 @@ public final class FlashLinkSessionTest {
         Snapshot preparing = snapshot(request, first);
         assert preparing.phase.equals("preparing") && preparing.canCancel && !preparing.canRetry;
         assert openLink(request, first, ADDRESS, 101, "personal_turn") == IGNORED;
+        assert openLink(request, first, BRIDGE, 102, "direct") == IGNORED;
+        assert openLink(request, first, BRIDGE, 102, "relay") == IGNORED;
         assert openLink(request, first, BRIDGE, 102, "personal_turn") == ACCEPTED;
         Snapshot starting = snapshot(request, first);
         assert starting.path.equals("personal_turn") && starting.transport.equals("quic-v2");
@@ -401,8 +403,8 @@ public final class FlashLinkSessionTest {
         assert waiting.deadline == 65_105 && waiting.retryAt == 856 && !waiting.canRetry;
         long second = next(request, first, 856);
         assert snapshot(request, first) == null;
-        assert openLink(request, second, BRIDGE, 857, "relay") == ACCEPTED;
-        assert snapshot(request, second).transport.equals("bridge-v1");
+        assert openLink(request, second, BRIDGE, 857, "personal_turn") == ACCEPTED;
+        assert snapshot(request, second).transport.equals("quic-v2");
         assert event(request, second, FAILED, 858, false) == ACCEPTED;
         assert finished(request, second, 859, false, false) == STOP;
         Snapshot ended = snapshot(request, second);
@@ -609,7 +611,7 @@ public final class FlashLinkSessionTest {
         long retried = prepare(reqCommit, attempt, MANUAL, 130);
         assert retried > attempt;
         assert redeemPairCode(reqCommit, retried) == null;
-        assert openLink(reqCommit, retried, BRIDGE, 140, "direct") == ACCEPTED;
+        assert openLink(reqCommit, retried, BRIDGE, 140, "ice_direct") == ACCEPTED;
         assert event(reqCommit, retried, PRESENTED, 150, false) == ACCEPTED;
         long deadline = event(reqCommit, retried, NETWORK, 1_000, false);
         assert deadline == 66_000;
@@ -621,7 +623,7 @@ public final class FlashLinkSessionTest {
         assert redeemPairCode(reqCommit, recovered) == null;
         long recreated = prepare(reqCommit, recovered, RECREATE, 1_760);
         assert recreated > recovered && hostId.equals(committedHostId(reqCommit));
-        assert openLink(reqCommit, recreated, BRIDGE, 1_770, "direct") == ACCEPTED;
+        assert openLink(reqCommit, recreated, BRIDGE, 1_770, "ice_direct") == ACCEPTED;
         assert finished(reqCommit, recreated, 1_780, false, false) == STOP;
         assert returned(reqCommit);
     }

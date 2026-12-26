@@ -170,7 +170,7 @@ FlashLink 的实现离不开以下开源项目与组件：
 
 * **[Sunshine](https://github.com/SunshineStream/Sunshine)**（GPL-3.0）：Windows 桌面采集、硬件编码与串流引擎基座
 * **[Moonlight Android](https://github.com/moonlight-stream/moonlight-android)** & **[moonlight-common-c](https://github.com/moonlight-stream/moonlight-common-c)**（GPL-3.0）：Android 原生串流协议、硬件解码与播放管线
-* **[libdatachannel](https://github.com/paullouisageneau/libdatachannel)**（MPL-2.0，含 `libjuice` / `usrsctp` / `Mbed TLS`）：跨网 ICE / DTLS 加密直连与中继桥接传输
+* **[libjuice](https://github.com/paullouisageneau/libjuice)**（MPL-2.0）和 **[Quinn](https://github.com/quinn-rs/quinn)**（MIT / Apache-2.0）分别负责跨网 ICE 打洞与 QUIC 加密隧道，详见[兼容范围和端到端测试](docs/wan-quic-retirement.md)。
 * **[coturn](https://github.com/coturn/coturn)**（BSD-3-Clause）：可选自建 STUN 地址发现与个人 TURN 中继服务
 * **[Virtual Display Driver (MttVDD)](https://github.com/VirtualDrivers/Virtual-Display-Driver)**（MIT）：Windows 虚拟显示驱动，支撑防窥黑屏输出
 * **[ViGEmBus](https://github.com/nefarius/ViGEmBus)**（BSD-3-Clause）为 Windows 提供虚拟手柄驱动，由安装向导或主机从官方发布页下载并校验

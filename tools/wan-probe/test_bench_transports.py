@@ -40,7 +40,7 @@ class TransportMatrixTest(unittest.TestCase):
         path = Path(tmp.name, "runs.csv")
         with path.open("x", encoding="utf-8", newline="") as output, \
                 patch.object(bench.subprocess, "check_output", report), contextlib.redirect_stdout(io.StringIO()):
-            bench.measure(Path(__file__), Path(__file__), output, ice, rounds, headroom)
+            bench.measure(Path(__file__), output, ice, rounds, headroom)
         return path
 
     def test_headroom_reuses_only_the_capped_link(self):
@@ -51,17 +51,17 @@ class TransportMatrixTest(unittest.TestCase):
             bench.summarize(path)
         with path.open(encoding="utf-8", newline="") as source:
             rows = list(csv.DictReader(source))
-        self.assertEqual(len(rows), 9)
+        self.assertEqual(len(rows), 6)
         self.assertTrue(all(r["profile"] == "limited" and r["target_video_mbps"] == "8" for r in rows))
 
-    def test_legacy_order_and_schema(self):
+    def test_direct_order_and_schema(self):
         path = self.collect(False, 4)
         with path.open(encoding="utf-8", newline="") as source:
             rows = list(csv.DictReader(source))
-        self.assertEqual(len(rows), 32)
+        self.assertEqual(len(rows), 16)
         self.assertNotIn("ice_setup_ms", rows[0])
-        self.assertEqual(rows[6]["target"], "paired-quic")
-        self.assertEqual(rows[24]["profile"], "delay")
+        self.assertEqual(rows[3]["target"], "paired-quic")
+        self.assertEqual(rows[12]["profile"], "delay")
         with contextlib.redirect_stdout(io.StringIO()):
             bench.summarize(path)
         with self.assertRaises(ValueError):
@@ -71,17 +71,17 @@ class TransportMatrixTest(unittest.TestCase):
         path = self.collect(True, 3)
         with path.open(encoding="utf-8", newline="") as source:
             rows = list(csv.DictReader(source))
-        self.assertEqual(len(rows), 36)
+        self.assertEqual(len(rows), 24)
         for profile in bench.PROFILES:
             targets = [r["target"] for r in rows if r["profile"] == profile]
-            for i in range(3):
-                self.assertEqual(len(set(targets[i::3])), 3)
+            direct = "paired-quic" if profile == "local" else "wan-tunnel"
+            self.assertEqual(targets, [direct, "ice-quic", "ice-quic", direct, direct, "ice-quic"])
         with contextlib.redirect_stdout(io.StringIO()) as summary:
             bench.summarize(path)
         self.assertIn("ice-quic\t900/900", summary.getvalue())
         self.assertIn("\t100.000\t50.000\n", summary.getvalue())
         lines = path.read_text(encoding="utf-8").splitlines(keepends=True)
-        path.write_text("".join(lines[:-12]), encoding="utf-8")
+        path.write_text("".join(lines[:-8]), encoding="utf-8")
         with self.assertRaises(ValueError):
             bench.summarize(path)
 

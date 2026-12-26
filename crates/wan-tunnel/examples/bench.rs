@@ -1,12 +1,11 @@
 // SPDX-License-Identifier: GPL-3.0-only
 //! Reproducible GameStream WAN transport benchmark harness (RFC #120).
 //!
-//! Runs an identical multi-route workload (bursty 60fps video + 50Hz control RTT probes +
-//! 50Hz audio packets) over either `crates/wan-tunnel` (BBR / Cubic / NewReno) or an
-//! external legacy `wan_bridge` binary, optionally through a deterministic UDP impairment proxy.
+//! Runs bursty 60fps video, 50Hz control RTT probes and 50Hz audio packets over
+//! QUIC (BBR / Cubic / NewReno), optionally with a deterministic UDP impairment proxy.
 //! `--burst-factor N` multiplies the first frame each second at constant total bytes.
 //! `--frame-deadline-ms` measures complete frame delivery from source generation.
-//! `--dip-kbps N` lowers the rate in the middle third for wan-tunnel or legacy-bridge.
+//! `--dip-kbps N` lowers the rate in the middle third for wan-tunnel.
 //! `--video-step SEC:MBPS` replays a source rate change during the dip until the run ends.
 //! `--probe-diagnostics` adds scheduling delays and QUIC route counters.
 //! `--workers N` fixes the benchmark worker count for scheduler comparisons.
@@ -17,8 +16,6 @@ mod ice_lab;
 mod identity;
 #[path = "../tests/common/impairment.rs"]
 mod impairment;
-#[path = "bench/legacy.rs"]
-mod legacy;
 #[path = "bench/probes.rs"]
 mod probes;
 #[path = "bench/recovery.rs"]
@@ -36,7 +33,6 @@ use serde::Serialize;
 use std::env;
 use std::io;
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
-use std::path::PathBuf;
 use std::time::{Duration, Instant};
 use tokio::net::{TcpListener, UdpSocket};
 use tokio::sync::watch;
@@ -103,7 +99,6 @@ struct VideoStep {
 
 struct Args {
     target: String,
-    bridge_bin: Option<PathBuf>,
     cc: CongestionControl,
     video_mbps: f64,
     video_step: Option<VideoStep>,
@@ -154,7 +149,6 @@ impl Args {
 fn parse_args() -> Args {
     let mut args = Args {
         target: "wan-tunnel".into(),
-        bridge_bin: None,
         cc: CongestionControl::Bbr,
         video_mbps: 25.0,
         video_step: None,
@@ -177,7 +171,6 @@ fn parse_args() -> Args {
         let mut val = || it.next().expect("missing option value");
         match flag.as_str() {
             "--target" => args.target = val(),
-            "--bridge-bin" => args.bridge_bin = Some(PathBuf::from(val())),
             "--cc" => {
                 args.cc = match val().as_str() {
                     "bbr" => CongestionControl::Bbr,
@@ -254,11 +247,11 @@ fn parse_args() -> Args {
     );
     if let Some(rate) = args.dip_kbps {
         assert!(
-            matches!(args.target.as_str(), "wan-tunnel" | "legacy-bridge")
+            args.target == "wan-tunnel"
                 && args.seconds.is_multiple_of(3)
                 && rate > 0
                 && args.bandwidth_kbps.is_some_and(|normal| normal > rate),
-            "--dip-kbps requires wan-tunnel or legacy-bridge, --seconds divisible by 3, and 0 < dip < bandwidth"
+            "--dip-kbps requires wan-tunnel, --seconds divisible by 3, and 0 < dip < bandwidth"
         );
     }
     assert!(
@@ -470,7 +463,7 @@ async fn client_socket(base: u16, route: UdpRoute) -> io::Result<UdpSocket> {
 
 async fn run_workload(host_base: u16, client_base: u16, args: &Args) -> io::Result<BenchReport> {
     // Keep the load generator's clock resolution independent of whether
-    // the bridge requests its Windows timer in this process or a child.
+    // the tunnel requests its Windows timer in this process.
     #[cfg(windows)]
     let _timer = impairment::timer::TimerPeriod::request();
     let total_frames = FPS * args.seconds as u32;
@@ -565,11 +558,7 @@ async fn run_workload(host_base: u16, client_base: u16, args: &Args) -> io::Resu
     let elapsed = video_duration.max(duration).as_secs_f64();
     Ok(BenchReport {
         target: args.target.clone(),
-        congestion_control: if args.target == "legacy-bridge" {
-            "usrsctp-rfc2581".into()
-        } else {
-            format!("{:?}", args.cc).to_lowercase()
-        },
+        congestion_control: format!("{:?}", args.cc).to_lowercase(),
         one_way_delay_ms: args.one_way_ms,
         jitter_ms: args.jitter_ms,
         loss_pct: args.loss_pct,
@@ -726,8 +715,6 @@ async fn benchmark(args: Args) -> io::Result<()> {
         }
         host.shutdown().await;
         report?
-    } else if args.target == "legacy-bridge" {
-        legacy::run(&args, host_base, client_base, sidecar_port, profile).await?
     } else if args.target == "ice-quic" {
         #[cfg(flashlink_ice_lab)]
         {

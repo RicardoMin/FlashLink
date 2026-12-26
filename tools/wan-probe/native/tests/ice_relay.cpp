@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 // Observe actual checks on a second, higher priority loopback candidate.
 // Filtering only the SDP would still allow direct and peer-reflexive checks.
-#include "bridge_socket.hpp"
+#include "udp_socket.hpp"
 #include <juice/juice.h>
 #include <chrono>
 #include <iostream>

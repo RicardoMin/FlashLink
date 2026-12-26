@@ -99,8 +99,6 @@ pub enum ClientMsg {
         show_stats_hud: bool,
         #[serde(default = "default_scale_mode")]
         scale_mode: String,
-        #[serde(default)]
-        compatibility_mode: bool,
     },
     WindowVisibility { visible: bool },
     QuitHost,
@@ -459,9 +457,6 @@ pub struct ClientStreamSettings {
     pub show_stats_hud: bool,
     #[serde(default = "default_scale_mode")]
     pub scale_mode: String,
-    /// Prefer the legacy bridge for paired WAN tunnels. Independent of relay policy.
-    #[serde(default)]
-    pub compatibility_mode: bool,
 }
 
 fn default_stream_width() -> u32 {
@@ -499,7 +494,6 @@ impl Default for ClientStreamSettings {
             start_fullscreen: false,
             show_stats_hud: false,
             scale_mode: default_scale_mode(),
-            compatibility_mode: false,
         }
     }
 }
@@ -594,7 +588,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn stream_command_accepts_legacy_clients_and_explicit_wan_mode() {
+    fn old_stream_settings_ignore_the_retired_wan_preference() {
         let mut command = serde_json::json!({
             "type": "client_save_stream_settings", "width": 1920, "height": 1080,
             "fps": 60, "bitrate_kbps": 15000, "relay_bitrate_kbps": 6000,
@@ -604,13 +598,10 @@ mod tests {
             if let Some(mode) = expected {
                 command["compatibility_mode"] = mode.into();
             }
-            let ClientMsg::ClientSaveStreamSettings {
-                compatibility_mode, ..
-            } = serde_json::from_value(command.clone()).unwrap()
-            else {
+            let ClientMsg::ClientSaveStreamSettings {width, ..} = serde_json::from_value(command.clone()).unwrap() else {
                 panic!("expected stream settings");
             };
-            assert_eq!(compatibility_mode, expected.unwrap_or(false));
+            assert_eq!(width, 1920);
         }
     }
 

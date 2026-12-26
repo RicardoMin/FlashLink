@@ -9,8 +9,8 @@ try {
         # Pin handles before comparing image paths, never kill by name alone.
         $prefix = [IO.Path]::Combine($root, 'UI') + '\'
         $engine = [IO.Path]::Combine($root, 'Engines\Current\Sunshine')
-        $images = @($exe, "$engine\FlashLinkStream.exe", "$engine\wan_bridge.exe")
-        foreach ($name in 'FlashLink','flashlink_host','FlashLinkStream','wan_bridge') {
+        $images = @($exe, "$engine\FlashLinkStream.exe")
+        foreach ($name in 'FlashLink','flashlink_host','FlashLinkStream') {
             foreach ($process in @(Get-Process -Name $name -ErrorAction SilentlyContinue)) {
                 try { $null = $process.Handle; $image = $process.Path } catch { continue }
                 if (!$image) { continue }

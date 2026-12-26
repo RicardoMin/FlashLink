@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-3.0-only
-"""Compare local Release bridges. Store one row per run in execution order."""
+"""Measure QUIC workloads with optional ICE comparison. Store one row per run in execution order."""
 
 import argparse
 import csv
@@ -39,7 +39,7 @@ def runs(ice, rounds, headroom=False):
                 # The signed direct mode pins the host endpoint. Its unpaired
                 # benchmark counterpart can use the UDP impairment proxy.
                 direct = "paired-quic" if profile == "local" else "wan-tunnel"
-                targets = ["legacy-bridge", direct]
+                targets = [direct]
                 if ice:
                     targets.insert(1, "ice-quic")
                 # Each implementation occupies each position once per cycle.
@@ -89,13 +89,13 @@ def validate(row, headroom=False):
         raise ValueError("Invalid control RTT or below the proxy minimum")
 
 
-def measure(bench, bridge, output, ice, rounds, headroom=False):
+def measure(bench, output, ice, rounds, headroom=False):
     writer = None
     for number, profile, target in runs(ice, rounds, headroom):
         print(f"{number}/{rounds} {profile} {target}", flush=True)
         command = [
             str(bench.resolve(strict=True)), "--target", target,
-            "--bridge-bin", str(bridge.resolve(strict=True)), "--seconds", "6",
+            "--seconds", "6",
             "--video-mbps", "8" if headroom else "25", "--packet-bytes", "1120",
         ]
         for flag, value in zip(NETWORK_FLAGS, PROFILES[profile]):
@@ -126,7 +126,7 @@ def summarize(path, require_ice=False, expected_rounds=None, headroom=False):
     ice = bool(rows and "rounds" in rows[0])
     rounds = int(rows[0]["rounds"]) if ice else ROUNDS
     if ((require_ice and not ice) or (expected_rounds is not None and expected_rounds != rounds)
-            or len(rows) != rounds * (1 if headroom else len(PROFILES)) * (3 if ice else 2)
+            or len(rows) != rounds * (1 if headroom else len(PROFILES)) * (2 if ice else 1)
             or (ice and any(int(r["rounds"]) != rounds for r in rows))
             or [(int(r["round"]), r["profile"], r["target"]) for r in rows] != list(runs(ice, rounds, headroom))):
         raise ValueError("Incomplete or reordered matrix")
@@ -155,16 +155,13 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("csv", type=Path)
     parser.add_argument("--bench", type=Path)
-    parser.add_argument("--bridge", type=Path)
-    parser.add_argument("--ice", action="store_true", help="compare the nominated ICE path with both baselines")
+    parser.add_argument("--ice", action="store_true", help="compare the nominated ICE path with direct QUIC")
     parser.add_argument("--headroom", action="store_true", help="only the 10 Mbps profile with 8 Mbps offered video")
     parser.add_argument("--rounds", type=int, help="rounds per profile with --ice (default 3)")
     args = parser.parse_args()
     if args.rounds is not None and (not args.ice or args.rounds < 1):
         parser.error("--rounds requires --ice and a positive count")
-    if args.bench and args.bridge:
+    if args.bench:
         with args.csv.open("x", encoding="utf-8", newline="") as output:
-            measure(args.bench, args.bridge, output, args.ice, args.rounds or (3 if args.ice else ROUNDS), args.headroom)
-    elif args.bench or args.bridge:
-        parser.error("Specify both --bench and --bridge to collect data, or neither to summarize")
+            measure(args.bench, output, args.ice, args.rounds or (3 if args.ice else ROUNDS), args.headroom)
     summarize(args.csv, args.ice, args.rounds, args.headroom)

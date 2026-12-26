@@ -69,7 +69,7 @@ impl PairedHostStore {
         let _guard = STORE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let mut hosts = self.load_locked()?;
         if let Some(existing) = hosts.iter_mut().find(|h| h.id == host.id) {
-            // A temporary bridge can report loopback or a different base port.
+            // A temporary tunnel can report loopback or a different base port.
             // Restoring the same identity proves no new direct endpoint. Keep
             // the latest alias, address/port pair and first-frame history.
             if existing.uuid == host.uuid {
@@ -298,7 +298,7 @@ mod tests {
     }
 
     #[test]
-    fn restoring_over_a_bridge_keeps_verified_direct_endpoints() {
+    fn restoring_over_a_tunnel_keeps_verified_direct_endpoints() {
         let dir = std::env::temp_dir().join(format!("flashlink-restore-{}", std::process::id()));
         let store = PairedHostStore::new(&dir);
         let mut saved = sample_host('a', "Office");

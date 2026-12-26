@@ -90,7 +90,7 @@ public final class FlashLinkQuicTunnelTest extends Instrumentation {
     private FlashLinkTurn personalTurn(String mode) throws Exception {
         if (!args.containsKey("turn")) return null;
         String password = "invalid";
-        if (mode.equals("turn") || mode.equals("legacy") || mode.equals("mixed")) {
+        if (mode.equals("turn") || mode.equals("mixed")) {
             byte[] bytes = new byte[64];
             try (Socket socket = new Socket()) {
                 socket.connect(new InetSocketAddress("10.0.2.2", Integer.parseInt(args.getString("secretPort"))), 3000);
@@ -128,10 +128,8 @@ public final class FlashLinkQuicTunnelTest extends Instrumentation {
                     long elapsed = SystemClock.elapsedRealtime() - start;
                     check(located.remoteBase == base && located.hostId.equals(pin) && located.hostCert.equals(host)
                             && located.address.address.equals("127.0.0.1") && located.address.port == base);
-                    boolean quic = !args.getString("mode").equals("legacy");
-                    String path = quic ? (turn == null ? "ice_direct" : "personal_turn") : "bridge";
-                    check(temporary.usingQuic() == quic);
-                    if (quic) check(path.equals(temporary.selectedPath()));
+                    String path = turn == null ? "ice_direct" : "personal_turn";
+                    check(temporary.usingQuic() && path.equals(temporary.selectedPath()));
                     stage = "pair-isolation";
                     check(!temporary.canStartPlayback());
                     try {
@@ -140,15 +138,13 @@ public final class FlashLinkQuicTunnelTest extends Instrumentation {
                     } catch (IllegalStateException expected) { }
                     tcp(base, 1);
                     tcp(base - 5, 1);
-                    if (quic) {
-                        try (Socket rtsp = new Socket()) {
-                            rtsp.connect(new InetSocketAddress("127.0.0.1", base + 21), 1000);
-                            throw new AssertionError("unexpected RTSP listener");
-                        } catch (java.net.ConnectException expected) { }
-                        for (int offset : new int[]{9, 10, 11}) {
-                            try (DatagramSocket free = new DatagramSocket(new InetSocketAddress("127.0.0.1", base + offset))) {
-                                check(free.isBound());
-                            }
+                    try (Socket rtsp = new Socket()) {
+                        rtsp.connect(new InetSocketAddress("127.0.0.1", base + 21), 1000);
+                        throw new AssertionError("unexpected RTSP listener");
+                    } catch (java.net.ConnectException expected) { }
+                    for (int offset : new int[]{9, 10, 11}) {
+                        try (DatagramSocket free = new DatagramSocket(new InetSocketAddress("127.0.0.1", base + offset))) {
+                            check(free.isBound());
                         }
                     }
                     if (authorize) {
@@ -164,7 +160,7 @@ public final class FlashLinkQuicTunnelTest extends Instrumentation {
                     control.getOutputStream().write(authorize ? 'A' : 'C');
                     check(input.read() == '1');
                     control.getOutputStream().write('1');
-                    if (!authorize && quic) {
+                    if (!authorize) {
                         stage = "pair-close";
                         long deadline = SystemClock.elapsedRealtime() + 8000;
                         while (!temporary.quicTerminal() && SystemClock.elapsedRealtime() < deadline)
@@ -172,7 +168,6 @@ public final class FlashLinkQuicTunnelTest extends Instrumentation {
                         check(temporary.quicTerminal());
                     }
                 }
-                if (!pair.usingQuic()) continue;
                 stage = "pair-release";
                 long end = SystemClock.elapsedRealtime() + 5000;
                 while (!pair.quicStats().equals("state=closed") && SystemClock.elapsedRealtime() < end)
@@ -198,13 +193,6 @@ public final class FlashLinkQuicTunnelTest extends Instrumentation {
                 "-----BEGIN CERTIFICATE-----\n" + args.getString("server") + "\n-----END CERTIFICATE-----");
         File files = getTargetContext().getFilesDir();
         String mode = args.getString("mode");
-        if (args.containsKey("checkQuicOnlyHost")) {
-            check(FlashLinkWanRoute.hasLegacyBridge(getTargetContext()));
-            checkCompatibilityRejected(host, identity, profile, "host_legacy_bridge_unavailable");
-        } else if (mode.equals("badpin") && !FlashLinkWanRoute.hasLegacyBridge(getTargetContext())) {
-            // A null profile proves that compatibility mode stops before signaling.
-            checkCompatibilityRejected(host, identity, null, "legacy_bridge_unavailable");
-        }
         stage = "local-turn-settings";
         FlashLinkTurn turn = personalTurn(mode);
         if (args.containsKey("pairPort")) pairing(identity, host, profile, turn, base);
@@ -215,7 +203,6 @@ public final class FlashLinkQuicTunnelTest extends Instrumentation {
         stage = "route-setting";
         boolean ice = "1".equals(args.getString("ice"));
         boolean auto = args.containsKey("autoRoute");
-        boolean compatible = args.containsKey("compatMode");
         String mixed = args.getString("mixed", "");
         String fallback = mixed.isEmpty() || mixed.equals("direct") ? "none" : mixed;
         FlashLinkReconnect recovery = new FlashLinkReconnect();
@@ -228,7 +215,7 @@ public final class FlashLinkQuicTunnelTest extends Instrumentation {
         check(!override.exists() && !settings.contains(addressKey) && !settings.contains(modeKey));
         if (ice && !auto) check(override.createNewFile());
         try {
-            if (auto || compatible) {
+            if (auto) {
                 check(FlashLinkWanSettings.quicEndpoint(getTargetContext(), pin).equals(FlashLinkQuicExperiment.DISCOVER));
                 // Existing numeric endpoints take precedence over the new default.
                 String fixed = "127.0.0.1:" + port;
@@ -237,11 +224,11 @@ public final class FlashLinkQuicTunnelTest extends Instrumentation {
                 FlashLinkWanSettings.saveQuic(getTargetContext(), pin, FlashLinkQuicExperiment.DISCOVER);
                 check(!settings.contains(addressKey) && settings.getBoolean(modeKey, false));
                 check(FlashLinkWanSettings.quicEndpoint(getTargetContext(), pin).equals(FlashLinkQuicExperiment.DISCOVER));
-                FlashLinkWanSettings.saveQuic(getTargetContext(), pin, "");
-                check(!settings.contains(addressKey) && !settings.getBoolean(modeKey, true)
-                        && FlashLinkWanSettings.quicEndpoint(getTargetContext(), pin).isEmpty());
-                // Exercise the actual unconfigured path, not a saved opt-in.
-                if (auto) check(settings.edit().remove(modeKey).commit());
+                // Migrate the exact persisted shape of an old compatibility preference.
+                check(settings.edit().putBoolean(modeKey, false).commit());
+                check(FlashLinkWanSettings.quicEndpoint(getTargetContext(), pin).equals(FlashLinkQuicExperiment.DISCOVER));
+                check(!settings.contains(addressKey) && settings.getBoolean(modeKey, false));
+                check(settings.edit().remove(modeKey).commit());
             } else if (!ice) check(settings.edit().putString(addressKey, saved).commit());
             if (ice && !auto) {
                 try (FileOutputStream stream = new FileOutputStream(override)) {
@@ -249,18 +236,18 @@ public final class FlashLinkQuicTunnelTest extends Instrumentation {
                     stream.write(setting.getBytes(StandardCharsets.US_ASCII));
                 }
             }
-            if (!auto && !compatible && turn == null) {
+            if (!auto && turn == null) {
                 FlashLinkTurn forced = new FlashLinkTurn("turn.invalid", 3478, "u", "p", true);
-                check(FlashLinkQuicExperiment.choose(files, BuildConfig.DEBUG, pin, forced, saved) == null);
+                check(FlashLinkQuicExperiment.choose(files, BuildConfig.DEBUG, pin, forced, saved).wire
+                        == FlashLinkQuicDescription.Wire.TURN);
             }
             FlashLinkQuicExperiment test = FlashLinkQuicExperiment.choose(files, BuildConfig.DEBUG, pin, turn,
                     FlashLinkWanSettings.quicEndpoint(getTargetContext(), pin));
-            boolean legacyTurn = turn != null && !ice && !auto;
             if (auto) check(test != null && test.ice && test.automatic && test.endpoint == null
                     && test.wire == (turn == null || !turn.relayOnly
                     ? FlashLinkQuicDescription.Wire.ICE : FlashLinkQuicDescription.Wire.TURN));
-            else check(compatible || legacyTurn ? test == null : test != null && test.ice == ice && test.automatic != ice);
-            try (DatagramSocket local = auto || compatible || ice || legacyTurn ? null : new DatagramSocket(test.endpoint);
+            else check(test != null && test.ice == ice && test.automatic != ice);
+            try (DatagramSocket local = ice ? null : new DatagramSocket(test.endpoint);
                  DatagramSocket remote = local == null ? null : new DatagramSocket();
                  FlashLinkWanRoute initial = new FlashLinkWanRoute(getTargetContext(), host, identity, recovery)) {
                 FlashLinkWanRoute route = initial;
@@ -279,8 +266,6 @@ public final class FlashLinkQuicTunnelTest extends Instrumentation {
                 long started = SystemClock.elapsedRealtime();
                 String timing = "";
                 try {
-                    if (mode.equals("blackhole") || mode.equals("legacy") || mode.equals("ice_silent"))
-                        return bridge(route, test, profile, local, host, pin, identity, base, mode.equals("legacy"), turn);
                     long[] retried = {0};
                     FlashLinkWanRoute.Opened opened = initial.openPreferred(test, turn, profile, ignored -> {}, () -> {
                         check(mixed.equals("ice_no_response") && replacement[0] == null && !initial.usingQuic());
@@ -312,11 +297,14 @@ public final class FlashLinkQuicTunnelTest extends Instrumentation {
                     if (mode.equals("badpin") && FlashLinkWanProbe.identityFailure(rejected)) return "rejected";
                     String report = FlashLinkWanDiagnostics.latest(getTargetContext(), pin);
                     if (mode.equals("badturn") && rejected instanceof FlashLinkWanRoute.Rejected
-                            && report.contains("quic_turn_gather_failed") && !report.contains("bridge_ready")
+                            && report.contains("quic_turn_gather_failed")
                             && !report.contains("quic_ready")) return "rejected";
                     if (mode.equals("unsupported") && rejected instanceof FlashLinkWanRoute.Rejected
-                            && report.contains("quic_description_host_unavailable")
-                            && !report.contains("bridge_ready")) return "rejected";
+                            && (report.contains("quic_description_host_unavailable")
+                            || report.contains("quic_description_service_unavailable")
+                            || report.contains("quic_audio_limit"))
+                            && rejected.getMessage().contains("更新") && !report.contains("quic_ready"))
+                        return "rejected";
                     stage = "connect " + report.replaceFirst(".*\\n", "");
                     throw rejected;
                 }
@@ -401,7 +389,7 @@ public final class FlashLinkQuicTunnelTest extends Instrumentation {
                     }
                     check(diagnostic.contains("path=" + path + " transport=quic-v2 fallback=" + fallback)
                             && diagnostic.contains("quic_video_packet_size=" + size)
-                            && !diagnostic.contains("bridge_ready") && !diagnostic.contains("ice-pwd")
+                            && !diagnostic.contains("ice-pwd")
                             && diagnostic.contains(stats) && !diagnostic.contains("127.0.0.1"));
                     if (ice) {
                         samples += " gather_ms=" + metric(diagnostic, "gather_ms")
@@ -438,7 +426,7 @@ public final class FlashLinkQuicTunnelTest extends Instrumentation {
                     stage = "revoke";
                     Bundle ready = new Bundle();
                     ready.putString("echo", stats + " sidecar=" + capability + " ready_ms=" + readyMs
-                            + afterAnswer(diagnostic, true) + samples);
+                            + afterAnswer(diagnostic) + samples);
                     revokeStart = SystemClock.elapsedRealtime();
                     sendStatus(1, ready);
                     long end = revokeStart + 25000;
@@ -481,7 +469,7 @@ public final class FlashLinkQuicTunnelTest extends Instrumentation {
                 check(android.preference.PreferenceManager.getDefaultSharedPreferences(getTargetContext())
                         .edit().remove("list_audio_config").commit());
             }
-            if (auto || compatible) {
+            if (auto) {
                 check(settings.edit().remove(modeKey).remove(addressKey).commit() && !override.exists());
             } else if (ice) check(override.delete());
             else check(settings.edit().remove(addressKey).commit());
@@ -647,96 +635,6 @@ public final class FlashLinkQuicTunnelTest extends Instrumentation {
                 + " heartbeat_path_rtt_us=" + rtt.group(1);
     }
 
-    private void checkCompatibilityRejected(X509Certificate host, LimelightCryptoProvider identity,
-                                             FlashLinkSignalProfile profile, String reason) throws Exception {
-        stage = "compatibility";
-        try (FlashLinkWanRoute route =
-                     new FlashLinkWanRoute(getTargetContext(), host, identity, new FlashLinkReconnect())) {
-            route.openPreferred(null, null, profile, ignored -> {}, () -> { throw new AssertionError(); });
-            throw new AssertionError("unexpected compatibility path");
-        } catch (FlashLinkWanRoute.Rejected rejected) {
-            String report = FlashLinkWanDiagnostics.latest(getTargetContext(), FlashLinkConsent.fingerprint(host));
-            check(report.contains(reason) && !report.contains("offer_collected")
-                    && !report.contains("bridge_ready") && !report.contains("quic_ready"));
-        }
-    }
-
-    private String bridge(FlashLinkWanRoute route, FlashLinkQuicExperiment test, FlashLinkSignalProfile profile,
-                          DatagramSocket sink, X509Certificate host, String pin,
-                          LimelightCryptoProvider identity, int base, boolean legacy, FlashLinkTurn turn) throws Exception {
-        // Either the signed ICE checklist or a fixed-address QUIC flight
-        // sees no reply. The new bridge room must reach the same paired host.
-        boolean silent = "ice_silent".equals(args.getString("mode"));
-        long start = SystemClock.elapsedRealtime();
-        long[] flight = {0}, switched = {0};
-        FlashLinkWanRoute[] second = {null};
-        try {
-            FlashLinkWanRoute.Opened opened = route.openPreferred(test, turn, profile, detail -> {
-                if (detail.equals("正在建立 QUIC 直连…")) flight[0] = SystemClock.elapsedRealtime();
-            }, () -> {
-                check(!legacy && second[0] == null && flight[0] > 0);
-                switched[0] = SystemClock.elapsedRealtime();
-                stage = "fallback";
-                if (silent) {
-                    check(sink == null && turn == null && test.automaticDirectIce(null));
-                } else {
-                    sink.setSoTimeout(1000);
-                    DatagramPacket packet = new DatagramPacket(new byte[2048], 2048);
-                    sink.receive(packet);
-                    check(packet.getLength() >= 1200);
-                }
-                return second[0] = new FlashLinkWanRoute(getTargetContext(), host, identity, new FlashLinkReconnect(),
-                        route.requestedAt);
-            });
-            check((legacy ? route : second[0]) == opened.route && !opened.route.usingQuic() && opened.address.port == base);
-            long ready = SystemClock.elapsedRealtime();
-            String diagnostic = FlashLinkWanDiagnostics.latest(getTargetContext(), pin);
-            if (args.containsKey("compatMode"))
-                check(legacy && sink == null && flight[0] == 0 && diagnostic.contains("transport_preference=compatibility")
-                        && !diagnostic.contains("quic_auto_requested") && !diagnostic.contains("quic_ready"));
-            if (silent) {
-                check(!legacy && diagnostic.contains("transport_preference=auto")
-                        && diagnostic.contains("previous_ice_mapping=") && diagnostic.contains("transport_fallback=ice_no_response")
-                        && !diagnostic.contains("quic_ready") && !diagnostic.contains("quic_metrics"));
-            } else if (args.containsKey("autoRoute")) {
-                String reason = args.containsKey("surround") ? "quic_audio_limit"
-                        : FlashLinkQuicExperiment.supportsIce() ? "quic_description_host_unavailable" : "quic_ice_unavailable";
-                check(legacy && sink == null && flight[0] == 0 && diagnostic.contains("transport_preference=auto")
-                        && diagnostic.contains("quic_auto_requested")
-                        && diagnostic.contains("transport=bridge-v1 fallback=" + reason)
-                        && !diagnostic.contains("quic_ready") && !diagnostic.contains("quic_metrics"));
-            }
-            if (turn != null) {
-                check(legacy && flight[0] == 0 && diagnostic.contains("relay_required") == turn.relayOnly
-                        && !diagnostic.contains(turn.username) && !diagnostic.contains(turn.password));
-            } else if (legacy && sink != null) {
-                check(flight[0] == 0 && diagnostic.contains("transport=bridge-v1 fallback=quic_description_host_unavailable"));
-                sink.setSoTimeout(100);
-                try {
-                    sink.receive(new DatagramPacket(new byte[2048], 2048));
-                    throw new AssertionError("unexpected legacy QUIC packet");
-                } catch (java.net.SocketTimeoutException expected) { }
-            } else if (!legacy) {
-                check(diagnostic.contains("transport=bridge-v1 fallback=" + (silent ? "ice_no_response" : "quic_no_response")));
-                android.net.Network network = getTargetContext().getSystemService(android.net.ConnectivityManager.class)
-                        .getActiveNetwork();
-                String key = test.key(pin, network == null ? 0 : network.getNetworkHandle());
-                check(FlashLinkQuicExperiment.cooldown.active(key, SystemClock.elapsedRealtime()));
-                if (silent) {
-                    FlashLinkWanSettings.saveQuic(getTargetContext(), pin, FlashLinkQuicExperiment.DISCOVER);
-                    check(!FlashLinkQuicExperiment.cooldown.active(key, SystemClock.elapsedRealtime()));
-                }
-            }
-            check(FlashLinkPrivacyLease.audioCapability(getTargetContext(), "127.0.0.1", base, host.getEncoded()) >= 1);
-            check(diagnostic.contains((turn != null && turn.relayOnly ? "path=personal_turn" : "path=ice_direct")
-                    + " transport=bridge-v1"));
-            return "bridge flight_ms=" + (switched[0] - flight[0]) + " ready_ms=" + (ready - start)
-                    + afterAnswer(diagnostic, false) + traffic(base, 1100, 1);
-        } finally {
-            if (second[0] != null) second[0].close();
-        }
-    }
-
     // Separate the host's periodic polling delay from transport setup.
     private static long elapsed(String report, String event) {
         Matcher entry = Pattern.compile("(?m)^\\+([0-9]+)ms " + event + "\\b").matcher(report);
@@ -750,17 +648,16 @@ public final class FlashLinkQuicTunnelTest extends Instrumentation {
         return Long.parseLong(value.group(1));
     }
 
-    private static String afterAnswer(String report, boolean quic) {
-        long verified = elapsed(report, quic ? "quic_description_verified" : "answer_verified");
-        long ready = elapsed(report, quic ? "quic_ready" : "bridge_ready");
+    private static String afterAnswer(String report) {
+        long verified = elapsed(report, "quic_description_verified");
+        long ready = elapsed(report, "quic_ready");
         long tunnel = metric(report, "tunnel_ready_ms");
         check(metric(report, "request_to_tunnel_ms") >= tunnel && metric(report, "answer_reads") > 0);
         if (report.contains("previous_attempt_ms=")) check(metric(report, "previous_attempt_ms") <= tunnel);
         return " after_answer_ms=" + (ready - verified) + " tunnel_ready_ms=" + tunnel
                 + " locate_ms=" + metric(report, "locate_ms") + " offer_ms=" + metric(report, "offer_ms")
                 + " answer_ms=" + metric(report, "answer_ms") + " answer_reads=" + metric(report, "answer_reads")
-                + (quic ? " capabilities_ms=" + metric(report, "capabilities_ms")
-                        : " gather_ms=" + metric(report, "gather_ms"))
+                + " capabilities_ms=" + metric(report, "capabilities_ms")
                 + (report.contains("previous_attempt_ms=")
                         ? " previous_attempt_ms=" + metric(report, "previous_attempt_ms") : "");
     }

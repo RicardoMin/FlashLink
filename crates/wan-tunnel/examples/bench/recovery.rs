@@ -128,7 +128,6 @@ fn probe_percentiles_exclude_missing_replies_but_delivery_includes_them() {
 fn late_arrivals_remain_in_their_original_phase_and_losses_are_counted() {
     let args = Args {
         target: "wan-tunnel".into(),
-        bridge_bin: None,
         cc: super::CongestionControl::Bbr,
         video_mbps: 1.0,
         video_step: None,

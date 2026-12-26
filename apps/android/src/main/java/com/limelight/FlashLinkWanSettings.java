@@ -44,11 +44,13 @@ final class FlashLinkWanSettings {
 
     static String quicEndpoint(Context context, String id) {
         SharedPreferences saved = prefs(context);
-        // Older builds stored only a numeric endpoint for manual mode.
-        // No preference means automatic. An explicit false opts out per host.
         String address = saved.getString("quic-" + id, null);
         if (saved.getBoolean("quic-discover-" + id, address == null)) return FlashLinkQuicExperiment.DISCOVER;
-        return address == null ? "" : address;
+        if (address != null && !address.isEmpty()) return address;
+        // A retired compatibility preference is false without an endpoint.
+        // Migrate only this host and never touch its TURN or signaling profile.
+        saveQuic(context, id, FlashLinkQuicExperiment.DISCOVER);
+        return FlashLinkQuicExperiment.DISCOVER;
     }
 
     // Older apps read only the numeric endpoint. Don't put a mode token there.
@@ -56,11 +58,9 @@ final class FlashLinkWanSettings {
         SharedPreferences.Editor editor = prefs(context).edit();
         String mode = "quic-discover-" + id;
         String address = "quic-" + id;
-        if (value.equals(FlashLinkQuicExperiment.DISCOVER)) editor.remove(address).putBoolean(mode, true);
-        else if (value.isEmpty()) editor.remove(address).putBoolean(mode, false);
+        if (value.isEmpty() || value.equals(FlashLinkQuicExperiment.DISCOVER)) editor.remove(address).putBoolean(mode, true);
         else editor.remove(mode).putString(address, value);
         editor.apply();
-        FlashLinkQuicExperiment.cooldown.reset(id);
     }
 
     // The callback belongs to this Intent only. The player need not retain
@@ -88,7 +88,7 @@ final class FlashLinkWanSettings {
         String id = game.getStringExtra(FlashLinkActivity.ID);
         String route = game.getStringExtra(ROUTE);
         if (id == null || route == null) return;
-        // A bridge address is a transient loopback listener, never a direct candidate.
+        // A tunnel address is a transient loopback listener, never a direct candidate.
         String endpoint = game.hasExtra(FlashLinkGame.WAN_BRIDGE) ? "" :
                 game.getStringExtra(Game.EXTRA_HOST) + ":" + game.getIntExtra(Game.EXTRA_PORT, 0);
         prefs(context).edit().putString("last-" + id, route).putString("endpoint-" + id, endpoint).apply();
@@ -136,21 +136,14 @@ final class FlashLinkWanSettings {
         Runnable refresh = () -> {
             signal.setText("信令服务器 · " + (FlashLinkSignalStore.custom(activity, id) ? "自建" : "官方"));
             relay.setText("自建 TURN 中继 · " + (FlashLinkTurnStore.enabled(activity, id) ? "已启用" : "未启用"));
-            boolean bridge = FlashLinkWanRoute.hasLegacyBridge(activity);
-            String mode = bridge ? "兼容模式" : "兼容模式不可用，请改为自动";
-            String saved = quicEndpoint(activity, id);
-            if (!saved.isEmpty()) {
-                try {
-                    FlashLinkTurn turn = FlashLinkTurnStore.active(activity, id);
-                    if (saved.equals(FlashLinkQuicExperiment.DISCOVER)) {
-                        if (!FlashLinkQuicExperiment.supportsIce())
-                            mode = bridge ? "此版本使用兼容通道" : "缺少 QUIC 组件";
-                        else if (turn == null) mode = bridge ? "自动（优先 QUIC）" : "自动（仅 QUIC）";
-                        else mode = turn.relayOnly ? "仅用个人 TURN" : "直连优先 · 个人 TURN 备用";
-                    } else mode = turn != null && turn.relayOnly ? "强制中继期间暂停" : "指定 UDP 地址";
-                } catch (Exception unreadable) {
-                    mode = "请检查中继设置";
-                }
+            String mode;
+            try {
+                FlashLinkTurn turn = FlashLinkTurnStore.active(activity, id);
+                if (turn != null && turn.relayOnly) mode = "仅用个人 TURN";
+                else if (!quicEndpoint(activity, id).equals(FlashLinkQuicExperiment.DISCOVER)) mode = "指定 UDP 地址";
+                else mode = turn == null ? "QUIC 自动直连" : "直连优先 · 个人 TURN 备用";
+            } catch (Exception unreadable) {
+                mode = "请检查中继设置";
             }
             quic.setText("跨网传输 · " + mode);
         };
@@ -203,8 +196,6 @@ final class FlashLinkWanSettings {
         Context context = builder.getContext();
         String saved = quicEndpoint(activity, id);
         boolean discover = saved.equals(FlashLinkQuicExperiment.DISCOVER);
-        boolean available = FlashLinkQuicExperiment.supportsIce();
-        boolean bridge = FlashLinkWanRoute.hasLegacyBridge(activity);
         LinearLayout layout = new LinearLayout(context);
         layout.setOrientation(LinearLayout.VERTICAL);
         int pad = FlashLinkDesign.dp(activity, 24);
@@ -217,36 +208,27 @@ final class FlashLinkWanSettings {
         field.setText(discover ? "" : saved);
         field.setSelection(field.length());
         RadioGroup modes = new RadioGroup(context);
-        RadioButton compatible = new RadioButton(context);
         RadioButton fixed = new RadioButton(context);
         automatic.setText("自动（推荐）");
-        compatible.setText(bridge ? "兼容模式（停用 QUIC）" : "兼容模式（此版本不可用）");
-        compatible.setEnabled(bridge);
         fixed.setText("指定电脑的 QUIC UDP 地址");
         modes.addView(automatic);
-        modes.addView(compatible);
         modes.addView(fixed);
         modes.setOnCheckedChangeListener((group, checked) ->
                 field.setVisibility(checked == fixed.getId() ? android.view.View.VISIBLE : android.view.View.GONE));
-        modes.check(discover || (!bridge && saved.isEmpty()) ? automatic.getId()
-                : saved.isEmpty() ? compatible.getId() : fixed.getId());
+        modes.check(discover ? automatic.getId() : fixed.getId());
         layout.addView(modes);
         layout.addView(field, new LinearLayout.LayoutParams(-1, -2));
         ScrollView scroll = new ScrollView(context);
         scroll.addView(layout);
-        String help = bridge ? "自动模式优先使用 QUIC，旧版电脑或信令服务不支持时使用兼容通道。"
-                : "此版本只支持 QUIC 跨网通道。使用跨网配对码时，电脑和信令服务都需要支持 QUIC 配对。";
-        if (available)
-            help += "启用备用个人 TURN 后，直连不通、断线或持续严重丢帧时会尝试通过该中继重新连接，画面会短暂中断。";
-        else help = bridge ? "此版本的自动模式使用兼容通道。仅在电脑已开启 QUIC 时填写它的 UDP 地址。"
-                : "缺少 QUIC 跨网组件，请更新手机端。";
+        String help = "跨网通道使用 QUIC。请更新电脑端和信令服务以支持跨网配对。"
+                + "自动模式下，启用备用个人 TURN 后，直连无响应、断线或持续严重丢帧时可通过该中继重新连接。";
         AlertDialog dialog = builder.setTitle("跨网传输")
                 .setMessage(help + "已知地址直连仍优先。启用始终中继时只走你的个人 TURN。")
                 .setView(scroll).setNegativeButton("取消", null)
                 .setPositiveButton("保存", null).create();
         dialog.setOnShowListener(d -> dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(v -> {
             String value = automatic.isChecked() ? FlashLinkQuicExperiment.DISCOVER
-                    : compatible.isChecked() ? "" : field.getText().toString().trim();
+                    : field.getText().toString().trim();
             try {
                 if (fixed.isChecked()) FlashLinkQuicExperiment.parse(value, BuildConfig.DEBUG);
             } catch (java.io.IOException | IllegalArgumentException invalid) {
@@ -328,7 +310,6 @@ final class FlashLinkWanSettings {
                 }
             }
             FlashLinkSignalStore.save(activity, id, selected, custom);
-            FlashLinkQuicExperiment.cooldown.reset(id);
             dialog.dismiss();
         }));
         dialog.setOnDismissListener(d -> refresh.run());
@@ -386,7 +367,6 @@ final class FlashLinkWanSettings {
                 .setView(scroll).setNegativeButton("取消", null)
                 .setNeutralButton("移除中继", (d, w) -> {
                     FlashLinkTurnStore.clear(activity, id);
-                    FlashLinkQuicExperiment.cooldown.reset(id);
                 })
                 .setPositiveButton("保存", null).create();
         dialog.setOnShowListener(d -> dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(v -> {
@@ -400,7 +380,6 @@ final class FlashLinkWanSettings {
             try {
                 FlashLinkTurn turn = FlashLinkTurn.fromInput(address, username, secret, relayOnly.isChecked());
                 FlashLinkTurnStore.save(activity, id, turn, enabled.isChecked());
-                FlashLinkQuicExperiment.cooldown.reset(id);
                 dialog.dismiss();
             } catch (IllegalArgumentException e) {
                 server.setError(e.getMessage());

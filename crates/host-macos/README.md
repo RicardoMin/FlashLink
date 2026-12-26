@@ -51,5 +51,5 @@ python3 engines/host/tests/flashlink/bench_macos.py --candidate target/host-maco
 - CLI 与 `--ui-bridge` 均支持 `q`、Ctrl+C（`SIGINT`）或 `SIGTERM` 正常退出并回收子进程组。若串流引擎启动或运行失败，CLI 会打印原因并返回非零退出码。
 - 使用仓内引擎的配对、管理与授权路径。当前后端支持建流前设置画质，暂不支持会话内切换显示器、码率、帧率、分辨率和指针显示。未支持的请求直接返回不可用。多个控制端共享 VideoToolbox 采集时需要相同的画面尺寸和位深。配置不匹配时拒绝新会话，保留已有会话的采集设置。
 - 基础系统音频串流默认可用，自动主机静音与崩溃恢复在阶段一暂关闭（待后续补齐多声道静音与基于 CoreAudio Device UID 的持久恢复后开启）。
-- 跨网 P2P（WAN）在 macOS 阶段一为实验性能力且**默认关闭**（需手动传入 `--experimental-wan` 或 `FLASHLINK_EXPERIMENTAL_WAN=1`，且需先验证 macOS 回环地址与完整 TCP/UDP 转发路径后再默认启用）。
+- macOS 实验性跨网功能默认关闭。先运行 `bash crates/host-macos/build-wan-ice.sh`，再运行 `FLASHLINK_ICE_NATIVE_DIR="$PWD/target/wan-probe-macos/build" cargo run --locked -p flashlink-host-macos --features native-ice -- --experimental-wan`。仅启用运行参数不能给缺少原生 ICE 的普通开发构建补上打洞能力。局域网可独立使用。
 - 请保持 Mac 唤醒、屏幕解锁。当前只阻止空闲休眠；不支持防窥、合盖或无屏串流，也未提供面向用户的签名安装包。

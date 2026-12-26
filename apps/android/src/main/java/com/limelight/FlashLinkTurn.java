@@ -5,7 +5,7 @@ import java.net.URI;
 import java.net.URISyntaxException;
 import java.nio.charset.StandardCharsets;
 
-/** One TURN/UDP endpoint. Credentials only pass from private storage to the native bridge. */
+/** One TURN/UDP endpoint. Credentials only pass from private storage to the native ICE agent. */
 final class FlashLinkTurn {
     final String host, username, password;
     final int port;

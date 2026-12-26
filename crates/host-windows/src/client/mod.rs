@@ -613,11 +613,6 @@ impl SessionContext {
             .map_err(|e| format!("无法准备 Windows 播放器 flashlink-player.exe：{e}"))
     }
 
-    fn resolve_bridge(&self) -> Result<PathBuf, String> {
-        crate::bundle::prepare_bridge(self.sunshine_override.as_deref())
-            .map_err(|e| format!("无法准备跨网组件 wan_bridge.exe：{e}"))
-    }
-
     fn connect_manual(&self, address: &str, port: Option<u16>) {
         if port.is_some_and(|p| !(1032..=65514).contains(&p)) {
             self.fail(
@@ -764,13 +759,10 @@ impl SessionContext {
 
         let (located, tunnel) = match code.redeem(|code| {
             wan_client::open_pairing_session(
-                &self.client_dir,
                 &self.host_dir,
-                || self.resolve_bridge(),
                 &identity,
                 code,
                 turn_cfg.as_ref(),
-                self.stream_settings().compatibility_mode,
                 &self.request,
                 &|stage| self.update_session(|s| s.stage = stage.into()),
             )
@@ -1293,7 +1285,7 @@ mod routing_tests {
         channel.unused_relay = false;
         assert!(!watch_direct(Some(&channel)));
         channel.unused_relay = true;
-        channel.link.carrier = Carrier::BridgeV1;
+        channel.link.carrier = Carrier::Native;
         assert!(!watch_direct(Some(&channel)));
         channel.link.carrier = Carrier::QuicV2;
         for path in [NetworkPath::Relay, NetworkPath::DirectUdp, NetworkPath::Unknown] {
@@ -1321,13 +1313,13 @@ mod routing_tests {
         manager.start_session(Retry::after_commit("pc".into()), None, move |ctx| {
             let channel = Channel {
                 handle: (),
-                link: Link { path: NetworkPath::Relay, carrier: Carrier::BridgeV1 },
+                link: Link { path: NetworkPath::Relay, carrier: Carrier::QuicV2 },
                 unused_relay: false,
             };
-            let error = ctx.verify_bridge(channel.link, || {
+            let error = ctx.verify_tunnel(channel.link, || {
                 let live = ctx.state.lock().unwrap().session.clone();
                 assert_eq!(live.actual_path.as_deref(), Some("personal_turn"));
-                assert_eq!(live.transport.as_deref(), Some("bridge-v1"));
+                assert_eq!(live.transport.as_deref(), Some("quic-v2"));
                 Err::<(), _>(GameStreamError::AuthRejected(403, "revoked".into()))
             }).unwrap_err();
             drop(channel);
@@ -1385,7 +1377,7 @@ mod routing_tests {
                 last_connected_unix: 0,
             })
             .unwrap();
-            ctx.session_failed(Failure::Transport("lost bridge".into()));
+            ctx.session_failed(Failure::Transport("lost tunnel".into()));
         });
         let committed = wait_for_failure();
         assert!(!committed.needs_pair_code && committed.can_retry);

@@ -539,6 +539,16 @@ mod tests {
 
     const SDP: &str = "v=0\r\nm=application 9 UDP/DTLS/SCTP webrtc-datachannel\r\na=candidate:1 1 UDP 1 192.0.2.1 45000 typ host\r\n";
 
+    // Simulate two old endpoints. The coordinator validates their signed
+    // messages, but no shipping endpoint creates an SDP answer anymore.
+    fn old_answer(offer: &str) -> String {
+        if offer == SDP {
+            return SDP.to_owned();
+        }
+        let hash = flashlink_wan_signaling::fingerprint(offer.as_bytes());
+        SDP.replace("m=", &format!("a=x-flashlink-transport:1 answer bridge-v1 selected=bridge-v1 offer-sha256={hash}\r\nm="))
+    }
+
     // Directory receives only verified envelopes; these tests control the two
     // clocks independently so expiry and reordered polls don't need sleeps.
     fn msg(op: &str, time: u64, data: &str) -> Envelope {
@@ -1039,8 +1049,7 @@ mod tests {
             dir.exchange(relay_answer, now, 103),
             Err(StatusCode::BAD_REQUEST)
         );
-        let selection = Negotiation::from_offer(&sdp).unwrap();
-        let answer = msg("answer", 103, &selection.answer(SDP).unwrap());
+        let answer = msg("answer", 103, &old_answer(&sdp));
         assert_eq!(dir.exchange(answer.clone(), now, 103), Ok(None));
         let read = dir
             .exchange(msg("read", 104, ""), now, 104)
@@ -1129,17 +1138,13 @@ mod tests {
                     client
                 );
 
-                let other = Negotiation::from_offer(&extended.replace("45000", "45001")).unwrap();
-                let wrong = other.answer(SDP).unwrap();
+                let wrong = old_answer(&extended.replace("45000", "45001"));
                 assert_eq!(
                     d.exchange(msg("answer", 103, &wrong), now, 103),
                     Err(StatusCode::BAD_REQUEST)
                 );
                 let answer = if modern_host {
-                    Negotiation::from_offer(client)
-                        .unwrap()
-                        .answer(SDP)
-                        .unwrap()
+                    old_answer(client)
                 } else {
                     SDP.to_owned()
                 };

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-only
-// Local TURN/UDP fixture for test_bridge.py and QUIC. The parent supplies a fresh
+// Local TURN/UDP fixture for QUIC. The parent supplies a fresh
 // password over stdin and owns this process for the duration of the test.
 #include <juice/juice.h>
 #include <iostream>
@@ -24,7 +24,7 @@ int main(int argc, char **argv) {
     if (argc > 2 || (argc == 2 && !private_ipv4(argv[1]))) return 1;
     std::string password;
     if (!std::getline(std::cin, password) || password.size() != 64) return 1;
-    // Exactly enough for two simultaneous bridge pairs under the same user.
+    // Exactly enough for two simultaneous client/host pairs under the same user.
     juice_server_credentials_t credentials{"flashlink-test", password.c_str(), 4};
     juice_server_config_t config{};
     config.credentials = &credentials;

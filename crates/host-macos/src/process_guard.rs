@@ -1,7 +1,5 @@
 //! POSIX child-process lifecycle guard (replaces Windows Job Objects on macOS).
 #[cfg(unix)]
-use flashlink_host_core::wan::BridgeSpawner;
-#[cfg(unix)]
 use std::io;
 #[cfg(unix)]
 use std::os::unix::process::CommandExt;
@@ -66,16 +64,6 @@ impl Drop for ProcessGuard {
     }
 }
 
-#[cfg(unix)]
-pub struct MacBridgeSpawner;
-
-#[cfg(unix)]
-impl BridgeSpawner for MacBridgeSpawner {
-    fn spawn(&self, command: &mut Command) -> io::Result<(Child, Box<dyn Send>)> {
-        let (child, guard) = ProcessGuard::spawn(command)?;
-        Ok((child, Box::new(guard)))
-    }
-}
 
 #[cfg(all(unix, test))]
 mod tests {

@@ -11,7 +11,7 @@ mod turn;
 #[path = "common/video.rs"]
 mod video;
 
-use flashlink_wan_signaling::{valid_sdp, Envelope};
+use flashlink_wan_signaling::Envelope;
 use flashlink_wan_tunnel::{
     ClientBridge, ClientBridgeConfig, HostBridge, HostBridgeConfig, NominatedIce, PairedSession,
     TcpRoute, TransportTuning, TunnelError, UdpRoute,
@@ -80,10 +80,7 @@ fn only_the_complete_single_loopback_candidate_is_accepted() {
     let srflx = host.replace("typ host", "typ srflx raddr 0.0.0.0 rport 0");
     for valid in [&host, &srflx] {
         assert_eq!(PairedSession::ice_candidate(valid), Ok((IP, 43210).into()));
-        assert!(!valid_sdp(
-            PairedSession::ice_offer_data(valid).unwrap().as_bytes(),
-            true
-        ));
+        assert!(PairedSession::ice_offer_data(valid).is_ok());
     }
     for invalid in [
         host.replace("ABcd", "x\r\na=ice-ufrag:ABcd"),
@@ -102,10 +99,7 @@ fn only_the_complete_single_loopback_candidate_is_accepted() {
             "a=end",
             "a=candidate:2 1 UDP 123 127.0.0.1 43211 typ host\r\na=end",
         ),
-        host.replace(
-            "a=end",
-            "m=application 9 UDP/DTLS/SCTP webrtc-datachannel\r\na=end",
-        ),
+        host.replace("a=end", "m=video 9 RTP/AVP 96\r\na=end"),
         host.replace("\r\n", "\n"),
         format!("{host}a=x-flashlink-client-turn:1\r\n"),
     ] {

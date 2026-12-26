@@ -2,7 +2,7 @@
 //! End-to-end tests for the cross-platform in-process QUIC client tunnel
 //! (`quic_tunnel`), covering direct UDP, platform signer callbacks, revocation,
 //! cancellation, 10-round port reuse, native ICE, and local personal TURN
-//! without spawning `wan_bridge`.
+//! with in-process ICE.
 
 #[cfg(feature = "native-ice")]
 use flashlink_client::quic_tunnel::IceConnect;

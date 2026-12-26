@@ -1,7 +1,6 @@
 //! Personal TURN/UDP relay configuration and streaming preferences for the Windows client.
 //!
-//! Credentials are used locally by QUIC or passed to the legacy bridge via a
-//! short-lived session file. The coordinator and UI never receive the password.
+//! Credentials are used only by the local QUIC tunnel and never sent to the coordinator or UI.
 use super::store::atomic_write;
 use flashlink_host_core::ui_protocol::ClientResolutionMode;
 use serde::{Deserialize, Serialize};
@@ -44,17 +43,6 @@ impl PersonalTurnConfig {
             enabled: self.enabled,
             relay_only: self.relay_only,
         }
-    }
-
-    /// JSON payload consumed and deleted by `wan_bridge.exe` (`configure_turn`).
-    pub fn to_bridge_json(&self) -> serde_json::Value {
-        serde_json::json!({
-            "host": self.host,
-            "port": self.port,
-            "username": self.username,
-            "password": self.password,
-            "relayOnly": self.relay_only,
-        })
     }
 
     pub fn validate(&self) -> Result<(), String> {
@@ -333,7 +321,6 @@ mod tests {
             .unwrap();
         assert_eq!(updated.password, "s3cr3t");
         assert!(updated.relay_only);
-        assert_eq!(updated.to_bridge_json()["relayOnly"], true);
         assert!(store.save_turn_input("other.example.org", "alice", None, true, false).is_err());
         assert!(store.save_turn_input("relay.example.org", "bob", None, true, false).is_err());
 
@@ -360,7 +347,6 @@ mod tests {
         assert_eq!(defaults.effective_bitrate_kbps(false), 15000);
         assert_eq!(defaults.effective_bitrate_kbps(true), 6000);
         assert!(defaults.capture_system_keys);
-        assert!(!defaults.compatibility_mode);
 
         let custom = ClientStreamSettings {
             resolution_mode: ClientResolutionMode::Fixed,
@@ -373,7 +359,6 @@ mod tests {
             start_fullscreen: true,
             show_stats_hud: true,
             scale_mode: "fill".into(),
-            compatibility_mode: true,
         };
         store.save_stream_settings(custom.clone()).unwrap();
         assert_eq!(store.load_stream_settings(), custom);
@@ -386,7 +371,6 @@ mod tests {
         let migrated = store.load_stream_settings();
         assert_eq!(migrated.resolution_mode, ClientResolutionMode::Auto);
         assert_eq!(migrated.fps, 90);
-        assert!(!migrated.compatibility_mode);
         fs::write(&store.stream_path, r#"{"width":2240,"height":1400}"#).unwrap();
         let legacy = store.load_stream_settings();
         assert_eq!(legacy.resolution_mode, ClientResolutionMode::Fixed);

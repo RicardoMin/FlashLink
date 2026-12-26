@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: GPL-3.0-only
-//! Paired transport negotiation inside the signed SDP. Authenticate the envelope
-//! (including the session and both identities) before interpreting this attribute.
+//! Read-only validation of signed SDP from two pre-QUIC peers on a shared
+//! coordinator. Current endpoints never create these offers or answers.
 use crate::{fingerprint, MAX_DATA};
 
 const NAME: &str = "a=x-flashlink-transport";
-pub const BRIDGE: &str = "bridge-v1";
+const BRIDGE: &str = "bridge-v1";
 
 // Reserve the namespace even for malformed and duplicate attributes. Only an
 // entirely absent attribute can mean an old peer.
@@ -48,7 +48,7 @@ pub fn is_plain(sdp: &str) -> bool {
 }
 
 // Allow unknown future capabilities alongside the bridge, never in its place.
-fn capabilities(list: &str) -> Result<bool, &'static str> {
+fn capabilities(list: &str) -> Result<(), &'static str> {
     let mut seen = Vec::new();
     for name in list.split(',') {
         if name.is_empty()
@@ -66,67 +66,37 @@ fn capabilities(list: &str) -> Result<bool, &'static str> {
     if !seen.contains(&BRIDGE) {
         return Err("no common transport");
     }
-    Ok(seen.contains(&"quic-v2"))
-}
-
-/// Advertise only the legacy carrier inside a paired SDP exchange. QUIC
-/// uses its own signed descriptor; temporary pairing sends plain SDP.
-pub fn bridge_offer(mut sdp: String) -> Result<String, &'static str> {
-    if !is_plain(&sdp) {
-        return Err("invalid local SDP");
-    }
-    let start = sdp.find("\nm=application ").ok_or("missing data channel")? + 1;
-    sdp.insert_str(start, &format!("{NAME}:1 offer {BRIDGE}\r\n"));
-    if sdp.len() > MAX_DATA {
-        return Err("transport offer too large");
-    }
-    Ok(sdp)
+    Ok(())
 }
 
 #[derive(Clone, Debug)]
 pub struct Negotiation {
     offer_hash: Option<String>,
-    offered_quic: bool,
 }
 
 impl Negotiation {
     pub fn from_offer(sdp: &str) -> Result<Self, &'static str> {
         let Some(value) = attribute(sdp)? else {
-            return Ok(Self {
-                offer_hash: None,
-                offered_quic: false,
-            });
+            return Ok(Self { offer_hash: None });
         };
         let list = value
             .strip_prefix("1 offer ")
             .ok_or("unsupported transport offer")?;
+        capabilities(list)?;
         Ok(Self {
-            offered_quic: capabilities(list)?,
             offer_hash: Some(fingerprint(sdp.as_bytes())),
         })
     }
 
-    pub fn fallback(&self) -> &'static str {
-        if self.offer_hash.is_none() {
-            "legacy_peer"
-        } else if self.offered_quic {
-            "quic_unavailable"
-        } else {
-            "none"
-        }
-    }
-
-    /// A legacy offer must get an unmodified legacy answer. Bind a negotiated
-    /// answer to the exact offer, including candidates and the personal TURN opt-in.
-    pub fn answer(&self, sdp: &str) -> Result<String, &'static str> {
+    // Only tests construct pre-retirement answers.
+    #[cfg(test)]
+    fn answer(&self, sdp: &str) -> Result<String, &'static str> {
         if !is_plain(sdp) {
             return Err("invalid local SDP");
         }
         let Some(hash) = &self.offer_hash else {
             return Ok(sdp.to_owned());
         };
-        // libdatachannel can echo unknown media attributes when it reciprocates
-        // an application. Keep negotiation in the session section on both ends.
         let start = sdp.find("\nm=application ").ok_or("missing data channel")? + 1;
         let mut answer = sdp.to_owned();
         answer.insert_str(
@@ -173,16 +143,11 @@ mod tests {
     #[test]
     fn only_absence_is_legacy() {
         let legacy = Negotiation::from_offer(SDP).unwrap();
-        assert_eq!(legacy.fallback(), "legacy_peer");
         assert_eq!(legacy.answer(SDP).unwrap(), SDP);
         let offer = SDP.replace("m=", &format!("{NAME}:1 offer bridge-v1\r\nm="));
-        assert_eq!(bridge_offer(SDP.to_owned()).unwrap(), offer);
-        assert!(bridge_offer(offer.clone()).is_err());
-        assert!(bridge_offer("v=0\r\n".into()).is_err());
         assert!(Negotiation::from_offer(&format!("{SDP}{NAME}:1 offer bridge-v1\r\n")).is_err());
         let modern = Negotiation::from_offer(&offer).unwrap();
         let answer = modern.answer(SDP).unwrap();
-        // Shared with FlashLinkWanTransportTest on the JVM.
         assert_eq!(
             answer,
             SDP.replace(
@@ -193,7 +158,6 @@ mod tests {
                 )
             )
         );
-        assert_eq!(modern.fallback(), "none");
         assert!(modern.check_answer(&answer).is_ok());
         assert!(modern.check_answer(SDP).is_ok());
         assert!(legacy.check_answer(&answer).is_err());
@@ -229,7 +193,6 @@ mod tests {
             &format!("{NAME}:1 offer future,quic-v2,bridge-v1\nm="),
         );
         let choice = Negotiation::from_offer(&offer).unwrap();
-        assert_eq!(choice.fallback(), "quic_unavailable");
         let answer = choice.answer(SDP.trim_end()).unwrap();
         assert!(!answer.contains("quic"));
         assert!(choice.check_answer(&answer).is_ok());

@@ -1,8 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
 package com.limelight;
 
-import java.util.Set;
-
 public final class FlashLinkWanProbeTest {
     private static void knownAddresses() {
         String recent = "192.168.1.8:47989";
@@ -34,18 +32,6 @@ public final class FlashLinkWanProbeTest {
                 throw new AssertionError(invalid);
             } catch (IllegalArgumentException expected) {}
         }
-        assert FlashLinkWanProbe.failureMessage(Set.of("answer_verified", "ice_pair_check_failed")) == null;
-        assert FlashLinkWanProbe.failureMessage(Set.of("remote_rejected")).contains("无法应用");
-        assert FlashLinkWanProbe.failureMessage(Set.of("remote_applied", "ice_failed")).contains("没有收到");
-        assert FlashLinkWanProbe.failureMessage(Set.of("remote_applied", "ice_failed", "ice_peer_request_received")).contains("手机收到了");
-        assert FlashLinkWanProbe.failureMessage(Set.of("remote_applied", "ice_failed", "ice_peer_check_send_failed")).contains("发送");
-        assert FlashLinkWanProbe.failureMessage(Set.of("remote_applied","ice_failed","relay_custom_configured")).contains("自建");
-        assert FlashLinkWanProbe.failureMessage(Set.of("remote_applied", "CHANNEL_timeout")).contains("自建 TURN 中继");
-        assert FlashLinkWanProbe.failureMessage(Set.of("remote_applied", "ice_connected", "CHANNEL_timeout")).contains("串流通道");
-        assert FlashLinkWanProbe.routeLabel("relay").equals("自建 TURN 中继");
-        assert FlashLinkWanProbe.routeLabel("ipv6").equals("IPv6 直连");
-        assert FlashLinkWanProbe.routeLabel("ipv4").equals("IPv4 直连");
-        assert !FlashLinkWanProbe.routeLabel("unrecognized").contains("直连");
         FlashLinkTurn required = FlashLinkTurn.fromInput("person.example", "u", "p", true);
         FlashLinkTurn optional = FlashLinkTurn.fromInput("person.example", "u", "p", false);
         assert FlashLinkWanProbe.tryKnownAddresses(false, null);
@@ -70,12 +56,5 @@ public final class FlashLinkWanProbeTest {
         assert FlashLinkWanProbe.allowsRoute("relay", optional);
         assert !FlashLinkWanProbe.allowsRoute("relay", null);
         assert !FlashLinkWanProbe.allowsRoute("", required);
-        assert FlashLinkWanProbe.failureMessage(Set.of("relay_required", "host_online")).contains("始终使用自建中继");
-        String sdp = "a=candidate:1 1 UDP 10 192.0.2.1 12345 typ host\r\n";
-        assert FlashLinkWanProbe.offer(sdp, false).equals(sdp);
-        assert FlashLinkWanProbe.offer(sdp, true).equals(sdp + "a=x-flashlink-relay:1\r\na=x-flashlink-client-turn:1\r\n");
-        assert !FlashLinkWanProbe.hasRelayCandidate(sdp);
-        assert FlashLinkWanProbe.hasRelayCandidate(sdp + "a=candidate:2 1 UDP 20 192.0.2.2 7777 typ relay\r\n");
-        assert FlashLinkWanProbe.hasRelayCandidate("  A=CANDIDATE:2 1 UDP 20 192.0.2.2 7777 typ\tRELAY raddr 192.0.2.3");
     }
 }

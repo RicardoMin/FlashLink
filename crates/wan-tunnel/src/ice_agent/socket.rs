@@ -291,9 +291,15 @@ impl Pending {
     }
 
     pub(super) fn gather(&self, budget: Duration) -> io::Result<String> {
+        self.gather_until(budget, |_, _| false)
+    }
+
+    pub(super) fn gather_until(
+        &self,
+        budget: Duration,
+        mut ready: impl FnMut(&str, Duration) -> bool,
+    ) -> io::Result<String> {
         let start = Instant::now();
-        #[cfg(feature = "native-ice")]
-        let mut primary_at = None;
         let mut bytes = [0u8; 4096];
         loop {
             // SAFETY: the native call copies a snapshot under its connection lock.
@@ -307,16 +313,8 @@ impl Pending {
                 .map_err(io::Error::other)?
                 .to_str()
                 .map_err(io::Error::other)?;
-            if sdp.contains("a=end-of-candidates\r\n") || start.elapsed() >= budget {
-                return Ok(sdp.to_owned());
-            }
-            // Give the second observation a short grace period within the
-            // original budget. Never cut a pending primary lookup short.
-            #[cfg(feature = "native-ice")]
-            if self.mapping() == "primary_only"
-                && primary_at.get_or_insert_with(Instant::now).elapsed()
-                    >= Duration::from_millis(120)
-            {
+            let elapsed = start.elapsed();
+            if sdp.contains("a=end-of-candidates\r\n") || elapsed >= budget || ready(sdp, elapsed) {
                 return Ok(sdp.to_owned());
             }
             std::thread::sleep(Duration::from_millis(10));

@@ -40,6 +40,7 @@ public final class FlashLinkGame extends Game {
     static final String ATTEMPT = "dev.flashlink.playerAttempt";
     static final String INTERRUPTED_AT = "dev.flashlink.interruptedAt";
     static final String RELAY_REASON = "dev.flashlink.relayReason";
+    // Retain the Intent key across upgrades. The value identifies a paired QUIC room.
     static final String WAN_BRIDGE = "dev.flashlink.wanBridge";
     static final String PUBLIC_DIRECT = "dev.flashlink.publicDirect";
     static final String UNUSED_RELAY = "dev.flashlink.unusedRelay";
@@ -452,9 +453,9 @@ public final class FlashLinkGame extends Game {
         PreferenceManager.getDefaultSharedPreferences(this)
                 .registerOnSharedPreferenceChangeListener(trackpadPreferenceChanged);
         trackpadMotion.setSensitivity(FlashLinkTrackpadPreferences.read(this));
-        String bridge = getIntent().getStringExtra(WAN_BRIDGE);
+        String room = getIntent().getStringExtra(WAN_BRIDGE);
         if (!FlashLinkSession.active(requestId, attemptId)
-                || (bridge != null && !FlashLinkWanRoute.ownsPlayback(bridge))) {
+                || (room != null && !FlashLinkWanRoute.ownsPlayback(room))) {
             // A restored child cannot reuse a dead process's seat or loopback address.
             finish();
             return;
@@ -489,7 +490,7 @@ public final class FlashLinkGame extends Game {
         connectingScreen = new FlashLinkConnectionScreen(
                 this,
                 recoveryDeadline > 0,
-                getIntent().getStringExtra(FlashLinkWanSettings.ROUTE));
+                FlashLinkWanRoute.quicPlaybackPath(getIntent().getStringExtra(WAN_BRIDGE)));
         connectingScreen.show();
     }
 
@@ -905,7 +906,7 @@ public final class FlashLinkGame extends Game {
         // hidden. The owner-checked JNI call can block during native teardown.
         String quicPath = FlashLinkWanRoute.quicPlaybackPath(getIntent().getStringExtra(WAN_BRIDGE));
         Log.i(LOG, "STREAM_PATH " + (quicPath != null
-                ? quicPath + " transport=quic-v2" : getIntent().hasExtra(WAN_BRIDGE) ? "bridge"
+                ? quicPath + " transport=quic-v2" : getIntent().hasExtra(WAN_BRIDGE) ? "unavailable"
                 : getIntent().getBooleanExtra(PUBLIC_DIRECT, false) ? "public_direct" : "direct"));
         settingSender.scheduleWithFixedDelay(() -> {
             long packed = MoonBridge.getEstimatedRttInfo(this);
@@ -1575,7 +1576,7 @@ public final class FlashLinkGame extends Game {
 
     private void finishWithAudioReport() {
         if (privacyLease != null && getIntent().hasExtra(WAN_BRIDGE)) {
-            // The player releases the bridge when its Activity is destroyed.
+            // The player releases the tunnel when its Activity is destroyed.
             // Give the terminal volume policy the same transport as the last heartbeat.
             privacyLease.closeAfterReport(() -> timer.post(this::finish));
         } else {

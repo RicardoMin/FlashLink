@@ -279,7 +279,29 @@ impl Agent {
     }
 
     fn from_host_candidates(pending: Pending, route: Route) -> io::Result<Self> {
-        let (sdp, hosts) = snapshot(&pending.gather(Duration::from_millis(1200))?)?;
+        let raw = if matches!(route, Route::Direct) {
+            // libjuice retries unanswered STUN requests at 500 and 1500 ms.
+            // Leave room for the second retry only while discovery is pending.
+            // Native completion (including no STUN) always returns immediately.
+            let mut first = None;
+            pending.gather_until(Duration::from_millis(1800), |raw, elapsed| {
+                let earliest = match pending.mapping() {
+                    "primary_only" => Duration::ZERO,
+                    // Give the primary one retry even with a working alternate.
+                    "alternate_only" => Duration::from_millis(700),
+                    _ => return false,
+                };
+                let grace = *first.get_or_insert(elapsed) + Duration::from_millis(120);
+                // The observation and SDP are read under separate locks. An
+                // early return requires a usable mapping in this exact snapshot.
+                elapsed >= earliest.max(grace)
+                    && snapshot(raw).is_ok_and(|(sdp, _)| sdp.contains(" typ srflx "))
+            })?
+        } else {
+            // Personal TURN has a separate allocation and discovery policy.
+            pending.gather(Duration::from_millis(1200))?
+        };
+        let (sdp, hosts) = snapshot(&raw)?;
         Ok(Self {
             pending,
             sdp,

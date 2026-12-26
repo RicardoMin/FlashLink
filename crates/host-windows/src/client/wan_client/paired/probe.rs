@@ -2,8 +2,8 @@
 //! Entry point for tools/wan-probe/test_windows_quic.py. No user state or player.
 use super::*;
 use crate::client::identity::parse_cert_pem;
-use std::env;
 use std::io::Write;
+use std::{env, fs, path::PathBuf, thread};
 
 #[test]
 #[ignore = "requires the local Windows signed signaling and echo fixture"]
@@ -36,7 +36,6 @@ fn windows_paired_probe() {
         .then(|| serde_json::from_slice::<PersonalTurnConfig>(&read("turn.json")).unwrap());
     let cancel = Request::default();
     let req = PairedRequest {
-        state_dir: &dir,
         signal_config_dir: &dir,
         identity: &identity,
         host_id: &host,
@@ -46,32 +45,19 @@ fn windows_paired_probe() {
             &cert
         },
         turn: turn.as_ref(),
-        compatibility: matches!(case.as_str(), "compat" | "compat_relay"),
         wait_for_registration: false,
         cancel: &cancel,
         progress: &|_| {},
     };
-    let bridge = matches!(
-        case.as_str(),
-        "compat" | "compat_relay" | "legacy" | "legacy_signal" | "silent"
-    );
     let start = Instant::now();
-    let result = open_paired_session(req, || {
-        assert!(bridge, "unexpected bridge fallback");
-        Ok(PathBuf::from(env::var_os("FLASHLINK_TEST_BRIDGE").unwrap()))
-    });
-    if bridge && env::var_os("FLASHLINK_TEST_BRIDGE").is_none() {
-        if case == "silent" {
-            assert!(
-                matches!(result, Err(Failure::Channel(e)) if e.kind == WanErrorKind::DirectConnectFailed)
-            );
-        } else {
-            assert!(matches!(result, Err(Failure::Setup(s)) if s.contains("仅支持 QUIC")));
-        }
+    let result = open_paired_session(req);
+    if case == "no_common" {
+        assert!(matches!(result, Err(Failure::Setup(s)) if s.contains("QUIC")));
         println!("win_probe rejected");
         return;
     }
     if let Some(kind) = match case.as_str() {
+        "silent" => Some(WanErrorKind::DirectConnectFailed),
         "badpin" => Some(WanErrorKind::SignalingUnavailable),
         "badcert" => Some(WanErrorKind::AuthRevoked),
         "badturn" => Some(WanErrorKind::RelayFailed),
@@ -89,17 +75,10 @@ fn windows_paired_probe() {
     }
     let channel = result.unwrap();
     let ready_ms = start.elapsed().as_millis();
-    assert_eq!(
-        channel.link.carrier,
-        if bridge {
-            Carrier::BridgeV1
-        } else {
-            Carrier::QuicV2
-        }
-    );
+    assert_eq!(channel.link.carrier, Carrier::QuicV2);
     assert_eq!(
         channel.link.path == NetworkPath::Relay,
-        matches!(case.as_str(), "relay" | "compat_relay" | "silent_relay")
+        matches!(case.as_str(), "relay" | "silent_relay")
     );
     assert_eq!(channel.unused_relay, case == "backup");
     let tunnel = channel.handle;
@@ -110,15 +89,11 @@ fn windows_paired_probe() {
     io::stdout().flush().unwrap();
     let mut command = String::new();
     io::stdin().read_line(&mut command).unwrap();
-    if bridge {
-        assert_eq!(command.trim(), "close");
-    } else {
-        assert_eq!(command.trim(), "revoked");
-        let deadline = Instant::now() + Duration::from_secs(10);
-        while tunnel.failure().is_none() && Instant::now() < deadline {
-            thread::sleep(Duration::from_millis(20));
-        }
-        let interrupted: Result<(), _> = Err(Failure::Transport("loopback closed".into()));
-        assert_eq!(tunnel.check_result(interrupted), Err(Failure::Revoked));
+    assert_eq!(command.trim(), "revoked");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while tunnel.failure().is_none() && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(20));
     }
+    let interrupted: Result<(), _> = Err(Failure::Transport("loopback closed".into()));
+    assert_eq!(tunnel.check_result(interrupted), Err(Failure::Revoked));
 }

@@ -1,12 +1,12 @@
 //! macOS 14.2+ host service orchestration: supervises FlashLinkStream, LAN discovery/mTLS,
-//! optional experimental WAN P2P bridge, screen-lock pause/resume, and idle-sleep prevention.
+//! in-process WAN QUIC tunnel, screen-lock pause/resume, and idle-sleep prevention.
 #[cfg(target_os = "macos")]
 use crate::{
-    engine::{profile_dir, resolve_engine, resolve_wan_bridge, Engine},
+    engine::{profile_dir, resolve_engine, Engine},
     native::{
         ensure_supported_os, host_display_name, permissions, screen_locked, Permissions, SleepGuard,
     },
-    process_guard::{MacBridgeSpawner, ProcessGuard},
+    process_guard::ProcessGuard,
 };
 use flashlink_host_core::management::PairedDevice;
 use flashlink_host_core::wan;
@@ -331,10 +331,8 @@ fn supervise_engine(
         let events = ui.clone();
         let host = wan::Host::start(
             dir,
-            resolve_wan_bridge(&engine.path),
             base,
             nearby.session_controls.clone(),
-            MacBridgeSpawner,
             move |status| {
                 let _ = events.send(Event::Wan(status));
             },

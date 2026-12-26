@@ -1,8 +1,8 @@
 # FlashLink 跨网连接与中继部署
 
-阶段一用 Windows 发送端和独立的 Android 测试 App 验证 ICE 直连。探针在可靠通道双向测量控制消息 RTT，同时在无序、零重传通道发送定速的模拟媒体。两个通道都使用 DTLS 加密。Windows 和 Android 共用同一份原生程序，已有 FlashLink 发行包可以独立使用。
+Windows 和 Android 控制端通过 QUIC 隧道跨网串流。协调端交换签名消息，STUN 帮助双方发现地址。官方服务器不承载媒体。只有启用自己的 TURN/UDP 后，客户端才会尝试经该服务转发加密的串流。
 
-Rust 协调服务交换 offer 和 answer。阶段一探针使用带令牌的实验邀请，并检查实际选中的直连路径。已配对客户端默认通过官方信令和 STUN 发现彼此并尝试 P2P 直连。两端导入相同的自建信令配置后，由用户的 VPS 提供这些服务。只有控制端勾选「启用个人中继」并保存可用的 TURN/UDP 配置后，才会尝试用该服务器转发串流。
+建议先升级自建协调端，再升级两端。旧版服务若支持对应的 QUIC 信令仍可用于已配对连接。一次性跨网配对码另需 `pair-quic-v1`，Android 7.1 声道另需 `paired-quic-audio-v1`。只有旧桥的设备请先升级或使用局域网。已有的个人中继配置可以保留。
 
 ## Windows 电脑之间的跨网连接
 
@@ -101,64 +101,9 @@ turnserver -c "$HOME/flashlink-personal-turn/coturn.conf"
 
 ## 已配对设备的跨网连接
 
-Windows 使用实际运行的引擎端口和当前已授权设备的证书指纹向 `POST /v2/exchange` 登记。Android 首先探测已保存的主机地址。需要 ICE 时，它用自己的配对私钥签名查询主机端口，随后发起 offer。双方校验对端签名、主机与客户端指纹、会话 ID 和时间，再将 SDP 交给本地传输组件。撤销授权会使正在使用该授权的桥接会话关闭。
+主机用当前引擎端口和已授权设备的证书指纹向 `POST /v2/exchange` 签名登记。双方校验对端身份、签名、会话号、时间和候选地址。客户端只在 ICE 提名、QUIC 握手和会话绑定完成后记录路径。关闭协调端不影响已建立的媒体转发，重新连接和更新授权需要协调端在线。撤销授权由主机直接执行。
 
-服务在内存中短期保存在线信息、授权指纹和签名后的协商消息。官方协助服务需要入站 TCP 8443 和 UDP 3478。个人中继服务器的端口要求见上节。v1 探针和统计接口需要单独的测试令牌。官方证书随客户端内置配置分发，个人信令使用两端导入的配置。更换测试证书时，请重新生成 v1 探针邀请。私钥留在部署主机上。[官方服务配置](../../release/wan-service.json)
-
-两端打包的 `wan_bridge` 仅处理 GameStream 使用的 TCP 和 UDP 通道。Android 端把串流连接交给回环监听器，Windows 端只连接本机的串流引擎和本次会话专用的控制监听器。Windows 与 Android 的系统管理端口没有参与转发。
-
-Windows 收到通过配对签名验证的 offer 后，使用 [libplum](https://github.com/paullouisageneau/libplum) 尝试通过 PCP、NAT-PMP 或 UPnP 为本次 ICE 套接字申请临时 UDP 映射。地址可用时会把候选加入签名 answer，由 ICE 验证可达性。请求租期为 120 秒，会话期间续租，关闭时释放。仅支持永久映射的路由器、返回运营商共享地址的路由器以及没有可用网关的设备均可继续走其他 ICE 候选。自动映射只涉及本次 ICE 使用的一个 UDP 端口。
-
-下列命令可验证桥接组件的 TCP 半关闭、并发会话和双向 UDP，并在本机模拟突发视频包。Windows 的映射回归使用模拟网关检查实际 ICE 端口、候选地址与释放流程。播放器的实际编码、解码和运营商 NAT 需要另做端到端验证。
-
-```sh
-cmake --build build/wan --target wan_bridge
-python tools/wan-probe/test_bridge.py build/wan/wan_bridge.exe --video-seconds 8
-cmake --build build/wan --target test_router_mapping
-build/wan/test_router_mapping.exe
-```
-
-### 验证不同公网目的地的 IPv4 映射
-
-Windows 和 Android 打包脚本都接受 `--wan-config FILE`。如需验证双 STUN，可复制 `release/wan-service.json`，保留现有协调服务和证书配置，添加 `"stunAlternate": "stun:stun2.example.org:3478"`，将示例域名替换为部署者选定的第二个 STUN 服务。使用不同的公网 IPv4 地址，才能观察更换目的 IP 后映射是否改变。两个脚本均应指定单独的 `--output` 位置。仓库默认配置只使用项目原有的 STUN 服务。
-
-Windows 主机和 Android 客户端的 QUIC 自动发现也会读取所选配置中的备用观测地址。两端各自在本次直连的 ICE 套接字上比较映射。诊断中的 `ice_mapping=changed` 只能说明观测到的映射有变化，不能单独判定打洞失败。详见[个人 TURN 切换与本地复测](../../docs/wan-relay-recovery.md)。
-
-每端使用本次 ICE 会话的 UDP 套接字获取映射。两个观察结果不同，双方就能通过原有签名协商交换额外的实测候选；只有一个服务应答时，仍保留这条观察。手机可在失败页复制诊断，按会话编号与 Windows 的 `wan-diagnostics.log` 对照。两个 STUN 看到相同映射也无法证明对端可达，实际路径以 ICE 选中的候选对和首帧为准。
-
-下列回归只使用本机回环地址，覆盖两个映射相同、映射不同以及任一服务无响应，并验证只有第二个映射可达时的双向数据传输。单 STUN 场景模拟一端向不同目的地址发包时使用不同的外部端口，检查对端能否从 ICE 检查中学习实际端口并双向通信。
-
-```sh
-python tools/wan-probe/test_stun_candidates.py build/wan/wan_bridge.exe
-```
-
-### 验证个人 TURN/UDP
-
-Windows 主机在签名的轮询中通告支持控制端的个人中继。协调服务向已配对控制端返回 `clientTurnSupported`。Windows 控制端取得中继候选后，在 offer 中签名声明 `a=x-flashlink-client-turn:1`，并提供该候选。主机可以连接该地址，个人 TURN 的用户名和密码只需保存在控制端和个人服务器上。
-
-以下 PowerShell 命令使用已配置的 Visual Studio 构建目录，验证 Windows 的 IPv6 出口选择、首次配对及已配对连接。最后一条用本机过滤器阻断直连，只给控制端配置测试 TURN，检查是否实际选中中继并传输双向数据。真实运营商网络和播放器首帧需要另行验证。
-
-```powershell
-cmake --build target/wan-bridge --config Release --target wan_bridge test_turn_server test_windows_ipv6
-$bin = 'target/wan-bridge/Release'
-& "$bin/test_windows_ipv6.exe"
-python tools/wan-probe/test_bridge.py "$bin/wan_bridge.exe" --windows-pairing
-python tools/wan-probe/test_bridge.py "$bin/wan_bridge.exe" --windows-pairing --turn-fixture "$bin/test_turn_server.exe" --turn-on client --expect-direct
-python tools/wan-probe/test_bridge.py "$bin/wan_bridge.exe" --windows-pairing --turn-fixture "$bin/test_turn_server.exe" --turn-on client
-python tools/wan-probe/test_bridge.py "$bin/wan_bridge.exe" --windows-pairing --turn-fixture "$bin/test_turn_server.exe" --turn-on client --expect-fallback --reconnects 10 --video-seconds 2
-```
-
-已构建 Windows 播放器且 Python 环境有 `cryptography` 时，可在直连或中继测试命令后追加 `--player target/win-player-build/Release/flashlink-player.exe`。测试会启动播放器，通过桥接后的端口与模拟被控端完成加密 RTSP 握手，检查播放器是否接受 `PLAY` 响应。模拟视频包单独统计，不用于验证解码或桌面显示。
-
-在本机运行强制中转回归可验证两端实际选中的候选对及双向媒体、控制数据。验收自建中继时可通过 `--turn-config FILE` 提供权限受限的个人凭据 JSON，字段为 `host`、`port`、`username`、`password`。
-
-```sh
-cmake --build build/wan --target wan_bridge test_turn_server
-python tools/wan-probe/test_bridge.py build/wan/wan_bridge.exe --turn-fixture build/wan/test_turn_server.exe --video-seconds 2
-python tools/wan-probe/test_bridge.py build/wan/wan_bridge.exe --turn-fixture build/wan/test_turn_server.exe --reconnects 10 --hold-seconds 130
-```
-
-本机 TURN 测试账号和服务器均只允许 4 个分配。第二条测试先用同一账号连续连接、转发、关闭十次，再运行两个双端中转会话，占用全部 4 个分配。桥正常退出时发送经过认证、寿命为零的 TURN Refresh。崩溃或丢包时，模板将分配的剩余寿命限制在 120 秒。活跃会话按服务端授予寿命的一半续租，130 秒用例验证超过首次分配寿命后两端仍能传输。
+协调端仅为旧设备彼此通信保留旧签名格式校验，不执行媒体承载。新版主机使用 `poll-quic-only` 和 `quic=only`，本地也拒绝旧桥提议。首次配对授权不能直接升级为串流权限。测试见[信令矩阵](server/test_paired_transport.py)、[Windows 原生验证](../../docs/wan-quic-windows.md)和[端到端报告](../../docs/wan-quic-retirement.md)。
 
 ## 启动协调服务
 
@@ -184,64 +129,4 @@ turnserver -c "$PWD/tools/wan-probe/server/coturn-stun.conf.sample" --pidfile="$
 
 验收时从外网发送 STUN Binding，确认能取回映射地址，再对同一监听端口发送 TURN Allocate，确认拿不到中继地址。对已配对设备同时检查两条路径：默认尝试 P2P，直连不可达时提示失败；在手机配置并启用自己的 TURN 后，可通过个人服务器上的中继候选建立加密通道。
 
-将 `cert.pem` 和 `token` 通过可信渠道复制到测试电脑的 `build/wan-private/`。私钥保存在服务器。房间从提交 offer 起五分钟过期，服务最多同时保存 32 间。测试令牌在服务重启并更换令牌文件时轮换。
-
-## 构建测试端
-
-Windows 需要 Git、CMake 3.24+、Ninja 和 Visual Studio C++ 工具。以下命令在仓库根目录的 x64 开发者终端执行。首次配置会下载固定提交的 libdatachannel、Mbed TLS 和对应子模块。
-
-```sh
-cmake -S tools/wan-probe/native -B build/wan -G Ninja -DCMAKE_BUILD_TYPE=Release
-cmake --build build/wan --target wan_probe
-```
-
-Android 使用 JDK 17、Android SDK Platform 36、Build Tools 36.0.0 和 NDK 28.2.13676358。下例同时打包手机与模拟器 ABI，并使用单独的调试签名。
-
-```sh
-python tools/wan-probe/android/build.py --sdk <Android-SDK> --abi arm64-v8a --abi x86_64
-adb install -r build/android-probe/FlashLink-WAN-Probe.apk
-```
-
-## 运行一场测试
-
-1. 在 Windows 上准备邀请。下例目标为 10 Mbps，持续 10 秒。`--prepare-invite` 会校验服务器证书，生成包含服务器证书指纹和测试凭据的私有文件，并打印房间 ID。
-2. 将邀请文件传给测试设备。用下列第二个命令启动 Windows 发送端，把 `ROOM` 换成刚才的 ID，并沿用邀请中的码率和时长。
-3. 在 Android 测试 App 选择「导入邀请文件」，点击「开始直连测试」。若测试真实蜂窝网络，应在点开始前关闭手机 Wi-Fi。直连建立后，两端打印所选候选类型与测试指标。测试 40 Mbps 时，用新房间、新邀请重复以上步骤。
-
-```sh
-python tools/wan-probe/run.py --server https://192.0.2.1:8443 --ca-file build/wan-private/cert.pem --token-file build/wan-private/token --mbps 10 --seconds 10 --prepare-invite build/wan-private/invite-10.json
-python tools/wan-probe/run.py --role host --native build/wan/wan_probe.exe --server https://192.0.2.1:8443 --ca-file build/wan-private/cert.pem --token-file build/wan-private/token --room ROOM --mbps 10 --seconds 10
-```
-
-使用 ADB 自动化时，下面的命令把邀请写入测试 App 的私有目录、启动 App 并读取结果。协商与测量使用 Android 自身的网络。调试时也可以在第二台电脑运行 `run.py --role client`，使用相同的房间和参数。
-
-```sh
-python tools/wan-probe/android/run.py --device emulator-5554 --invite build/wan-private/invite-10.json
-```
-
-在同一台电脑验证模拟器时，可以让服务监听 Windows 局域网地址，并给证书设置相应的 IP SAN。若使用模拟器的主机别名 `10.0.2.2`，证书需同时覆盖主机连接地址和此别名；在发给模拟器的邀请中，将 `server` 主机和 `stun` 主机替换为 `10.0.2.2`，保留端口和指纹。测试自定义 STUN 端口时用 `--stun stun:地址:端口`。
-
-## 解读结果
-
-- `goodput_mbps` 按 Android 收到的唯一应用数据包字节数和 Windows 的发送时长计算。每包 1,000 字节。发送端跳过的时隙和已提交后接收端缺失的包分别计数，接收端在结束后保留一秒收尾。
-- `rtt` 是应用控制消息往返时长，报告样本数和 P50/P95。`jitter_ms` 估算相邻数据包发送与到达间隔差的平滑值。两端使用各自的单调时钟。游戏编码、解码、显示和触控硬件的耗时需要用实际播放器测量。
-- 在开流前后执行以下命令并对计数作差。`https_wire_out_bytes` 包含 Rust 协调进程的 TLS 握手、轮询和 SDP。coturn 独立运行，需另行统计其监听端口上的流量，例如在部署机器上用 `tcpdump -ni <网卡> 'udp port 3478'` 观察。数据通道的媒体字节由两端统计。
-
-```sh
-python tools/wan-probe/run.py --stats --server https://192.0.2.1:8443 --ca-file build/wan-private/cert.pem --token-file build/wan-private/token
-```
-
-## 阶段一实测
-
-Windows x64 向同一台电脑上的 Android x86_64 模拟器发送数据，每档 10 秒。HTTPS 协调程序运行于 Windows，官方 coturn 4.6.1 运行于 WSL。ICE 在这两次测试都选中了 IPv4 直连，Windows 侧为 host 候选，Android 侧为 peer-reflexive 候选。
-
-| 目标 | 实收 | 实收包数 | 已提交后丢失 | Android 控制 RTT P95 | 到达抖动 | 协调服务 TLS 出口 | coturn UDP 负载出口 |
-| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| 10 Mbps | 9.998 Mbps | 12,500 | 0 | 4.63 ms | 0.098 ms | 9,678 B | 128 B |
-| 40 Mbps | 39.992 Mbps | 50,000 | 0 | 4.26 ms | 0.064 ms | 9,691 B | 128 B |
-
-两档发送端都没有跳过数据包。每场测试分别在 coturn 端口观察到两次 Binding 请求和两次回复。TLS 数值包含采样期间的统计查询、协商轮询及连接握手。
-
-同一 Windows 主机与模拟器的裸 UDP 参考试验使用相同包长、时长及目标速率，实收分别为 9.998 和 39.987 Mbps，两档均收齐。UDP echo P95 分别为 1.78 和 1.81 ms。裸 UDP echo 与可靠控制通道的消息调度不同。以上记录验证模拟器内的传输能力；真实运营商 NAT 成功率、游戏画面与触控到显示的延迟仍需单独验收。
-
-依赖版本固定在 [CMake 配置](native/CMakeLists.txt)。原生端使用 [libdatachannel](https://github.com/paullouisageneau/libdatachannel)、其 ICE/SCTP 后端和 [Mbed TLS](https://github.com/Mbed-TLS/mbedtls)。各自的许可证及声明随固定的依赖源码提供。
+原生依赖固定在 [CMake 配置](native/CMakeLists.txt)。本机验证入口见 [ICE 采集对照](../../docs/wan-quic-gathering.md)和[Android 播放测试](../../apps/android/test_wan_playback.py)。

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
 //! Opt-in fixed UDP endpoint and shared lifetime of paired QUIC rooms.
-use super::{note, Backend, BridgePurpose, Session, SessionControls, Trace};
+use super::{note, BridgePurpose, Session, SessionControls, Trace};
 use flashlink_wan_signaling::{fingerprint, quic, Envelope, Identity};
 use flashlink_wan_tunnel::{
     parse_fingerprint, HostBridge, HostBridgeConfig, Identity as TunnelIdentity, PairedSession,
@@ -176,14 +176,14 @@ impl Endpoint {
             purpose: BridgePurpose::Paired,
             drain_until: None,
             listener,
-            backend: Backend::Quic(Box::new(Bridge {
+            tunnel: Bridge {
                 state: State::Listening(host),
                 path: QuicPath::Fixed,
                 mapping: Some("unneeded"),
                 permit,
                 runtime: reserved.runtime,
                 reported: false,
-            })),
+            },
             answered: false,
             posting: true,
             next_post: Instant::now(),

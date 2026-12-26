@@ -173,7 +173,7 @@ impl Saved {
 }
 
 impl SessionContext {
-    pub(super) fn verify_bridge<T>(
+    pub(super) fn verify_tunnel<T>(
         &self,
         link: Link,
         verify: impl FnOnce() -> Result<T, GameStreamError>,
@@ -258,18 +258,15 @@ impl Transport for SessionContext {
         }
         let mut channel = wan_client::open_paired_session(
             wan_client::PairedRequest {
-                state_dir: &self.client_dir,
                 signal_config_dir: &self.host_dir,
                 identity: &device.identity,
                 host_id: &device.host.id,
                 host_cert_der: &device.cert,
                 turn: turn.as_ref(),
-                compatibility: self.stream_settings().compatibility_mode,
                 wait_for_registration: options.wait_for_registration,
                 cancel: &self.request,
                 progress: &|stage| self.update_session(|s| s.stage = stage.into()),
             },
-            || self.resolve_bridge(),
         )?;
         if let Some((since, reason)) = self.interrupted.get() {
             channel.handle.selection.push_str(&format!(
@@ -285,7 +282,7 @@ impl Transport for SessionContext {
     }
 
     fn status(&self, device: &Saved, channel: &Channel<Self::Handle>) -> Result<Status<Self::Peer>, Failure> {
-        let verified = self.verify_bridge(channel.link, || {
+        let verified = self.verify_tunnel(channel.link, || {
             device
                 .tunneled(&channel.handle, &self.request)
                 .server_info_https(Duration::from_secs(8))
@@ -320,11 +317,11 @@ impl Transport for SessionContext {
 }
 
 impl Saved {
-    fn tunneled<'a>(&'a self, bridge: &wan_client::PairedTunnel, request: &'a Request) -> GameStreamClient<'a> {
+    fn tunneled<'a>(&'a self, tunnel: &wan_client::PairedTunnel, request: &'a Request) -> GameStreamClient<'a> {
         GameStreamClient::new(
             &self.identity,
             "127.0.0.1",
-            bridge.local_base,
+            tunnel.local_base,
             Some(self.cert.clone()),
         )
         .with_request(request)

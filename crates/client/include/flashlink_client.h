@@ -104,7 +104,7 @@ uint32_t fl_client_session_abi_version(void);
 /* Session snapshot link carriers. */
 #define FL_CLIENT_CARRIER_NONE      0
 #define FL_CLIENT_CARRIER_NATIVE    1
-#define FL_CLIENT_CARRIER_BRIDGE_V1 2
+/* Value 2 is reserved. Never reuse retired carrier identifiers. */
 #define FL_CLIENT_CARRIER_QUIC_V2   3
 
 /* Session snapshot failure categories. */

@@ -2,7 +2,7 @@
 //! Platform-neutral in-process paired QUIC client tunnel (RFC #120).
 //!
 //! Shared across Android (JNI) and non-Android Rust callers (#97, #146, #147)
-//! without spawning `wan_bridge`. Exposes open, non-blocking cancel, actual
+//! with in-process ICE. Exposes open, non-blocking cancel, actual
 //! `Link { path, carrier }`, sanitized telemetry/MTU, `#146` failure mapping,
 //! and deterministic loopback/TURN teardown on close or drop.
 

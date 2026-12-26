@@ -12,7 +12,6 @@ import java.util.function.Function;
 final class FlashLinkQuicDescription {
     static final String OFFER = "FlashLink-QUIC/1 offer quic-v2 direct";
     static final String PAIR_MARKER = "pair-quic-v1\n";
-    enum PairTransport { QUIC, BRIDGE, UNAVAILABLE }
     enum Wire {
         DIRECT("paired-transport-v2", "pairedTransportV2", "direct_udp"),
         ICE("paired-quic-ice-v1", "pairedQuicIceV1", "ice_direct"),
@@ -64,8 +63,9 @@ final class FlashLinkQuicDescription {
         return Boolean.TRUE.equals(clientTurn) && Boolean.TRUE.equals(relay);
     }
 
-    // Validate the full declaration before route selection, including compatibility mode.
-    static boolean hostQuicOnly(Function<String, Object> field) {
+    // Older QUIC peers can omit the only flag. Claims must still be internally consistent.
+    static void validateHost(Function<String, Object> field) {
+        optionalFlag(field.apply(Wire.DIRECT.flag));
         boolean ice = optionalFlag(field.apply(Wire.ICE.flag));
         boolean turn = optionalFlag(field.apply(Wire.TURN.flag));
         boolean relay = hostRelay(field.apply("clientTurnSupported"), field.apply("relaySupported"));
@@ -73,20 +73,27 @@ final class FlashLinkQuicDescription {
         boolean audio = optionalFlag(field.apply("pairedQuicAudioV1"));
         if ((only || audio) && !(ice && turn && relay))
             throw new IllegalArgumentException("Incomplete QUIC host capabilities");
-        return only;
     }
 
-    // A single-use code allows exactly one offer. Select before gathering;
-    // an unsuccessful QUIC attempt cannot be retried as SDP.
-    static PairTransport pairing(Function<String, Object> field, boolean nativeIce, boolean bridge,
-                                 boolean compatibility) {
+    // Do not consume a code when the temporary QUIC capability is absent.
+    static boolean supportsPairing(Function<String, Object> field) {
         boolean quic = optionalFlag(field.apply("pairQuicV1"));
         boolean only = optionalFlag(field.apply("pairQuicOnlyV1"));
         boolean turn = hostRelay(field.apply("clientTurnSupported"), field.apply("relaySupported"));
         if ((only && !quic) || (quic && !turn))
             throw new IllegalArgumentException("Incomplete pairing capabilities");
-        if (nativeIce && quic && !compatibility) return PairTransport.QUIC;
-        return bridge && !only ? PairTransport.BRIDGE : PairTransport.UNAVAILABLE;
+        return quic;
+    }
+
+    // Older coordinators answer immediately with 204. Check early while the
+    // host is likely preparing its answer, then return to the old interval.
+    static int answerPauseMillis(int emptyReads) {
+        switch (emptyReads) {
+            case 1: return 150;
+            case 2: return 350;
+            case 3: return 650;
+            default: return 1150;
+        }
     }
 
     static String endpoint(InetSocketAddress known) {

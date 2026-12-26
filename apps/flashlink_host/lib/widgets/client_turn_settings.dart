@@ -419,7 +419,6 @@ class _ClientStreamSettingsCardState extends State<ClientStreamSettingsCard>
                         width: current.$1, height: current.$2, fps: settings.fps,
                         bitrateKbps: settings.bitrateKbps,
                         relayBitrateKbps: settings.relayBitrateKbps,
-                        compatibilityMode: settings.compatibilityMode,
                       ).summary,
                       style: TextStyle(fontSize: 12.5, color: palette.muted),
                     ),
@@ -611,21 +610,8 @@ class _ClientStreamSettingsCardState extends State<ClientStreamSettingsCard>
           const SizedBox(height: 18),
           _SectionLabel('跨网传输'),
           const SizedBox(height: 8),
-          SegmentedButton<bool>(
-            showSelectedIcon: false,
-            segments: const [
-              ButtonSegment(value: false, label: Text('自动（推荐）')),
-              ButtonSegment(value: true, label: Text('兼容模式')),
-            ],
-            selected: {settings.compatibilityMode},
-            onSelectionChanged: (selection) =>
-                _save(settings.copyWith(compatibilityMode: selection.first)),
-          ),
-          const SizedBox(height: 8),
           Text(
-            settings.compatibilityMode
-                ? '已配对电脑跨网连接时使用旧版通道。个人中继设置仍然生效。'
-                : '已配对电脑跨网连接时优先使用 QUIC，旧版设备自动使用兼容通道。遇到网络兼容问题时可切换模式后重连。',
+            '跨网隧道使用 QUIC。默认先尝试直连，选择始终使用个人中继后只走你配置的中继。',
             style: TextStyle(fontSize: 12, color: palette.muted),
           ),
         ],
