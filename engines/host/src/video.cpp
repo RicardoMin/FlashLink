@@ -2913,79 +2913,119 @@ namespace video {
     auto first_packets = std::make_shared<safe::mail_raw_t>()->queue<packet_t>(mail::video_packets);
     bool have_capture = false;
     auto first_deadline = std::chrono::steady_clock::now() + 5s;
+    // Wake the image wait immediately on shutdown, reinit, IDR, ref-frame invalidation,
+    // or live bitrate/framerate/resolution requests instead of waiting for a 100ms+ poll.
+    const auto wake_images = [weak_images = std::weak_ptr<img_event_t::element_type>(images)]() {
+      if (auto target = weak_images.lock()) {
+        target->wake();
+      }
+    };
+    const auto wake_shutdown = shutdown_event->on_raise(wake_images);
+    const auto wake_reinit = reinit_event.on_raise(wake_images);
+    const auto wake_idr = idr_events->on_raise(wake_images);
+    const auto wake_invalidate = invalidate_ref_frames_events->on_raise(wake_images);
+    const auto wake_bitrate = live_control.requests->on_raise(wake_images);
+    const auto wake_framerate = live_control.framerate_requests->on_raise(wake_images);
+    const auto wake_resize = live_control.size_requests->on_raise(wake_images);
+
+    auto stop_requested = [&]() {
+      return shutdown_event->peek() || reinit_event.peek();
+    };
+    auto has_live_rate_request = [&]() {
+      if constexpr (platf::live_video.bitrate || platf::live_video.framerate) {
+        return live_control.requests->peek() || live_control.framerate_requests->peek();
+      } else {
+        return false;
+      }
+    };
+    auto has_live_size_request = [&]() {
+      if constexpr (platf::live_video.resolution) {
+        return live_control.size_requests->peek();
+      } else {
+        return false;
+      }
+    };
+    auto has_control_event = [&]() {
+      return stop_requested() ||
+             idr_events->peek() || invalidate_ref_frames_events->peek() ||
+             has_live_rate_request() || has_live_size_request();
+    };
+
     auto wait_for_image = [&]() {
       using wait_time = std::chrono::duration<double, std::milli>;
       auto remaining = idle_interval();
       const wait_time control_interval {100ms};
+      const wait_time replacement_interval {10ms};
       if (first_packets) {
         // A static desktop may not produce another texture for the next backend.
         if (!have_capture && startup_image) {
           return startup_image;
         }
-        return images->pop(std::min(remaining, control_interval));
+        return images->pop(std::min(remaining, control_interval), stop_requested);
       }
-      if (live_rate && remaining > control_interval) {
-        // On a static desktop the configured repeat interval can exceed the ACK
-        // timeout. Service controls while waiting, without encoding extra duplicates.
-        const auto start = std::chrono::steady_clock::now();
-        while (remaining > control_interval) {
-          auto img = images->pop(control_interval);
-          if (img || !images->running() || shutdown_event->peek() || reinit_event.peek()) {
-            return img;
-          }
-          if (!qsv) {
-            live_control.poll(*session, config, live_rate);
-          }
-          if (live_control.size_requests->peek() || replacement.ready() ||
-              (qsv && (live_control.requests->peek() || live_control.framerate_requests->peek()))) {
-            return img;
-          }
-          remaining = idle_interval() - (std::chrono::steady_clock::now() - start);
+      const auto start = std::chrono::steady_clock::now();
+      while (true) {
+        auto slice = std::max(remaining, wait_time::zero());
+        if (replacement.preparing.valid()) {
+          slice = std::min(slice, replacement_interval);
+        }
+        auto img = images->pop(slice, has_control_event);
+        if (img || !images->running() || stop_requested() ||
+            idr_events->peek() || invalidate_ref_frames_events->peek()) {
+          return img;
+        }
+        if (!qsv && has_live_rate_request()) {
+          live_control.poll(*session, config, live_rate);
+        }
+        if (has_live_size_request() || replacement.ready() ||
+            (qsv && has_live_rate_request()) || has_control_event()) {
+          return img;
+        }
+        remaining = idle_interval() - (std::chrono::steady_clock::now() - start);
+        if (remaining <= wait_time::zero()) {
+          return img;
         }
       }
-      return images->pop(std::max(remaining, wait_time::zero()));
     };
     while (true) {
-      bool requested_idr_frame = static_cast<bool>(first_packets);
+      // The wait predicate also handles requests already pending on entry.
+      // Consume them after waking so an idle desktop can send the recovery
+      // frame in this iteration, without starting another idle interval.
+      auto img = wait_for_image();
+      if (!images->running() || stop_requested()) {
+        break;
+      }
 
       while (invalidate_ref_frames_events->peek()) {
-        if (auto frames = invalidate_ref_frames_events->pop(0ms)) {
+        if (auto frames = invalidate_ref_frames_events->try_pop()) {
           session->invalidate_ref_frames(frames->first, frames->second);
         }
       }
 
-      if (idr_events->peek()) {
-        requested_idr_frame = true;
-        idr_events->pop();
-      }
-
-      if (requested_idr_frame) {
+      if ((idr_events->peek() && idr_events->try_pop()) || first_packets) {
         session->request_idr_frame();
       }
 
       std::optional<std::chrono::steady_clock::time_point> frame_timestamp;
 
-      // Encode at a minimum FPS to avoid image quality issues with static content
-      if (!requested_idr_frame || images->peek() || first_packets) {
-        if (auto img = wait_for_image()) {
-          frame_timestamp = img->frame_timestamp;
-          if (first_packets) {
-            startup_image = img;
-            if (!have_capture) {
-              // Leave time for a second backend within a live display request.
-              first_deadline = std::min(first_deadline, std::chrono::steady_clock::now() + idr_budget);
-            }
+      if (img) {
+        frame_timestamp = img->frame_timestamp;
+        if (first_packets) {
+          startup_image = img;
+          if (!have_capture) {
+            // Leave time for a second backend within a live display request.
+            first_deadline = std::min(first_deadline, std::chrono::steady_clock::now() + idr_budget);
           }
-          if (session->convert(*img)) {
-            BOOST_LOG(error) << "Could not convert image"sv;
-            return first_packets ? display_encode_result_e::retry_encoder : display_encode_result_e::failed;
-          }
-          have_capture = true;
-          if (can_replace) {
-            last_image = std::move(img);
-          }
-        } else if (!images->running()) {
-          break;
+        }
+        if (session->convert(*img)) {
+          BOOST_LOG(error) << "Could not convert image"sv;
+          return first_packets ? display_encode_result_e::retry_encoder : display_encode_result_e::failed;
+        }
+        have_capture = true;
+        if (can_replace) {
+          last_image = std::move(img);
+        } else {
+          img.reset();
         }
       }
 
@@ -2996,7 +3036,7 @@ namespace video {
       //
       // Ensure that this check occurs as close as possible to the encode call to prevent packets
       // in flight after encoder teardown.
-      if (shutdown_event->peek() || !images->running() || reinit_event.peek()) {
+      if (!images->running() || stop_requested()) {
         break;
       }
 
