@@ -262,6 +262,25 @@ final class AppleLANVideoControlsTests: XCTestCase {
     }
 
     @MainActor
+    func testReopeningAfterDisplaySwitchDoesNotReuseThePreviousEncoderProbe() async throws {
+        let peer = Peer()
+        defer { peer.finish() }
+        let video = peer.controls
+        peer.activate()
+        video.setPanelVisible(true)
+        let stale = try peer.last(.frameRate)
+        try peer.reply(peer.last(.bitrate), status: 1)
+        video.setPanelVisible(false)
+        video.setPanelVisible(true)
+        XCTAssertEqual(peer.commands.count, 6)
+        XCTAssertTrue(video.unsupported.isEmpty)
+        peer.reply(stale, value: 60)
+        XCTAssertNil(video.values[.frameRate])
+        try peer.reply(peer.last(.frameRate), value: 30)
+        XCTAssertEqual(video.values[.frameRate], 30)
+    }
+
+    @MainActor
     func testSuspendClearsProbesAndInFlightCallbacksCannotCompleteNewRequests() async throws {
         let peer = Peer()
         defer { peer.finish() }
@@ -308,6 +327,34 @@ final class AppleLANVideoControlsTests: XCTestCase {
         XCTAssertEqual(video.resolution, peer.tablet)
         XCTAssertEqual(video.virtualDesktop?.size, peer.tablet)
         XCTAssertEqual(video.virtualDesktop?.modes, [peer.tablet])
+        XCTAssertEqual(video.matchedVirtualSize, peer.tablet)
+        video.setVirtualAccess(false)
+        XCTAssertNil(video.matchedVirtualSize)
+        XCTAssertNil(video.notice)
+    }
+
+    @MainActor
+    func testVirtualReplyCannotConfirmAMatchAfterThePresentedSizeChanged() async throws {
+        let peer = Peer()
+        defer { peer.finish() }
+        let video = peer.controls
+        try peer.open(virtual: true)
+        await waitFor { video.virtualDesktop != nil }
+        peer.hold = .virtual(peer.tablet)
+        video.matchVirtual(peer.tablet)
+        try peer.reply(peer.last(.resolution))
+        video.receive(.presented(peer.tablet))
+        await waitFor { peer.waiting }
+        video.receive(.presented(peer.wide))
+        peer.release(.desktop(AppleLANDesktop(size: peer.tablet, isVirtual: true, modes: [])))
+        await waitFor { !video.isBusy }
+        XCTAssertEqual(video.virtualDesktop?.size, peer.tablet)
+        XCTAssertNil(video.matchedVirtualSize)
+        XCTAssertNil(video.notice)
+        video.receive(.presented(peer.tablet))
+        XCTAssertEqual(video.matchedVirtualSize, peer.tablet)
+        video.receive(.presented(peer.wide))
+        XCTAssertNil(video.matchedVirtualSize)
     }
 
     @MainActor

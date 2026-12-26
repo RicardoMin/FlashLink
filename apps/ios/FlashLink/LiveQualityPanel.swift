@@ -18,6 +18,7 @@ struct LiveQualityPanel: View {
     let privateScreen: Bool
     let loadingDesktop: Bool
     let desktop: AppleLANDesktop?
+    let matchedVirtualSize: AppleVideoSize?
     let window: AppleVideoSize
     let setResolution: (AppleVideoSize) -> Void
     let setFrameRate: (UInt32) -> Void
@@ -69,10 +70,10 @@ struct LiveQualityPanel: View {
             .disabled(checking || progress != nil)
             if let progress {
                 HStack { ProgressView().controlSize(.small); Text(progress) }.font(.footnote)
-            } else if let notice {
-                Text(notice).font(.footnote).foregroundStyle(.secondary)
             } else if !checking, let resolution, resolution != presented {
                 Text("正在确认实际画面尺寸，请稍后刷新。").font(.footnote).foregroundStyle(.secondary)
+            } else if let notice {
+                Text(notice).font(.footnote).foregroundStyle(.secondary)
             }
             if privateScreen {
                 Divider()
@@ -146,7 +147,7 @@ struct LiveQualityPanel: View {
                 .frame(minHeight: 44)
             }
             .disabled(checking || progress != nil)
-            let matched = selected == desktop.size && selected == resolution && selected == presented
+            let matched = selected != nil && selected == matchedVirtualSize
             Button {
                 pendingMode = selected
                 confirmMatch = true
@@ -184,7 +185,8 @@ struct LiveQualityPreviews: PreviewProvider {
         LiveQualityPanel(
             values: [.bitrate: 15000, .frameRate: 60], unsupported: [], resolution: hd, presented: hd,
             checking: false, progress: nil, notice: nil, privateScreen: true, loadingDesktop: false,
-            desktop: AppleLANDesktop(size: hd, isVirtual: true, modes: [hd, tablet]), window: tablet,
+            desktop: AppleLANDesktop(size: hd, isVirtual: true, modes: [hd, tablet]),
+            matchedVirtualSize: hd, window: tablet,
             setResolution: { _ in }, setFrameRate: { _ in }, setBitrate: { _ in }, matchVirtual: { _ in }
         )
         .frame(width: 330)

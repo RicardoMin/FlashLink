@@ -202,6 +202,15 @@ struct StreamView: View {
             }
 
             ScrollView {
+                if page != .desktop, let warning = desktop.warning {
+                    Button { page = .desktop } label: {
+                        Label(warning, systemImage: "exclamationmark.triangle.fill")
+                            .font(.footnote.bold())
+                            .multilineTextAlignment(.leading)
+                            .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+                    }
+                    .disabled(video.isBusy)
+                }
                 if page == .quality {
                     qualityPanel
                 } else if page == .desktop {
@@ -234,6 +243,7 @@ struct StreamView: View {
             presented: video.presented, checking: video.checking, progress: video.progress,
             notice: video.notice, privateScreen: desktop.canRestoreOnExit,
             loadingDesktop: video.loadingDesktop, desktop: video.virtualDesktop,
+            matchedVirtualSize: video.matchedVirtualSize,
             window: AppleVideoSize(width: Int(windowSize.width * displayScale),
                                    height: Int(windowSize.height * displayScale)),
             setResolution: video.setResolution, setFrameRate: video.setFrameRate,

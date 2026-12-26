@@ -53,6 +53,10 @@ public final class AppleLANVideoControls: ObservableObject {
     }
 
     public var resolution: AppleVideoSize? { values[.resolution].flatMap(AppleVideoSize.init(packed:)) }
+    public var matchedVirtualSize: AppleVideoSize? {
+        guard !resizing, let size = virtualDesktop?.size, size == resolution, size == presented else { return nil }
+        return size
+    }
     public var isBusy: Bool { edit != nil || changingVirtual }
     public var resizing: Bool { edit?.kind == .resolution || changingVirtual }
     public var checking: Bool { !requests.isEmpty && edit == nil }
@@ -74,9 +78,7 @@ public final class AppleLANVideoControls: ObservableObject {
         send = nil
         host = nil
         visible = false
-        for timer in timers.values { timer.cancel() }
-        timers.removeAll()
-        requests.removeAll()
+        clearRequests()
         resizeTimer?.cancel()
         resizeTimer = nil
         edit = nil
@@ -88,12 +90,21 @@ public final class AppleLANVideoControls: ObservableObject {
         // Never rewind sequence. A delayed callback can outlive a foreground cycle.
     }
 
+    private func clearRequests() {
+        for timer in timers.values { timer.cancel() }
+        timers.removeAll()
+        requests.removeAll()
+    }
+
     public func setPanelVisible(_ shown: Bool) {
         guard send != nil, shown != visible else { return }
         visible = shown
         if shown {
-            if checking { queryDesktop() } else { refresh() }
+            refresh()
         } else if !isBusy {
+            // A different display can select a different encoder before we
+            // reopen. Retire read-only probes without interrupting edits.
+            clearRequests()
             cancelDesktop()
         }
     }
@@ -292,6 +303,7 @@ public final class AppleLANVideoControls: ObservableObject {
             notice = "串流已调整，防窥状态变化，虚拟屏未同步。"
             return
         }
+        notice = nil
         changingVirtual = true
         desktopTask = Task { [weak self] in
             guard !Task.isCancelled else { return }
@@ -302,7 +314,9 @@ public final class AppleLANVideoControls: ObservableObject {
                 // Windows omits its mode list from the successful SET reply.
                 self.virtualDesktop = AppleLANDesktop(size: size, isVirtual: true, modes: desktop.modes)
                 self.viewportRevision &+= 1
-                self.notice = "串流与防窥虚拟屏已同步。"
+                // The encoder can change again before or after this reply.
+                // Derive the match indicator from both live sizes instead of
+                // leaving a success string behind on privacy loss or a resize.
             } else {
                 self.virtualDesktop = nil
                 self.notice = "串流已设置，虚拟屏未确认。请检查是否还有其他观看者，再刷新。"
