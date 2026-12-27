@@ -3,7 +3,7 @@
 //! service profile may enter a launch response, signed envelope or diagnostic.
 use flashlink_host_core::wan_http::Coordinator;
 use serde::{de, Deserialize};
-use std::net::{Ipv4Addr, Ipv6Addr};
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 
 const BAD_PROFILE: i32 = -17;
 const BAD_TURN: i32 = -18;
@@ -21,6 +21,8 @@ enum Mode {
 #[serde(deny_unknown_fields)]
 struct Fields {
     mode: Mode,
+    #[serde(default, deserialize_with = "profile")]
+    endpoint: Option<String>,
     #[serde(default, deserialize_with = "profile")]
     profile: Option<String>,
     #[serde(default)]
@@ -74,9 +76,35 @@ impl Settings {
     }
 
     pub(in crate::lan_ffi) fn validate(&self) -> Result<(), i32> {
+        self.fixed()?;
         self.coordinator()?;
         self.turn()?;
         Ok(())
+    }
+
+    /// A fixed QUIC endpoint comes only from this device. Never follow
+    /// a redirect from signaling or resolve an arbitrary host name.
+    pub(in crate::lan_ffi) fn fixed(&self) -> Result<Option<SocketAddr>, i32> {
+        let Some(text) = &self.0.endpoint else {
+            return Ok(None);
+        };
+        let invalid = super::super::BAD_ENDPOINT;
+        let value: SocketAddr = text.parse().map_err(|_| invalid)?;
+        let ip = value.ip();
+        if self.is_relay()
+            || text.len() > 64
+            || text != &value.to_string()
+            || ip.is_loopback()
+            || ip.is_unspecified()
+            || ip.is_multicast()
+            || value.port() == 0
+            || matches!(value, SocketAddr::V4(v) if v.ip().is_broadcast() || v.ip().is_link_local())
+            || matches!(value, SocketAddr::V6(v) if v.ip().is_unicast_link_local()
+                || v.ip().to_ipv4().is_some() || v.scope_id()!=0 || v.flowinfo()!=0)
+        {
+            return Err(invalid);
+        }
+        Ok(Some(value))
     }
 
     pub(super) fn coordinator(&self) -> Result<Coordinator, i32> {
@@ -161,6 +189,32 @@ fn turn_url(raw: &str) -> Option<String> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn fixed_quic_requires_a_numeric_endpoint_and_excludes_relay() {
+        let parse = |mode: &str, endpoint: &str| {
+            let settings: Settings =
+                serde_json::from_value(json!({"mode": mode,"endpoint":endpoint})).unwrap();
+            settings.fixed()
+        };
+        for text in ["192.0.2.20:443", "[2001:db8::2]:60000"] {
+            assert_eq!(parse("direct", text), Ok(Some(text.parse().unwrap())));
+            assert_eq!(parse("relay", text), Err(super::super::super::BAD_ENDPOINT));
+        }
+        for text in [
+            "",
+            "example.org:3478",
+            "192.0.2.2:0",
+            "192.0.2.2:0443",
+            "127.0.0.1:80",
+            "[::ffff:127.0.0.1]:80",
+            "[fe80::1]:90",
+            "0.0.0.0:80",
+            "224.0.0.1:1",
+        ] {
+            assert!(parse("auto", text).is_err());
+        }
+    }
 
     #[test]
     fn accepts_only_unambiguous_udp_listeners() {

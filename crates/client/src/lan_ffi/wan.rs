@@ -7,13 +7,13 @@ use crate::{
     gamestream,
     identity::ClientIdentity,
     pairing,
-    quic_tunnel::{failure_from_tunnel, IceConnect, QuicTunnel},
+    quic_tunnel::{failure_from_tunnel, DirectConnect, IceConnect, QuicTunnel},
     session::{Failure, Pending, Request},
     transport::{Carrier, ChannelError, ChannelErrorKind, Link, Path},
 };
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use flashlink_host_core::wan_http::{self, Coordinator, PairedCapabilities};
-use flashlink_wan_signaling::{unix_time, Envelope, Identity};
+use flashlink_wan_signaling::{quic, unix_time, Envelope, Identity};
 use flashlink_wan_tunnel::TunnelError;
 use serde_json::Value;
 pub(super) use settings::Settings;
@@ -29,6 +29,7 @@ pub(super) struct Open {
     pub tunnel: Arc<QuicTunnel>,
     pub local_base: u16,
     pub remote_base: u16,
+    pub fixed: bool,
     pub relay: bool,
     pub backup: bool,
 }
@@ -95,6 +96,12 @@ pub(super) fn open(
     cancel.check()?;
     pairing::verify_certificate(host_id, host_cert)?;
     let signal = Signal::new(cancel, settings)?;
+    let fixed = settings
+        .fixed()
+        .map_err(|_| Failure::Protocol("fixed_endpoint".into()))?;
+    if fixed.is_some() && force_relay {
+        return Err(Failure::Protocol("fixed_relay".into()));
+    }
     if force_relay && signal.turn.is_none() {
         return Err(channel(ChannelErrorKind::RelayFailed, "relay_disabled"));
     }
@@ -105,6 +112,21 @@ pub(super) fn open(
         let location = signal
             .send(&locate, mode)?
             .ok_or_else(|| channel(ChannelErrorKind::HostOffline, "locate_empty"))?;
+        if let Some(address) = fixed {
+            if !capability(&location, "pairedTransportV2")? || !signal.capabilities()?.direct {
+                return Err(channel(
+                    ChannelErrorKind::ConnectionSetupFailed,
+                    "unsupported_fixed_quic",
+                ));
+            }
+            return attempt.fixed(
+                host_id,
+                host_cert,
+                remote_base(&location)?,
+                address,
+                |msg| signal.send(msg, Exchange::Normal),
+            );
+        }
         let plan = paired_plan(&location, signal.turn.as_ref(), relay, || {
             signal.capabilities()
         })?;
@@ -219,6 +241,52 @@ impl<'a> Handshake<'a> {
         })
     }
 
+    fn fixed(
+        self,
+        host: &str,
+        certificate: &[u8],
+        remote_base: u16,
+        address: std::net::SocketAddr,
+        send: impl FnMut(&Envelope) -> Result<Option<Value>, Failure>,
+    ) -> Result<Attempt, Failure> {
+        let offer = self.sign("offer", host, quic::OFFER)?;
+        let answer = signed_answer(&self.signer, &offer, certificate, self.cancel, send)?;
+        if quic::parse_answer(&answer.data) != Ok((address, remote_base)) {
+            return Err(Failure::Identity);
+        }
+        let local_base = local_base(remote_base, false)?;
+        let failure = |e| failure_from_tunnel(e, false);
+        let tunnel = Arc::new(QuicTunnel::new().map_err(failure)?);
+        let interrupt = tunnel.clone();
+        let _guard = self.cancel.pending(move || interrupt.cancel())?;
+        let link = tunnel
+            .connect_direct(
+                DirectConnect {
+                    offer: &offer,
+                    answer: &answer,
+                    nonce: &self.nonce,
+                    host_pin: host,
+                    remote_addr: address,
+                    local_base,
+                    automatic: true,
+                },
+                self.identity,
+            )
+            .map_err(failure)?;
+        self.cancel.check()?;
+        if link.path != Path::DirectUdp || link.carrier != Carrier::QuicV2 {
+            return Err(Failure::Protocol("unexpected_fixed_path".into()));
+        }
+        Ok(Attempt::Ready(Open {
+            tunnel,
+            local_base,
+            remote_base,
+            fixed: true,
+            relay: false,
+            backup: false,
+        }))
+    }
+
     fn connect(
         self,
         service: &Coordinator,
@@ -304,6 +372,7 @@ impl<'a> Handshake<'a> {
             tunnel,
             local_base,
             remote_base,
+            fixed: false,
             relay,
             backup,
         }))

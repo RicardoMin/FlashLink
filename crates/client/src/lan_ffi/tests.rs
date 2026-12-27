@@ -154,6 +154,18 @@ fn invoke_control(
     saved: &Value,
     cancel: &AtomicBool,
 ) -> Result<Value, i32> {
+    let bytes = invoke_control_bytes(req, attempt, identity, target, saved, cancel)?;
+    Ok(serde_json::from_slice(&bytes).unwrap())
+}
+
+fn invoke_control_bytes(
+    req: i64,
+    attempt: i64,
+    identity: &[u8],
+    target: &Value,
+    saved: &Value,
+    cancel: &AtomicBool,
+) -> Result<Vec<u8>, i32> {
     unsafe extern "C" fn cancelled(ctx: *mut c_void) -> i32 {
         i32::from(unsafe { &*ctx.cast::<AtomicBool>() }.load(Ordering::Acquire))
     }
@@ -181,7 +193,7 @@ fn invoke_control(
         assert!(output.iter().all(|&b| b == 0));
         return Err(n);
     }
-    Ok(serde_json::from_slice(&output[..n as usize]).unwrap())
+    Ok(output[..n as usize].to_vec())
 }
 
 // Shares the launch test's process-wide C API seat and paired TLS listener.
@@ -284,6 +296,39 @@ fn exercise_controls(
         );
         conn
     };
+    let mut shortcut = target.clone();
+    shortcut["action"] = json!("shortcut");
+    let token = "0123456789abcdef".repeat(2);
+    for (verb, reply, result) in [
+        (
+            "start",
+            "SHORTCUT/1 APPROVAL\n",
+            json!({"status":"APPROVAL"}),
+        ),
+        (
+            "poll",
+            "SHORTCUT/1 OK 0 10\n",
+            json!({"status":"OK","vk":0,"modifiers":10}),
+        ),
+        (
+            "cancel",
+            "SHORTCUT/1 CANCELLED\n",
+            json!({"status":"CANCELLED"}),
+        ),
+    ] {
+        shortcut["capture"] = json!({"verb":verb,"token":token});
+        thread::scope(|scope| {
+            scope.spawn(|| {
+                receive(&format!("FLASHLINK_SHORTCUT/1 {verb} {token}\n"))
+                    .write_all(reply.as_bytes())
+                    .unwrap()
+            });
+            assert_eq!(
+                invoke_control(req, attempt, identity, &shortcut, saved, &cancel),
+                Ok(result)
+            );
+        });
+    }
     for (action, line, reply, result) in [
         (
             "heartbeat",
@@ -567,6 +612,7 @@ fn closed_tunnel_suppresses_provisional_retry() {
     assert!(pending
         .bridge
         .set(wan::Open {
+            fixed: false,
             tunnel,
             local_base: 50000,
             remote_base: 48000,
@@ -771,12 +817,23 @@ fn lan_pairing_denial_and_verified_desktop_launch_or_resume() {
         assert_eq!(peer[0].as_ref(), client.cert_der());
         query
     };
+    let mut smart = input.clone();
+    smart["smart"] = json!(true);
+    let mut unreachable = smart.clone();
+    let unused = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let port = unused.local_addr().unwrap().port();
+    drop(unused);
+    if port <= 65509 {
+        unreachable["port"] = json!(port + 5);
+        assert_eq!(launch(&unreachable, &record, false), Err(LAN_UNREACHABLE));
+    }
+    assert_idle();
     // A valid TLS connection alone never permits launching on a revoked or replaced host.
     for (uuid, paired, failure) in [(UUID, 0, REVOKED), ("other", 1, IDENTITY)] {
         let info = format!("<uniqueid>{uuid}</uniqueid><PairStatus>{paired}</PairStatus>");
         thread::scope(|scope| {
             scope.spawn(|| reply("/serverinfo", &info));
-            assert_eq!(launch(&input, &record, false).err(), Some(failure));
+            assert_eq!(launch(&smart, &record, false).err(), Some(failure));
         });
         assert_idle();
     }
@@ -791,6 +848,126 @@ fn lan_pairing_denial_and_verified_desktop_launch_or_resume() {
             "<App><ID>42</ID><AppTitle>Desktop</AppTitle></App>",
         );
     };
+    let sidecar = |response: &str| {
+        let mut conn = StreamOwned::new(
+            ServerConnection::new(tls.clone()).unwrap(),
+            accept(&consent, "control"),
+        );
+        let mut line = String::new();
+        BufReader::new((&mut conn).take(512))
+            .read_line(&mut line)
+            .unwrap();
+        assert_eq!(
+            conn.conn.peer_certificates().unwrap()[0].as_ref(),
+            client.cert_der()
+        );
+        conn.write_all(response.as_bytes()).unwrap();
+        line
+    };
+    let cancelled = AtomicBool::new(false);
+    let mut command = json!({"id":input["id"],"address":ADDRESS,"port":base,"action":"cover"});
+    // A cached image is never echoed unnecessarily. No player seat or public
+    // signaling connection is needed for a paired LAN poster.
+    let tag = "a".repeat(64);
+    command["known"] = json!({"poster":tag,"motion":"-"});
+    let header = format!("OK {tag} 0 - 0\n");
+    thread::scope(|scope| {
+        scope.spawn(|| {
+            assert_eq!(
+                sidecar(&format!("COVER/1 {header}")),
+                format!("FLASHLINK_COVER/1 {tag} -\n")
+            )
+        });
+        assert_eq!(
+            invoke_control_bytes(0, 0, &identity, &command, &record, &cancelled).unwrap(),
+            header.as_bytes()
+        );
+    });
+    command.as_object_mut().unwrap().remove("known");
+    command["action"] = json!("heartbeat");
+    assert_eq!(
+        invoke_control(0, 0, &identity, &command, &record, &cancelled),
+        Err(CANCELLED)
+    );
+
+    let mut modern = smart.clone();
+    modern["settings"] = json!({"quality":"balanced","play_local_audio":false});
+    modern["audio"] = json!({"route":"controller","after":"mute","volume":32,"muted":false});
+    for rejected in [true, false] {
+        thread::scope(|scope| {
+            scope.spawn(|| {
+                desktop(0);
+                assert_eq!(sidecar("OK\n"), "FLASHLINK_AUDIO_CAPS/2\n");
+                let prepare = sidecar(if rejected {
+                    "AUDIO_ROUTE_IN_USE\n"
+                } else {
+                    "OK\n"
+                });
+                let id = prepare
+                    .split_whitespace()
+                    .nth(1)
+                    .unwrap()
+                    .parse::<u64>()
+                    .unwrap();
+                assert_eq!(
+                    prepare,
+                    format!("FLASHLINK_STREAM/2 {id} 1 prepare controller mute 32 0\n")
+                );
+                if rejected {
+                    assert_eq!(
+                        sidecar("OK\n"),
+                        format!(
+                            "FLASHLINK_STREAM/2 {id} {} cancel controller mute 32 0\n",
+                            u64::MAX
+                        )
+                    );
+                    return;
+                }
+                let query = reply(
+                    "/launch",
+                    &format!("<gamesession>1</gamesession><sessionUrl0>{url}</sessionUrl0>"),
+                );
+                assert!(query.contains("localAudioPlayMode=1"));
+                assert_eq!(
+                    sidecar("OK\n"),
+                    format!("FLASHLINK_STREAM/2 {id} 2 live controller mute 32 0\n")
+                );
+                assert_eq!(
+                    sidecar("OK\n"),
+                    format!("FLASHLINK_STREAM/2 {id} 3 end controller mute 32 0\n")
+                );
+            });
+            if rejected {
+                assert_eq!(launch(&modern, &record, false), Err(AUDIO_IN_USE));
+                return;
+            }
+            let req = unsafe { fl_client_begin(ADDRESS.as_ptr(), ADDRESS.len()) };
+            let attempt = fl_client_session_prepare(req, 0, 1, 0);
+            let payload =
+                invoke_attempt(req, attempt, &identity, &modern, Some(&record), &mut vec![])
+                    .unwrap();
+            assert_eq!(payload["audio_capability"], 2);
+            assert_eq!(open_direct(req, attempt, 1_900), ACCEPTED);
+            assert_eq!(fl_client_session_event(req, attempt, 2, 1_950, 0), ACCEPTED);
+            command["sample"] = modern["audio"].clone();
+            for action in ["live", "end"] {
+                command["action"] = json!(action);
+                assert_eq!(
+                    invoke_control(req, attempt, &identity, &command, &record, &cancelled),
+                    Ok(json!({"status":"ok"}))
+                );
+            }
+            command["action"] = json!("live");
+            assert_eq!(
+                invoke_control(req, attempt, &identity, &command, &record, &cancelled),
+                Err(CANCELLED)
+            );
+            assert_eq!(fl_client_session_event(req, attempt, 5, 2_000, 0), ACCEPTED);
+            assert_eq!(fl_client_session_finished(req, attempt, 2_010, 0, 0), STOP);
+            assert_eq!(fl_client_event(req, 2), 1);
+        });
+        assert_idle();
+    }
     // Older native callers omit settings entirely. Explicit profiles must reach
     // both the GameStream request and the player handoff on launch and resume.
     for (quality, audio, width, height, fps, bitrate) in [
@@ -961,6 +1138,7 @@ fn lan_pairing_denial_and_verified_desktop_launch_or_resume() {
             name: "办公电脑".into(),
             certificate: cert.to_vec(),
             bridge: wan::Open {
+                fixed: false,
                 relay: false,
                 backup: false,
                 tunnel: Arc::new(crate::quic_tunnel::QuicTunnel::new().unwrap()),
@@ -1053,10 +1231,14 @@ fn lan_pairing_denial_and_verified_desktop_launch_or_resume() {
                     serde_json::from_value(record.clone()).unwrap(),
                 )
             };
-            assert!(matches!(run(), Err(Failure::Cancelled)));
+            assert!(matches!(
+                run(),
+                Err(LaunchError::Session(Failure::Cancelled))
+            ));
             assert!(pending
                 .bridge
                 .set(wan::Open {
+                    fixed: false,
                     relay: remote == 1032,
                     backup: remote == 65514,
                     tunnel: Arc::new(crate::quic_tunnel::QuicTunnel::new().unwrap()),
@@ -1075,7 +1257,10 @@ fn lan_pairing_denial_and_verified_desktop_launch_or_resume() {
                 run()
             });
             if remote == 47989 {
-                assert!(matches!(result, Err(Failure::Protocol(_))));
+                assert!(matches!(
+                    result,
+                    Err(LaunchError::Session(Failure::Protocol(_)))
+                ));
                 assert!(pending.peer.get().is_none());
                 assert_eq!(
                     c_api::session_preparation_failed(req, attempt, 90, 1, 0, false),
