@@ -31,7 +31,7 @@ public struct AppleConnectionDiagnostics: Codable, Sendable {
             case .wanRelay, .wanRelaySetup: return .relay
             case .wanUnavailable: return .configuration
             case .audioInUse: return .audioInUse
-            case .audioUnavailable: return .audioUnavailable
+            case .audioUnavailable, .audioUnconfirmed: return .audioUnavailable
             case .invalid, .protocolError: return .invalid
             }
         }

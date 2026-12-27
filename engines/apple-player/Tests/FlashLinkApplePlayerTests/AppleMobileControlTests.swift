@@ -38,6 +38,7 @@ final class AppleMobileControlTests: XCTestCase {
                                                               settings: .init(), wan: true, smart: true))
         XCTAssertTrue(AppleLANPlayback.canRetryWithLegacyAudio(LANFailure.from(-23)))
         XCTAssertFalse(AppleLANPlayback.canRetryWithLegacyAudio(LANFailure.from(-22)))
+        XCTAssertFalse(AppleLANPlayback.canRetryWithLegacyAudio(LANFailure.from(-27)))
         XCTAssertFalse(AppleLANPlayback.canRetryWithLegacyAudio(LANFailure.identity))
     }
 

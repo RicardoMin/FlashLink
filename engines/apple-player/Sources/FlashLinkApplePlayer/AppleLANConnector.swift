@@ -27,6 +27,7 @@ public enum AppleLANConnector {
     /// Forget only this computer's local record. Windows manages its own authorization.
     public static func forget(host: AppleDiscoveredHost) throws {
         try LANKeychain().forget(id: checkedID(host))
+        AppleManagedAudio.forget(host.id)
     }
 
     static func deviceName() async -> String {
@@ -127,7 +128,7 @@ public enum AppleLANConnector {
 
 enum LANFailure: LocalizedError, Equatable {
     case invalid, identity, revoked, network, authorization, keychain, corruptRecord
-    case lanUnreachable, audioInUse, audioUnavailable
+    case lanUnreachable, audioInUse, audioUnavailable, audioUnconfirmed
     case missingRecord, alreadyPaired, desktop, busy, protocolError
     case wanUnavailable, wanDirect, wanOffline, invalidPairCode
     case wanRelay, wanRelaySetup, wanBackup, wanSignalNetwork
@@ -138,7 +139,8 @@ enum LANFailure: LocalizedError, Equatable {
         case .identity: return "电脑身份与记录不符，已停止连接。请在电脑上核对身份。"
         case .revoked: return "电脑已撤销授权，请忘记本机记录后重新配对。"
         case .audioInUse: return "其他观看者正在控制电脑声音。请稍后再试，或在声音设置中选择相同的播放位置。"
-        case .audioUnavailable: return "电脑未确认声音控制。请重试，或仅为这次连接选择兼容模式。"
+        case .audioUnavailable: return "电脑未确认声音控制。请重试，或仅本次以兼容模式连接局域网。兼容模式不支持串流中切换播放位置和断开后的音量同步。"
+        case .audioUnconfirmed: return "未能确认电脑声音状态，已停止连接。请检查电脑端的声音控制和网络后重试。"
         case .lanUnreachable, .network: return "无法连接电脑，请检查本地网络和 Windows 被控端。"
         case .wanUnavailable: return "跨网服务不可用，请检查两端系统时间和信令服务器设置是否一致。"
         case .wanDirect, .wanBackup: return "跨网直连失败，请检查网络或在跨网设置中配置个人中继。"
@@ -185,6 +187,7 @@ enum LANFailure: LocalizedError, Equatable {
         case -24: return LANFailure.lanUnreachable
         case -25: return WANSettingsError.endpoint
         case -26: return WANSettingsError.native
+        case -27: return LANFailure.audioUnconfirmed
         default: return LANFailure.protocolError
         }
     }

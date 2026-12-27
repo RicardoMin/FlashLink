@@ -160,6 +160,9 @@ public final class AppleLANPlayback: ObservableObject {
         guard phase == .idle, preparingRequest == nil, session == nil else { throw AppleClientBeginError.busy }
         let remote = wan || (smart && host.isWANOnly)
         try AppleLANConnector.validate(host, pairing: pairing, wan: remote, justPaired: justPaired)
+        if compatibilityAudio && (remote || smart || pairing || AppleManagedAudio.known(host.id, defaults: diagnosticsDefaults)) {
+            throw LANFailure.audioUnconfirmed
+        }
         let log = AppleConnectionLog(host, pairing: pairing, now: nowMs, defaults: diagnosticsDefaults)
         connectionLog = log
         if smart { log.mark(.smart, at: nowMs) }
@@ -173,7 +176,14 @@ public final class AppleLANPlayback: ObservableObject {
                 wan: wan, justPaired: justPaired, smart: smart && !wan, audio: audio,
                 compatibilityAudio: compatibilityAudio
             )
-            try await connectOnce(target, pairing: pairing, onFirstFrame: onFirstFrame)
+            do {
+                try await connectOnce(target, pairing: pairing, onFirstFrame: onFirstFrame)
+            } catch LANFailure.audioUnavailable where wan || AppleManagedAudio.known(host.id, defaults: diagnosticsDefaults) {
+                throw LANFailure.audioUnconfirmed
+            } catch let failure as LANFailure where failure == .audioInUse || failure == .audioUnconfirmed {
+                AppleManagedAudio.remember(host.id, defaults: diagnosticsDefaults)
+                throw failure
+            }
         }
         defer { connectingOverWAN = false }
         do {
@@ -240,7 +250,7 @@ public final class AppleLANPlayback: ObservableObject {
     private func initialLaunch(
         _ target: LANPlaybackTarget, _ request: Int64, _ generation: Int64, _ pairing: Bool
     ) async throws -> AppleLANLaunch {
-        let operation = Task {
+        let operation = Task { [prepare, weak self] in
             try Task.checkCancellation()
             return try await prepare(target, request, generation, pairing) { [weak self] code in
                 guard pairing else { return }
@@ -313,6 +323,9 @@ public final class AppleLANPlayback: ObservableObject {
         if launch.native { route = .publicAddress }
         else if launch.isWAN { route = .bridge }
         else { route = target == nil ? .once : .direct }
+        if let target, (launch.audioCapability ?? 0) > 0 {
+            AppleManagedAudio.remember(target.host.id, defaults: diagnosticsDefaults)
+        }
         desktopControls.audio.configure(target?.audio, capability: launch.audioCapability, player: player) {
             [weak self] choice in
             self?.target?.audio = choice

@@ -1158,6 +1158,73 @@ final class AppleClientCoreSessionTests: XCTestCase {
     }
 
     @MainActor
+    func testOnlyAnUnknownLANHostCanOfferALegacyAudioRetry() async throws {
+        let f = LANFixture()
+        let suite = "flashlink.audio." + UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        var failure = LANFailure.audioUnavailable
+        var requests = 0
+        let playback = AppleLANPlayback(player: f.player, clock: f.clock, diagnosticsDefaults: defaults) {
+            _, _, _, _, _ in
+            requests += 1
+            throw failure
+        }
+        func connect(wan: Bool = false, smart: Bool = false, legacy: Bool = false) async -> LANFailure? {
+            do {
+                try await playback.connect(to: recoveryHost, pairing: false, wan: wan,
+                                           smart: smart, audio: .init(), compatibilityAudio: legacy)
+                XCTFail("No media was prepared")
+                return nil
+            } catch { return error as? LANFailure }
+        }
+        let remote = await connect(wan: true)
+        XCTAssertEqual(remote, .audioUnconfirmed)
+        let unknown = await connect(smart: true)
+        XCTAssertEqual(unknown, .audioUnavailable)
+        let moved = await connect(smart: true, legacy: true)
+        XCTAssertEqual(moved, .audioUnconfirmed)
+        XCTAssertEqual(requests, 2)
+        failure = .audioUnconfirmed
+        _ = await connect()
+        playback.clearDiagnostics(for: recoveryHost.id)
+        XCTAssertTrue(AppleManagedAudio.known(recoveryHost.id, defaults: defaults))
+        failure = .audioUnavailable
+        let known = await connect()
+        XCTAssertEqual(known, .audioUnconfirmed)
+        let refused = await connect(legacy: true)
+        XCTAssertEqual(refused, .audioUnconfirmed)
+        XCTAssertEqual(requests, 4)
+        AppleManagedAudio.forget(recoveryHost.id, defaults: defaults)
+        XCTAssertFalse(AppleManagedAudio.known(recoveryHost.id, defaults: defaults))
+    }
+
+    @MainActor
+    func testRejectedAudioChangeIsNotConfirmedByALaterHeartbeatForTheOldRoute() {
+        let f = LANFixture()
+        let audio = AppleStreamAudio()
+        var changes: [AppleAudioPreference] = []
+        audio.configure(.init(), capability: 2, player: f.player) { changes.append($0) }
+        audio.resume()
+        audio.apply(.init(route: .host))
+        audio.received(.audioInUse, for: audio.live)
+        XCTAssertNil(audio.pending)
+        XCTAssertFalse(f.player.isAudioMuted)
+        audio.received(.heartbeat, for: audio.live)
+        XCTAssertNotNil(audio.notice)
+        XCTAssertTrue(changes.isEmpty)
+        audio.apply(.init(route: .host))
+        audio.received(.heartbeat, for: audio.live)
+        XCTAssertNil(audio.notice)
+        XCTAssertEqual(changes, [.init(route: .host)])
+        XCTAssertTrue(f.player.isAudioMuted)
+        audio.suspend()
+        audio.configure(.init(route: .host), capability: 2, player: f.player) { _ in }
+        audio.end()
+        XCTAssertFalse(f.player.isAudioMuted)
+    }
+
+    @MainActor
     func testManagedAudioWaitsForAckUsesLastAcceptedPolicyAndEndsBeforeRelease() async throws {
         let f = LANFixture()
         let live = expectation(description: "live")

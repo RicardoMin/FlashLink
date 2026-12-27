@@ -31,6 +31,25 @@ public struct AppleAudioPreference: Codable, Sendable, Equatable {
     public var playLocalAudio: Bool { route != .controller }
 }
 
+/// A lost control reply from a capable computer must not offer a downgrade.
+/// This flag belongs to the pairing, independent of any diagnostic history.
+enum AppleManagedAudio {
+    private static func key(_ id: String) -> String { "flashlink.mobile.managedAudio." + id }
+
+    static func known(_ id: String, defaults: UserDefaults?) -> Bool {
+        LANKeychain.validID(id) && defaults?.bool(forKey: key(id)) == true
+    }
+
+    static func remember(_ id: String, defaults: UserDefaults?) {
+        guard LANKeychain.validID(id), !known(id, defaults: defaults) else { return }
+        defaults?.set(true, forKey: key(id))
+    }
+
+    static func forget(_ id: String, defaults: UserDefaults = .standard) {
+        if LANKeychain.validID(id) { defaults.removeObject(forKey: key(id)) }
+    }
+}
+
 /// The disconnect policy samples the system's media level, independent of
 /// the player's local mute and attenuation. Neither changes the system volume.
 public struct AppleAudioSample: Encodable, Sendable, Equatable {
@@ -75,6 +94,7 @@ public final class AppleStreamAudio: ObservableObject {
     var wake: (() -> Void)?
     private(set) var active = false
     private var paused = true
+    private var rejectedChange = false
 
     public var silentHere: Bool { localMuted || preference.route == .host }
 
@@ -86,6 +106,7 @@ public final class AppleStreamAudio: ObservableObject {
     public func apply(_ choice: AppleAudioPreference) {
         guard managed, !paused, pending == nil, preference != choice else { return }
         pending = choice
+        rejectedChange = false
         notice = nil
         wake?()
     }
@@ -100,6 +121,7 @@ public final class AppleStreamAudio: ObservableObject {
         preference = choice ?? .init()
         pending = nil
         notice = nil
+        rejectedChange = false
         active = choice != nil
         managed = active && (capability ?? 0) > 0
         player.setAudioMuted(silentHere)
@@ -143,10 +165,14 @@ public final class AppleStreamAudio: ObservableObject {
                 player?.setAudioMuted(silentHere)
                 commit?(choice)
             }
-            if notice != nil && (applying || preference == choice) { notice = nil }
+            // A subsequent heartbeat for the old route does not mean
+            // the user's rejected change was accepted.
+            if !rejectedChange, notice != nil { notice = nil }
         case .audioInUse:
+            if applying { rejectedChange = true }
             notice = "其他观看者正在控制电脑声音，未应用这次更改。"
         default:
+            if applying { rejectedChange = true }
             notice = "电脑未确认声音控制，请检查网络后重试。"
         }
     }

@@ -893,15 +893,15 @@ fn lan_pairing_denial_and_verified_desktop_launch_or_resume() {
     let mut modern = smart.clone();
     modern["settings"] = json!({"quality":"balanced","play_local_audio":false});
     modern["audio"] = json!({"route":"controller","after":"mute","volume":32,"muted":false});
-    for rejected in [true, false] {
+    for rejected in [Some(AUDIO_IN_USE), Some(MUTE_UNCONFIRMED), None] {
         thread::scope(|scope| {
             scope.spawn(|| {
                 desktop(0);
                 assert_eq!(sidecar("OK\n"), "FLASHLINK_AUDIO_CAPS/2\n");
-                let prepare = sidecar(if rejected {
-                    "AUDIO_ROUTE_IN_USE\n"
-                } else {
-                    "OK\n"
+                let prepare = sidecar(match rejected {
+                    Some(AUDIO_IN_USE) => "AUDIO_ROUTE_IN_USE\n",
+                    Some(_) => "NO\n",
+                    None => "OK\n",
                 });
                 let id = prepare
                     .split_whitespace()
@@ -913,7 +913,7 @@ fn lan_pairing_denial_and_verified_desktop_launch_or_resume() {
                     prepare,
                     format!("FLASHLINK_STREAM/2 {id} 1 prepare controller mute 32 0\n")
                 );
-                if rejected {
+                if rejected.is_some() {
                     assert_eq!(
                         sidecar("OK\n"),
                         format!(
@@ -923,6 +923,9 @@ fn lan_pairing_denial_and_verified_desktop_launch_or_resume() {
                     );
                     return;
                 }
+                // Hold the desktop launch until the client has renewed the
+                // temporary mute. Its first live report must still supersede it.
+                assert_eq!(sidecar("OK\n"), prepare);
                 let query = reply(
                     "/launch",
                     &format!("<gamesession>1</gamesession><sessionUrl0>{url}</sessionUrl0>"),
@@ -937,8 +940,8 @@ fn lan_pairing_denial_and_verified_desktop_launch_or_resume() {
                     format!("FLASHLINK_STREAM/2 {id} 3 end controller mute 32 0\n")
                 );
             });
-            if rejected {
-                assert_eq!(launch(&modern, &record, false), Err(AUDIO_IN_USE));
+            if let Some(code) = rejected {
+                assert_eq!(launch(&modern, &record, false), Err(code));
                 return;
             }
             let req = unsafe { fl_client_begin(ADDRESS.as_ptr(), ADDRESS.len()) };

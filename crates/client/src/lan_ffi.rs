@@ -42,6 +42,7 @@ const WAN_RELAY_SETUP: i32 = -20;
 const WAN_SIGNAL_NETWORK: i32 = -21;
 const AUDIO_IN_USE: i32 = -22;
 const AUDIO_UNAVAILABLE: i32 = -23;
+const MUTE_UNCONFIRMED: i32 = -27;
 const LAN_UNREACHABLE: i32 = -24;
 #[cfg(feature = "apple-wan")]
 const BAD_ENDPOINT: i32 = -25;

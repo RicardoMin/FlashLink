@@ -4,7 +4,7 @@
 use super::*;
 use std::sync::{
     atomic::{AtomicU64, Ordering},
-    Mutex,
+    mpsc, Mutex,
 };
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -82,10 +82,42 @@ pub(in crate::lan_ffi) struct Cancel {
     address: SocketAddr,
     tls: Arc<rustls::ClientConfig>,
     command: String,
+    renew: Option<mpsc::Sender<()>>,
 }
 
 impl Cancel {
-    pub(in crate::lan_ffi) fn send(self) {
+    // A slow HTTPS launch plus media startup can exceed the host's 18 s
+    // preparation window. Refresh only this confirmed prepare, never a new
+    // session. Its original sequence loses to any live or terminal report.
+    fn renew(&mut self, prepare: String) -> Result<(), i32> {
+        let (stop, worker) = mpsc::channel();
+        let address = self.address;
+        let tls = self.tls.clone();
+        std::thread::Builder::new()
+            .name("flashlink-audio-prepare".into())
+            .spawn(move || {
+                // Bound the worker even when the application stops making
+                // progress. It never owns the player, launch seat or bridge.
+                let until = Instant::now() + Duration::from_secs(60);
+                while Instant::now() < until
+                    && worker.recv_timeout(Duration::from_millis(1800))
+                        == Err(mpsc::RecvTimeoutError::Timeout)
+                {
+                    let stopped = || worker.try_recv() != Err(mpsc::TryRecvError::Empty);
+                    match request(address, tls.clone(), &prepare, &stopped) {
+                        Ok(value) if value["status"] == "ok" => (),
+                        Err(NETWORK) => (),
+                        _ => break,
+                    }
+                }
+            })
+            .map_err(|_| MUTE_UNCONFIRMED)?;
+        self.renew = Some(stop);
+        Ok(())
+    }
+
+    pub(in crate::lan_ffi) fn send(mut self) {
+        self.renew.take();
         let _ = request(self.address, self.tls, &self.command, &|| false);
     }
 }
@@ -95,6 +127,9 @@ impl Lease {
         // A cancelled heartbeat can still be queued when the player leaves.
         // Seal the sequence before issuing the last report.
         let mut sequence = self.sequence.lock().map_err(|_| CANCELLED)?;
+        if let Some(cancel) = self.prepared.lock().map_err(|_| CANCELLED)?.as_mut() {
+            cancel.renew.take();
+        }
         let number = sequence.take().ok_or(CANCELLED)?;
         if phase == "live" {
             *sequence = number.checked_add(1);
@@ -196,6 +231,7 @@ pub(in crate::lan_ffi) fn negotiate(
         address,
         tls: tls.clone(),
         command: sample.report(id, u64::MAX, "cancel"),
+        renew: None,
     });
     pending
         .audio
@@ -206,10 +242,24 @@ pub(in crate::lan_ffi) fn negotiate(
         })
         .map_err(|_| BUSY)?;
     if preflight {
-        match send(pending, address, &tls, &sample.report(id, 1, "prepare"))?["status"].as_str() {
-            Some("ok") => (),
+        let prepare = sample.report(id, 1, "prepare");
+        let reply = send(pending, address, &tls, &prepare).map_err(|e| match e {
+            AUDIO_UNAVAILABLE => MUTE_UNCONFIRMED,
+            other => other,
+        })?;
+        match reply["status"].as_str() {
+            Some("ok") => pending
+                .audio
+                .get()
+                .ok_or(CANCELLED)?
+                .prepared
+                .lock()
+                .map_err(|_| CANCELLED)?
+                .as_mut()
+                .ok_or(CANCELLED)?
+                .renew(prepare)?,
             Some("in_use") => return Err(AUDIO_IN_USE),
-            _ => return Err(AUDIO_UNAVAILABLE),
+            _ => return Err(MUTE_UNCONFIRMED),
         }
     }
     Ok(capability)

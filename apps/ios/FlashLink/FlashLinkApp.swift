@@ -139,8 +139,8 @@ private struct ConnectionView: View {
                 forget: { forgetTarget = $0 }, refresh: refresh,
                 guide: { sheet = .guide }
             )
-            .disabled(preparation != nil || forgetting)
-            .accessibilityHidden(joining != nil)
+            .disabled(preparation != nil || forgetting || playback.phase != .idle)
+            .accessibilityHidden(joining != nil || playback.phase != .idle)
 
             if let joining {
                 Color.black.opacity(0.35).ignoresSafeArea()
@@ -187,6 +187,8 @@ private struct ConnectionView: View {
                 Button("重试声音控制") { connect(retryAudio) }
                 Button("仅本次使用兼容模式") {
                     var retry = retryAudio
+                    // Never bypass audio negotiation on a new route.
+                    retry.smart = false
                     retry.compatibilityAudio = true
                     connect(retry)
                 }
