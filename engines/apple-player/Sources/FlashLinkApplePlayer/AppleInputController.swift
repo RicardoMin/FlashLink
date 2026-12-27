@@ -201,7 +201,8 @@ public final class AppleInputController: @unchecked Sendable {
 
     // Active pressed state tracked for deterministic release on focus loss or teardown.
     private var pressedMouseButtons: Set<RemoteMouseButton> = []
-    private var pressedKeys: Set<Int16> = []
+    private var pressedKeys: [Int16: UInt64] = [:]
+    private var keySequence: UInt64 = 0
     private enum Release {
         case key(Int16, RemoteKeyModifiers, Int8)
         case mouse(RemoteMouseButton)
@@ -487,11 +488,37 @@ public final class AppleInputController: @unchecked Sendable {
             if pressed {
                 guard readyForPressLocked(),
                       forwarder.sendKeyboardEvent(keyCode: keyCode, pressed: true, modifiers: modifiers, flags: flags) == 0 else { return }
-                pressedKeys.insert(keyCode)
+                keySequence &+= 1
+                pressedKeys[keyCode] = keySequence
             } else {
-                pressedKeys.remove(keyCode)
+                pressedKeys[keyCode] = nil
                 sendReleaseLocked(.key(keyCode, modifiers, flags))
             }
+        }
+    }
+
+    /// A virtual control owns only the exact DOWN it sent. A cancelled
+    /// gesture can finish after a focus reset and a new hardware press.
+    func claimKey(_ code: Int16, modifiers: RemoteKeyModifiers) -> UInt64? {
+        withSerializedInput {
+            guard acceptingInput, pressedKeys[code] == nil, readyForPressLocked(),
+                  forwarder.sendKeyboardEvent(keyCode: code, pressed: true, modifiers: modifiers, flags: 0) == 0
+            else { return nil }
+            keySequence &+= 1
+            pressedKeys[code] = keySequence
+            return keySequence
+        }
+    }
+
+    func ownsKey(_ code: Int16, owner: UInt64) -> Bool {
+        serialLock.withLock { pressedKeys[code] == owner }
+    }
+
+    func releaseKey(_ code: Int16, owner: UInt64, modifiers: RemoteKeyModifiers) {
+        withSerializedInput {
+            guard pressedKeys[code] == owner else { return }
+            pressedKeys[code] = nil
+            sendReleaseLocked(.key(code, modifiers, 0))
         }
     }
 
@@ -549,7 +576,7 @@ public final class AppleInputController: @unchecked Sendable {
     func isKeyPressed(_ keyCode: Int16) -> Bool {
         serialLock.lock()
         defer { serialLock.unlock() }
-        return pressedKeys.contains(keyCode)
+        return pressedKeys[keyCode] != nil
     }
 
     /// Inspection helper for diagnostics and unit tests.
@@ -622,7 +649,7 @@ public final class AppleInputController: @unchecked Sendable {
 
     private func performReleaseAllInputsLocked() {
         let buttonsToRelease = Array(pressedMouseButtons).sorted { $0.rawValue < $1.rawValue }
-        let keysToRelease = Array(pressedKeys).sorted()
+        let keysToRelease = pressedKeys.keys.sorted()
         let hadNativeTouches = !activeNativeTouchPointers.isEmpty
         let gamepadsToNeutralize = activeGamepads.filter { !$0.value.state.isNeutral }
 

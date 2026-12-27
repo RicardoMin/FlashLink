@@ -44,9 +44,13 @@ struct PictureEditor: View {
     private var preset: Binding<Int> {
         Binding(get: { custom ? 0 : draft.profile.bitrateKbps }, set: { value in
             custom = value == 0
-            if !custom, let next = draft.profile.changing(bitrateKbps: value) {
+            if custom {
+                amount = ""
+                editing = true
+            } else if let next = draft.profile.changing(bitrateKbps: value) {
                 draft.profile = next
                 amount = AppleVideoPreferences.mbps(value)
+                editing = false
             }
             draft.automaticBitrate = false
         })
@@ -113,7 +117,7 @@ struct PictureEditor: View {
                             .accessibilityLabel("自定义码率").accessibilityIdentifier("picture.mbps")
                             Text("Mbps").foregroundStyle(.secondary)
                         }
-                        if result == nil {
+                        if result == nil && !amount.isEmpty {
                             Text("请输入 0.5 到 150 之间的数值，最多三位小数。")
                                 .font(.footnote).foregroundStyle(.red)
                         }
@@ -153,6 +157,7 @@ struct PictureEditor: View {
                     .disabled(result == nil).accessibilityIdentifier("picture.apply")
                 }
                 ToolbarItemGroup(placement: .keyboard) {
+                    Button("清空") { amount = ""; draft.automaticBitrate = false }
                     Spacer()
                     Button("完成") { editing = false }
                 }
