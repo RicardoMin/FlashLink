@@ -24,6 +24,13 @@ struct ConnectionDiagnosticsView: View {
                             LabeledContent("点击连接至首帧", value: "\(elapsed) ms")
                         }
                     } header: { Text("最近连接") }
+                    if let latency = report.lastVideoLatency, let start = report.lastPlaybackStarted {
+                        Section {
+                            StreamLatencyRows(latency: latency).font(.footnote.monospacedDigit())
+                        } header: {
+                            Text("上次串流 · " + start.formatted(date: .abbreviated, time: .standard))
+                        }
+                    }
                     Section {
                         CopyStreamReport { report.text }
                         Text(report.text)

@@ -39,6 +39,11 @@ struct DeviceHome: View {
     let forget: (AppleDiscoveredHost) -> Void
     let refresh: () async -> Void
     let guide: () -> Void
+    var returnTitle: String?
+    var activateOwner: () -> Void = {}
+
+    @Environment(\.supportsMultipleWindows) private var supportsMultipleWindows
+    @Environment(\.openWindow) private var openWindow
 
     @Environment(\.dynamicTypeSize) private var typeSize
     @Environment(\.openURL) private var openURL
@@ -107,6 +112,19 @@ struct DeviceHome: View {
             let wide = proxy.size.width >= 800 && !typeSize.isAccessibilitySize
             VStack(spacing: 0) {
                 header.padding(.vertical, 10)
+                if let returnTitle {
+                    Button(action: activateOwner) {
+                        HStack {
+                            Label(returnTitle, systemImage: "rectangle.on.rectangle")
+                            Spacer()
+                            Image(systemName: "arrow.up.forward")
+                        }
+                        .font(.subheadline.weight(.semibold)).frame(minHeight: 36)
+                    }
+                    .buttonStyle(.bordered)
+                    .accessibilityIdentifier("windows.return")
+                    .padding(.bottom, 6)
+                }
                 if wide {
                     HStack(alignment: .top, spacing: 28) {
                         ScrollView {
@@ -165,12 +183,22 @@ struct DeviceHome: View {
                 .accessibilityHidden(true)
             Text("FlashLink").font(.title2.bold())
             Spacer()
+            if supportsMultipleWindows {
+                Button { openWindow(id: "devices") } label: {
+                    Image(systemName: "plus.rectangle.on.rectangle")
+                        .font(.title3).frame(width: 44, height: 44)
+                }
+                .keyboardShortcut("n", modifiers: .command)
+                .accessibilityIdentifier("windows.new")
+                .accessibilityLabel("新建窗口")
+            }
             Button(action: add) {
                 Image(systemName: "plus").font(.system(size: 18, weight: .semibold))
                     .foregroundStyle(.white).frame(width: 36, height: 36)
                     .background(Color.flashAction, in: Circle())
                     .frame(width: 44, height: 44)
             }
+            .disabled(returnTitle != nil)
             .accessibilityLabel("添加电脑")
         }
     }
@@ -238,7 +266,7 @@ struct DeviceHome: View {
                     Button { host.isWANOnly ? connectWAN(host) : connect(host) } label: {
                         Image(systemName: host.isWANOnly ? "globe" : "play.fill").frame(width: 44, height: 44)
                     }
-                    .disabled(status == .differentHost)
+                    .disabled(status == .differentHost || returnTitle != nil)
                     .accessibilityLabel(host.isWANOnly ? "跨网连接\(host.name)" : "智能连接\(host.name)")
                     .accessibilityHint("跨网时可能使用蜂窝数据")
                 }
@@ -248,12 +276,12 @@ struct DeviceHome: View {
                 .overlay(RoundedRectangle(cornerRadius: 18, style: .continuous)
                     .strokeBorder(selected ? Color.accentColor : .clear, lineWidth: 1.6))
                 .contextMenu {
-                    if !host.isWANOnly && status != .differentHost {
+                    if returnTitle == nil && !host.isWANOnly && status != .differentHost {
                         Button("仅局域网连接") { connectLAN(host) }
                     }
-                    Button("跨网设置") { configureWAN(host) }
+                    Button("跨网设置") { configureWAN(host) }.disabled(returnTitle != nil)
                     Button("连接诊断") { diagnostics(host) }
-                    Button("忘记这台电脑", role: .destructive) { forget(host) }
+                    Button("忘记这台电脑", role: .destructive) { forget(host) }.disabled(returnTitle != nil)
                 }
             }
         }
@@ -307,14 +335,21 @@ struct DeviceHome: View {
                                 .background(Color(uiColor: .systemBackground).opacity(0.8), in: Circle())
                                 .frame(width: 44, height: 44)
                         }
+                        .disabled(returnTitle != nil)
                         .accessibilityLabel("管理\(current.name)")
                     }
                 }
                 Spacer(minLength: 48)
-                ViewThatFits(in: .horizontal) {
-                    HStack(spacing: 10) { actions(status: status) }
-                        .fixedSize(horizontal: true, vertical: false)
-                    VStack(alignment: .leading, spacing: 8) { actions(status: status) }
+                if returnTitle != nil {
+                    Label("另一个窗口正在使用连接", systemImage: "rectangle.on.rectangle")
+                        .font(.subheadline.weight(.medium)).padding(12)
+                        .background(.thinMaterial, in: RoundedRectangle(cornerRadius: 14))
+                } else {
+                    ViewThatFits(in: .horizontal) {
+                        HStack(spacing: 10) { actions(status: status) }
+                            .fixedSize(horizontal: true, vertical: false)
+                        VStack(alignment: .leading, spacing: 8) { actions(status: status) }
+                    }
                 }
             }
             .padding(22)
@@ -328,7 +363,7 @@ struct DeviceHome: View {
             }
             .clipShape(RoundedRectangle(cornerRadius: 24, style: .continuous))
             if let current {
-                if !current.isWANOnly && status != .differentHost {
+                if returnTitle == nil && !current.isWANOnly && status != .differentHost {
                     Text("智能连接优先使用局域网，不可达时尝试跨网，可能使用蜂窝数据。")
                         .font(.footnote).foregroundStyle(.secondary)
                 }
@@ -336,6 +371,7 @@ struct DeviceHome: View {
                     Button { configureWAN(current) } label: {
                         WANSettingsRow(detail: "信令服务器、指定直连与个人中继")
                     }
+                    .disabled(returnTitle != nil)
                     .accessibilityHint("仅调整\(current.name)的跨网设置")
                     Divider()
                     Button { diagnostics(current) } label: {

@@ -7,12 +7,17 @@ import UIKit
 @main
 @MainActor
 struct FlashLinkApp: App {
+    var body: some Scene {
+        WindowGroup(id: "devices") { DeviceWindow() }
+    }
+}
+
+@MainActor
+private struct DeviceWindow: View {
     @StateObject private var environment = StreamEnvironment()
 
-    var body: some Scene {
-        WindowGroup {
-            ConnectionView(playback: environment.playback, presenter: environment.presenter)
-        }
+    var body: some View {
+        ConnectionView(playback: environment.playback, presenter: environment.presenter)
     }
 }
 
@@ -34,6 +39,9 @@ private struct ConnectionView: View {
     @Environment(\.scenePhase) private var scenePhase
     @ObservedObject var playback: AppleLANPlayback
     let presenter: AVSampleBufferDisplayLayerPresenter
+
+    @StateObject private var identity = StreamWindow()
+    @ObservedObject private var windows = StreamWindows.shared
 
     @AppStorage("flashlink.mobile.picture") private var pictureData = Data()
     @Environment(\.displayScale) private var displayScale
@@ -108,6 +116,22 @@ private struct ConnectionView: View {
         })
     }
 
+    private var busyElsewhere: Bool {
+        windows.owner != nil && windows.owner !== identity
+    }
+
+    private func openManagement(_ next: DeviceSheet) {
+        guard windows.claim(identity) else { return }
+        cancelCheck()
+        sheet = next
+    }
+
+    private func returnToOwner() {
+        windows.activateOwner {
+            feedback = "未能切换窗口，请从多任务视图打开原窗口。"
+        }
+    }
+
     private func recordWindow(_ size: CGSize) {
         window = AppleVideoSize(width: Int(size.width * displayScale), height: Int(size.height * displayScale))
     }
@@ -121,25 +145,17 @@ private struct ConnectionView: View {
                 release: showLast ? playback.lastRelease : nil, outcome: showLast ? playback.outcome : nil,
                 selection: $selection, picture: picture, window: window, audio: audio,
                 covers: .shared, coverRevision: savedRevision,
-                showingDevices: preparation == nil && playback.phase == .idle && sheet == nil && !forgetting,
-                add: {
-                    cancelCheck()
-                    sheet = .search
-                },
-                addWAN: {
-                    cancelCheck()
-                    sheet = .pairCode
-                },
+                showingDevices: windows.owner == nil && playback.phase == .idle && sheet == nil,
+                add: { openManagement(.search) },
+                addWAN: { openManagement(.pairCode) },
                 connect: { connect(Join(host: $0, pairing: false, smart: true)) },
                 connectLAN: { connect(Join(host: $0, pairing: false)) },
                 connectWAN: { connect(Join(host: $0, pairing: false, wan: true)) },
-                configureWAN: { host in
-                    cancelCheck()
-                    sheet = .network(host)
-                },
+                configureWAN: { openManagement(.network($0)) },
                 diagnostics: { sheet = .diagnostics($0) },
                 forget: { forgetTarget = $0 }, refresh: refresh,
-                guide: { sheet = .guide }
+                guide: { sheet = .guide },
+                returnTitle: busyElsewhere ? windows.returnTitle : nil, activateOwner: returnToOwner
             )
             .disabled(preparation != nil || forgetting || playback.phase != .idle)
             .accessibilityHidden(joining != nil || playback.phase != .idle)
@@ -154,9 +170,16 @@ private struct ConnectionView: View {
                 )
             }
         }
+        .background(StreamWindowReader(owner: identity))
         .background(GeometryReader { proxy in
-            Color.clear.onAppear { recordWindow(proxy.size) }.onChange(of: proxy.size, perform: recordWindow)
+            Color.clear.onAppear { recordWindow(proxy.size) }
+                .onChange(of: proxy.size, perform: recordWindow)
+                .onChange(of: displayScale) { _ in recordWindow(proxy.size) }
         })
+        .onChange(of: windows.devicesRevision) { _ in savedRevision &+= 1 }
+        .onChange(of: busyElsewhere) { busy in
+            if busy { forgetTarget = nil }
+        }
         .background {
             if playback.phase == .idle {
                 AppleStreamDisplayMonitor(playback: playback)
@@ -227,7 +250,7 @@ private struct ConnectionView: View {
         Task {
             do {
                 try await Task.detached { try AppleLANConnector.recordAddress(host: selected) }.value
-                savedRevision += 1
+                windows.savedDevicesChanged()
             } catch {
                 feedback = "未能更新电脑地址，下次可以手动查找。"
             }
@@ -303,7 +326,7 @@ private struct ConnectionView: View {
     // Dismiss the search sheet before presenting either the code or the player.
     private func openQueuedHost() {
         // A late cancellation can still leave a committed Keychain grant.
-        savedRevision += 1
+        windows.finishedManagement(in: identity)
         guard let next = queued else { return }
         queued = nil
         connect(next)
@@ -311,6 +334,10 @@ private struct ConnectionView: View {
 
     private func connect(_ next: Join) {
         guard playback.phase == .idle, preparation == nil, !forgetting, scenePhase == .active else { return }
+        guard windows.claim(identity, playback: playback) else {
+            if busyElsewhere { returnToOwner() }
+            return
+        }
         let selected = next.host
         let saved = picture
         let choice = saved.wrappedValue.resolved(in: window)
@@ -327,13 +354,14 @@ private struct ConnectionView: View {
         joining = next
         selection = selected.id
         statuses = [:]
-        preparation = Task {
+        let operation = Task {
             defer {
                 joining = nil
                 preparation = nil
                 cancelling = false
                 // The host may have committed authorization even after cancellation.
-                savedRevision += 1
+                windows.finishedPreparation(in: identity)
+                windows.savedDevicesChanged()
             }
             do {
                 try await playback.connect(
@@ -361,6 +389,8 @@ private struct ConnectionView: View {
                 }
             }
         }
+        preparation = operation
+        windows.trackPreparation(operation, in: identity)
     }
 
     private func cancelPreparation() {
@@ -370,18 +400,20 @@ private struct ConnectionView: View {
     }
 
     private func forget(_ selected: AppleDiscoveredHost) {
-        guard preparation == nil, !forgetting else { return }
+        guard preparation == nil, !forgetting, windows.claim(identity, forgetting: true) else { return }
         cancelCheck()
         forgetting = true
         Task {
-            defer { forgetting = false }
+            defer {
+                forgetting = false
+                windows.finishedManagement(in: identity)
+            }
             do {
                 try await Task.detached { try AppleLANConnector.forget(host: selected) }.value
                 await AppleDeviceCovers.shared.remove(selected.id)
                 playback.clearDiagnostics(for: selected.id)
                 hosts.removeAll { $0.id == selected.id }
                 statuses.removeValue(forKey: selected.id)
-                savedRevision += 1
             } catch {
                 feedback = error.localizedDescription
             }

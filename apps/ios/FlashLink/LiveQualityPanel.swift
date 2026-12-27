@@ -8,6 +8,7 @@ struct LiveQualityPanel: View {
     @ObservedObject var video: AppleLANVideoControls
     let playback: AppleLANPlayback
     let privateScreen: Bool
+    let external: AppleVideoSize?
     let window: AppleVideoSize
 
     @State private var editing = false
@@ -77,6 +78,15 @@ struct LiveQualityPanel: View {
             } else if !video.checking, let resolution = video.resolution, resolution != video.presented {
                 Text("正在确认实际画面尺寸，请稍后刷新。").font(.footnote).foregroundStyle(.secondary)
             }
+            if window.width > 0, window.height > 0 {
+                Divider()
+                fitButton("适配当前窗口", pixels: window, identifier: "live.fitWindow")
+                if let external {
+                    fitButton("适配外接显示器", pixels: external, identifier: "live.fitExternal")
+                }
+                Text("仅调整本次串流分辨率，保留画质偏好和电脑桌面设置。")
+                    .font(.footnote).foregroundStyle(.secondary)
+            }
             if privateScreen {
                 Divider()
                 virtualOptions
@@ -84,6 +94,24 @@ struct LiveQualityPanel: View {
         }
         .font(.subheadline.monospacedDigit())
         .padding(.vertical, 12)
+    }
+
+    private func fitButton(_ title: String, pixels: AppleVideoSize, identifier: String) -> some View {
+        let target = AppleVideoPreferences.fittedSize(in: pixels)
+        let matched = target == video.resolution && target == video.presented
+        return Button {
+            video.fitStream(to: pixels)
+        } label: {
+            HStack {
+                Label(title, systemImage: matched ? "checkmark" : "arrow.up.left.and.arrow.down.right")
+                Spacer()
+                Text(target.pixels).monospacedDigit()
+            }
+            .frame(minHeight: 32)
+        }
+        .buttonStyle(.bordered)
+        .disabled(matched || !video.canSet(.resolution))
+        .accessibilityIdentifier(identifier)
     }
 
     @ViewBuilder
