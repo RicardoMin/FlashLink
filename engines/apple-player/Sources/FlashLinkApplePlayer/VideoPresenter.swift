@@ -165,6 +165,9 @@ public final class AVSampleBufferDisplayLayerPresenter: AppleVideoPresenting, @u
             }
 
             if isLayerFailedOnQueue() || dimensionsChanged {
+                // Pending CA completions can still refer to a flushed frame
+                // even if the decoder did not change its format generation.
+                clearEpoch &+= 1
                 flushLayerAndRemoveImageOnQueue()
             }
             if !isLayerFailedOnQueue() {

@@ -336,6 +336,9 @@ private extension AppleLANPlayback {
         case .noCompleteVideoFrame: return "未收到完整关键帧，请检查网络质量。"
         case .firstFrameDecodeFailed, .localDecodeFailed: return "本机视频解码失败，请检查主机编码设置。"
         case .streamInterrupted: return "串流中断，请重新启动主机会话。"
+        case .wanTransportLost: return "远程连接已中断，请检查网络后重试。"
+        case .wanChannelEnded: return "远程通道已关闭，请确认电脑在线且仍允许连接。"
+        case .directPathDegraded: return "直连持续丢帧，未能恢复串流，请检查个人中继。"
         case .remoteGracefulTermination: return "电脑已结束本次串流。"
         }
     }

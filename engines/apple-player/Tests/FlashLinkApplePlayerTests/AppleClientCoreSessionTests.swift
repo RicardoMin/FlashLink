@@ -105,7 +105,9 @@ final class AppleClientCoreSessionTests: XCTestCase {
             lock.unlock()
         }
         func detachCallbacks(token: UInt64) {}
-        func requestIdrFrame() {}
+        private var idrCount = 0
+        var keyframes: Int { lock.withLock { idrCount } }
+        func requestIdrFrame() { lock.withLock { idrCount += 1 } }
         func stageName(for stage: Int32) -> String { "stage_\(stage)" }
     }
 
@@ -840,6 +842,207 @@ final class AppleClientCoreSessionTests: XCTestCase {
             XCTAssertEqual(AppleClientSession.currentSeatPhase, .idle)
             XCTAssertNil(f.gate.currentAttemptId)
         }
+    }
+
+    @MainActor
+    func testWANWatcherPausesDialsOfflineThenDrainsAndWaitsForFreshPresentation() async throws {
+        let f = LANFixture()
+        var status = AppleWANPlaybackState.ready
+        var launches: [Int64] = []
+        let playback = AppleLANPlayback(player: f.player, clock: f.clock, pathState: { _, generation in
+            XCTAssertEqual(generation, launches.last)
+            return status
+        }) { target, _, generation, _, _ in
+            XCTAssertNil(f.gate.currentAttemptId)
+            XCTAssertFalse(target.forceRelay)
+            launches.append(generation)
+            return try f.wanLaunch(local: 47000 + launches.count)
+        }
+        try await playback.connect(to: recoveryHost, pairing: false, wan: true)
+        await awaitPhase(.waitingForFrame, on: playback)
+        try f.submit(1)
+        f.presenter.triggerPresent()
+        await awaitPhase(.playing, on: playback)
+        let old = try XCTUnwrap(f.player.currentTimeline?.attemptId)
+        let (token, callbacks) = try f.connection()
+        playback.setNetworkUnavailable(true)
+        playback.checkPlaybackHealth()
+        XCTAssertTrue(playback.desktopReady)
+        status = .unknown
+        playback.checkPlaybackHealth()
+        XCTAssertTrue(playback.desktopReady)
+        status = .lost
+        playback.checkPlaybackHealth()
+        XCTAssertFalse(f.player.inputController.isInputEnabled)
+        await awaitPhase(.recovering, on: playback)
+        XCTAssertEqual(playback.recovery?.stage, .waitingForNetwork)
+        XCTAssertEqual(playback.lastFailure, .wanTransportLost)
+        XCTAssertNil(f.gate.currentAttemptId)
+        f.clock.advance(ms: 10_500)
+        playback.updateRecovery()
+        XCTAssertEqual(launches.count, 1)
+        XCTAssertEqual(playback.recovery?.remainingSeconds, 55)
+        status = .ready
+        playback.setNetworkUnavailable(false)
+        await awaitPhase(.waitingForFrame, on: playback)
+        XCTAssertEqual(Set(launches).count, 2)
+        XCTAssertFalse(playback.desktopReady)
+        XCTAssertFalse(f.player.requestVideoRefresh(attempt: old, presented: 0))
+        XCTAssertFalse(f.player.interruptPlayback(attempt: old, failure:
+            PlayerFailure(category: .wanTransportLost, message: "late")))
+        callbacks.onConnectionTerminated(token, ECONNRESET, true)
+        try f.submit(2)
+        f.presenter.triggerPresent()
+        await awaitPhase(.playing, on: playback)
+        XCTAssertEqual(playback.recoveredConnections, 1)
+        XCTAssertTrue(playback.diagnosticReport.contains("last_recovery_ms=10500"))
+        status = .ended
+        playback.checkPlaybackHealth()
+        await awaitPhase(.idle, on: playback)
+        XCTAssertEqual(playback.lastFailure, .wanChannelEnded)
+        XCTAssertEqual(launches.count, 2)
+        XCTAssertTrue(playback.lastRelease?.isCleanlyReleased == true)
+    }
+
+    @MainActor
+    func testWANOfflineCountdownKeepsOriginalDeadlineAndBackoff() async throws {
+        for exit in [true, false] {
+            let f = LANFixture()
+            var attempts = 0
+            let playback = AppleLANPlayback(player: f.player, clock: f.clock) { _, _, _, _, _ in
+                attempts += 1
+                return try f.wanLaunch(local: 47001)
+            }
+            try await playback.connect(to: recoveryHost, pairing: false, wan: true)
+            try await interruptLAN(playback, fixture: f)
+            playback.setNetworkUnavailable(true)
+            playback.setNetworkUnavailable(false)
+            XCTAssertEqual(playback.recovery?.stage, .waiting)
+            XCTAssertEqual(playback.phase, .recovering)
+            playback.setNetworkUnavailable(true)
+            f.clock.advance(ms: 64_999)
+            playback.updateRecovery()
+            XCTAssertEqual(playback.recovery?.remainingSeconds, 1)
+            if exit { playback.stop() }
+            f.clock.advance(ms: 1)
+            playback.setNetworkUnavailable(false)
+            await awaitPhase(.idle, on: playback)
+            XCTAssertEqual(attempts, 1)
+            XCTAssertEqual(playback.recoveryError == nil, exit)
+            XCTAssertNil(f.gate.currentAttemptId)
+        }
+    }
+
+    @MainActor
+    func testWANWatcherSkipsInactiveSceneAndNeverRetriesClosedChannelBeforeFrame() async throws {
+        let f = LANFixture()
+        var status = AppleWANPlaybackState.ready
+        var launches = 0
+        let playback = AppleLANPlayback(player: f.player, clock: f.clock, pathState: { _, _ in status }) {
+            _, _, _, _, _ in
+            launches += 1
+            return try f.wanLaunch(local: 47000, backup: true)
+        }
+        try await playback.connect(to: recoveryHost, pairing: false, wan: true)
+        await awaitPhase(.waitingForFrame, on: playback)
+        playback.enterInactive()
+        status = .ended
+        playback.checkPlaybackHealth()
+        XCTAssertEqual(playback.phase, .waitingForFrame)
+        playback.enterForeground()
+        playback.checkPlaybackHealth()
+        await awaitPhase(.idle, on: playback)
+        XCTAssertEqual(launches, 1)
+        XCTAssertEqual(playback.lastFailure, .wanChannelEnded)
+    }
+
+    @MainActor
+    func testWANSustainedLossSwitchesOnlyWhenBackupIsStillAdmitted() async throws {
+        let f = LANFixture()
+        let controls = AppleLANDesktopControls { action, _ in
+            action == .heartbeat ? .heartbeat : .off
+        }
+        controls.video.now = { Int(f.clock.nowMs) }
+        var status = AppleWANPlaybackState.directWithRelay
+        var routes: [Bool] = []
+        let playback = AppleLANPlayback(player: f.player, clock: f.clock, controls: controls,
+                                        pathState: { _, _ in status }) { target, _, _, _, _ in
+            XCTAssertNil(f.gate.currentAttemptId)
+            routes.append(target.forceRelay)
+            return try f.wanLaunch(local: 47000 + routes.count, relay: target.forceRelay, backup: !target.forceRelay)
+        }
+        try await playback.connect(to: recoveryHost, pairing: false, wan: true)
+        await awaitPhase(.waitingForFrame, on: playback)
+        try f.submit(1)
+        f.presenter.triggerPresent()
+        await awaitPhase(.playing, on: playback)
+        let ready = expectation(description: "Trusted control channel")
+        let listener = controls.$privacy.combineLatest(controls.$hasHeartbeat)
+            .first(where: { $0.0 == .off && $0.1 }).sink { _ in ready.fulfill() }
+        await fulfillment(of: [ready], timeout: 2)
+        listener.cancel()
+        func lose(_ count: Int) {
+            for _ in 0..<count {
+                f.clock.advance(ms: 1_000)
+                controls.video.observe(.trace(missing: 12, poor: true))
+            }
+        }
+        lose(21)
+        XCTAssertTrue(playback.desktopReady)
+        status = .ready
+        lose(1)
+        XCTAssertTrue(playback.desktopReady)
+        status = .directWithRelay
+        lose(1)
+        XCTAssertFalse(playback.desktopReady)
+        await awaitPhase(.waitingForFrame, on: playback)
+        XCTAssertEqual(playback.lastFailure, .directPathDegraded)
+        XCTAssertEqual(routes, [false, true])
+        XCTAssertTrue(playback.isRelay)
+        try f.submit(2)
+        f.presenter.triggerPresent()
+        await awaitPhase(.playing, on: playback)
+        lose(30)
+        XCTAssertTrue(playback.desktopReady)
+        XCTAssertTrue(playback.diagnosticReport.contains("degraded_handoffs=1"))
+        XCTAssertEqual(playback.recoveredConnections, 1)
+        playback.stop()
+        await awaitPhase(.idle, on: playback)
+    }
+
+    @MainActor
+    func testLANKeyframeRepairIsBoundedAndStalePresentationsCannotFinishResume() async throws {
+        let f = LANFixture()
+        let playback = AppleLANPlayback(player: f.player, clock: f.clock)
+        try playback.start(f.launch())
+        await awaitPhase(.waitingForFrame, on: playback)
+        playback.checkPlaybackHealth()
+        for ms in [2_000, 3_000, 8_000] {
+            f.clock.advance(ms: UInt64(ms))
+            playback.checkPlaybackHealth()
+        }
+        for _ in 0..<200 where f.backend.keyframes < 2 { try await Task.sleep(nanoseconds: 1_000_000) }
+        XCTAssertEqual(f.backend.keyframes, 2)
+        XCTAssertFalse(playback.refreshVideo())
+        try f.submit(1)
+        f.presenter.triggerPresent()
+        await awaitPhase(.playing, on: playback)
+        XCTAssertTrue(playback.refreshVideo())
+        XCTAssertFalse(playback.refreshVideo())
+        try f.submit(2)
+        let late = try XCTUnwrap(f.presenter.lock.withLock { f.presenter.pendingPresent })
+        playback.enterBackground()
+        XCTAssertFalse(playback.refreshVideo())
+        playback.enterForeground()
+        late()
+        XCTAssertEqual(f.player.currentTimeline?.presentedFrames, 1)
+        XCTAssertFalse(playback.desktopReady)
+        try f.submit(3)
+        f.presenter.triggerPresent()
+        await awaitPhase(.playing, on: playback)
+        XCTAssertTrue(playback.diagnosticReport.contains("keyframe_requests=3"))
+        playback.stop()
+        await awaitPhase(.idle, on: playback)
     }
 
     @MainActor

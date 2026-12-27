@@ -119,6 +119,37 @@ final class AppleLANVideoControlsTests: XCTestCase {
     }
 
     @MainActor
+    func testRelayHandoffRetainsEvidenceDuringAutomaticCutButWaitsForConfirmation() async throws {
+        let peer = Peer()
+        defer { peer.finish() }
+        peer.activate()
+        let video = peer.controls
+        var time = 0
+        var handoffs = 0
+        video.now = { time }
+        video.monitor(profile: AppleLANQuality.balanced.video, automatic: true,
+                      sample: { nil }, busy: { false }, maySwitchRoute: { true },
+                      switchRoute: { handoffs += 1; return true }) { _, _ in XCTFail("Unexpected preference write") }
+        try peer.reply(peer.last(.bitrate), value: 15_000)
+        for second in 1...8 {
+            time = second * 1_000
+            video.observe(.trace(missing: 12, poor: true))
+        }
+        XCTAssertTrue(video.isBusy)
+        XCTAssertEqual(handoffs, 0)
+        time += 1
+        try peer.reply(peer.last(.bitrate))
+        time = 9_000
+        video.observe(.trace(missing: 12, poor: true))
+        XCTAssertEqual(handoffs, 0)
+        time = 10_000
+        video.observe(.trace(missing: 12, poor: true))
+        XCTAssertEqual(handoffs, 1)
+        XCTAssertFalse(video.isBusy)
+        XCTAssertEqual(peer.commands.count, 2)
+    }
+
+    @MainActor
     func testAutomaticWriteUsesTwoBoundedReadbacksWithoutPanelOrPersistence() async throws {
         let peer = Peer()
         defer { peer.finish() }

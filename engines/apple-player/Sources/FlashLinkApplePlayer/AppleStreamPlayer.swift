@@ -168,6 +168,29 @@ private final class PlayerSessionCoordinator: @unchecked Sendable {
         }
     }
 
+    /// The decoder may have caught up, or the app may have left and returned
+    /// while this was queued behind startup. Never refresh a replacement stream.
+    func requestVideoRefresh(attempt: UInt64, presented: UInt64) -> Bool {
+        guard let (session, epoch) = stateLock.withLock({
+            activeSession.flatMap { current in
+                current.params.attemptId == attempt && current.phase == .established &&
+                    !current.stopRequested && !current.isBackgroundSuspended &&
+                    current.timeline.presentedFrames == presented ? (current, current.videoEpoch) : nil
+            }
+        }) else { return false }
+        startQueue.async { [self] in
+            mediaControlLock.withLock {
+                guard stateLock.withLock({
+                    activeSession === session && session.phase == .established &&
+                        !session.stopRequested && !session.isBackgroundSuspended &&
+                        session.videoEpoch == epoch && session.timeline.presentedFrames == presented
+                }) else { return }
+                backend.requestIdrFrame()
+            }
+        }
+        return true
+    }
+
     /// RTT uses the same tokenless C connection as live encoder controls.
     /// A queued read must never reach a new stream or a destroyed ENet mutex.
     func sampleVideo() async -> AppleVideoWindow? {
@@ -550,10 +573,18 @@ private final class PlayerSessionCoordinator: @unchecked Sendable {
         }
     }
 
+    /// A path observation belongs to one player, even when teardown and retry
+    /// finish between the observation and delivery on the main actor.
+    func interruptPlayback(attempt: UInt64, failure: PlayerFailure) -> Bool {
+        initiateStop(reason: .failed(failure), emitFailure: failure, attempt: attempt) != nil
+    }
+
     // MARK: - Stop & teardown coordination
 
     @discardableResult
-    private func initiateStop(reason: PlayerStopReason, emitFailure: PlayerFailure?) -> DispatchGroup? {
+    private func initiateStop(
+        reason: PlayerStopReason, emitFailure: PlayerFailure?, attempt: UInt64? = nil, token: UInt64? = nil
+    ) -> DispatchGroup? {
         var group: DispatchGroup?
         var shouldInterrupt = false
         var shouldScheduleTeardown = false
@@ -563,9 +594,17 @@ private final class PlayerSessionCoordinator: @unchecked Sendable {
         var tokenToDetach: UInt64?
 
         stateLock.lock()
-        guard let session = activeSession, session.phase != .finished else {
+        guard let session = activeSession, session.phase != .finished,
+              attempt == nil || attempt == session.params.attemptId,
+              token == nil || token == session.token else {
             stateLock.unlock()
             return nil
+        }
+        // First stop wins. A late failure must not turn a deliberate exit
+        // into a retry. Unscoped stopAndWait still joins the in-flight drain.
+        if session.stopRequested || session.phase == .stopping {
+            stateLock.unlock()
+            return attempt == nil && token == nil ? session.completionGroup : nil
         }
 
         group = session.completionGroup
@@ -575,15 +614,6 @@ private final class PlayerSessionCoordinator: @unchecked Sendable {
         if let emitFailure, !session.failedEventEmitted {
             session.failedEventEmitted = true
             failureToEmit = emitFailure
-        }
-
-        if session.stopRequested {
-            // Already stopping — idempotent and serialized; never call LiStopConnection twice.
-            stateLock.unlock()
-            if let failureToEmit {
-                emit(.failed(attemptId: attemptId, failure: failureToEmit, timestampNs: clock.nowNanoseconds()))
-            }
-            return group
         }
 
         session.stopRequested = true
@@ -784,9 +814,9 @@ private final class PlayerSessionCoordinator: @unchecked Sendable {
                 )
 
                 if case .remoteGracefulTermination = failure.category {
-                    _ = self.initiateStop(reason: .remoteClosed, emitFailure: nil)
+                    _ = self.initiateStop(reason: .remoteClosed, emitFailure: nil, token: cbToken)
                 } else {
-                    _ = self.initiateStop(reason: .failed(failure), emitFailure: failure)
+                    _ = self.initiateStop(reason: .failed(failure), emitFailure: failure, token: cbToken)
                 }
             },
             onLogMessage: { [weak self] cbToken, message in
@@ -928,6 +958,7 @@ private final class PlayerSessionCoordinator: @unchecked Sendable {
             stateLock.unlock()
             return
         }
+        let backgroundEpoch = current.backgroundEpoch
         current.metrics.decode(nanoseconds: frame.decodeNanoseconds)
         firstDecodeElapsedMs = current.timeline.recordFrameDecoded(
             at: decodeNow,
@@ -954,7 +985,8 @@ private final class PlayerSessionCoordinator: @unchecked Sendable {
                 var firstEnqueueElapsedMs: Double?
 
                 self.stateLock.lock()
-                if let active = self.activeSession, active.token == token, !active.stopRequested {
+                if let active = self.activeSession, active.token == token, !active.stopRequested,
+                   !active.isBackgroundSuspended, active.backgroundEpoch == backgroundEpoch {
                     firstEnqueueElapsedMs = active.timeline.recordFrameEnqueued(at: enqueueNow)
                 }
                 self.stateLock.unlock()
@@ -979,7 +1011,7 @@ private final class PlayerSessionCoordinator: @unchecked Sendable {
 
                 self.stateLock.lock()
                 if let active = self.activeSession,
-                   active.token == token,
+                   active.token == token, active.backgroundEpoch == backgroundEpoch,
                    !active.stopRequested,
                    !active.isBackgroundSuspended {
                     firstPresentElapsedMs = active.timeline.recordFramePresented(at: presentNow)
@@ -1039,7 +1071,7 @@ private final class PlayerSessionCoordinator: @unchecked Sendable {
             ? .firstFrameDecodeFailed(osStatus: osStatus)
             : .localDecodeFailed(osStatus: osStatus)
         let failure = PlayerFailure(category: category, message: message)
-        _ = initiateStop(reason: .failed(failure), emitFailure: failure)
+        _ = initiateStop(reason: .failed(failure), emitFailure: failure, token: token)
     }
 
     private func isTokenCurrentAndActive(_ token: UInt64) -> Bool {
@@ -1173,6 +1205,14 @@ public final class AppleStreamPlayer: @unchecked Sendable {
 
     func cancelVideoSettings() {
         coordinator.cancelVideoSettings()
+    }
+
+    func interruptPlayback(attempt: UInt64, failure: PlayerFailure) -> Bool {
+        coordinator.interruptPlayback(attempt: attempt, failure: failure)
+    }
+
+    func requestVideoRefresh(attempt: UInt64, presented: UInt64) -> Bool {
+        coordinator.requestVideoRefresh(attempt: attempt, presented: presented)
     }
 
     func sampleVideo() async -> AppleVideoWindow? {

@@ -1,0 +1,72 @@
+// SPDX-License-Identifier: GPL-3.0-only
+
+@testable import FlashLinkApplePlayer
+import XCTest
+
+final class AppleStreamHealthTests: XCTestCase {
+    private let loss = AppleVideoWindow.trace(missing: 12, poor: true)
+
+    func testHandoffRequiresSustainedDeliveryLossAndLocalDecodeHeadroom() {
+        let resets: [AppleVideoWindow?] = [
+            nil, .trace(missing: 11, poor: true), .trace(missing: 12),
+            .trace(missing: 12, rendered: 38, poor: true),
+            .trace(missing: 12, poor: true, decodeMs: 801),
+            .trace(missing: 56, poor: true),
+            .init(durationMs: 999, received: 48, rendered: 48, missing: 12, videoKbps: 8_000,
+                  rttMs: nil, poor: true, decodeMs: 0, decoded: 48),
+            .init(durationMs: 2_501, received: 48, rendered: 48, missing: 12, videoKbps: 8_000,
+                  rttMs: nil, poor: true, decodeMs: 0, decoded: 48),
+            .init(durationMs: 1_000, received: 48, rendered: 48, missing: 12, videoKbps: 8_000,
+                  rttMs: nil, poor: true, decodeMs: 0, decoded: 0)
+        ]
+        for invalid in resets {
+            var health = AppleRelayHealth()
+            for i in 1...16 {
+                let ok = health.shouldSwitch(at: i * 1_000, window: i == 8 ? invalid : loss,
+                                             fps: 60, eligible: true, adjusting: false)
+                XCTAssertEqual(ok, i == 16)
+            }
+        }
+    }
+
+    func testHandoffWaitsForAFullWindowAfterAutoWriteAndResetsOnGapsAndEdits() {
+        var health = AppleRelayHealth()
+        func observe(_ ms: Int, _ eligible: Bool = true, adjusting: Bool = false) -> Bool {
+            health.shouldSwitch(at: ms, window: loss, fps: 60, eligible: eligible, adjusting: adjusting)
+        }
+        for i in 1...7 { XCTAssertFalse(observe(i * 1_000)) }
+        XCTAssertFalse(observe(10_000))
+        for i in 11...16 { XCTAssertFalse(observe(i * 1_000)) }
+        XCTAssertFalse(observe(17_000, false))
+        for i in 18...24 { XCTAssertFalse(observe(i * 1_000)) }
+        XCTAssertFalse(observe(25_000, adjusting: true))
+        health.automaticResult(at: 25_001)
+        XCTAssertFalse(observe(26_000))
+        XCTAssertTrue(observe(27_000))
+    }
+
+    func testStalledVideoGetsTwoSpacedProbesPerFreezeWithNoIdleDesktopLoop() {
+        var recovery = AppleVideoRecovery()
+        func probe(_ ms: Int64, _ shown: UInt64, _ received: UInt64, waiting: Bool = false) -> Bool {
+            recovery.needsKeyframe(at: ms, presented: shown, received: received, waitingForFrame: waiting)
+        }
+        XCTAssertFalse(probe(0, 0, 0, waiting: true))
+        XCTAssertFalse(probe(1_999, 0, 0, waiting: true))
+        XCTAssertTrue(probe(2_000, 0, 0, waiting: true))
+        XCTAssertFalse(probe(4_999, 0, 1, waiting: true))
+        XCTAssertTrue(probe(5_000, 0, 1, waiting: true))
+        XCTAssertFalse(probe(12_000, 0, 2, waiting: true))
+        XCTAssertFalse(probe(13_000, 1, 2))
+        XCTAssertFalse(probe(100_000, 1, 2))
+        XCTAssertFalse(probe(100_500, 1, 3))
+        XCTAssertFalse(probe(101_000, 1, 4))
+        XCTAssertTrue(probe(102_500, 1, 5))
+        XCTAssertFalse(probe(103_000, 1, 6))
+        XCTAssertTrue(probe(105_000, 1, 7))
+        XCTAssertFalse(probe(200_000, 1, 10))
+    }
+
+    func testUnknownOrStaleRustSeatCannotReportWANFailure() {
+        XCTAssertEqual(AppleWANPlaybackState.read(-1, -1), .unknown)
+    }
+}

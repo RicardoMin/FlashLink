@@ -200,6 +200,9 @@ public enum PlayerFailureCategory: Sendable, Equatable {
     case firstFrameDecodeFailed(osStatus: Int32?)
     case localDecodeFailed(osStatus: Int32?)
     case streamInterrupted(errorCode: Int32, controlStreamLost: Bool)
+    case wanTransportLost
+    case wanChannelEnded
+    case directPathDegraded
     case remoteGracefulTermination
 
     /// Whether the failure is a local media/decoder issue that should NOT trigger
@@ -218,7 +221,7 @@ public enum PlayerFailureCategory: Sendable, Equatable {
         switch self {
         case let .connectionFailed(_, _, isTransportError):
             return isTransportError
-        case .noVideoTraffic, .noCompleteVideoFrame:
+        case .noVideoTraffic, .noCompleteVideoFrame, .wanTransportLost, .directPathDegraded:
             return true
         case let .streamInterrupted(_, controlStreamLost):
             return controlStreamLost

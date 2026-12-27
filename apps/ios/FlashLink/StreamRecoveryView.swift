@@ -9,6 +9,7 @@ struct StreamRecoveryView: View {
     let stage: AppleLANRecoveryProgress.Stage
     let attempt: Int
     let remainingSeconds: Int
+    var switchingToRelay = false
     let stop: () -> Void
 
     @AccessibilityFocusState(for: .voiceOver) private var titleFocused: Bool
@@ -48,7 +49,7 @@ struct StreamRecoveryView: View {
             HStack(spacing: 8) {
                 Image("FlashLinkMark").resizable().scaledToFit()
                     .frame(width: 28, height: 28).accessibilityHidden(true)
-                Text("串流中断").font(.title3.bold())
+                Text(switchingToRelay ? "直连丢帧，切换个人中继" : "串流中断").font(.title3.bold())
                     .accessibilityAddTraits(.isHeader)
                     .accessibilityFocused($titleFocused)
             }
@@ -68,6 +69,7 @@ struct StreamRecoveryView: View {
 
     private var stageTitle: String {
         switch stage {
+        case .waitingForNetwork: return "等待网络恢复，联网后自动重试"
         case .waiting: return "等待第 \(attempt) 次重连"
         case .preparing: return "正在重新连接（第 \(attempt) 次）"
         case .waitingForFrame: return "第 \(attempt) 次重连，等待桌面画面"
@@ -83,6 +85,9 @@ struct StreamRecoveryPreviews: PreviewProvider {
             StreamRecoveryView(stage: .waiting, attempt: 2, remainingSeconds: 12, stop: {})
                 .previewLayout(.fixed(width: 320, height: 568))
                 .previewDisplayName("窄屏 · 等待重试")
+            StreamRecoveryView(stage: .waitingForNetwork, attempt: 1, remainingSeconds: 49, stop: {})
+                .previewLayout(.fixed(width: 375, height: 667))
+                .previewDisplayName("离线 · 等待网络恢复")
             StreamRecoveryView(stage: .preparing, attempt: 1, remainingSeconds: 14, stop: {})
                 .preferredColorScheme(.dark)
                 .previewLayout(.fixed(width: 844, height: 390))

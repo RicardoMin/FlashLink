@@ -1021,6 +1021,12 @@ public final class AppleStreamPlayerTestModel: ObservableObject {
                 kindLabel = "[建流失败]"
             case .streamInterrupted:
                 kindLabel = "[播放中断]"
+            case .wanTransportLost:
+                kindLabel = "[远程连接中断]"
+            case .wanChannelEnded:
+                kindLabel = "[远程通道关闭]"
+            case .directPathDegraded:
+                kindLabel = "[直连持续丢帧]"
             case .remoteGracefulTermination:
                 kindLabel = "[远端结束]"
             }

@@ -364,11 +364,11 @@ public final class ApplePlayerSessionAdapter: @unchecked Sendable {
         switch failure.category {
         case .remoteGracefulTermination:
             return .userClosed
-        case .firstFrameDecodeFailed, .localDecodeFailed:
+        case .firstFrameDecodeFailed, .localDecodeFailed, .wanChannelEnded:
             return .playerError
         case let .connectionFailed(_, _, isTransportError):
             return isTransportError ? .networkError : .playerError
-        case .noVideoTraffic, .noCompleteVideoFrame:
+        case .noVideoTraffic, .noCompleteVideoFrame, .wanTransportLost, .directPathDegraded:
             return .networkError
         case let .streamInterrupted(errorCode, controlStreamLost):
             if controlStreamLost &&
