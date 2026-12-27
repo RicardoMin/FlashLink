@@ -54,6 +54,12 @@ final class AppleStreamPlayerLifecycleTests: XCTestCase {
         var lastCallbacks: StreamingCoreCallbacks?
         var onInterrupt: (@Sendable () -> Void)?
         var onSetting: (@Sendable (UInt64, AppleVideoSetting, UInt32, UInt32) -> Bool)?
+        var onRTT: (@Sendable (UInt64) -> Int?)?
+
+        func controlRTT(token: UInt64) -> Int? {
+            let handler = lock.withLock { onRTT }
+            return handler?(token)
+        }
 
         func sendVideoSetting(token: UInt64, kind: AppleVideoSetting, id: UInt32, value: UInt32) -> Bool {
             let handler = lock.withLock { onSetting }
@@ -216,6 +222,64 @@ final class AppleStreamPlayerLifecycleTests: XCTestCase {
 
     // MARK: - Lifecycle tests
 
+    func testSamplingRequiresPresentationAndDiscardsAnRTTFromACancelledEpoch() async throws {
+        let backend = MockStreamingBackend()
+        let decoder = MockDecoder()
+        let clock = FakeClock()
+        let player = AppleStreamPlayer(backend: backend, decoder: decoder, presenter: MockPresenter(),
+                                       clock: clock, sessionGate: ProcessStreamingSessionGate())
+        defer { player.stopAndWait() }
+        let connected = expectation(description: "Connected, awaiting first presentation")
+        player.setEventHandler { if case .connectionStarted = $0 { connected.fulfill() } }
+        try player.start(with: makeParams(attemptId: 303))
+        await fulfillment(of: [connected], timeout: 2)
+        let token = backend.lock.withLock { backend.lastToken }
+        let callbacks = try XCTUnwrap(backend.lock.withLock { backend.lastCallbacks })
+        let video = try XCTUnwrap(decoder.lock.withLock { decoder.callbacks })
+        let reads = LockedValue(0)
+        backend.lock.withLock {
+            backend.onRTT = { [weak player] current in
+                XCTAssertFalse(Thread.isMainThread)
+                XCTAssertEqual(current, token)
+                let count = reads.withLock { count in count += 1; return count }
+                if count == 3 { player?.cancelVideoSettings() }
+                return 36
+            }
+        }
+        let early = await player.sampleVideo()
+        XCTAssertNil(early)
+        XCTAssertEqual(reads.withLock { $0 }, 0)
+        let frame = Self.makeDecodedFrame(sessionToken: token)
+        video.onFrameDecoded(frame)
+        let baseline = await player.sampleVideo()
+        XCTAssertNil(baseline)
+        callbacks.onConnectionQuality?(token, true)
+        callbacks.onConnectionQuality?(token &+ 1, false)
+        for number: Int32 in [100, 102] {
+            let unit = EncodedVideoUnit(frameNumber: number, isKeyFrame: true,
+                                        presentationTimeMs: 0, annexBData: Data(count: 1_000))
+            _ = callbacks.onSubmitDecodeUnit(token, unit)
+            _ = callbacks.onSubmitDecodeUnit(token &+ 1, unit)
+            video.onFrameDecoded(frame)
+        }
+        clock.advance(ms: 1_000)
+        let sample = await player.sampleVideo()
+        let window = try XCTUnwrap(sample)
+        XCTAssertEqual(window.rttMs, 36)
+        XCTAssertEqual(window.receivedFPS, 2)
+        XCTAssertEqual(window.renderedFPS, 2)
+        XCTAssertEqual(window.missing, 1)
+        XCTAssertEqual(window.videoKbps, 16)
+        XCTAssertTrue(window.poor)
+        clock.advance(ms: 1_000)
+        let retired = await player.sampleVideo()
+        XCTAssertNil(retired)
+        player.handleDidEnterBackground()
+        let suspended = await player.sampleVideo()
+        XCTAssertNil(suspended)
+        XCTAssertEqual(reads.withLock { $0 }, 3)
+    }
+
     func testVideoFeedbackUsesPresentedSizeAndAcceptsOnlyTheCurrentBridgeReply() throws {
         let backend = MockStreamingBackend()
         let decoder = MockDecoder()
@@ -288,6 +352,9 @@ final class AppleStreamPlayerLifecycleTests: XCTestCase {
         XCTAssertFalse(player.sendVideoSetting(.resolution, id: 1, value: packed + 1))
         XCTAssertTrue(player.sendVideoSetting(.bitrate, id: 1, value: 15_000))
         expect(.result(.bitrate, id: 1, status: 0, value: 15_000))
+        XCTAssertFalse(player.sendVideoSetting(.cursor, id: 7, value: 3))
+        XCTAssertTrue(player.sendVideoSetting(.cursor, id: 7, value: 2))
+        expect(.result(.cursor, id: 7, status: 0, value: 2))
         XCTAssertTrue(player.sendVideoSetting(.resolution, id: 2, value: packed))
         expect(.result(.resolution, id: 2, status: 0, value: packed))
         let resized = Self.makeDecodedFrame(sessionToken: token, width: target.width, height: target.height)

@@ -70,8 +70,8 @@ fn status(err: Failure) -> i32 {
     }
 }
 
-// Settings are selected by the native client. Neither a discovery packet nor
-// arbitrary resolution/bitrate values can override these LAN profiles.
+// Only the native client selects the profile, never the discovery reply.
+// Legacy names keep their original meaning. Custom modes are all-or-nothing.
 struct StreamSettings {
     video: (u32, u32, u32, u32),
     play_local_audio: bool,
@@ -92,8 +92,8 @@ impl Default for StreamSettings {
 
 impl<'de> Deserialize<'de> for StreamSettings {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        // deserialize_map rejects positional arrays. Require both fields when
-        // settings are supplied; only an omitted object uses legacy defaults.
+        // deserialize_map rejects positional arrays. Only an omitted object
+        // uses legacy defaults.
         struct SettingsVisitor;
         impl<'de> serde::de::Visitor<'de> for SettingsVisitor {
             type Value = StreamSettings;
@@ -107,23 +107,61 @@ impl<'de> Deserialize<'de> for StreamSettings {
                 map: M,
             ) -> Result<Self::Value, M::Error> {
                 #[derive(Deserialize)]
-                #[serde(deny_unknown_fields)]
-                struct Fields {
-                    quality: String,
-                    play_local_audio: bool,
+                #[serde(tag = "quality", rename_all = "snake_case", deny_unknown_fields)]
+                enum Fields {
+                    Economy {
+                        play_local_audio: bool,
+                    },
+                    Balanced {
+                        play_local_audio: bool,
+                    },
+                    Clarity {
+                        play_local_audio: bool,
+                    },
+                    Custom {
+                        width: u32,
+                        height: u32,
+                        fps: u32,
+                        bitrate_kbps: u32,
+                        play_local_audio: bool,
+                    },
                 }
 
                 let fields =
                     Fields::deserialize(serde::de::value::MapAccessDeserializer::new(map))?;
-                let video = match fields.quality.as_str() {
-                    "economy" => (1280, 720, 30, 5_000),
-                    "balanced" => StreamSettings::BALANCED,
-                    "clarity" => (1920, 1080, 60, 30_000),
-                    _ => return Err(serde::de::Error::custom("invalid LAN quality")),
+                let (video, play_local_audio) = match fields {
+                    Fields::Economy { play_local_audio } => {
+                        ((1280, 720, 30, 5_000), play_local_audio)
+                    }
+                    Fields::Balanced { play_local_audio } => {
+                        (StreamSettings::BALANCED, play_local_audio)
+                    }
+                    Fields::Clarity { play_local_audio } => {
+                        ((1920, 1080, 60, 30_000), play_local_audio)
+                    }
+                    Fields::Custom {
+                        width,
+                        height,
+                        fps,
+                        bitrate_kbps,
+                        play_local_audio,
+                    } => {
+                        // Match AppleVideoProfile and the host's live mode bounds.
+                        if !(360..=4096).contains(&width)
+                            || !(360..=4096).contains(&height)
+                            || (width | height) & 1 != 0
+                            || width * height > 4096 * 2160
+                            || !(1..=240).contains(&fps)
+                            || !(500..=150_000).contains(&bitrate_kbps)
+                        {
+                            return Err(serde::de::Error::custom("invalid stream profile"));
+                        }
+                        ((width, height, fps, bitrate_kbps), play_local_audio)
+                    }
                 };
                 Ok(StreamSettings {
                     video,
-                    play_local_audio: fields.play_local_audio,
+                    play_local_audio,
                 })
             }
         }

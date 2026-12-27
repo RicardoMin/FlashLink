@@ -17,7 +17,9 @@ public struct AppleLANRecoveryProgress: Equatable, Sendable {
 /// A recovery always reads the saved pairing and obtains new launch parameters.
 struct LANPlaybackTarget: Sendable {
     let host: AppleDiscoveredHost
-    let settings: AppleLANStreamSettings
+    var settings: AppleLANStreamSettings
+    var automaticBitrate = false
+    var fitDisplay = false
     let wan: Bool
     var justPaired = false
     // Sticky only within one run. The next explicit connection starts from

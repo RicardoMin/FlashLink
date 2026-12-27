@@ -15,6 +15,7 @@ public final class AppleLANPlayback: ObservableObject {
     @Published public private(set) var isWAN = false
     @Published public private(set) var isRelay = false
     @Published public private(set) var lastTimeline: PlayerTimelineSnapshot?
+    @Published public private(set) var lastReport: String?
     @Published public private(set) var lastFailure: PlayerFailureCategory?
     @Published public private(set) var timedOut = false
     @Published public private(set) var controlExitWarning: String?
@@ -29,8 +30,19 @@ public final class AppleLANPlayback: ObservableObject {
     /// keep all controls gated until the new desktop has been presented.
     public var desktopReady: Bool { phase == .playing && recovery == nil }
 
+    public var diagnosticReport: String {
+        let video = desktopControls.video
+        return AppleStreamReport(
+            wan: isWAN, relay: isRelay, recoveries: recoveredConnections,
+            timeline: player.currentTimeline ?? lastTimeline, audio: player.audioDiagnostics,
+            window: video.lastWindow, cuts: video.automaticCuts, rises: video.automaticRises,
+            reversals: video.probeReversals
+        ).text
+    }
+
     public let player: AppleStreamPlayer
     public let desktopControls: AppleLANDesktopControls
+    public var onVideoPreferenceChange: (@MainActor (AppleVideoPreferences) -> Void)?
     private let adapter: ApplePlayerSessionAdapter
     private let clock: MonotonicClock
     private var session: AppleClientSession?
@@ -89,7 +101,8 @@ public final class AppleLANPlayback: ObservableObject {
     /// LAN-only, and automatic recovery keeps the original connection mode.
     public func connect(
         to host: AppleDiscoveredHost, pairing: Bool, settings: AppleLANStreamSettings = .init(),
-        wan: Bool = false, justPaired: Bool = false, onFirstFrame: (@MainActor () -> Void)? = nil
+        wan: Bool = false, justPaired: Bool = false, automaticBitrate: Bool = false, fitDisplay: Bool = false,
+        onFirstFrame: (@MainActor () -> Void)? = nil
     ) async throws {
         try Task.checkCancellation()
         try AppleLANConnector.validate(host, pairing: pairing, wan: wan, justPaired: justPaired)
@@ -102,7 +115,8 @@ public final class AppleLANPlayback: ObservableObject {
             confirmationCode = nil
             pairingSaved = false
         }
-        var target = LANPlaybackTarget(host: host, settings: settings, wan: wan, justPaired: justPaired)
+        var target = LANPlaybackTarget(host: host, settings: settings, automaticBitrate: automaticBitrate,
+                                       fitDisplay: fitDisplay, wan: wan, justPaired: justPaired)
         var attempt = generation
         do {
             let launch: AppleLANLaunch
@@ -228,6 +242,8 @@ public final class AppleLANPlayback: ObservableObject {
             controlExitWarning = nil
             userStopped = false
             lastTimeline = nil
+            lastReport = nil
+            desktopControls.video.startSession()
             lastFailure = nil
             timedOut = false
             lastRelease = nil
@@ -249,6 +265,16 @@ public final class AppleLANPlayback: ObservableObject {
         let peer = LANControlTarget(host: target.host, request: session.requestId, attempt: generation)
         desktopControls.activate(peer) { [weak player] kind, id, value in
             player?.sendVideoSetting(kind, id: id, value: value) == true
+        }
+        desktopControls.video.monitor(
+            profile: target.settings.video, automatic: target.automaticBitrate, fitDisplay: target.fitDisplay,
+            sample: { [weak player] in await player?.sampleVideo() },
+            busy: { [weak desktopControls] in desktopControls?.videoBlocked ?? true }
+        ) { [weak self] active, next in
+            self?.target?.settings.video = active.profile
+            self?.target?.automaticBitrate = active.automaticBitrate
+            self?.target?.fitDisplay = active.fitDisplay
+            self?.onVideoPreferenceChange?(next)
         }
     }
 
@@ -444,6 +470,7 @@ public final class AppleLANPlayback: ObservableObject {
     }
 
     private func finishSession() {
+        if lastTimeline != nil { lastReport = diagnosticReport }
         clearRecovery()
         player.setVideoFeedbackHandler(nil)
         desktopControls.end()

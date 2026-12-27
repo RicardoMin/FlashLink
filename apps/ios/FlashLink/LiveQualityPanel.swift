@@ -3,89 +3,79 @@
 import FlashLinkApplePlayer
 import SwiftUI
 
-extension AppleVideoSize {
-    var pixels: String { "\(width) × \(height)" }
-}
-
+@MainActor
 struct LiveQualityPanel: View {
-    let values: [AppleVideoSetting: UInt32]
-    let unsupported: Set<AppleVideoSetting>
-    let resolution: AppleVideoSize?
-    let presented: AppleVideoSize?
-    let checking: Bool
-    let progress: String?
-    let notice: String?
+    @ObservedObject var video: AppleLANVideoControls
     let privateScreen: Bool
-    let loadingDesktop: Bool
-    let desktop: AppleLANDesktop?
-    let matchedVirtualSize: AppleVideoSize?
     let window: AppleVideoSize
-    let setResolution: (AppleVideoSize) -> Void
-    let setFrameRate: (UInt32) -> Void
-    let setBitrate: (UInt32) -> Void
-    let matchVirtual: (AppleVideoSize) -> Void
 
+    @State private var editing = false
     @State private var selectedMode: AppleVideoSize?
     @State private var confirmMatch = false
     @State private var pendingMode: AppleVideoSize?
 
-    private let sizes = [
-        AppleVideoSize(width: 1280, height: 720), AppleVideoSize(width: 1920, height: 1080),
-        AppleVideoSize(width: 2560, height: 1440), AppleVideoSize(width: 1920, height: 1200),
-        AppleVideoSize(width: 1600, height: 1200), AppleVideoSize(width: 2048, height: 1536)
-    ]
+    private func status(_ kind: AppleVideoSetting, _ value: String?) -> String {
+        if let value { return value }
+        if video.unsupported.contains(kind) { return "不支持" }
+        return video.checking ? "读取中" : "未确认"
+    }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            Text("仅本次连接生效，重连后使用设备页偏好。")
-                .font(.footnote).foregroundStyle(.secondary)
-            VStack(spacing: 0) {
-                setting(.resolution, title: "串流分辨率", image: "rectangle.expand.vertical",
-                        value: resolution?.pixels) {
-                    ForEach(sizes, id: \.self) { size in
-                        Button { setResolution(size) } label: {
-                            choice(size.pixels, selected: resolution == size)
-                        }
-                    }
-                }
-                Divider()
-                setting(.frameRate, title: "目标帧率", image: "speedometer",
-                        value: values[.frameRate].map { "\($0) fps" }) {
-                    ForEach([30, 60, 90, 120] as [UInt32], id: \.self) { fps in
-                        Button { setFrameRate(fps) } label: {
-                            choice("\(fps) fps", selected: values[.frameRate] == fps)
-                        }
-                    }
-                }
-                Divider()
-                setting(.bitrate, title: "目标码率", image: "waveform",
-                        value: values[.bitrate].map(bandwidth)) {
-                    ForEach([3, 5, 8, 10, 15, 20, 30, 40, 50, 80] as [UInt32], id: \.self) { mbps in
-                        Button { setBitrate(mbps * 1000) } label: {
-                            choice("\(mbps) Mbps", selected: values[.bitrate] == mbps * 1000)
-                        }
-                    }
+        VStack(alignment: .leading, spacing: 12) {
+            LabeledContent("串流分辨率", value: status(.resolution, video.resolution?.pixels))
+            LabeledContent("目标帧率", value: status(.frameRate, video.values[.frameRate].map { "\($0) FPS" }))
+            LabeledContent("主机目标码率", value: status(.bitrate, video.values[.bitrate].map {
+                AppleVideoPreferences.mbps(Int($0)) + " Mbps"
+            }))
+            if video.automaticBitrate {
+                if video.unsupported.contains(.bitrate) {
+                    Text("主机不支持实时调节，本次保持固定码率。").font(.footnote)
+                } else {
+                    let rate = AppleVideoPreferences.mbps(video.ceilingKbps)
+                    Label("自动调节 · 上限 \(rate) Mbps", systemImage: "waveform.path.ecg")
+                        .font(.footnote).foregroundStyle(.secondary)
                 }
             }
-            .disabled(checking || progress != nil)
-            if let progress {
+            if let sample = video.window {
+                let rate = AppleVideoPreferences.mbps(sample.videoKbps)
+                LabeledContent("实际接收 / 上屏", value: "\(rate) Mbps · \(sample.renderedFPS) FPS")
+                    .font(.footnote).foregroundStyle(.secondary)
+            }
+            if let pending = video.deferred {
+                LabeledContent("下次连接", value: pending.summary)
+                    .font(.footnote).foregroundStyle(.secondary)
+            }
+            Button {
+                video.setEditorVisible(true)
+                editing = true
+            } label: {
+                Label("调整画面", systemImage: "slider.horizontal.3")
+                    .frame(maxWidth: .infinity, minHeight: 32)
+            }
+            .buttonStyle(.borderedProminent)
+            .disabled(video.checking || video.isBusy)
+            .accessibilityIdentifier("live.picture")
+            .sheet(isPresented: $editing, onDismiss: { video.setEditorVisible(false) }) {
+                PictureEditor(video.deferred ?? video.preferred, window: window,
+                              live: true, canApply: video.canApply) { next, deferred in
+                    if deferred { video.saveForNextConnection(next) }
+                    else { video.apply(next) }
+                }
+            }
+            if let progress = video.progress {
                 HStack { ProgressView().controlSize(.small); Text(progress) }.font(.footnote)
-            } else if !checking, let resolution, resolution != presented {
-                Text("正在确认实际画面尺寸，请稍后刷新。").font(.footnote).foregroundStyle(.secondary)
-            } else if let notice {
+            } else if let notice = video.notice {
                 Text(notice).font(.footnote).foregroundStyle(.secondary)
+            } else if !video.checking, let resolution = video.resolution, resolution != video.presented {
+                Text("正在确认实际画面尺寸，请稍后刷新。").font(.footnote).foregroundStyle(.secondary)
             }
             if privateScreen {
                 Divider()
                 virtualOptions
             }
         }
-        .padding(.vertical, 10)
-    }
-
-    private func bandwidth(_ kbps: UInt32) -> String {
-        if kbps.isMultiple(of: 1000) { return "\(kbps / 1000) Mbps" }
-        return "\(kbps) kbps"
+        .font(.subheadline.monospacedDigit())
+        .padding(.vertical, 12)
     }
 
     @ViewBuilder
@@ -93,35 +83,13 @@ struct LiveQualityPanel: View {
         if selected { Label(label, systemImage: "checkmark") } else { Text(label) }
     }
 
-    private func setting<Options: View>(
-        _ kind: AppleVideoSetting, title: String, image: String, value: String?,
-        @ViewBuilder options: () -> Options
-    ) -> some View {
-        Menu(content: options) {
-            HStack {
-                Label(title, systemImage: image).foregroundStyle(.primary)
-                Spacer()
-                if let value {
-                    Text(value).monospacedDigit()
-                    Image(systemName: "chevron.up.chevron.down").font(.caption)
-                } else {
-                    Text(checking ? "读取中" : (unsupported.contains(kind) ? "不支持" : "未确认"))
-                        .foregroundStyle(.secondary)
-                }
-            }
-            .font(.subheadline)
-            .frame(minHeight: 48)
-            .contentShape(Rectangle())
-        }
-        .disabled(value == nil || (kind == .resolution && resolution != presented))
-    }
-
     @ViewBuilder
     private var virtualOptions: some View {
+        let desktop = video.virtualDesktop
         HStack {
             Label("防窥虚拟屏", systemImage: "display").font(.headline)
             Spacer()
-            if loadingDesktop {
+            if video.loadingDesktop {
                 ProgressView().controlSize(.small)
             } else if let desktop {
                 Text(desktop.size.pixels).font(.subheadline).foregroundStyle(.secondary)
@@ -146,8 +114,8 @@ struct LiveQualityPanel: View {
                 .font(.subheadline)
                 .frame(minHeight: 44)
             }
-            .disabled(checking || progress != nil)
-            let matched = selected != nil && selected == matchedVirtualSize
+            .disabled(video.checking || video.isBusy)
+            let matched = selected != nil && selected == video.matchedVirtualSize
             Button {
                 pendingMode = selected
                 confirmMatch = true
@@ -156,11 +124,11 @@ struct LiveQualityPanel: View {
                     .frame(maxWidth: .infinity, minHeight: 30)
             }
             .buttonStyle(.bordered)
-            .disabled(matched || checking || progress != nil || selected == nil ||
-                      resolution == nil || presented != resolution)
+            .disabled(matched || video.checking || video.isBusy || selected == nil ||
+                      video.resolution == nil || video.presented != video.resolution)
             .confirmationDialog("同步串流与虚拟屏？", isPresented: $confirmMatch, titleVisibility: .visible) {
                 if let pendingMode {
-                    Button("同步到 \(pendingMode.pixels)") { matchVirtual(pendingMode) }
+                    Button("同步到 \(pendingMode.pixels)") { video.matchVirtual(pendingMode) }
                 }
                 Button("取消", role: .cancel) {}
             } message: {
@@ -170,29 +138,9 @@ struct LiveQualityPanel: View {
                  ? "已按当前窗口推荐尺寸。同步会调整 Windows 防窥虚拟屏。"
                  : "仅显示电脑支持的尺寸。同步会调整 Windows 防窥虚拟屏。")
                 .font(.footnote).foregroundStyle(.secondary)
-        } else if !loadingDesktop {
+        } else if !video.loadingDesktop {
             Text("电脑未提供可同步的尺寸，请刷新或更新 Windows 端。")
                 .font(.footnote).foregroundStyle(.secondary)
         }
     }
 }
-
-#if DEBUG
-struct LiveQualityPreviews: PreviewProvider {
-    static var previews: some View {
-        let hd = AppleVideoSize(width: 1920, height: 1080)
-        let tablet = AppleVideoSize(width: 2048, height: 1536)
-        LiveQualityPanel(
-            values: [.bitrate: 15000, .frameRate: 60], unsupported: [], resolution: hd, presented: hd,
-            checking: false, progress: nil, notice: nil, privateScreen: true, loadingDesktop: false,
-            desktop: AppleLANDesktop(size: hd, isVirtual: true, modes: [hd, tablet]),
-            matchedVirtualSize: hd, window: tablet,
-            setResolution: { _ in }, setFrameRate: { _ in }, setBitrate: { _ in }, matchVirtual: { _ in }
-        )
-        .frame(width: 330)
-        .padding(18)
-        .previewLayout(.sizeThatFits)
-        .previewDisplayName("iPad · 串流画质")
-    }
-}
-#endif

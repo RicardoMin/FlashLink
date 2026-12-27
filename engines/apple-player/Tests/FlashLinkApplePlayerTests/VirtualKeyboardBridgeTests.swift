@@ -146,3 +146,126 @@ final class VirtualKeyboardBridgeTests: XCTestCase {
         XCTAssertFalse(bridge.inputController.hasHeldInputs)
     }
 }
+
+extension VirtualKeyboardBridgeTests {
+    private func key(_ name: String) throws -> AppleDesktopKey {
+        try XCTUnwrap(AppleDesktopKey.all.first { $0.label == name })
+    }
+
+    func testPCLayoutMatchesAndroidKeyUnitsAndFunctionKeys() {
+        XCTAssertEqual(AppleDesktopKey.all.count, 81)
+        XCTAssertEqual(AppleDesktopKey.rows.map { $0.reduce(0) { $0 + $1.width + $1.gap } },
+                       [16, 16, 16, 16, 15, 16])
+        XCTAssertEqual(AppleDesktopKey.label(for: 0x7B), "F12")
+        XCTAssertEqual(AppleDesktopKey.label(for: 0x2C), "PrtSc")
+        XCTAssertNil(AppleDesktopKey.label(for: 0))
+    }
+
+    @MainActor
+    func testOneShotModifierEndsBeforeNextOverlappingTouchAndDuplicateDownIsCounted() async throws {
+        let (bridge, sent) = makeBridge()
+        let keyboard = AppleDesktopKeyboard(input: bridge.inputController)
+        let control = try key("Ctrl")
+        keyboard.press(control, touch: 1)
+        keyboard.release(touch: 1)
+        XCTAssertEqual(keyboard.latch(control), .once)
+        keyboard.press(try key("C"), touch: 2)
+        keyboard.press(try key("Tab"), touch: 3)
+        keyboard.press(try key("Tab"), touch: 4)
+        keyboard.release(touch: 3)
+        keyboard.release(touch: 2)
+        keyboard.release(touch: 4, cancelled: true)
+        XCTAssertEqual(sent.events, [.down(ctrl, .ctrl), .down(c, .ctrl), .up(ctrl, []), .down(tab, []),
+                                     .up(c, []), .up(tab, [])])
+        XCTAssertFalse(bridge.inputController.hasHeldInputs)
+    }
+
+    @MainActor
+    func testLockedAndHeldModifiersReleaseOnResetAndCancellation() async throws {
+        let (bridge, sent) = makeBridge()
+        let keyboard = AppleDesktopKeyboard(input: bridge.inputController)
+        let control = try key("Ctrl")
+        keyboard.now = { 10 }
+        for _ in 0...1 {
+            keyboard.press(control, touch: 1)
+            keyboard.release(touch: 1)
+        }
+        XCTAssertEqual(keyboard.latch(control), .locked)
+        keyboard.press(try key("C"), touch: 2)
+        keyboard.release(touch: 2)
+        keyboard.press(try key("Shift"), touch: 3)
+        keyboard.press(try key("Tab"), touch: 4)
+        keyboard.release(touch: 3)
+        keyboard.reset()
+        keyboard.release(touch: 4)
+        XCTAssertEqual(sent.events, [.down(ctrl, .ctrl), .down(c, .ctrl), .up(c, .ctrl),
+                                     .down(shift, [.ctrl, .shift]), .down(tab, [.ctrl, .shift]),
+                                     .up(shift, .ctrl), .up(tab, .ctrl), .up(ctrl, [])])
+        keyboard.press(control, touch: 1)
+        keyboard.release(touch: 1, cancelled: true)
+        XCTAssertEqual(keyboard.latch(control), .off)
+        XCTAssertFalse(bridge.inputController.hasHeldInputs)
+    }
+
+    @MainActor
+    func testFnReleaseUsesOriginalAlternateEvenIfFnReleasedFirst() async throws {
+        let (bridge, sent) = makeBridge()
+        let keyboard = AppleDesktopKeyboard(input: bridge.inputController)
+        keyboard.press(try key("Fn"), touch: 1)
+        keyboard.press(try key("Del"), touch: 2)
+        keyboard.release(touch: 1)
+        XCTAssertFalse(keyboard.functionActive)
+        keyboard.release(touch: 2)
+        let insert = RemoteVirtualKey.insert.moonlightKeyCode
+        XCTAssertEqual(sent.events, [.down(insert, []), .up(insert, [])])
+    }
+
+    @MainActor
+    func testVirtualControlsCannotReleaseANewerHardwarePressOrSendBareShortcut() async throws {
+        let (bridge, sent) = makeBridge()
+        let input = bridge.inputController
+        let keyboard = AppleDesktopKeyboard(input: input)
+        keyboard.press(try key("Ctrl"), touch: 1)
+        input.releaseAllInputs()
+        input.handleKey(keyCode: ctrl, pressed: true, modifiers: .ctrl)
+        keyboard.reset()
+        keyboard.press(try key("Ctrl"), touch: 2)
+        keyboard.press(try key("C"), touch: 3)
+        keyboard.reset()
+        XCTAssertEqual(sent.events, [.down(ctrl, .ctrl), .up(ctrl, []), .down(ctrl, .ctrl)])
+        XCTAssertTrue(input.isKeyPressed(ctrl))
+        input.releaseAllInputs()
+    }
+
+    @MainActor
+    func testPinnedKeysShareModifierAndUnwindFailedPress() async throws {
+        let (bridge, sent) = makeBridge(rejecting: [enter])
+        let shortcuts = AppleShortcutController(input: bridge.inputController)
+        let copy = try XCTUnwrap(AppleShortcut(vk: 0x43, modifiers: .ctrl))
+        let next = try XCTUnwrap(AppleShortcut(vk: 0x09, modifiers: .ctrl))
+        let denied = try XCTUnwrap(AppleShortcut(vk: 0x0D, modifiers: [.ctrl, .shift]))
+        XCTAssertTrue(shortcuts.press(copy))
+        XCTAssertTrue(shortcuts.press(next))
+        XCTAssertFalse(shortcuts.press(denied))
+        shortcuts.release(copy)
+        shortcuts.release(next)
+        shortcuts.reset()
+        XCTAssertEqual(sent.events, [.down(ctrl, .ctrl), .down(c, .ctrl), .down(tab, .ctrl),
+                                     .down(shift, [.ctrl, .shift]), .down(enter, [.ctrl, .shift]),
+                                     .up(shift, .ctrl), .up(c, .ctrl), .up(tab, .ctrl), .up(ctrl, [])])
+        XCTAssertFalse(bridge.inputController.hasHeldInputs)
+    }
+
+    func testShortcutStoreBoundsAndDeduplication() throws {
+        XCTAssertNil(AppleShortcut(vk: 0))
+        XCTAssertNil(AppleShortcut(vk: 0xA2, modifiers: .ctrl))
+        let letters = (0x41...0x5A).compactMap { AppleShortcut(vk: UInt16($0), pinned: true) }
+        var bad = letters[0]
+        bad.x = -1
+        let saved = AppleShortcut.load(try JSONEncoder().encode([bad] + letters + letters))
+        XCTAssertEqual(saved.count, 24)
+        XCTAssertEqual(saved.filter(\.pinned).count, 12)
+        XCTAssertEqual(AppleShortcut.load(try JSONEncoder().encode([letters[0], letters[0]])).count, 1)
+        XCTAssertEqual(AppleShortcut.load(try JSONEncoder().encode([AppleShortcut]())).count, 0)
+    }
+}

@@ -3,6 +3,7 @@
 import FlashLinkApplePlayer
 import Foundation
 import SwiftUI
+import UniformTypeIdentifiers
 
 @MainActor
 struct StreamView: View {
@@ -10,8 +11,14 @@ struct StreamView: View {
     let presenter: AVSampleBufferDisplayLayerPresenter
 
     @ObservedObject private var desktop: AppleLANDesktopControls
-    private enum Page { case input, desktop, quality }
+    private enum Page: String {
+        case input = "控制中心", desktop = "显示器与防窥", quality = "画面设置"
+        case gamepad = "虚拟操控", sound = "声音"
+        case shortcuts = "组合键", options = "操作设置", diagnostics = "串流诊断"
+    }
+    @StateObject private var shortcuts: StreamShortcuts
     @ObservedObject private var video: AppleLANVideoControls
+    @ObservedObject private var cursor: AppleCursorControls
     @State private var page = Page.input
     @State private var windowSize: CGSize = .zero
     @Environment(\.displayScale) private var displayScale
@@ -22,23 +29,38 @@ struct StreamView: View {
         self.presenter = presenter
         desktop = playback.desktopControls
         video = playback.desktopControls.video
+        cursor = playback.desktopControls.video.cursor
+        _pad = State(initialValue: AppleGamepad(input: playback.player.inputController))
+        _shortcuts = StateObject(wrappedValue: StreamShortcuts(input: playback.player.inputController))
     }
 
     @Environment(\.scenePhase) private var scenePhase
     @AppStorage("flashlink.mobile.pointerMode") private var mode = ApplePointerInteractionMode.directTouch
+    @AppStorage("flashlink.mobile.directCursor") private var directCursor = true
     @AppStorage("flashlink.mobile.trackpadSensitivityTenths") private var speed = 10
     @AppStorage("flashlink.mobile.hardwareKeyboard") private var forwardHardwareKeyboard = true
     @State private var controlsOpen = false
-    @State private var showDiagnostics = false
+    @AppStorage("flashlink.mobile.streamHUD") private var showHUD = false
+    @AppStorage("flashlink.mobile.orb.opacity") private var idleOpacity = 0.46
+    @AppStorage("flashlink.mobile.overlay.haptics") private var overlayHaptics = true
+    @State private var pcKeyboard = false
+    @State private var arranging = false
+    @State private var arrangingPad = false
+    @State private var pad: AppleGamepad
+    @AppStorage("flashlink.mobile.pad.mode") private var padMode = ApplePadMode.off
+    @AppStorage("flashlink.mobile.pad.physical") private var physicalPad = true
+    @AppStorage("flashlink.mobile.pad.opacity") private var padOpacity = 0.76
+    @AppStorage("flashlink.mobile.pad.scale") private var padScale = 1.0
+    @AppStorage("flashlink.mobile.pad.deadZone") private var deadZone = 0.14
     @State private var keyboardVisible = false
     @State private var keyboardHeight: CGFloat = 0
     @State private var resetTrigger = 0
     @State private var muted = false
-    @State private var rightEdge = false
-    @State private var heightFraction: CGFloat = 0.35
+    @AppStorage("flashlink.mobile.playbackVolume") private var volume = 1.0
+    @AppStorage("flashlink.mobile.lan.computerAudio") private var computerAudio = true
 
     private var allowsInput: Bool {
-        playback.desktopReady && scenePhase == .active && !controlsOpen && !desktop.isLeaving
+        playback.desktopReady && scenePhase == .active && !controlsOpen && !arranging && !arrangingPad && !desktop.isLeaving
             && desktop.switchingDisplay == nil && !desktop.changingPrivacy && !video.resizing
     }
 
@@ -89,9 +111,7 @@ struct StreamView: View {
                     .accessibilityHidden(true)
                 controls
             } else {
-                StreamControlButton(rightEdge: $rightEdge, heightFraction: $heightFraction) {
-                    openControls()
-                }
+                streamOverlays
                 if let warning = desktop.warning {
                     Button { openControls(showDesktop: true) } label: {
                         Label(warning, systemImage: "exclamationmark.triangle.fill")
@@ -127,9 +147,21 @@ struct StreamView: View {
                 .onAppear { windowSize = geometry.size }
                 .onChange(of: geometry.size) { windowSize = $0 }
         })
+        .onAppear {
+            updateCursor()
+            playback.player.setAudioVolume(Float(volume))
+        }
+        .onChange(of: volume) { playback.player.setAudioVolume(Float($0)) }
+        .onChange(of: mode) { _ in updateCursor() }
+        .onChange(of: directCursor) { _ in updateCursor() }
+        .onDisappear { pad.disconnect() }
+        .onChange(of: keyboardVisible) { shown in
+            if shown { pcKeyboard = false }
+        }
         .onChange(of: page) { next in
             desktop.setPanelVisible(next == .desktop)
             video.setPanelVisible(next == .quality)
+            if next == .options { cursor.refresh() }
         }
         .onChange(of: video.viewportRevision) { _ in resetTrigger &+= 1 }
         .onChange(of: desktop.viewportRevision) { _ in resetTrigger &+= 1 }
@@ -139,6 +171,56 @@ struct StreamView: View {
         .onChange(of: playback.desktopReady) { ready in
             if !ready { suspendInput() }
         }
+    }
+
+    private func updateCursor() {
+        cursor.update(directVisible: directCursor, trackpad: mode == .trackpad)
+    }
+
+    private var padInset: CGFloat {
+        guard padMode == .gamepad && !pcKeyboard else { return 0 }
+        // Keep the orb and pinned keys clear of the shoulder and face buttons.
+        return min(windowSize.width * 0.30, min(185, windowSize.height * 0.36 + 22))
+    }
+
+    @ViewBuilder
+    private var streamOverlays: some View {
+        if arranging || arrangingPad {
+            Color.black.opacity(0.42).ignoresSafeArea()
+            if arrangingPad { padOverlay }
+            else { PinnedShortcuts(shortcuts: shortcuts, arranging: true).padding(.horizontal, padInset) }
+            Button("完成调整") { arranging = false; arrangingPad = false }
+                .buttonStyle(.borderedProminent).buttonBorderShape(.capsule)
+                .frame(maxHeight: .infinity, alignment: arrangingPad ? .center : .bottom).padding(.bottom, 6)
+        } else {
+            if allowsInput && !keyboardVisible {
+                GameControllerBridge(pad: pad, mode: pcKeyboard ? .off : padMode,
+                                     physicalEnabled: physicalPad, deadZone: deadZone)
+                    .frame(width: 1, height: 1).allowsHitTesting(false)
+                if pcKeyboard {
+                    DesktopKeyboardView(input: playback.player.inputController, useIME: {
+                        pcKeyboard = false
+                        keyboardVisible = true
+                    }, hide: { pcKeyboard = false })
+                } else {
+                    if padMode != .off { padOverlay }
+                    if shortcuts.pinnedCount > 0 {
+                        PinnedShortcuts(shortcuts: shortcuts, arranging: false).padding(.horizontal, padInset)
+                    }
+                }
+            }
+            if showHUD, desktop.warning == nil, !keyboardVisible, let window = video.window {
+                StreamStatusHUD(window: window)
+            }
+            StreamControlButton { openControls() }
+                .padding(.horizontal, padInset)
+                .padding(.bottom, pcKeyboard ? min(400, windowSize.height * 0.68 + 8) : 0)
+        }
+    }
+
+    private var padOverlay: some View {
+        VirtualGamepad(pad: pad, mode: padMode, scale: padScale, opacity: padOpacity,
+                       deadZone: deadZone, haptics: overlayHaptics, arranging: arrangingPad)
     }
 
     private var waitingOverlay: some View {
@@ -176,25 +258,25 @@ struct StreamView: View {
                         Image(systemName: "chevron.left").frame(width: 44, height: 44)
                     }
                     .accessibilityLabel("返回串流控制")
-                    Text(page == .desktop ? "显示器与防窥" : "串流画质").font(.headline)
+                    Text(page.rawValue).font(.headline)
                     Spacer()
-                    Button {
-                        if page == .desktop { desktop.refresh() } else { video.refresh() }
-                    } label: {
-                        Image(systemName: "arrow.clockwise").frame(width: 44, height: 44)
+                    if page == .desktop || page == .quality {
+                        Button {
+                            if page == .desktop { desktop.refresh() } else { video.refresh() }
+                        } label: {
+                            Image(systemName: "arrow.clockwise").frame(width: 44, height: 44)
+                        }
+                        .accessibilityLabel("刷新" + page.rawValue)
+                        .disabled(desktop.changingPrivacy || desktop.switchingDisplay != nil ||
+                                  video.isBusy || video.checking || video.loadingDesktop)
                     }
-                    .accessibilityLabel(page == .desktop ? "刷新显示器和防窥状态" : "刷新串流画质")
-                    .disabled(desktop.changingPrivacy || desktop.switchingDisplay != nil ||
-                              video.isBusy || video.checking || video.loadingDesktop)
                 } else {
                     Image("FlashLinkMark").resizable().scaledToFit()
                         .frame(width: 23, height: 23).accessibilityHidden(true)
-                    Text("串流控制").font(.headline)
+                    Text("控制中心").font(.headline)
                     Spacer()
-                    if playback.isWAN {
-                        Label(playback.isRelay ? "个人中继" : "跨网直连", systemImage: "globe")
-                            .font(.caption.weight(.medium)).foregroundStyle(.secondary)
-                    }
+                    Label(path, systemImage: playback.isWAN ? "globe" : "wifi")
+                        .font(.caption.weight(.medium)).foregroundStyle(.secondary)
                 }
                 Button(action: closeControls) {
                     Image(systemName: "xmark.circle.fill")
@@ -225,8 +307,30 @@ struct StreamView: View {
                         notice: desktop.displayNotice, changePrivacy: desktop.setPrivacy,
                         acknowledge: desktop.acknowledgePrivacyOff, select: desktop.selectDisplay
                     )
-                } else {
+                } else if page == .gamepad {
+                    GamepadPanel(mode: $padMode, scale: $padScale, opacity: $padOpacity, deadZone: $deadZone,
+                                 physical: $physicalPad, haptics: $overlayHaptics, arrange: {
+                        pcKeyboard = false
+                        arrangingPad = true
+                        closeControls()
+                    }, close: {
+                        pcKeyboard = false
+                        closeControls()
+                    })
+                } else if page == .shortcuts {
+                    ShortcutPanel(shortcuts: shortcuts, arrange: {
+                        closeControls()
+                        pcKeyboard = false
+                        arranging = true
+                    }, close: closeControls)
+                } else if page == .options {
                     inputOptions
+                } else if page == .sound {
+                    soundOptions
+                } else if page == .diagnostics {
+                    TimelineView(.periodic(from: .now, by: 1)) { _ in diagnostics }.padding(.vertical, 12)
+                } else {
+                    dashboard
                 }
             }
 
@@ -235,7 +339,7 @@ struct StreamView: View {
         }
         .padding(.horizontal, 18)
         .padding(.top, 6)
-        .frame(maxWidth: 366, maxHeight: panelHeight)
+        .frame(maxWidth: page == .input ? 550 : 430, maxHeight: panelHeight)
         .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 22, style: .continuous))
         .padding(12)
         .accessibilityAddTraits(.isModal)
@@ -243,22 +347,18 @@ struct StreamView: View {
 
     private var qualityPanel: some View {
         LiveQualityPanel(
-            values: video.values, unsupported: video.unsupported, resolution: video.resolution,
-            presented: video.presented, checking: video.checking, progress: video.progress,
-            notice: video.notice, privateScreen: desktop.canRestoreOnExit,
-            loadingDesktop: video.loadingDesktop, desktop: video.virtualDesktop,
-            matchedVirtualSize: video.matchedVirtualSize,
+            video: video, privateScreen: desktop.canRestoreOnExit,
             window: AppleVideoSize(width: Int(windowSize.width * displayScale),
-                                   height: Int(windowSize.height * displayScale)),
-            setResolution: video.setResolution, setFrameRate: video.setFrameRate,
-            setBitrate: video.setBitrate, matchVirtual: video.matchVirtual
+                                   height: Int(windowSize.height * displayScale))
         )
     }
 
     private var panelHeight: CGFloat {
         if page == .desktop { return 445 }
-        if page == .quality { return desktop.canRestoreOnExit ? 590 : 375 }
-        return showDiagnostics ? 686 : (mode == .trackpad ? 562 : 472)
+        if page == .sound { return 346 }
+        if page == .quality { return desktop.canRestoreOnExit ? 615 : 382 }
+        if page == .input { return windowSize.width < 520 ? 430 : 350 }
+        return 525
     }
 
     private var exitButton: some View {
@@ -280,6 +380,76 @@ struct StreamView: View {
         }
     }
 
+    private var path: String { playback.isWAN ? (playback.isRelay ? "个人中继" : "跨网直连") : "局域网" }
+
+    private func tile(_ name: String, _ symbol: String, active: Bool = false,
+                      action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            VStack(spacing: 6) {
+                Image(systemName: symbol).font(.system(size: 20, weight: .medium))
+                    .frame(height: 24).accessibilityHidden(true)
+                Text(name).font(.subheadline.weight(.medium)).minimumScaleFactor(0.72).lineLimit(1)
+            }
+            .foregroundStyle(active ? Color.white : Color.primary)
+            .frame(maxWidth: .infinity, minHeight: 70)
+            .background(active ? Color.flashAction : Color.primary.opacity(0.07),
+                        in: RoundedRectangle(cornerRadius: 15, style: .continuous))
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityAddTraits(active ? .isSelected : [])
+    }
+
+    private var dashboard: some View {
+        let count = windowSize.width < 520 ? 3 : 4
+        return LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 9), count: count), spacing: 9) {
+            tile("画面设置", "slider.horizontal.3") { page = .quality }
+                .disabled(desktop.changingPrivacy || desktop.switchingDisplay != nil || desktop.privacy == .preparing)
+            tile("虚拟键盘", "keyboard", active: pcKeyboard) {
+                pcKeyboard.toggle()
+                closeControls()
+            }
+            tile("输入文字", "character.cursor.ibeam") {
+                pcKeyboard = false
+                closeControls()
+                keyboardVisible = true
+            }
+            tile("组合键", "command") { page = .shortcuts }
+            tile("显示与防窥", "display.2", active: desktop.canRestoreOnExit) { page = .desktop }
+                .disabled(video.isBusy)
+            tile(mode == .trackpad ? "触控板" : "直接触控", mode == .trackpad ? "rectangle.and.hand.point.up.left" : "hand.tap") {
+                mode = mode == .trackpad ? .directTouch : .trackpad
+            }
+            tile("复位视图", "arrow.up.left.and.arrow.down.right") {
+                resetTrigger &+= 1
+                closeControls()
+            }
+            tile("声音", muted || volume == 0 ? "speaker.slash.fill" : "speaker.wave.2", active: muted) { page = .sound }
+            tile("虚拟操控", "gamecontroller", active: padMode != .off) { page = .gamepad }
+            tile("串流状态", "speedometer", active: showHUD) { showHUD.toggle() }
+            tile("操作设置", "gearshape") { page = .options }
+            tile("串流诊断", "waveform.path.ecg") { page = .diagnostics }
+        }
+        .padding(.vertical, 8)
+    }
+
+    private var soundOptions: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Toggle("本机静音", isOn: Binding(get: { muted }, set: { value in
+                muted = value
+                playback.player.setAudioMuted(value)
+            }))
+            LabeledContent("本机串流音量", value: volume.formatted(.percent.precision(.fractionLength(0))))
+            Slider(value: $volume, in: 0...1, step: 0.01)
+                .accessibilityLabel("本机串流音量")
+                .disabled(muted)
+            Divider()
+            Toggle("电脑同时播放声音", isOn: $computerAudio)
+            Text("下次建立新串流时生效。已有其他串流时，电脑可能保留原设置。")
+                .font(.footnote).foregroundStyle(.secondary)
+        }.padding(.vertical, 8)
+    }
+
     private var inputOptions: some View {
         VStack(spacing: 14) {
             Picker("触控模式", selection: $mode) {
@@ -287,75 +457,28 @@ struct StreamView: View {
                 Text("触控板").tag(ApplePointerInteractionMode.trackpad)
             }
             .pickerStyle(.segmented)
-
             if mode == .trackpad {
                 trackpadSpeed
-            }
-
-            HStack(spacing: 10) {
-                Button {
-                    closeControls()
-                    keyboardVisible = true
-                } label: {
-                    Label("输入文字", systemImage: "keyboard")
-                        .frame(maxWidth: .infinity, minHeight: 30)
-                }
-                Button {
-                    resetTrigger &+= 1
-                    closeControls()
-                } label: {
-                    Label("复位视图", systemImage: "arrow.up.left.and.arrow.down.right")
-                        .frame(maxWidth: .infinity, minHeight: 30)
+            } else {
+                Toggle("直接触控时显示电脑光标", isOn: $directCursor)
+                    .disabled(cursor.unsupported || cursor.checking || cursor.visible == nil)
+                if cursor.unsupported {
+                    Text("电脑端不支持控制光标。").font(.footnote).foregroundStyle(.secondary)
+                } else if cursor.failed {
+                    Button("未能确认光标状态，点此重试") { cursor.refresh() }.font(.footnote)
                 }
             }
-            .font(.subheadline)
-            .buttonStyle(.bordered)
-            Button { page = .quality } label: {
-                HStack {
-                    Label("串流画质", systemImage: "slider.horizontal.3")
-                    Spacer()
-                    if let size = video.presented {
-                        Text(size.pixels).font(.subheadline).foregroundStyle(.secondary)
-                    }
-                    Image(systemName: "chevron.right").font(.footnote).foregroundStyle(.secondary)
-                }
-                .frame(minHeight: 44)
-                .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            .disabled(desktop.changingPrivacy || desktop.switchingDisplay != nil || desktop.privacy == .preparing)
-            Button { page = .desktop } label: {
-                HStack {
-                    Label("显示器与防窥", systemImage: "display.2")
-                    Spacer()
-                    Text(desktop.privacy.label(connected: desktop.hasHeartbeat))
-                        .font(.subheadline)
-                        .foregroundStyle(.secondary)
-                    Image(systemName: "chevron.right").font(.footnote).foregroundStyle(.secondary)
-                }
-                .frame(minHeight: 44)
-                .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            .disabled(video.isBusy)
             Toggle("外接键盘控制电脑", isOn: $forwardHardwareKeyboard)
-            // Apply the change even if a disconnect removes the menu this turn.
-            Toggle("仅本机静音", isOn: Binding(
-                get: { muted },
-                set: { value in
-                    playback.player.setAudioMuted(value)
-                    muted = value
-                }
-            ))
+            Toggle("虚拟按键触感", isOn: $overlayHaptics)
+            Toggle("顶部显示帧率和网络延迟", isOn: $showHUD)
             Divider()
-            DisclosureGroup("串流诊断", isExpanded: $showDiagnostics) {
-                TimelineView(.periodic(from: .now, by: 1)) { _ in
-                    diagnostics
-                }
-                .padding(.top, 10)
-            }
+            LabeledContent("悬浮球闲置不透明度", value: "\(Int(idleOpacity * 100))%")
+            Slider(value: $idleOpacity, in: 0.25...1, step: 0.05)
+                .accessibilityLabel("悬浮球闲置不透明度")
+            Text("虚拟键盘支持多指同时按住。轻点修饰键后按下一个键，双击锁定，再点解除。Fn 可切换箭头和导航键。")
+                .font(.footnote).foregroundStyle(.secondary)
         }
-        .padding(.vertical, 8)
+        .padding(.vertical, 10)
     }
 
     private var trackpadSpeed: some View {
@@ -384,8 +507,20 @@ struct StreamView: View {
     private var diagnostics: some View {
         let audio = playback.player.audioDiagnostics
         return VStack(spacing: 8) {
+            CopyStreamReport { playback.diagnosticReport }
             LabeledContent("连接方式", value: playback.isWAN
                            ? (playback.isRelay ? "个人中继 · QUIC" : "跨网直连 · QUIC") : "局域网")
+            if let window = video.window {
+                LabeledContent("接收 / 上屏", value: "\(window.receivedFPS) / \(window.renderedFPS) FPS")
+                LabeledContent("视频流量", value: AppleVideoPreferences.mbps(window.videoKbps) + " Mbps")
+                LabeledContent("控制通道延迟", value: window.rttMs.map { "\($0) ms" } ?? "—")
+                LabeledContent("当前窗口缺帧", value: "\(window.missing)")
+                if let decode = window.averageDecodeMs {
+                    LabeledContent("平均解码", value: String(format: "%.1f ms", decode))
+                }
+                LabeledContent("自动降档 / 回升 / 回退",
+                               value: "\(video.automaticCuts) / \(video.automaticRises) / \(video.probeReversals)")
+            }
             if let timeline = playback.player.currentTimeline {
                 StreamMetrics(timeline: timeline)
             }
@@ -409,57 +544,51 @@ struct StreamView: View {
         page = .input
         confirmExit = false
         controlsOpen = false
-        showDiagnostics = false
     }
 
     private func suspendInput() {
+        pcKeyboard = false
+        arranging = false
+        arrangingPad = false
+        pad.suspend()
         keyboardVisible = false
         closeControls()
         playback.player.handleFocusLost()
     }
 }
 
-/// Store the vertical position as a fraction so the button stays reachable after resizing an iPad window.
-private struct StreamControlButton: View {
-    @Binding var rightEdge: Bool
-    @Binding var heightFraction: CGFloat
-    let action: () -> Void
-    @GestureState private var drag: CGPoint? = nil
+struct CopyStreamReport: View {
+    let report: () -> String
+    @State private var copied = false
 
     var body: some View {
-        GeometryReader { proxy in
-            let inset: CGFloat = 30
-            let travel = max(1, proxy.size.height - 2 * inset)
-            let right = max(inset, proxy.size.width - inset)
-            let x = rightEdge ? right : inset
-            let y = inset + travel * heightFraction
-            Button(action: action) {
-                Image("FlashLinkMark").resizable().scaledToFit()
-                    .frame(width: 26, height: 26)
-                    .frame(width: 44, height: 44)
-                    .background(.regularMaterial, in: Circle())
-                    .overlay(Circle().stroke(.white.opacity(0.25), lineWidth: 1))
-                    .shadow(color: .black.opacity(0.2), radius: 4, y: 2)
-            }
-            .buttonStyle(.plain)
-            .accessibilityLabel("串流控制")
-            .accessibilityHint("轻点打开控制面板，拖动可调整位置")
-            // Limit the drag recognizer to the button, before position expands the layout.
-            .contentShape(Circle())
-            .highPriorityGesture(
-                DragGesture(minimumDistance: 8, coordinateSpace: .named("streamControls"))
-                    .updating($drag) { value, location, _ in location = value.location }
-                    .onEnded { value in
-                        rightEdge = value.location.x > proxy.size.width / 2
-                        heightFraction = min(1, max(0, (value.location.y - inset) / travel))
-                    }
-            )
-            .position(
-                x: min(right, max(inset, drag?.x ?? x)),
-                y: min(inset + travel, max(inset, drag?.y ?? y))
-            )
+        Button {
+            UIPasteboard.general.setItems([[UTType.utf8PlainText.identifier: report()]], options: [.localOnly: true])
+            copied = true
+        } label: {
+            Label(copied ? "已复制诊断摘要" : "复制诊断摘要", systemImage: copied ? "checkmark" : "doc.on.doc")
+                .frame(minHeight: 34)
         }
-        .coordinateSpace(name: "streamControls")
+        .buttonStyle(.bordered)
+        .accessibilityHint("仅将连接类型和性能统计复制到本机")
+    }
+}
+
+private struct StreamStatusHUD: View {
+    let window: AppleVideoWindow
+
+    var body: some View {
+        HStack(spacing: 12) {
+            Label("\(window.renderedFPS) FPS", systemImage: "play.rectangle")
+            Label(window.rttMs.map { "\($0) ms" } ?? "— ms", systemImage: "waveform.path.ecg")
+        }
+        .font(.caption.monospacedDigit().weight(.semibold))
+        .padding(.horizontal, 12).padding(.vertical, 6)
+        .foregroundStyle(.white)
+        .background(.black.opacity(0.66), in: Capsule())
+        .padding(.top, 5)
+        .frame(maxHeight: .infinity, alignment: .top)
+        .allowsHitTesting(false)
     }
 }
 

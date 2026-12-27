@@ -461,26 +461,36 @@ struct OperationGuide: View {
                 Section("触控板") {
                     Label("单指移动光标，轻点左键，双指轻点右键。", systemImage: "cursorarrow")
                     Label("长按后移动手指，或用三指一起滑动来拖动窗口。", systemImage: "hand.point.up.left")
-                    Label("点浮动闪电调整指针速度，点回转箭头恢复到 1.0×。", systemImage: "slider.horizontal.3")
+                    Label("从控制中心打开「操作设置」调整指针速度，点回转箭头恢复到 1.0×。", systemImage: "slider.horizontal.3")
                 }
                 Section("画面和输入") {
                     Label("双指捏合缩放。双指滑动可以滚动，放大后改为平移画面。", systemImage: "arrow.up.left.and.arrow.down.right")
-                    Label("轻点浮动闪电切换触控模式或复位视图。拖动闪电可调整位置。", systemImage: "bolt")
+                    Label("拖动悬浮球可以调整位置。轻点打开控制中心，切换触控模式或复位视图。", systemImage: "bolt")
+                    Text("在「操作设置」里可调整悬浮球闲置时的不透明度和直接触控时的电脑光标。触控板模式会请求显示光标。")
                     Label("连接鼠标或触控板后，可用指针移动、点击、右键、拖动和滚动。", systemImage: "computermouse")
                 }
-                Section("串流画质") {
-                    Label("点浮动闪电打开「串流画质」，按电脑支持情况分别调整分辨率、帧率和码率。重新连接会使用设备页偏好。", systemImage: "slider.horizontal.3")
+                Section("画面和声音") {
+                    Label("在设备页或控制中心打开「画面设置」。分辨率、帧率和目标码率可分别设置。串流中手动调整的项目经电脑确认后会保存。", systemImage: "slider.horizontal.3")
+                    Text("开启「自动调节码率」后，画质档位或自定义码率就是上限。网络拥堵时会降低码率，恢复后逐步回升。")
                     Text("开启防窥后，可以选择电脑支持的尺寸，同步串流与虚拟屏。只有你一人观看时才能修改虚拟屏。")
+                    Label("打开「声音」可立即静音或调整本机播放音量。电脑同时播放声音的设置在下一次新建串流时生效。", systemImage: "speaker.wave.2")
+                    Text("开启「串流状态」查看帧率和延迟。在「串流诊断」和设备页的「上次串流」中可复制连接类型和性能统计。")
                 }
                 Section("显示器与防窥") {
-                    Label("点浮动闪电，选择「显示器与防窥」。轻点其他显示器，等对勾移动后再操作。", systemImage: "display.2")
+                    Label("在控制中心选择「显示与防窥」。轻点其他显示器，等对勾移动后再操作。", systemImage: "display.2")
                     Text("在 Windows 端准备好防窥组件后即可开启。请等到「已开启」再处理敏感内容。防窥期间不能切换实体显示器。")
                     Text("退出时可请求锁定电脑，或选择恢复实体屏。只有最后一位观看者离开时才生效。")
                 }
                 Section("键盘和中文输入") {
-                    Label("三指轻点可切换文字输入。也可点浮动闪电，选择「输入文字」，用本机输入法选字。", systemImage: "keyboard")
+                    Label("打开「虚拟键盘」发送电脑按键。可以同时按住多个键，也可以先点 Ctrl 再点 C。双击修饰键锁定，再点解除。", systemImage: "keyboard")
+                    Text("拖动键盘顶部横条调整位置。Fn 可切换到导航键。常用按键可从「组合键」固定到画面。")
+                    Text("三指轻点可切换文字输入。也可以点「输入文字」或虚拟键盘上的「文字」，用本机输入法选字。")
                     Text("外接键盘默认控制电脑。⌘ 对应 Win，⌥ 对应 Alt，Ctrl 对应 Ctrl。系统保留的快捷键可能由本机处理。")
-                    Text("文字输入期间，外接键盘用于本机输入法。结束输入后恢复按键控制。可在串流控制中关闭外接键盘转发。")
+                    Text("文字输入期间，外接键盘用于本机输入法。结束输入后恢复按键控制。可在「操作设置」中关闭外接键盘转发。")
+                }
+                Section("虚拟操控") {
+                    Label("用 WASD 或方向键轮盘控制移动，也可以选择手柄布局。点「调整位置」拖动按键组，点「完成调整」继续操作。", systemImage: "gamecontroller")
+                    Text("屏幕手柄和一只外接扩展型手柄共用玩家 1。需要 Windows 端开启手柄转发并安装虚拟手柄驱动。")
                 }
                 Section("连接电脑") {
                     Text("点加号自动查找附近电脑。Windows 端需要支持附近发现并使用专用网络。找不到时，选「手动输入」填写电脑的 IPv4 地址。")

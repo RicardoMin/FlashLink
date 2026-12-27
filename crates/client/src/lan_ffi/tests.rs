@@ -524,6 +524,38 @@ fn wan_validation_and_launch_require_explicit_compatible_settings() {
 }
 
 #[test]
+fn custom_video_requires_a_complete_bounded_profile() {
+    let mode = json!({"quality":"custom", "width":3840, "height":2160, "fps":120,
+                      "bitrate_kbps":150000, "play_local_audio":false});
+    let parse = |v| serde_json::from_value::<StreamSettings>(v);
+    assert_eq!(
+        parse(mode.clone()).unwrap().video,
+        (3840, 2160, 120, 150000)
+    );
+    for key in ["width", "height", "fps", "bitrate_kbps", "play_local_audio"] {
+        let mut bad = mode.clone();
+        bad.as_object_mut().unwrap().remove(key);
+        assert!(parse(bad).is_err());
+    }
+    for (key, value) in [
+        ("quality", json!("balanced")),
+        ("width", json!(u32::MAX)),
+        ("width", json!(385)),
+        ("height", json!(3000)),
+        ("height", json!(358)),
+        ("fps", json!(0)),
+        ("fps", json!(241)),
+        ("bitrate_kbps", json!(499)),
+        ("bitrate_kbps", json!(150001)),
+        ("other", json!(true)),
+    ] {
+        let mut bad = mode.clone();
+        bad[key] = value;
+        assert!(parse(bad).is_err());
+    }
+}
+
+#[test]
 fn lan_pairing_denial_and_verified_desktop_launch_or_resume() {
     let mut identity = vec![0; 16_384];
     let n = unsafe { fl_client_lan_identity(identity.as_mut_ptr(), identity.len()) };
@@ -714,10 +746,17 @@ fn lan_pairing_denial_and_verified_desktop_launch_or_resume() {
         (Some("economy"), false, 1280, 720, 30, 5_000),
         (Some("balanced"), false, 1920, 1080, 60, 15_000),
         (Some("clarity"), true, 1920, 1080, 60, 30_000),
+        (Some("custom"), false, 2560, 1600, 120, 42_125),
     ] {
         let mut target = input.clone();
         if let Some(quality) = quality {
             target["settings"] = json!({"quality":quality, "play_local_audio":audio});
+            if quality == "custom" {
+                target["settings"]["width"] = json!(width);
+                target["settings"]["height"] = json!(height);
+                target["settings"]["fps"] = json!(fps);
+                target["settings"]["bitrate_kbps"] = json!(bitrate);
+            }
         }
         let req = unsafe { fl_client_begin(ADDRESS.as_ptr(), ADDRESS.len()) };
         assert!(req > 0);

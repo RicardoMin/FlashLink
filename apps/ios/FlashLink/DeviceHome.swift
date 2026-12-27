@@ -14,10 +14,14 @@ struct DeviceHome: View {
     let loading: Bool
     let feedback: String?
     let previous: PlayerTimelineSnapshot?
+    let report: String?
     let release: PlayerResourceDiagnostics?
     let outcome: String?
     @Binding var selection: String?
-    @Binding var settings: AppleLANStreamSettings
+    @Binding var picture: AppleVideoPreferences
+    let window: AppleVideoSize
+    @Binding var computerAudio: Bool
+    @State private var editingPicture = false
     let add: () -> Void
     let addWAN: () -> Void
     let connect: (AppleDiscoveredHost) -> Void
@@ -297,21 +301,24 @@ struct DeviceHome: View {
 
     private var preferences: some View {
         VStack(alignment: .leading, spacing: 14) {
-            HStack {
-                Label("串流画质", systemImage: "slider.horizontal.3").font(.headline)
-                Spacer(minLength: 4)
-                Text("下次连接生效").font(.caption).foregroundStyle(.secondary)
+            Button { editingPicture = true } label: {
+                HStack {
+                    VStack(alignment: .leading, spacing: 8) {
+                        Label("画面设置", systemImage: "slider.horizontal.3").font(.headline)
+                        Text(picture.resolved(in: window).summary)
+                            .font(.subheadline.monospacedDigit()).foregroundStyle(.secondary)
+                            .multilineTextAlignment(.leading)
+                    }
+                    Spacer()
+                    Image(systemName: "chevron.right").font(.footnote).foregroundStyle(.secondary)
+                }.frame(minHeight: 44).contentShape(Rectangle())
             }
-            Picker("串流画质", selection: $settings.quality) {
-                ForEach(AppleLANQuality.allCases, id: \.self) { quality in
-                    Text(quality.title).tag(quality)
-                }
-            }.pickerStyle(.segmented)
-            Text(settings.summary)
-                .font(.subheadline.monospacedDigit()).foregroundStyle(.secondary)
-                .frame(maxWidth: .infinity)
+            .buttonStyle(.plain).accessibilityIdentifier("home.picture")
+            .sheet(isPresented: $editingPicture) {
+                PictureEditor(picture.resolved(in: window), window: window) { next, _ in picture = next }
+            }
             Divider()
-            Toggle(isOn: $settings.playLocalAudio) {
+            Toggle(isOn: $computerAudio) {
                 Label("电脑同时播放声音", systemImage: "speaker.wave.2")
             }
             .font(.body)
@@ -333,6 +340,7 @@ struct DeviceHome: View {
             if let previous {
                 DisclosureGroup(isExpanded: $expanded) {
                     StreamMetrics(timeline: previous)
+                    if let report { CopyStreamReport { report } }
                     if let release {
                         let clean = release.isCleanlyReleased && release.callbackBridgeStatus.isVerifiedZero
                         Label(clean ? "播放器与回调已释放" : "资源释放未确认",
@@ -373,22 +381,6 @@ private struct HostStatus: View {
         case .denied, .differentHost: return .orange
         case .noResponse, nil: return .secondary
         }
-    }
-}
-
-extension AppleLANQuality {
-    var title: String {
-        switch self {
-        case .economy: return "流畅"
-        case .balanced: return "均衡"
-        case .clarity: return "清晰"
-        }
-    }
-}
-
-extension AppleLANStreamSettings {
-    var summary: String {
-        "\(height)p  ·  \(fps) FPS  ·  \(bitrateKbps / 1000) Mbps"
     }
 }
 

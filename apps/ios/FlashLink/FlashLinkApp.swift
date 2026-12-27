@@ -35,7 +35,9 @@ private struct ConnectionView: View {
     @ObservedObject var playback: AppleLANPlayback
     let presenter: AVSampleBufferDisplayLayerPresenter
 
-    @AppStorage("flashlink.mobile.lan.quality") private var quality = AppleLANQuality.balanced
+    @AppStorage("flashlink.mobile.picture") private var pictureData = Data()
+    @Environment(\.displayScale) private var displayScale
+    @State private var window = AppleVideoSize(width: 1920, height: 1080)
     @AppStorage("flashlink.mobile.lan.computerAudio") private var computerAudio = true
     @State private var hosts: [AppleDiscoveredHost] = []
     @State private var selection: String?
@@ -75,14 +77,18 @@ private struct ConnectionView: View {
         var justPaired = false
     }
 
-    private var streamSettings: Binding<AppleLANStreamSettings> {
-        Binding(
-            get: { AppleLANStreamSettings(quality: quality, playLocalAudio: computerAudio) },
-            set: { next in
-                quality = next.quality
-                computerAudio = next.playLocalAudio
-            }
-        )
+    private var picture: Binding<AppleVideoPreferences> {
+        let data = $pictureData
+        return Binding(get: {
+            let legacy = UserDefaults.standard.string(forKey: "flashlink.mobile.lan.quality")
+            return AppleVideoPreferences(stored: data.wrappedValue, legacy: legacy.flatMap(AppleLANQuality.init))
+        }, set: { next in
+            if let encoded = try? JSONEncoder().encode(next) { data.wrappedValue = encoded }
+        })
+    }
+
+    private func recordWindow(_ size: CGSize) {
+        window = AppleVideoSize(width: Int(size.width * displayScale), height: Int(size.height * displayScale))
     }
 
     var body: some View {
@@ -90,8 +96,9 @@ private struct ConnectionView: View {
             DeviceHome(
                 hosts: hosts, statuses: statuses, refreshing: check != nil,
                 loading: loading, feedback: feedback ?? refreshError,
-                previous: playback.lastTimeline, release: playback.lastRelease,
-                outcome: playback.outcome, selection: $selection, settings: streamSettings,
+                previous: playback.lastTimeline, report: playback.lastReport, release: playback.lastRelease,
+                outcome: playback.outcome, selection: $selection, picture: picture,
+                window: window, computerAudio: $computerAudio,
                 add: {
                     cancelCheck()
                     sheet = .search
@@ -122,6 +129,9 @@ private struct ConnectionView: View {
                 )
             }
         }
+        .background(GeometryReader { proxy in
+            Color.clear.onAppear { recordWindow(proxy.size) }.onChange(of: proxy.size, perform: recordWindow)
+        })
         .task(id: savedRevision) { await reload() }
         .sheet(item: $sheet, onDismiss: openQueuedHost) { item in
             switch item {
@@ -249,7 +259,10 @@ private struct ConnectionView: View {
     private func connect(_ next: Join) {
         guard playback.phase == .idle, preparation == nil, !forgetting, scenePhase == .active else { return }
         let selected = next.host
-        let settings = streamSettings.wrappedValue
+        let saved = picture
+        let choice = saved.wrappedValue.resolved(in: window)
+        let settings = AppleLANStreamSettings(video: choice.profile, playLocalAudio: computerAudio)
+        playback.onVideoPreferenceChange = { saved.wrappedValue = $0 }
         cancelCheck()
         launchError = nil
         cancelling = false
@@ -267,7 +280,8 @@ private struct ConnectionView: View {
             do {
                 try await playback.connect(
                     to: selected, pairing: next.pairing, settings: settings, wan: next.wan,
-                    justPaired: next.justPaired
+                    justPaired: next.justPaired, automaticBitrate: choice.automaticBitrate,
+                    fitDisplay: choice.fitDisplay
                 ) {
                     if !next.wan { recordAddress(selected) }
                 }

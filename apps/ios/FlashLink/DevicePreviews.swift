@@ -9,7 +9,8 @@ import SwiftUI
 @MainActor
 private struct HomeFixture: View {
     @State private var selection: String?
-    @State private var settings = AppleLANStreamSettings()
+    @State private var picture = AppleVideoPreferences(stored: nil, legacy: nil)
+    @State private var computerAudio = true
     @State private var guide = false
     @State private var connecting: AppleDiscoveredHost?
     @State private var wan = false
@@ -31,8 +32,9 @@ private struct HomeFixture: View {
                     AppleDiscoveredHost(id: desktop.id, name: desktop.name, address: "", port: desktop.port)
                 ] : [desktop, notebook],
                 statuses: remoteOnly ? [:] : [desktop.id: .responded, notebook.id: .noResponse],
-                refreshing: false, loading: false, feedback: nil, previous: nil, release: nil, outcome: nil,
-                selection: $selection, settings: $settings, add: { wan = false; connecting = desktop },
+                refreshing: false, loading: false, feedback: nil, previous: nil, report: nil, release: nil, outcome: nil,
+                selection: $selection, picture: $picture, window: .init(width: 2048, height: 1536),
+                computerAudio: $computerAudio, add: { wan = false; connecting = desktop },
                 addWAN: { wan = true; connecting = desktop },
                 connect: { wan = false; connecting = $0 },
                 connectWAN: { wan = true; connecting = $0 },
