@@ -43,7 +43,10 @@ struct AppleAdaptiveBitrate {
 
     init(ceiling: Int) { self.ceiling = ceiling }
 
-    mutating func resetWindows() {
+    // Android samples RTT independently from decoder windows. A busy editor
+    // suspends rate decisions, but a fresh RTT can still lower the path floor.
+    mutating func resetWindows(observingRTT rttMs: Int? = nil) {
+        if let rttMs { minimumRTT = min(minimumRTT, rttMs) }
         cleanRises = 0
         resetSamples()
     }
@@ -175,7 +178,7 @@ struct AppleAdaptiveBitrate {
         let missing = window.missing
         guard pending == nil, confirmed > 0, (1_000...2_500).contains(window.durationMs),
               received > 0, missing >= 0 else {
-            resetWindows()
+            resetWindows(observingRTT: window.rttMs)
             return nil
         }
 

@@ -169,17 +169,18 @@ public final class AppleLANVideoControls: ObservableObject {
         if let sample { lastWindow = sample }
         window = sample
         guard automaticBitrate, !editorVisible, !displayBusy(), !isBusy, !checking else {
-            adaptive.resetWindows()
+            adaptive.resetWindows(observingRTT: sample?.rttMs)
             return
         }
         let time = now()
         if let first = checks.first, time >= first {
             checks.removeAll { $0 <= time }
+            adaptive.resetWindows(observingRTT: sample?.rttMs)
             issue(.bitrate, .query)
             return
         }
         guard let sample, let current = values[.bitrate], !unsupported.contains(.bitrate) else {
-            adaptive.resetWindows()
+            adaptive.resetWindows(observingRTT: sample?.rttMs)
             return
         }
         let fps = values[.frameRate].map(Int.init) ?? profile.fps

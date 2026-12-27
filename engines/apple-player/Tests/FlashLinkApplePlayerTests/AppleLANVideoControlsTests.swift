@@ -287,6 +287,30 @@ final class AppleLANVideoControlsTests: XCTestCase {
     }
 
     @MainActor
+    func testEditorRetainsTheRTTFloorWithoutCountingBusySamplesAsPressure() async throws {
+        let peer = Peer()
+        defer { peer.finish() }
+        try peer.open()
+        let video = peer.controls
+        var time = 0
+        video.now = { time }
+        video.setAutomaticBitrate(true)
+        video.setEditorVisible(true)
+        for rtt in [5, 55, 55] {
+            time += 1_000
+            video.observe(.trace(rtt: rtt))
+        }
+        video.setEditorVisible(false)
+        time += 1_000
+        video.observe(.trace(rtt: 55))
+        XCTAssertEqual(peer.commands.count, 3)
+        time += 1_000
+        video.observe(.trace(rtt: 55))
+        XCTAssertEqual(peer.commands.count, 4)
+        XCTAssertEqual(try peer.last(.bitrate).value, 9_000)
+    }
+
+    @MainActor
     func testContradictoryResizeRejectionWaitsForRollbackWithoutSavingTheRequestedSize() async throws {
         let peer = Peer()
         defer { peer.finish() }
