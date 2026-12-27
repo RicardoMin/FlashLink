@@ -195,6 +195,7 @@ public final class AppleInputController: @unchecked Sendable {
     private let serialLock = NSRecursiveLock()
 
     private var acceptingInput = false
+    private var resetCount: UInt64 = 0
     private var touchMode: TouchInputMode = .nativeMultiTouchWithFallback
     private var dispatchDepth = 0
     private var deferredReleasePending = false
@@ -241,6 +242,19 @@ public final class AppleInputController: @unchecked Sendable {
         serialLock.lock()
         defer { serialLock.unlock() }
         return acceptingInput
+    }
+
+    /// An input sequence cannot outlive focus loss, a reset of the view, or
+    /// a connection. Recheck under the dispatch lock before forwarding it.
+    var inputEpoch: UInt64? {
+        serialLock.withLock { acceptingInput ? resetCount : nil }
+    }
+
+    func performIfCurrent(_ epoch: UInt64?, _ body: () -> Void) {
+        withSerializedInput {
+            guard acceptingInput, epoch == resetCount else { return }
+            body()
+        }
     }
 
     /// Enables or disables input forwarding. Disabling automatically releases all held inputs
@@ -302,7 +316,7 @@ public final class AppleInputController: @unchecked Sendable {
             }
 
             // Direct mouse simulation: position cursor accurately, then press left button.
-            guard activeMouseSimulatedTouchPointer == nil,
+            guard activeMouseSimulatedTouchPointer == nil, !pressedMouseButtons.contains(.left),
                   forwarder.sendMousePosition(
                     x: mapped.referenceX, y: mapped.referenceY,
                     referenceWidth: mapped.referenceWidth, referenceHeight: mapped.referenceHeight
@@ -498,8 +512,8 @@ public final class AppleInputController: @unchecked Sendable {
         }
     }
 
-    /// A virtual control owns only the exact DOWN it sent. A cancelled
-    /// gesture can finish after a focus reset and a new hardware press.
+    /// Both UIKit keys and virtual controls own only the exact DOWN they
+    /// sent. A cancelled gesture can finish after another source claims it.
     func claimKey(_ code: Int16, modifiers: RemoteKeyModifiers) -> UInt64? {
         withSerializedInput {
             guard acceptingInput, pressedKeys[code] == nil, readyForPressLocked(),
@@ -533,21 +547,32 @@ public final class AppleInputController: @unchecked Sendable {
     // MARK: - Gamepad input
 
     public func handleGamepad(controllerNumber: Int16, activeGamepadMask: Int16, state: RemoteGamepadState) {
+        _ = sendGamepad(controllerNumber: controllerNumber, activeGamepadMask: activeGamepadMask, state: state)
+    }
+
+    func sendGamepad(controllerNumber: Int16, activeGamepadMask: Int16, state: RemoteGamepadState) -> Bool {
         withSerializedInput {
-            guard acceptingInput, (0..<16).contains(controllerNumber) else { return }
+            guard acceptingInput, (0..<16).contains(controllerNumber) else { return false }
             if state.isNeutral {
                 retryReleasesLocked()
                 activeGamepads[controllerNumber] = (activeGamepadMask, .neutral)
                 sendReleaseLocked(.gamepad(controllerNumber, activeGamepadMask))
-                return
+                return true
             }
-            guard readyForPressLocked() else { return }
+            guard readyForPressLocked(), forwarder.sendMultiControllerEvent(
+                controllerNumber: controllerNumber, activeGamepadMask: activeGamepadMask, state: state
+            ) == 0 else {
+                // A full snapshot can include both a press and a release.
+                // Never replay the press. Neutralize the last accepted state
+                // so a rejected partial release cannot leave a button down.
+                if let prior = activeGamepads[controllerNumber], !prior.state.isNeutral {
+                    activeGamepads[controllerNumber] = (prior.mask, .neutral)
+                    sendReleaseLocked(.gamepad(controllerNumber, prior.mask))
+                }
+                return false
+            }
             activeGamepads[controllerNumber] = (activeGamepadMask, state)
-            forwarder.sendMultiControllerEvent(
-                controllerNumber: controllerNumber,
-                activeGamepadMask: activeGamepadMask,
-                state: state
-            )
+            return true
         }
     }
 
@@ -559,6 +584,7 @@ public final class AppleInputController: @unchecked Sendable {
         serialLock.lock()
         defer { serialLock.unlock() }
 
+        resetCount &+= 1
         if disableAfterRelease {
             acceptingInput = false
         }
@@ -630,6 +656,12 @@ public final class AppleInputController: @unchecked Sendable {
         case let .mouse(button):
             status = forwarder.sendMouseButton(pressed: false, button: button)
         case let .gamepad(number, mask):
+            // A detach supersedes an earlier neutral packet for this slot.
+            // Retrying its old mask after a successful unplug would reattach it.
+            pendingReleases.removeAll {
+                if case let .gamepad(other, _) = $0 { return other == number }
+                return false
+            }
             status = forwarder.sendMultiControllerEvent(controllerNumber: number, activeGamepadMask: mask,
                                                        state: .neutral)
         case let .cancelTouch(pointerId):

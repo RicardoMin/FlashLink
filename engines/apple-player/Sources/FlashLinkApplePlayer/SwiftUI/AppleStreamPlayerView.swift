@@ -5,6 +5,7 @@ import Foundation
 import SwiftUI
 
 #if canImport(UIKit)
+import GameController
 import UIKit
 
 /// A pan recognizer normally also consumes finger drags and mouse clicks.
@@ -29,6 +30,9 @@ public final class DisplayLayerHostUIView: UIView {
     private let hardwareKeyboard: AppleHardwareKeyboard?
     var onKeyboardToggle: (() -> Void)?
     var onTextInputEnded: (() -> Void)?
+    var swapCommandAndControl = false {
+        didSet { hardwareKeyboard?.swapCommandAndControl = swapCommandAndControl }
+    }
     // Only the mounted full-screen controller opts into first-responder status.
     var forwardHardwareKeyboard = false {
         didSet {
@@ -155,22 +159,31 @@ public final class DisplayLayerHostUIView: UIView {
         }
     }
 
+    private func keyModifiers(_ key: UIKey) -> RemoteKeyModifiers {
+        let flags = key.modifierFlags
+        var modifiers = AppleHardwareKeyboard.modifier(usage: Int(key.keyCode.rawValue))
+        if flags.contains(.shift) { modifiers.insert(.shift) }
+        if flags.contains(.control) { modifiers.insert(.ctrl) }
+        if flags.contains(.alternate) { modifiers.insert(.alt) }
+        if flags.contains(.command) { modifiers.insert(.meta) }
+        return modifiers
+    }
+
     public override func pressesBegan(_ presses: Set<UIPress>, with event: UIPressesEvent?) {
         guard canBecomeFirstResponder, isFirstResponder, let hardwareKeyboard else {
             super.pressesBegan(presses, with: event)
             return
         }
+        let keys = presses.compactMap(\.key)
+        if !keys.isEmpty {
+            let current = keys.reduce(into: RemoteKeyModifiers()) { $0.formUnion(keyModifiers($1)) }
+            hardwareKeyboard.reconcileModifiers(current)
+        }
         var unhandled = presses
         for press in orderedPresses(presses, modifiersFirst: true) {
             guard let key = press.key else { continue }
-            let flags = key.modifierFlags
-            var modifiers: RemoteKeyModifiers = []
-            if flags.contains(.shift) { modifiers.insert(.shift) }
-            if flags.contains(.control) { modifiers.insert(.ctrl) }
-            if flags.contains(.alternate) { modifiers.insert(.alt) }
-            if flags.contains(.command) { modifiers.insert(.meta) }
             if hardwareKeyboard.press(
-                id: ObjectIdentifier(press), usage: Int(key.keyCode.rawValue), modifiers: modifiers
+                id: ObjectIdentifier(press), usage: Int(key.keyCode.rawValue), modifiers: keyModifiers(key)
             ) {
                 unhandled.remove(press)
             }
@@ -262,6 +275,8 @@ public final class DisplayLayerHostUIView: UIView {
     public override func willMove(toWindow newWindow: UIWindow?) {
         super.willMove(toWindow: newWindow)
         if let window, window !== newWindow {
+            NotificationCenter.default.removeObserver(self, name: .GCKeyboardDidDisconnect, object: nil)
+            NotificationCenter.default.removeObserver(self, name: .GCMouseDidDisconnect, object: nil)
             NotificationCenter.default.removeObserver(self, name: UIWindow.didResignKeyNotification, object: window)
             NotificationCenter.default.removeObserver(self, name: UIWindow.didBecomeKeyNotification, object: window)
             NotificationCenter.default.removeObserver(self, name: UIScene.willDeactivateNotification, object: window.windowScene)
@@ -278,6 +293,10 @@ public final class DisplayLayerHostUIView: UIView {
         focusSuspended = false
         // A Stage Manager window can lose key status while its scene remains active.
         let center = NotificationCenter.default
+        center.addObserver(self, selector: #selector(keyboardDisconnected),
+                           name: .GCKeyboardDidDisconnect, object: nil)
+        center.addObserver(self, selector: #selector(mouseDisconnected),
+                           name: .GCMouseDidDisconnect, object: nil)
         center.addObserver(self, selector: #selector(lostInputFocus(_:)),
                            name: UIWindow.didResignKeyNotification, object: window)
         center.addObserver(self, selector: #selector(regainedInputFocus(_:)),
@@ -290,6 +309,11 @@ public final class DisplayLayerHostUIView: UIView {
         }
         updateKeyboardFocus()
     }
+
+    // A physical disconnect may never generate pressesEnded/touchesEnded.
+    // Keep the virtual keyboard and unrelated input sources intact.
+    @objc private func keyboardDisconnected() { hardwareKeyboard?.reset() }
+    @objc private func mouseDisconnected() { pointer?.cancel() }
 
     @objc private func lostInputFocus(_ notification: Notification) {
         focusSuspended = true
@@ -326,10 +350,8 @@ public final class DisplayLayerHostUIView: UIView {
             let key = ObjectIdentifier(touch)
             if touch.type == .indirectPointer {
                 guard acceptsPointerInput else { continue }
-                let mask = event?.buttonMask ?? []
-                let button: RemoteMouseButton? = mask.contains(.secondary) ? .right :
-                    (mask.contains(.primary) ? .left : nil)
-                pointer?.begin(key, button: button, at: touch.location(in: self))
+                let buttons = ApplePointerAdapter.buttons(mask: event?.buttonMask.rawValue ?? 0)
+                pointer?.begin(key, buttons: buttons, at: touch.location(in: self))
                 continue
             }
             // The first contact owns the cursor until it ends. Never let a
@@ -355,7 +377,10 @@ public final class DisplayLayerHostUIView: UIView {
         for touch in touches {
             let key = ObjectIdentifier(touch)
             if touch.type == .indirectPointer {
-                if acceptsPointerInput { pointer?.move(key, to: touch.location(in: self)) }
+                if acceptsPointerInput {
+                    let buttons = event.map { ApplePointerAdapter.buttons(mask: $0.buttonMask.rawValue) }
+                    pointer?.move(key, to: touch.location(in: self), buttons: buttons)
+                }
                 continue
             }
             guard let pointerId = touchPointerIds[key] else { continue }

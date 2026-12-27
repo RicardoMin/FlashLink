@@ -40,6 +40,7 @@ struct StreamView: View {
     @AppStorage("flashlink.mobile.directCursor") private var directCursor = true
     @AppStorage("flashlink.mobile.trackpadSensitivityTenths") private var speed = 10
     @AppStorage("flashlink.mobile.hardwareKeyboard") private var forwardHardwareKeyboard = true
+    @AppStorage("flashlink.mobile.swapCommandControl") private var swapCommandAndControl = false
     @State private var controlsOpen = false
     @State private var refreshRequested: Date?
     @AppStorage("flashlink.mobile.streamHUD") private var showHUD = false
@@ -79,7 +80,8 @@ struct StreamView: View {
                 configuration: AppleStreamHostingConfiguration(
                     prefersLandscapeOnPhone: true, respectSafeAreaForVideo: true,
                     gestureConfiguration: MobileGestureConfiguration(trackpadSensitivity: CGFloat(speedTenths) / 10),
-                    forwardHardwareKeyboard: forwardHardwareKeyboard
+                    forwardHardwareKeyboard: forwardHardwareKeyboard,
+                    swapCommandAndControl: swapCommandAndControl
                 ),
                 interactionMode: $mode,
                 isKeyboardPresented: $keyboardVisible,
@@ -487,6 +489,14 @@ struct StreamView: View {
                 }
             }
             Toggle("外接键盘控制电脑", isOn: $forwardHardwareKeyboard)
+            if forwardHardwareKeyboard {
+                Toggle("交换 ⌘ 和 Control", isOn: $swapCommandAndControl)
+                    .accessibilityHint("将外接键盘的 Command 发送为 Ctrl，Control 发送为 Windows 键")
+                if swapCommandAndControl {
+                    Text("⌘C、⌘V 对应电脑的复制和粘贴。Control 对应 Win 键。系统保留的快捷键仍由本机处理。")
+                        .font(.footnote).foregroundStyle(.secondary)
+                }
+            }
             Toggle("虚拟按键触感", isOn: $overlayHaptics)
             Toggle("顶部显示帧率和网络延迟", isOn: $showHUD)
             Divider()

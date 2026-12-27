@@ -21,6 +21,8 @@ public struct AppleStreamHostingConfiguration: Sendable, Equatable {
     public var gestureConfiguration: MobileGestureConfiguration
     /// Opt in to forwarding physical key positions while the video has focus.
     public var forwardHardwareKeyboard: Bool
+    /// Only affects hardware input. The on-screen PC keyboard keeps Windows positions.
+    public var swapCommandAndControl: Bool
 
     public init(
         prefersLandscapeOnPhone: Bool = true,
@@ -30,7 +32,8 @@ public struct AppleStreamHostingConfiguration: Sendable, Equatable {
         respectSafeAreaForVideo: Bool = false,
         initialInteractionMode: ApplePointerInteractionMode = .directTouch,
         gestureConfiguration: MobileGestureConfiguration = MobileGestureConfiguration(),
-        forwardHardwareKeyboard: Bool = false
+        forwardHardwareKeyboard: Bool = false,
+        swapCommandAndControl: Bool = false
     ) {
         self.prefersLandscapeOnPhone = prefersLandscapeOnPhone
         self.deferSystemEdges = deferSystemEdges
@@ -40,6 +43,7 @@ public struct AppleStreamHostingConfiguration: Sendable, Equatable {
         self.initialInteractionMode = initialInteractionMode
         self.gestureConfiguration = gestureConfiguration
         self.forwardHardwareKeyboard = forwardHardwareKeyboard
+        self.swapCommandAndControl = swapCommandAndControl
     }
 }
 
@@ -289,6 +293,9 @@ public final class AppleStreamPlayerViewController: UIViewController {
     public let displayHostView: DisplayLayerHostUIView
     public var configuration: AppleStreamHostingConfiguration {
         didSet {
+            if configuration.swapCommandAndControl != oldValue.swapCommandAndControl {
+                displayHostView.swapCommandAndControl = configuration.swapCommandAndControl
+            }
             if configuration.forwardHardwareKeyboard != oldValue.forwardHardwareKeyboard {
                 displayHostView.forwardHardwareKeyboard = streamVisible && configuration.forwardHardwareKeyboard
             }
@@ -391,6 +398,7 @@ public final class AppleStreamPlayerViewController: UIViewController {
     public override func viewDidAppear(_ animated: Bool) {
         super.viewDidAppear(animated)
         streamVisible = true
+        displayHostView.swapCommandAndControl = configuration.swapCommandAndControl
         displayHostView.forwardHardwareKeyboard = configuration.forwardHardwareKeyboard
         if configuration.keepScreenAwake {
             previousIdleTimerDisabled = UIApplication.shared.isIdleTimerDisabled
