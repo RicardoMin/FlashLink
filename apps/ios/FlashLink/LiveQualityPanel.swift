@@ -36,15 +36,28 @@ struct LiveQualityPanel: View {
                         .font(.footnote).foregroundStyle(.secondary)
                 }
             }
-            Button { editing = true } label: {
+            if let sample = video.window {
+                let rate = AppleVideoPreferences.mbps(sample.videoKbps)
+                LabeledContent("实际接收 / 上屏", value: "\(rate) Mbps · \(sample.renderedFPS) FPS")
+                    .font(.footnote).foregroundStyle(.secondary)
+            }
+            if let pending = video.deferred {
+                LabeledContent("下次连接", value: pending.summary)
+                    .font(.footnote).foregroundStyle(.secondary)
+            }
+            Button {
+                video.setEditorVisible(true)
+                editing = true
+            } label: {
                 Label("调整画面", systemImage: "slider.horizontal.3")
                     .frame(maxWidth: .infinity, minHeight: 32)
             }
             .buttonStyle(.borderedProminent)
             .disabled(video.checking || video.isBusy)
             .accessibilityIdentifier("live.picture")
-            .sheet(isPresented: $editing) {
-                PictureEditor(video.preferred, window: window, live: true, canApply: video.canApply) { next, deferred in
+            .sheet(isPresented: $editing, onDismiss: { video.setEditorVisible(false) }) {
+                PictureEditor(video.deferred ?? video.preferred, window: window,
+                              live: true, canApply: video.canApply) { next, deferred in
                     if deferred { video.saveForNextConnection(next) }
                     else { video.apply(next) }
                 }

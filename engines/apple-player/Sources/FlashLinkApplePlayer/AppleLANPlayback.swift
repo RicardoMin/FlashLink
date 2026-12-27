@@ -243,7 +243,7 @@ public final class AppleLANPlayback: ObservableObject {
             userStopped = false
             lastTimeline = nil
             lastReport = nil
-            desktopControls.video.resetStatistics()
+            desktopControls.video.startSession()
             lastFailure = nil
             timedOut = false
             lastRelease = nil
@@ -270,10 +270,10 @@ public final class AppleLANPlayback: ObservableObject {
             profile: target.settings.video, automatic: target.automaticBitrate, fitDisplay: target.fitDisplay,
             sample: { [weak player] in await player?.sampleVideo() },
             busy: { [weak desktopControls] in desktopControls?.videoBlocked ?? true }
-        ) { [weak self] next in
-            self?.target?.settings.video = next.profile
-            self?.target?.automaticBitrate = next.automaticBitrate
-            self?.target?.fitDisplay = next.fitDisplay
+        ) { [weak self] active, next in
+            self?.target?.settings.video = active.profile
+            self?.target?.automaticBitrate = active.automaticBitrate
+            self?.target?.fitDisplay = active.fitDisplay
             self?.onVideoPreferenceChange?(next)
         }
     }

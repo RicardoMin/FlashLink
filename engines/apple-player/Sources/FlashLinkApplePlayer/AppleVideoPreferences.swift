@@ -44,6 +44,20 @@ public struct AppleVideoPreferences: Equatable, Codable, Sendable {
         return Self(profile: fitted, fitDisplay: true, automaticBitrate: automaticBitrate)
     }
 
+    /// Copy only the fields edited since the form opened. A deferred resize
+    /// must not block a bitrate change, or leak into this stream's recovery.
+    func applyingChanges(from original: Self, to edit: Self) -> Self {
+        let resize = original.profile.size != edit.profile.size || original.fitDisplay != edit.fitDisplay
+        let rate = original.profile.bitrateKbps != edit.profile.bitrateKbps || original.automaticBitrate != edit.automaticBitrate
+        let fps = original.profile.fps != edit.profile.fps
+        guard let changed = profile.changing(
+            size: resize ? edit.profile.size : nil, fps: fps ? edit.profile.fps : nil,
+            bitrateKbps: rate ? edit.profile.bitrateKbps : nil
+        ) else { return self }
+        return Self(profile: changed, fitDisplay: resize ? edit.fitDisplay : fitDisplay,
+                    automaticBitrate: rate ? edit.automaticBitrate : automaticBitrate)
+    }
+
     /// Decimal entry without floating-point rounding, including keyboards
     /// which use a comma for the decimal separator. One kbps is the wire unit.
     public static func parseMbps(_ text: String) -> Int? {

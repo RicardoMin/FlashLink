@@ -357,7 +357,7 @@ struct StreamView: View {
         if page == .desktop { return 445 }
         if page == .sound { return 346 }
         if page == .quality { return desktop.canRestoreOnExit ? 615 : 382 }
-        if page == .input { return windowSize.width < 520 ? 468 : 385 }
+        if page == .input { return windowSize.width < 520 ? 430 : 350 }
         return 525
     }
 

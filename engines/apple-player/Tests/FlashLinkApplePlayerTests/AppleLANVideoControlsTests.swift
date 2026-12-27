@@ -126,7 +126,7 @@ final class AppleLANVideoControlsTests: XCTestCase {
         var time = 0
         video.now = { time }
         video.monitor(profile: AppleLANQuality.balanced.video, automatic: true,
-                      sample: { nil }, busy: { false }) { _ in XCTFail("Unexpected preference write") }
+                      sample: { nil }, busy: { false }) { _, _ in XCTFail("Unexpected preference write") }
         XCTAssertEqual(peer.commands.count, 1)
         try peer.reply(peer.last(.bitrate), value: 15_000)
         for second in 1...2 {
@@ -157,6 +157,11 @@ final class AppleLANVideoControlsTests: XCTestCase {
         video.observe(.trace(missing: 10))
         XCTAssertNil(video.window)
         XCTAssertEqual(peer.commands.count, 5)
+        XCTAssertEqual(video.automaticCuts, 1)
+        XCTAssertEqual(video.lastWindow?.missing, 10)
+        video.startSession()
+        XCTAssertNil(video.lastWindow)
+        XCTAssertEqual(video.automaticCuts, 0)
     }
 
     @MainActor
@@ -167,7 +172,10 @@ final class AppleLANVideoControlsTests: XCTestCase {
         let video = peer.controls
         var saved: [(AppleVideoProfile, Bool)] = []
         video.monitor(profile: AppleLANQuality.balanced.video, automatic: false,
-                      sample: { nil }, busy: { false }) { saved.append(($0.profile, $0.automaticBitrate)) }
+                      sample: { nil }, busy: { false }) { active, next in
+            XCTAssertEqual(active, next)
+            saved.append((next.profile, next.automaticBitrate))
+        }
         video.setAutomaticBitrate(true)
         video.setFrameRate(120)
         try peer.reply(peer.last(.frameRate))
@@ -225,6 +233,60 @@ final class AppleLANVideoControlsTests: XCTestCase {
     }
 
     @MainActor
+    func testAConfirmedEditContinuesAfterDismissalButStopsAtDisplayChange() async throws {
+        for changeDisplay in [false, true] {
+            let peer = Peer()
+            defer { peer.finish() }
+            try peer.open()
+            let video = peer.controls
+            let profile = try XCTUnwrap(video.profile.changing(size: peer.tablet, fps: 30))
+            let next = AppleVideoPreferences(profile: profile, automaticBitrate: true)
+            video.apply(next)
+            video.setPanelVisible(false)
+            if changeDisplay { video.displayChanged() }
+            try peer.reply(peer.last(.frameRate))
+            if changeDisplay {
+                XCTAssertFalse(video.isBusy)
+                XCTAssertEqual(video.profile.size, peer.wide)
+                XCTAssertTrue(video.values.isEmpty)
+                XCTAssertEqual(peer.commands.count, 4)
+            } else {
+                XCTAssertEqual(peer.commands.last?.value, peer.tablet.packed)
+                video.setPanelVisible(true)
+                video.setPanelVisible(false)
+                try peer.reply(peer.last(.resolution))
+                video.receive(.presented(peer.tablet))
+                XCTAssertEqual(video.preferred, next)
+                XCTAssertFalse(video.isBusy)
+                XCTAssertTrue(video.automaticBitrate)
+                XCTAssertFalse(video.canSet(.resolution))
+            }
+        }
+    }
+
+    @MainActor
+    func testAnOpenEditorPausesAutomaticWritesAndDiscardsPartialLossWindows() async throws {
+        let peer = Peer()
+        defer { peer.finish() }
+        try peer.open()
+        let video = peer.controls
+        var time = 0
+        video.now = { time }
+        video.setAutomaticBitrate(true)
+        for second in 1...7 {
+            time = second * 1_000
+            if second == 2 { video.setEditorVisible(true) }
+            if second == 6 { video.setEditorVisible(false) }
+            video.observe(.trace(missing: 10))
+            XCTAssertEqual(peer.commands.count, second == 7 ? 4 : 3)
+        }
+        let cut = try peer.last(.bitrate)
+        XCTAssertEqual(cut.value, 9_000)
+        peer.reply(cut)
+        XCTAssertEqual(video.automaticCuts, 1)
+    }
+
+    @MainActor
     func testContradictoryResizeRejectionWaitsForRollbackWithoutSavingTheRequestedSize() async throws {
         let peer = Peer()
         defer { peer.finish() }
@@ -249,14 +311,92 @@ final class AppleLANVideoControlsTests: XCTestCase {
         defer { peer.finish() }
         peer.activate()
         let video = peer.controls
+        var saved: AppleVideoPreferences?
+        video.monitor(profile: AppleLANQuality.balanced.video, automatic: false,
+                      sample: { nil }, busy: { false }) { active, next in
+            XCTAssertEqual(active.profile, AppleLANQuality.balanced.video)
+            saved = next
+        }
         video.setPanelVisible(true)
         for kind in AppleVideoSetting.allCases where kind != .cursor { try peer.reply(peer.last(kind), status: 1) }
         let next = AppleVideoPreferences(profile: AppleLANQuality.clarity.video, automaticBitrate: true)
         XCTAssertFalse(video.canApply(next))
         video.saveForNextConnection(next)
-        XCTAssertEqual(video.preferred, next)
+        XCTAssertEqual(saved, next)
+        XCTAssertEqual(video.deferred, next)
+        XCTAssertFalse(video.canApply(next))
+        XCTAssertEqual(video.profile, AppleLANQuality.balanced.video)
         XCTAssertFalse(video.automaticBitrate)
         XCTAssertTrue(peer.commands.allSatisfy { $0.value == 0 })
+        video.suspend()
+        XCTAssertEqual(video.deferred, next)
+        video.startSession()
+        XCTAssertNil(video.deferred)
+    }
+
+    @MainActor
+    func testDeferredResizeAllowsAnIndependentLiveRateEditAndCanBeReverted() async throws {
+        let peer = Peer()
+        defer { peer.finish() }
+        peer.activate()
+        let video = peer.controls
+        var saved: [(AppleVideoPreferences, AppleVideoPreferences)] = []
+        video.monitor(profile: AppleLANQuality.balanced.video, automatic: false,
+                      sample: { nil }, busy: { false }) { saved.append(($0, $1)) }
+        video.setPanelVisible(true)
+        try peer.reply(peer.last(.resolution), status: 1)
+        try peer.reply(peer.last(.bitrate), value: 15_000)
+        try peer.reply(peer.last(.frameRate), value: 60)
+        let tablet = try XCTUnwrap(video.profile.changing(size: peer.tablet))
+        let pending = AppleVideoPreferences(profile: tablet, fitDisplay: true)
+        XCTAssertFalse(video.canApply(pending))
+        video.saveForNextConnection(pending)
+
+        let edited = AppleVideoPreferences(profile: try XCTUnwrap(tablet.changing(bitrateKbps: 21_125)),
+                                           fitDisplay: true, automaticBitrate: true)
+        XCTAssertTrue(video.canApply(edited))
+        video.apply(edited)
+        let change = try peer.last(.bitrate)
+        XCTAssertEqual(change.value, 21_125)
+        peer.reply(change, status: 3, value: 15_000)
+        XCTAssertEqual(video.deferred, pending)
+        XCTAssertEqual(saved.count, 1)
+        video.apply(edited)
+        try peer.reply(peer.last(.bitrate))
+        XCTAssertEqual(saved.count, 2)
+        let active = try XCTUnwrap(saved.last?.0)
+        XCTAssertEqual(active.profile.size, peer.wide)
+        XCTAssertFalse(active.fitDisplay)
+        XCTAssertEqual(active.profile.bitrateKbps, 21_125)
+        XCTAssertTrue(active.automaticBitrate)
+        XCTAssertEqual(saved.last?.1, edited)
+        XCTAssertEqual(video.deferred, edited)
+        XCTAssertFalse(video.canApply(edited))
+
+        video.apply(active)
+        XCTAssertNil(video.deferred)
+        XCTAssertEqual(saved.last?.1, active)
+        XCTAssertEqual(peer.commands.count, 5)
+    }
+
+    @MainActor
+    func testDeferredBitrateDoesNotChangeALiveCeilingOnAnUnrelatedFrameRateEdit() async throws {
+        let peer = Peer()
+        defer { peer.finish() }
+        try peer.open()
+        let video = peer.controls
+        let next = AppleVideoPreferences(profile: try XCTUnwrap(video.profile.changing(bitrateKbps: 10_000)),
+                                          automaticBitrate: true)
+        video.saveForNextConnection(next)
+        var edit = next
+        edit.profile = try XCTUnwrap(edit.profile.changing(fps: 120))
+        video.apply(edit)
+        try peer.reply(peer.last(.frameRate))
+        XCTAssertEqual(video.preferred.profile.fps, 120)
+        XCTAssertEqual(video.ceilingKbps, 15_000)
+        XCTAssertFalse(video.automaticBitrate)
+        XCTAssertEqual(video.deferred, edit)
+        XCTAssertEqual(peer.commands.count, 4)
     }
 
     @MainActor

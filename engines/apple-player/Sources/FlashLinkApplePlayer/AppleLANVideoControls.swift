@@ -9,6 +9,7 @@ import Foundation
 public final class AppleLANVideoControls: ObservableObject {
     typealias Send = @MainActor (AppleVideoSetting, UInt32, UInt32) -> Bool
     typealias Host = @MainActor (LANControlAction) async throws -> LANControlReply
+    typealias Save = @MainActor (_ active: AppleVideoPreferences, _ defaults: AppleVideoPreferences) -> Void
 
     private enum Operation { case query, set, verify }
     private struct Request {
@@ -39,6 +40,7 @@ public final class AppleLANVideoControls: ObservableObject {
     @Published private var requests: [AppleVideoSetting: Request] = [:]
     @Published private var edit: Edit?
     @Published public private(set) var preferred = AppleVideoPreferences(profile: AppleLANQuality.balanced.video)
+    @Published public private(set) var deferred: AppleVideoPreferences?
     public var profile: AppleVideoProfile { preferred.profile }
     @Published public private(set) var automaticBitrate = false
     public var ceilingKbps: Int { adaptive.ceiling }
@@ -58,8 +60,8 @@ public final class AppleLANVideoControls: ObservableObject {
         }
     }
     private var sampleTask: Task<Void, Never>?
-    private var save: (@MainActor (AppleVideoPreferences) -> Void)?
-    private var applying: AppleVideoPreferences?
+    private var save: Save?
+    private var applying: (live: AppleVideoPreferences, defaults: AppleVideoPreferences)?
     private var remaining: [(AppleVideoSetting, UInt32)] = []
     private var checks: [Int] = []
     private var refreshAfterEdit = false
@@ -69,6 +71,7 @@ public final class AppleLANVideoControls: ObservableObject {
     private var send: Send?
     private var host: Host?
     private var visible = false
+    private var editorVisible = false
     private var virtualAccess = false
     private var sequence: UInt32 = 0
     private var timers: [AppleVideoSetting: Task<Void, Never>] = [:]
@@ -119,6 +122,7 @@ public final class AppleLANVideoControls: ObservableObject {
         send = nil
         host = nil
         visible = false
+        editorVisible = false
         clearRequests()
         resizeTimer?.cancel()
         resizeTimer = nil
@@ -134,7 +138,7 @@ public final class AppleLANVideoControls: ObservableObject {
     func monitor(profile: AppleVideoProfile, automatic: Bool, fitDisplay: Bool = false,
                  sample: @escaping @MainActor () async -> AppleVideoWindow?,
                  busy: @escaping @MainActor () -> Bool,
-                 save: @escaping @MainActor (AppleVideoPreferences) -> Void) {
+                 save: @escaping Save) {
         guard send != nil, sampleTask == nil else { return }
         self.save = save
         preferred = AppleVideoPreferences(profile: profile, fitDisplay: fitDisplay, automaticBitrate: automatic)
@@ -152,7 +156,8 @@ public final class AppleLANVideoControls: ObservableObject {
         }
     }
 
-    func resetStatistics() {
+    func startSession() {
+        deferred = nil
         automaticCuts = 0
         automaticRises = 0
         probeReversals = 0
@@ -163,7 +168,7 @@ public final class AppleLANVideoControls: ObservableObject {
         guard send != nil else { return }
         if let sample { lastWindow = sample }
         window = sample
-        guard automaticBitrate, !displayBusy(), !isBusy, !checking else {
+        guard automaticBitrate, !editorVisible, !displayBusy(), !isBusy, !checking else {
             adaptive.resetWindows()
             return
         }
@@ -199,13 +204,14 @@ public final class AppleLANVideoControls: ObservableObject {
     }
 
     public func setAutomaticBitrate(_ enabled: Bool) {
-        guard visible, send != nil, !isBusy, !checking, !displayBusy(), enabled != automaticBitrate,
+        guard visible || applying != nil, send != nil, !isBusy, !checking, !displayBusy(), enabled != automaticBitrate,
               !enabled || canSet(.bitrate) else { return }
         automaticBitrate = enabled
         checks = []
         adaptive = AppleAdaptiveBitrate(ceiling: profile.bitrateKbps)
+        let previous = preferred
         preferred.automaticBitrate = enabled
-        save?(preferred)
+        saveChanges(from: previous)
         if let current = values[.bitrate] {
             adaptive.read(Int(current), now: now())
             if !enabled || current > profile.bitrateKbps {
@@ -235,23 +241,41 @@ public final class AppleLANVideoControls: ObservableObject {
         return changes
     }
 
-    public func canApply(_ next: AppleVideoPreferences) -> Bool {
-        visible && !isBusy && !checking && !displayBusy()
+    private func liveTarget(_ choice: AppleVideoPreferences) -> AppleVideoPreferences {
+        // Reapplying an unchanged deferred profile deliberately retries it.
+        guard let deferred, deferred != choice else { return choice }
+        return preferred.applyingChanges(from: deferred, to: choice)
+    }
+
+    public func canApply(_ choice: AppleVideoPreferences) -> Bool {
+        let next = liveTarget(choice)
+        return visible && !isBusy && !checking && !displayBusy()
             && (next.automaticBitrate == automaticBitrate || canSet(.bitrate))
             && plan(next).allSatisfy { canSet($0.0) }
     }
 
     public func saveForNextConnection(_ next: AppleVideoPreferences) {
         guard visible, !isBusy, send != nil else { return }
-        preferred = next
-        save?(next)
+        // The next explicit connection can use settings that this encoder
+        // cannot support. The running stream and its recovery must not.
+        saveDefaults(next)
         notice = "偏好已保存，下次连接生效。"
+    }
+
+    private func saveDefaults(_ next: AppleVideoPreferences) {
+        deferred = next == preferred ? nil : next
+        save?(preferred, next)
+    }
+
+    private func saveChanges(from previous: AppleVideoPreferences) {
+        saveDefaults(deferred?.applyingChanges(from: previous, to: preferred) ?? preferred)
     }
 
     public func apply(_ next: AppleVideoPreferences) {
         guard canApply(next) else { return }
-        remaining = plan(next)
-        applying = next
+        let live = liveTarget(next)
+        remaining = plan(live)
+        applying = (live, next)
         continueApplying()
     }
 
@@ -272,10 +296,15 @@ public final class AppleLANVideoControls: ObservableObject {
                 return
             }
         }
-        applying = nil
-        if preferred.automaticBitrate != next.automaticBitrate || automaticBitrate != next.automaticBitrate {
-            setAutomaticBitrate(next.automaticBitrate)
+        if automaticBitrate != next.live.automaticBitrate {
+            setAutomaticBitrate(next.live.automaticBitrate)
         }
+        // The user can also revert a deferred field to the current live
+        // value. That needs no host write, but must cancel the saved change.
+        if preferred == next.live && (deferred ?? preferred) != next.defaults {
+            saveDefaults(next.defaults)
+        }
+        applying = nil
         if !isBusy { notice = "画面设置已应用。" }
     }
 
@@ -285,11 +314,20 @@ public final class AppleLANVideoControls: ObservableObject {
         requests.removeAll()
     }
 
+    public func setEditorVisible(_ shown: Bool) {
+        editorVisible = visible && shown
+        if editorVisible { adaptive.resetWindows() }
+    }
+
     public func setPanelVisible(_ shown: Bool) {
         guard send != nil, shown != visible else { return }
         visible = shown
+        if !shown { editorVisible = false }
         if shown {
-            if isBusy { refreshAfterEdit = true; return }
+            if isBusy {
+                if applying == nil { refreshAfterEdit = true }
+                return
+            }
             clearRequests()
             refresh()
         } else if !isBusy {
@@ -312,7 +350,7 @@ public final class AppleLANVideoControls: ObservableObject {
     }
 
     public func canSet(_ kind: AppleVideoSetting) -> Bool {
-        guard visible, !isBusy, !checking, !displayBusy(), values[kind] != nil else { return false }
+        guard visible || applying != nil, !isBusy, !checking, !displayBusy(), values[kind] != nil else { return false }
         return kind != .resolution || (resolution != nil && presented == resolution)
     }
 
@@ -338,11 +376,12 @@ public final class AppleLANVideoControls: ObservableObject {
     }
 
     private func saveConfirmed(_ kind: AppleVideoSetting, _ value: UInt32) {
+        let previous = preferred
         let next: AppleVideoProfile?
         switch kind {
         case .bitrate:
             next = profile.changing(bitrateKbps: Int(value))
-            automaticBitrate = applying?.automaticBitrate ?? false
+            automaticBitrate = applying?.live.automaticBitrate ?? false
             preferred.automaticBitrate = automaticBitrate
             adaptive = AppleAdaptiveBitrate(ceiling: Int(value))
             adaptive.read(Int(value), now: now())
@@ -351,11 +390,11 @@ public final class AppleLANVideoControls: ObservableObject {
         case .cursor: return
         case .resolution:
             next = profile.changing(size: AppleVideoSize(packed: value))
-            preferred.fitDisplay = applying?.fitDisplay ?? false
+            preferred.fitDisplay = applying?.live.fitDisplay ?? false
         }
         if let next {
             preferred.profile = next
-            save?(preferred)
+            saveChanges(from: previous)
         }
     }
 
@@ -509,7 +548,9 @@ public final class AppleLANVideoControls: ObservableObject {
         edit = nil
         if !automatic { notice = message }
         if applying != nil {
-            if applied && !refreshAfterEdit && visible {
+            // Dismissing the panel is not a cancellation of an explicit Apply.
+            // A changed display or a suspended session still retires the plan.
+            if applied && !refreshAfterEdit {
                 continueApplying()
             } else {
                 applying = nil
