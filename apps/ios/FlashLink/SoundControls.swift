@@ -20,24 +20,39 @@ extension AppleAudioPreference.After {
 struct SoundControls: View {
     @Binding var preference: AppleAudioPreference
 
+    /// A menu picker can wrap its selected value without increasing the
+    /// row height. Give long values their own line in compact windows.
+    private func row<Content: View>(_ title: String, @ViewBuilder picker: () -> Content) -> some View {
+        let menu = picker().labelsHidden()
+        return ViewThatFits(in: .horizontal) {
+            HStack(spacing: 8) {
+                Text(title).fixedSize()
+                Spacer(minLength: 0)
+                menu.fixedSize()
+            }
+            VStack(alignment: .leading, spacing: 2) {
+                Text(title)
+                menu.lineLimit(1).minimumScaleFactor(0.8)
+            }
+        }
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
-            LabeledContent("声音播放位置") {
+            row("声音播放位置") {
                 Picker("声音播放位置", selection: $preference.route) {
                     ForEach(AppleAudioPreference.Route.allCases, id: \.self) { choice in
                         Text(choice.title).tag(choice)
                     }
                 }
-                .labelsHidden()
                 .accessibilityIdentifier("audio.route")
             }
-            LabeledContent("断开后的电脑声音") {
+            row("断开后的电脑声音") {
                 Picker("断开后的电脑声音", selection: $preference.after) {
                     ForEach(AppleAudioPreference.After.allCases, id: \.self) { choice in
                         Text(choice.title).tag(choice)
                     }
                 }
-                .labelsHidden()
                 .accessibilityIdentifier("audio.after")
             }
             Text(preference.after == .sync
