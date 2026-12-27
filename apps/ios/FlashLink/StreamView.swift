@@ -89,6 +89,12 @@ struct StreamView: View {
                 onKeyboardHeightChanged: { keyboardHeight = $0 },
                 allowsRemoteInput: allowsInput
             )
+            .background {
+                AppleStreamDisplayMonitor(
+                    playback: playback, presenter: presenter,
+                    streamFPS: playback.desktopReady && scenePhase == .active ? video.streamFPS : nil
+                )
+            }
             .allowsHitTesting(allowsInput)
             .accessibilityHidden(!allowsInput)
 
@@ -367,7 +373,7 @@ struct StreamView: View {
 
     private var qualityPanel: some View {
         LiveQualityPanel(
-            video: video, privateScreen: desktop.canRestoreOnExit,
+            video: video, playback: playback, privateScreen: desktop.canRestoreOnExit,
             window: AppleVideoSize(width: Int(windowSize.width * displayScale),
                                    height: Int(windowSize.height * displayScale))
         )
@@ -536,6 +542,18 @@ struct StreamView: View {
             .accessibilityHint("画面卡住时，向电脑请求新的完整画面")
             LabeledContent("本次自动重连", value: "\(playback.recoveredConnections) 次")
             LabeledContent("连接方式", value: playback.isWAN && !playback.isFixed && !playback.isNativeAddress ? path + " · QUIC" : path)
+            let display = playback.displayCapabilities
+            if display.maximumFPS > 0 {
+                LabeledContent("屏幕上限", value: "\(display.maximumFPS) Hz")
+            }
+            if let timing = playback.displayTiming {
+                let callbacks = timing.callbackFPS.map { "\($0) 次/秒" } ?? "采样中"
+                LabeledContent("请求刷新 / 显示回调", value: "\(timing.preferredFPS) Hz · \(callbacks)")
+                if display.limit != .none {
+                    Text(display.limit == .lowPower ? "低电量模式下限制刷新率" : "设备温度较高，已降低刷新率请求")
+                        .foregroundStyle(.secondary)
+                }
+            }
             if let window = video.window {
                 LabeledContent("接收 / 上屏", value: "\(window.receivedFPS) / \(window.renderedFPS) FPS")
                 LabeledContent("视频流量", value: AppleVideoPreferences.mbps(window.videoKbps) + " Mbps")
@@ -617,6 +635,15 @@ private struct StreamStatusHUD: View {
     }
 }
 
+extension PlayerTimelineSnapshot {
+    var decoderSummary: String {
+        guard let negotiatedCodec else { return "未协商" }
+        let codec = negotiatedCodec == .hevc ? "HEVC" : "H.264"
+        let path = usingHardwareDecoder.map { $0 ? "硬件解码" : "软件解码" } ?? "硬解未确认"
+        return "\(codec) · \(path)"
+    }
+}
+
 struct StreamMetrics: View {
     let timeline: PlayerTimelineSnapshot
 
@@ -626,8 +653,9 @@ struct StreamMetrics: View {
             LabeledContent("首帧解码", value: latency(timeline.firstFrameDecodeElapsedMs))
             LabeledContent("首帧入队", value: latency(timeline.firstFrameEnqueueElapsedMs))
             LabeledContent("首帧上屏", value: latency(timeline.firstFramePresentElapsedMs))
-            if let hardware = timeline.usingHardwareDecoder {
-                LabeledContent("视频解码", value: hardware ? "硬件" : "软件")
+            LabeledContent("视频解码", value: timeline.decoderSummary)
+            if timeline.preferredCodec == .hevc && timeline.negotiatedCodec == .h264 {
+                Text("电脑未协商到 HEVC，已使用 H.264。").foregroundStyle(.secondary)
             }
             LabeledContent("解码 / 上屏 / 丢帧",
                            value: "\(timeline.decodedFrames) / \(timeline.presentedFrames) / \(timeline.droppedFrames)")

@@ -6,6 +6,7 @@ import SwiftUI
 @MainActor
 struct LiveQualityPanel: View {
     @ObservedObject var video: AppleLANVideoControls
+    let playback: AppleLANPlayback
     let privateScreen: Bool
     let window: AppleVideoSize
 
@@ -41,8 +42,15 @@ struct LiveQualityPanel: View {
                 LabeledContent("实际接收 / 上屏", value: "\(rate) Mbps · \(sample.renderedFPS) FPS")
                     .font(.footnote).foregroundStyle(.secondary)
             }
+            if let timeline = playback.player.currentTimeline {
+                LabeledContent("视频解码", value: timeline.decoderSummary)
+            }
+            if let timing = playback.displayTiming {
+                LabeledContent("请求刷新率", value: "\(timing.preferredFPS) Hz")
+            }
             if let pending = video.deferred {
-                LabeledContent("下次连接", value: pending.summary)
+                let change = pending.codec != video.preferred.codec && pending.codec == .automatic
+                LabeledContent("下次连接", value: change ? pending.summary + " · 自动编码" : pending.summary)
                     .font(.footnote).foregroundStyle(.secondary)
             }
             Button {
