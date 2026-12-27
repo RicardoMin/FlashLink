@@ -49,6 +49,7 @@ public enum AppleLANConnector {
         host: AppleDiscoveredHost, requestID: Int64, attempt: Int64, pairing: Bool,
         settings: AppleLANStreamSettings = .init(), wan: Bool = false, justPaired: Bool = false,
         forceRelay: Bool = false, smart: Bool = false, audio: AppleAudioSample? = nil,
+        bridgeOnly: Bool = false,
         onCode: @escaping @Sendable (String?) -> Void
     ) async throws -> AppleLANLaunch {
         try Task.checkCancellation()
@@ -58,7 +59,7 @@ public enum AppleLANConnector {
         let operation = LANPreparation(
             host: host, request: requestID, attempt: attempt, pairing: pairing,
             settings: settings, wan: wan, justPaired: justPaired, forceRelay: forceRelay,
-            smart: smart, audio: audio, onCode: onCode
+            smart: smart, audio: audio, bridgeOnly: bridgeOnly, onCode: onCode
         )
         // Blocking GameStream I/O must not occupy the main actor or a cooperative executor.
         let launch: AppleLANLaunch = try await withTaskCancellationHandler {
@@ -113,9 +114,10 @@ public enum AppleLANConnector {
     }
 
     static func verifiedLaunch(
-        data: Data, host: AppleDiscoveredHost, settings: AppleLANStreamSettings, wan: Bool = false
+        data: Data, host: AppleDiscoveredHost, settings: AppleLANStreamSettings, wan: Bool = false,
+        allowNative: Bool = false
     ) throws -> AppleLANLaunch {
-        guard let launch = try? AppleLANLaunch(data: data, expectedSettings: settings, wan: wan),
+        guard let launch = try? AppleLANLaunch(data: data, expectedSettings: settings, wan: wan, allowNative: allowNative),
               wan || launch.address == host.address else {
             throw LANFailure.protocolError
         }
@@ -182,6 +184,7 @@ enum LANFailure: LocalizedError, Equatable {
         case -23: return LANFailure.audioUnavailable
         case -24: return LANFailure.lanUnreachable
         case -25: return WANSettingsError.endpoint
+        case -26: return WANSettingsError.native
         default: return LANFailure.protocolError
         }
     }
@@ -409,6 +412,7 @@ private final class LANPreparation: @unchecked Sendable {
     let justPaired: Bool
     let forceRelay: Bool
     let smart: Bool
+    let bridgeOnly: Bool
     let audio: AppleAudioSample?
     let onCode: @Sendable (String?) -> Void
     private let store = LANKeychain()
@@ -419,7 +423,7 @@ private final class LANPreparation: @unchecked Sendable {
 
     init(host: AppleDiscoveredHost, request: Int64, attempt: Int64, pairing: Bool,
          settings: AppleLANStreamSettings, wan: Bool, justPaired: Bool, forceRelay: Bool,
-         smart: Bool, audio: AppleAudioSample?, onCode: @escaping @Sendable (String?) -> Void) {
+         smart: Bool, audio: AppleAudioSample?, bridgeOnly: Bool, onCode: @escaping @Sendable (String?) -> Void) {
         self.host = host
         self.request = request
         self.attempt = attempt
@@ -429,6 +433,7 @@ private final class LANPreparation: @unchecked Sendable {
         self.justPaired = justPaired
         self.forceRelay = forceRelay
         self.smart = smart
+        self.bridgeOnly = bridgeOnly
         self.audio = audio
         self.onCode = onCode
     }
@@ -445,11 +450,13 @@ private final class LANPreparation: @unchecked Sendable {
     func run(device: String) throws -> AppleLANLaunch {
         try checkCancellation()
         let credentials = try store.credentials(id: host.id, pairing: pairing)
+        var network = credentials.wan
+        if forceRelay || bridgeOnly || justPaired { network.nativeAddress = nil }
         if pairing { pendingIdentity = credentials.identity }
         defer { pendingIdentity = nil }
         var input = try AppleLANConnector.requestData(
             host: host, pairing: pairing, device: device, settings: settings, wan: wan, justPaired: justPaired,
-            network: credentials.wan, forceRelay: forceRelay, smart: smart, audio: audio
+            network: network, forceRelay: forceRelay, smart: smart, audio: audio
         )
         defer { input.resetBytes(in: 0..<input.count) }
         try checkCancellation()
@@ -476,7 +483,8 @@ private final class LANPreparation: @unchecked Sendable {
         guard size > 0 else { throw LANFailure.from(size, wan: wan) }
         guard Int(size) <= output.count else { throw LANFailure.protocolError }
         let launch = try AppleLANConnector.verifiedLaunch(
-            data: output.prefix(Int(size)), host: host, settings: settings, wan: wan
+            data: output.prefix(Int(size)), host: host, settings: settings, wan: wan,
+            allowNative: wan && network.gameStreamEndpoint != nil
         )
         guard (audio == nil) == (launch.audioCapability == nil) else { throw LANFailure.protocolError }
         if wan {

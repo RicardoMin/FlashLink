@@ -128,46 +128,70 @@ fn request(
     read_reply(Reply::Audio, conn)
 }
 
+fn send(
+    pending: &PendingLaunch,
+    address: SocketAddr,
+    tls: &Arc<rustls::ClientConfig>,
+    command: &str,
+) -> Result<Value, i32> {
+    let cancelled = || pending.check().is_err();
+    let mut result = request(address, tls.clone(), command, &cancelled);
+    if matches!(result, Err(NETWORK)) && !cancelled() {
+        result = request(address, tls.clone(), command, &cancelled);
+    }
+    result.map_err(|e| match e {
+        IDENTITY | REVOKED | CANCELLED => e,
+        _ => AUDIO_UNAVAILABLE,
+    })
+}
+
 /// An explicit NO from an old host permits GameStream audio compatibility.
 /// A missing reply must never silently turn on the PC speakers.
+pub(in crate::lan_ffi) fn capability(
+    pending: &PendingLaunch,
+    client: &ClientIdentity,
+    certificate: &[u8],
+    address: SocketAddr,
+) -> Result<u8, i32> {
+    let tls = client
+        .tls_config_pinned(certificate.to_vec(), true)
+        .map_err(|_| IDENTITY)?;
+    for (version, command) in [
+        (2, "FLASHLINK_AUDIO_CAPS/2\n"),
+        (1, "FLASHLINK_AUDIO_CAPS/1\n"),
+    ] {
+        match send(pending, address, &tls, command)?["status"].as_str() {
+            Some("ok") => return Ok(version),
+            Some("legacy") => continue,
+            Some("in_use") => return Err(AUDIO_IN_USE),
+            _ => return Err(AUDIO_UNAVAILABLE),
+        }
+    }
+    Ok(0)
+}
+
 pub(in crate::lan_ffi) fn negotiate(
     pending: &PendingLaunch,
     client: &ClientIdentity,
     certificate: &[u8],
     address: SocketAddr,
     sample: Sample,
+    verified: Option<u8>,
 ) -> Result<u8, i32> {
-    let tls = client
-        .tls_config_pinned(certificate.to_vec(), true)
-        .map_err(|_| IDENTITY)?;
-    let send = |command: &str| {
-        let cancelled = || pending.check().is_err();
-        let mut result = request(address, tls.clone(), command, &cancelled);
-        if matches!(result, Err(NETWORK)) && !cancelled() {
-            result = request(address, tls.clone(), command, &cancelled);
-        }
-        result.map_err(|e| match e {
-            IDENTITY | REVOKED | CANCELLED => e,
-            _ => AUDIO_UNAVAILABLE,
-        })
+    let capability = match verified {
+        Some(value) => value,
+        None => capability(pending, client, certificate, address)?,
     };
-    let supports = |command| match send(command)?["status"].as_str() {
-        Some("ok") => Ok(true),
-        Some("legacy") => Ok(false),
-        Some("in_use") => Err(AUDIO_IN_USE),
-        _ => Err(AUDIO_UNAVAILABLE),
-    };
-    let capability = if supports("FLASHLINK_AUDIO_CAPS/2\n")? {
-        2
-    } else if supports("FLASHLINK_AUDIO_CAPS/1\n")? {
-        1
-    } else {
+    if capability == 0 {
         return Ok(0);
-    };
+    }
     let id = next_id();
     let preflight = capability == 2 && sample.route == Route::Controller;
     // A cancelled TLS request might already have muted the PC. Even if
     // the reply is lost, retain a scoped rollback until a live heartbeat.
+    let tls = client
+        .tls_config_pinned(certificate.to_vec(), true)
+        .map_err(|_| IDENTITY)?;
     let cancel = preflight.then(|| Cancel {
         address,
         tls: tls.clone(),
@@ -182,7 +206,7 @@ pub(in crate::lan_ffi) fn negotiate(
         })
         .map_err(|_| BUSY)?;
     if preflight {
-        match send(&sample.report(id, 1, "prepare"))?["status"].as_str() {
+        match send(pending, address, &tls, &sample.report(id, 1, "prepare"))?["status"].as_str() {
             Some("ok") => (),
             Some("in_use") => return Err(AUDIO_IN_USE),
             _ => return Err(AUDIO_UNAVAILABLE),

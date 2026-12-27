@@ -403,6 +403,7 @@ struct StreamView: View {
     private var path: String {
         if playback.isRelay { return "个人中继" }
         if playback.isFixed { return "指定 QUIC 直连" }
+        if playback.isNativeAddress { return "指定地址直连" }
         return playback.isWAN ? "跨网直连" : "局域网"
     }
 
@@ -534,7 +535,7 @@ struct StreamView: View {
             .disabled(sent || video.resizing || desktop.switchingDisplay != nil || desktop.changingPrivacy)
             .accessibilityHint("画面卡住时，向电脑请求新的完整画面")
             LabeledContent("本次自动重连", value: "\(playback.recoveredConnections) 次")
-            LabeledContent("连接方式", value: playback.isWAN && !playback.isFixed ? path + " · QUIC" : path)
+            LabeledContent("连接方式", value: playback.isWAN && !playback.isFixed && !playback.isNativeAddress ? path + " · QUIC" : path)
             if let window = video.window {
                 LabeledContent("接收 / 上屏", value: "\(window.receivedFPS) / \(window.renderedFPS) FPS")
                 LabeledContent("视频流量", value: AppleVideoPreferences.mbps(window.videoKbps) + " Mbps")

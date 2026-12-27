@@ -17,6 +17,54 @@ final class AppleLANLaunchTests: XCTestCase {
      "aes_key_hex":"00112233445566778899AaBbCcDdEeFf","aes_iv_u32":123}
     """
 
+    func testNativeAddressOnlyEntersExplicitPairedLaunchAndMayNotRedirectThePlayer() throws {
+        for address in ["192.0.2.44", "2001:db8::10"] {
+            let host = address.contains(":") ? "[\(address)]" : address
+            let packet = """
+                {"wan":true,"native":true,"native_base":47989,"address":"\(address)",
+                 "rtsp_url":"rtspenc://\(host):48010","audio_capability":2,
+                 "aes_key_hex":"00112233445566778899AaBbCcDdEeFf","aes_iv_u32":1}
+                """
+            func decode(_ wire: String) throws -> AppleLANLaunch {
+                try AppleLANLaunch(data: Data(wire.utf8), wan: true, allowNative: true)
+            }
+            XCTAssertThrowsError(try AppleLANLaunch(data: Data(packet.utf8), wan: true))
+            XCTAssertThrowsError(try AppleLANLaunch(json: packet))
+            let result = try decode(packet)
+            XCTAssertEqual(result.path, "ip")
+            XCTAssertTrue(result.native)
+            XCTAssertEqual(result.audioCapability, 2)
+            let parameters = result.parameters(attemptId: 1)
+            XCTAssertEqual(parameters.streamingMode, .remote)
+            XCTAssertEqual(parameters.packetSize, 1024)
+            XCTAssertEqual(parameters.address, address)
+            XCTAssertEqual(parameters.rtspSessionURL, "rtspenc://\(host):48010")
+            XCTAssertThrowsError(try result.validateRoute(mode: .relay, forceRelay: false))
+            XCTAssertThrowsError(try result.validateRoute(mode: .auto, forceRelay: true))
+            for (before, after) in [
+                ("//\(host)", "//192.0.2.111"), ("48010", "48011"),
+                (address, "127.0.0.1"), (address, "169.254.1.1"), (address, "example.org"),
+                ("\"native\":true", "\"native\":true,\"relay\":false"), ("47989", "1")
+            ] { XCTAssertThrowsError(try decode(packet.replacingOccurrences(of: before, with: after))) }
+        }
+    }
+
+    func testFixedQUICRequiresExactSelectionWithoutRelayAndTimingsAreBounded() throws {
+        func fixed(_ fields: String) throws -> AppleLANLaunch {
+            try AppleLANLaunch(data: Data(tunnel.replacingOccurrences(of: "\"wan\":true",
+                with: "\"wan\":true,\"fixed\":true,\(fields)").utf8), wan: true)
+        }
+        let result = try fixed("\"quic_ms\":82")
+        XCTAssertEqual(result.path, "direct_udp")
+        XCTAssertEqual(result.quicMs, 82)
+        XCTAssertNil(result.iceMs)
+        XCTAssertNoThrow(try result.validateRoute(mode: .direct, forceRelay: false, expectedFixed: true))
+        XCTAssertThrowsError(try result.validateRoute(mode: .direct, forceRelay: false))
+        for fields in ["\"relay\":true","\"relay_available\":true","\"ice_ms\":-1","\"audio_capability\":3"] {
+            XCTAssertThrowsError(try fixed(fields))
+        }
+    }
+
     func testExplicitWANLaunchMapsOnlyTheRTSPPortAndKeepsMediaOffset() throws {
         let host = AppleDiscoveredHost(
             id: String(repeating: "a", count: 64), name: "PC", address: "192.168.1.8", port: 47989

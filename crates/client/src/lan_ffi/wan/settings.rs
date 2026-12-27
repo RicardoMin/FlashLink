@@ -24,6 +24,8 @@ struct Fields {
     #[serde(default, deserialize_with = "profile")]
     endpoint: Option<String>,
     #[serde(default, deserialize_with = "profile")]
+    native: Option<String>,
+    #[serde(default, deserialize_with = "profile")]
     profile: Option<String>,
     #[serde(default)]
     address: String,
@@ -77,9 +79,20 @@ impl Settings {
 
     pub(in crate::lan_ffi) fn validate(&self) -> Result<(), i32> {
         self.fixed()?;
+        self.native(47989)?;
         self.coordinator()?;
         self.turn()?;
         Ok(())
+    }
+
+    pub(in crate::lan_ffi) fn native(&self, base: u16) -> Result<Option<(&str, u16)>, i32> {
+        let Some(text) = &self.0.native else {
+            return Ok(None);
+        };
+        if self.is_relay() {
+            return Err(super::super::BAD_NATIVE);
+        }
+        super::native::parse(text, base).map(Some)
     }
 
     /// A fixed QUIC endpoint comes only from this device. Never follow

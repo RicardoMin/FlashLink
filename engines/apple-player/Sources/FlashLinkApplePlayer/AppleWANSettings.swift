@@ -12,19 +12,23 @@ public struct AppleWANSettings: Codable, Sendable, Equatable, CustomStringConver
 
     public var mode: Mode = .direct
     public var endpoint: String?
+    public var nativeAddress: String?
     public var custom = false
 
     public var fixedEndpoint: String? {
         guard mode != .relay else { return nil }
-        return trimmedEndpoint
+        return Self.trimmed(endpoint)
     }
 
-    private var trimmedEndpoint: String? {
-        guard let value = endpoint?.trimmingCharacters(in: .whitespacesAndNewlines), !value.isEmpty else {
-            return nil
-        }
+    public var gameStreamEndpoint: String? {
+        mode == .relay ? nil : Self.trimmed(nativeAddress)
+    }
+
+    private static func trimmed(_ input: String?) -> String? {
+        guard let value = input?.trimmingCharacters(in: .whitespacesAndNewlines), !value.isEmpty else { return nil }
         return value
     }
+
     public var profile = ""
     public var address = ""
     public var username = ""
@@ -52,6 +56,7 @@ public struct AppleWANSettings: Codable, Sendable, Equatable, CustomStringConver
     struct Transport: Encodable, CustomStringConvertible, CustomReflectable {
         let mode: Mode
         let endpoint: String?
+        let native: String?
         let profile: String?
         let address: String
         let username: String
@@ -79,16 +84,20 @@ public struct AppleWANSettings: Codable, Sendable, Equatable, CustomStringConver
             guard address.utf8.count <= 512, username.utf8.count <= 512,
                   password.utf8.count <= 255 else { throw WANSettingsError.relay }
         }
-        let fixed = includeDisabled ? trimmedEndpoint : fixedEndpoint
+        let fixed = includeDisabled ? Self.trimmed(endpoint) : fixedEndpoint
+        let native = includeDisabled ? Self.trimmed(nativeAddress) : gameStreamEndpoint
+        guard (native?.utf8.count ?? 0) <= 261, (nativeAddress?.utf8.count ?? 0) <= 512 else {
+            throw WANSettingsError.native
+        }
         guard (fixed?.utf8.count ?? 0) <= 64, (endpoint?.utf8.count ?? 0) <= 256 else {
             throw WANSettingsError.endpoint
         }
         // When retaining inactive fields, validate both independently without
         // ever sending the inactive endpoint on a relay connection.
-        let checkBoth = includeDisabled && useTurn && (mode == .direct || fixed != nil)
+        let checkBoth = includeDisabled && useTurn && (mode == .direct || fixed != nil || native != nil)
         let wire = Transport(
             mode: checkBoth ? .auto : mode,
-            endpoint: fixed,
+            endpoint: fixed, native: native,
             profile: useProfile ? profile : nil,
             address: useTurn ? address.trimmingCharacters(in: .whitespacesAndNewlines) : "",
             username: useTurn ? username.trimmingCharacters(in: .whitespacesAndNewlines) : "",
@@ -97,7 +106,7 @@ public struct AppleWANSettings: Codable, Sendable, Equatable, CustomStringConver
         if useTurn && (wire.address.isEmpty || wire.username.isEmpty || wire.password.isEmpty) {
             throw WANSettingsError.incomplete
         }
-        guard useProfile || useTurn || fixed != nil else { return wire }
+        guard useProfile || useTurn || fixed != nil || native != nil else { return wire }
         var input = try JSONEncoder().encode(wire)
         defer { input.resetBytes(in: 0..<input.count) }
         let result = withDataBytes(input) { fl_client_wan_validate($0, $1) }
@@ -107,10 +116,12 @@ public struct AppleWANSettings: Codable, Sendable, Equatable, CustomStringConver
 }
 
 enum WANSettingsError: LocalizedError, Equatable {
-    case profile, incomplete, relay, pairDirect, endpoint
+    case profile, incomplete, relay, pairDirect, endpoint, native
 
     var errorDescription: String? {
         switch self {
+        case .native:
+            return "电脑直连地址无效。请输入 IP 或完整域名，可附加 1032 到 65514 的基础端口。IPv6 带端口时请用方括号。"
         case .endpoint:
             return "指定直连地址无效。请填写 IP 和 UDP 端口，例如 192.0.2.1:443 或 [2001:db8::1]:443。"
         case .profile:

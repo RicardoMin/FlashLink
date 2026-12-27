@@ -1263,6 +1263,54 @@ final class AppleClientCoreSessionTests: XCTestCase {
     }
 
     @MainActor
+    func testNativeStartupFailureCanOnlyMoveForwardToABridgeThenRelay() async throws {
+        let f = LANFixture()
+        var attempts: [LANControlTarget] = []
+        let playback = AppleLANPlayback(player: f.player, clock: f.clock) { target, request, attempt, pairing, _ in
+            XCTAssertNil(f.gate.currentAttemptId)
+            XCTAssertTrue(target.wan)
+            XCTAssertFalse(pairing)
+            XCTAssertEqual(target.bridgeOnly, !attempts.isEmpty)
+            XCTAssertEqual(target.forceRelay, attempts.count >= 2)
+            attempts.append(.init(host: target.host, request: request, attempt: attempt))
+            if !target.bridgeOnly {
+                return try AppleLANLaunch(data: Data("""
+                    {"address":"192.0.2.5","rtsp_url":"rtspenc://192.0.2.5:48010",
+                     "native":true,"wan":true,"native_base":47989,
+                     "aes_key_hex":"0123456789abcdef0123456789abcdef","aes_iv_u32":1}
+                    """.utf8), wan: true, allowNative: true)
+            }
+            return try f.wanLaunch(local: 47000 + attempts.count, relay: target.forceRelay,
+                                   backup: !target.forceRelay)
+        }
+        try await playback.connect(to: recoveryHost, pairing: false, wan: true)
+        await awaitPhase(.waitingForFrame, on: playback)
+        XCTAssertTrue(playback.isNativeAddress)
+        for index in 1...2 {
+            let changed = expectation(description: "route change after native startup")
+            let listener = playback.$phase.dropFirst().first(where: { $0 == .waitingForFrame }).sink { _ in
+                changed.fulfill()
+            }
+            let (token, callbacks) = try f.connection()
+            callbacks.onConnectionTerminated(token, ECONNRESET, true)
+            await fulfillment(of: [changed], timeout: 2)
+            listener.cancel()
+            XCTAssertFalse(playback.isNativeAddress)
+            XCTAssertEqual(playback.isRelay, index == 2)
+        }
+        XCTAssertEqual(Set(attempts.map(\.request)).count, 1)
+        XCTAssertEqual(Set(attempts.map(\.attempt)).count, 3)
+        try f.submit(3)
+        f.presenter.triggerPresent()
+        await awaitPhase(.playing, on: playback)
+        XCTAssertTrue(playback.diagnosticReport.contains("bridgeRetry"))
+        XCTAssertTrue(playback.diagnosticReport.contains("relayRetry"))
+        XCTAssertFalse(playback.diagnosticReport.contains("192.0.2.5"))
+        playback.stop()
+        await awaitPhase(.idle, on: playback)
+    }
+
+    @MainActor
     func testWANLossUsesFreshRelayOnceBeforeFrameAndKeepsRelayDuringRecovery() async throws {
         for beforeFrame in [true, false] {
             let f = LANFixture()

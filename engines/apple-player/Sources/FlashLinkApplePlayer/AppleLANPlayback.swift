@@ -15,6 +15,7 @@ public final class AppleLANPlayback: ObservableObject {
     @Published public private(set) var isWAN = false
     @Published public private(set) var isRelay = false
     @Published public private(set) var isFixed = false
+    @Published public private(set) var isNativeAddress = false
     @Published public private(set) var connectingOverWAN = false
     @Published public private(set) var lastTimeline: PlayerTimelineSnapshot?
     @Published public private(set) var lastReport: String?
@@ -106,7 +107,7 @@ public final class AppleLANPlayback: ObservableObject {
                 settings: target.settings, wan: target.wan, justPaired: target.justPaired,
                 forceRelay: target.forceRelay, smart: target.smart,
                 audio: target.compatibilityAudio ? nil : target.audio.map { AppleAudioSample.current($0) },
-                onCode: onCode
+                bridgeOnly: target.bridgeOnly, onCode: onCode
             )
         }
         diagnosticsDefaults = .standard
@@ -308,7 +309,10 @@ public final class AppleLANPlayback: ObservableObject {
                 self.desktopControls.video.receive(feedback)
             }
         }
-        let route: AppleSessionPlaybackRoute = launch.isWAN ? .bridge : (target == nil ? .once : .direct)
+        let route: AppleSessionPlaybackRoute
+        if launch.native { route = .publicAddress }
+        else if launch.isWAN { route = .bridge }
+        else { route = target == nil ? .once : .direct }
         desktopControls.audio.configure(target?.audio, capability: launch.audioCapability, player: player) {
             [weak self] choice in
             self?.target?.audio = choice
@@ -338,6 +342,8 @@ public final class AppleLANPlayback: ObservableObject {
         isWAN = launch.isWAN
         isRelay = launch.isRelay
         isFixed = launch.fixed
+        isNativeAddress = launch.native
+        self.target?.bridgeOnly = launch.isWAN && !launch.native
         // Bind success to this session even if the device view is covered by
         // the player. Foreground resumes must not repeat the address update.
         if recoveryPlan == nil {
@@ -573,10 +579,16 @@ public final class AppleLANPlayback: ObservableObject {
             case .userClosed, .cancelledDuringStartup: break
             }
             if let lastFailure { connectionLog?.mark(.player(lastFailure), at: nowMs) }
-            if action == .tryRelay, snapshot?.phase == .switching(.relay),
-               target?.forceRelay == true, !isRelay {
-                // Before the first frame there is one switch, not an unbounded
-                // reconnect loop. The old player and channel have drained.
+            let bridge = action == .tryBridge && snapshot?.phase == .switching(.bridge) && isNativeAddress
+            let relay = action == .tryRelay && snapshot?.phase == .switching(.relay)
+                && target?.forceRelay == true && !isRelay
+            if bridge || relay {
+                // The shared session permits a bounded address → bridge → relay
+                // handoff only after the old player and its channel have drained.
+                if bridge {
+                    target?.bridgeOnly = true
+                    connectionLog?.mark(.bridgeRetry, at: nowMs)
+                }
                 guard !isInactive, !isInBackground else {
                     session.cancel(attempt: attempt, nowMs: nowMs)
                     finishSession()
@@ -631,6 +643,7 @@ public final class AppleLANPlayback: ObservableObject {
         isWAN = false
         isRelay = false
         isFixed = false
+        isNativeAddress = false
     }
 }
 
@@ -833,7 +846,7 @@ extension AppleLANPlayback {
 
     func checkPlaybackHealth() {
         guard let id = activePlayerID, let session else { return }
-        if isWAN {
+        if isWAN && !isNativeAddress {
             switch pathState(session.requestId, generation) {
             case .lost:
                 interrupt(id, .wanTransportLost, "远程连接已中断。")

@@ -292,6 +292,12 @@ fn playing(
     if seat.host != seat_host(address) || pending.peer.get() != Some(peer) {
         return Err(IDENTITY);
     }
+    if let Some(native) = pending.native.get() {
+        return Ok((
+            SocketAddr::new(native.ip(), native.port() - 8),
+            pending.clone(),
+        ));
+    }
     #[cfg(feature = "apple-wan")]
     if let Some(bridge) = pending.bridge.get() {
         pending.channel_result().map_err(status)?;

@@ -45,6 +45,8 @@ const AUDIO_UNAVAILABLE: i32 = -23;
 const LAN_UNREACHABLE: i32 = -24;
 #[cfg(feature = "apple-wan")]
 const BAD_ENDPOINT: i32 = -25;
+#[cfg(feature = "apple-wan")]
+const BAD_NATIVE: i32 = -26;
 const MAX_INPUT: usize = 64 * 1024;
 const TIMEOUT: Duration = Duration::from_secs(6);
 
@@ -327,6 +329,7 @@ pub(super) struct PendingLaunch {
     worker: Request,
     peer: OnceLock<Peer>,
     audio: OnceLock<control::audio::Lease>,
+    native: OnceLock<std::net::SocketAddr>,
     #[cfg(feature = "apple-wan")]
     bridge: OnceLock<wan::Open>,
 }
@@ -339,6 +342,7 @@ impl PendingLaunch {
             worker: Request::default(),
             peer: OnceLock::new(),
             audio: OnceLock::new(),
+            native: OnceLock::new(),
             #[cfg(feature = "apple-wan")]
             bridge: OnceLock::new(),
         })
@@ -369,6 +373,9 @@ impl PendingLaunch {
 
     #[cfg(feature = "apple-wan")]
     pub(super) fn matches_path(&self, selected: &str) -> bool {
+        if self.native.get().is_some() {
+            return selected == "ip";
+        }
         self.bridge.get().is_none_or(|bridge| {
             selected
                 == if bridge.relay {
@@ -699,6 +706,19 @@ fn prepare(
     #[cfg(feature = "apple-wan")]
     if target.wan {
         pending.check()?;
+        if let Some(verified) = wan::native::probe(pending, target, client, &saved)? {
+            pending
+                .native
+                .set(verified.endpoint)
+                .map_err(|_| Failure::Busy)?;
+            return launch(
+                pending,
+                target,
+                client,
+                saved,
+                Some((verified.info, verified.capability)),
+            );
+        }
         let bridge = wan::open(
             client,
             &target.id,
@@ -711,7 +731,7 @@ fn prepare(
         pending.check()?;
         pending.bridge.set(bridge).map_err(|_| Failure::Busy)?;
     }
-    let result = launch(pending, target, client, saved);
+    let result = launch(pending, target, client, saved, None);
     #[cfg(feature = "apple-wan")]
     if matches!(
         result,
@@ -729,10 +749,15 @@ fn launch(
     target: &Target,
     client: &ClientIdentity,
     saved: Record,
+    verified: Option<(gamestream::ServerInfo, u8)>,
 ) -> Result<Vec<u8>, LaunchError> {
     // The stored address binds the session and control ABI, but must never
     // become a destination (including fallback) for a cross-network attempt.
-    let (address, local, remote) = if target.wan {
+    let native;
+    let (address, local, remote) = if let Some(peer) = pending.native.get() {
+        native = peer.ip().to_string();
+        (native.as_str(), peer.port(), peer.port())
+    } else if target.wan {
         #[cfg(feature = "apple-wan")]
         {
             let bridge = pending.bridge.get().ok_or(Failure::Cancelled)?;
@@ -755,11 +780,16 @@ fn launch(
     } else {
         TIMEOUT
     };
-    let info = match gs.server_info_https(timeout) {
-        Err(GameStreamError::Unreachable(_)) if target.smart => {
-            return Err(LaunchError::Unreachable)
-        }
-        result => result?,
+    let (info, capability) = if let Some((info, caps)) = verified {
+        (info, Some(caps))
+    } else {
+        let info = match gs.server_info_https(timeout) {
+            Err(GameStreamError::Unreachable(_)) if target.smart => {
+                return Err(LaunchError::Unreachable)
+            }
+            result => result?,
+        };
+        (info, None)
     };
     pairing::verify_peer(&saved.uuid, &info.unique_id, info.paired)?;
     pending.check()?;
@@ -779,13 +809,16 @@ fn launch(
     pending.check()?;
     let (width, height, fps, bitrate_kbps) = target.settings.video;
     let capability = if let Some(sample) = target.audio {
-        let ip = address.parse::<Ipv4Addr>().map_err(|_| Failure::Identity)?;
+        let ip = address
+            .parse::<std::net::IpAddr>()
+            .map_err(|_| Failure::Identity)?;
         control::audio::negotiate(
             pending,
             client,
             &saved.certificate,
             (ip, local - 8).into(),
             sample,
+            capability,
         )
         .map_err(LaunchError::Audio)?
     } else {
@@ -814,7 +847,15 @@ fn launch(
     if target.audio.is_some() {
         metadata["audio_capability"] = capability.into();
     }
-    if target.wan {
+    if let Some(_peer) = pending.native.get() {
+        #[cfg(feature = "apple-wan")]
+        {
+            metadata["wan"] = true.into();
+            metadata["native"] = true.into();
+            metadata["native_base"] = local.into();
+            metadata["rtsp_url"] = wan::native::rtsp(&launch.rtsp_session_url, *_peer)?.into();
+        }
+    } else if target.wan {
         let port = u32::from(remote) + 21;
         if !["rtsp", "rtspenc"]
             .iter()

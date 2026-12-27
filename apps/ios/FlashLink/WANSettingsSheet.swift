@@ -71,7 +71,10 @@ struct WANSettingsSheet: View {
                         scope
                         signaling
                         route
-                        if host != nil { endpoint }
+                        if host != nil {
+                            directAddress
+                            endpoint
+                        }
                         if draft.mode != .direct || hasTURN { relay }
                     }
                     .disabled(saving)
@@ -155,6 +158,29 @@ struct WANSettingsSheet: View {
         }
     }
 
+    private var directAddress: some View {
+        Section {
+            TextField("IP 或域名，可带端口", text: Binding(
+                get: { draft.nativeAddress ?? "" },
+                set: { draft.nativeAddress = $0.isEmpty ? nil : $0 }
+            ))
+            .keyboardType(.asciiCapable)
+            .autocorrectionDisabled()
+            .textInputAutocapitalization(.never)
+            .disabled(draft.mode == .relay)
+            .accessibilityLabel("电脑直连地址")
+            if draft.nativeAddress != nil {
+                Button("清除电脑直连地址") { draft.nativeAddress = nil }
+            }
+        } header: {
+            Text("电脑直连地址（可选）")
+        } footer: {
+            Text(draft.mode == .relay
+                 ? "仅中继模式下不使用此地址。"
+                 : "已配置 GameStream 直连时填写，例如 pc.example.com:47989。跨网时先核对电脑和控制通道，不可达再尝试下方的 QUIC 方式。不要填写信令服务器地址。")
+        }
+    }
+
     private var endpoint: some View {
         Section {
             TextField("IP:端口（留空自动协商）", text: Binding(
@@ -174,7 +200,7 @@ struct WANSettingsSheet: View {
         } footer: {
             Text(draft.mode == .relay
                  ? "仅中继模式下会保留指定地址，但不会使用。"
-                 : "仅在电脑已配置固定 UDP 入口时填写，例如 192.0.2.1:443。地址和端口必须与电脑签名确认的值一致。填写后跨网连接只尝试此地址，不再尝试打洞或中继。")
+                 : "仅在电脑已配置固定 UDP 入口时填写，例如 192.0.2.1:443。地址和端口必须与电脑签名确认的值一致。填写后 QUIC 只尝试此地址，不再尝试打洞或中继。")
         }
     }
 

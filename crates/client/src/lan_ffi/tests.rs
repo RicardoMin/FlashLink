@@ -968,6 +968,82 @@ fn lan_pairing_denial_and_verified_desktop_launch_or_resume() {
         });
         assert_idle();
     }
+    // Verify a mapped endpoint independently of the saved hint or bridge.
+    // The mock loopback listener is supplied after numeric endpoint validation.
+    #[cfg(feature = "apple-wan")]
+    {
+        let mut input = wan_input.clone();
+        input["address"] = json!("");
+        input["port"] = json!(47989);
+        input["audio"] = json!({"route":"both","after":"sync","volume":50,"muted":false});
+        let target = Target::parse(&serde_json::to_vec(&input).unwrap(), true).unwrap();
+        let seat = seat_host("");
+        let req = unsafe { fl_client_begin(seat.as_ptr(), seat.len()) };
+        let attempt = fl_client_session_prepare(req, 0, 1, 0);
+        let pending = reserve(req, attempt, seat).unwrap();
+        let saved = serde_json::from_value(record.clone()).unwrap();
+        let address = (Ipv4Addr::LOCALHOST, base).into();
+        let info = format!(
+            "<uniqueid>{UUID}</uniqueid><PairStatus>1</PairStatus><currentgame>0</currentgame>"
+        );
+        thread::scope(|scope| {
+            scope.spawn(|| {
+                reply("/serverinfo", &info);
+                assert_eq!(sidecar("NO\n"), "FLASHLINK_AUDIO_CAPS/2\n");
+                assert_eq!(sidecar("NO\n"), "FLASHLINK_AUDIO_CAPS/1\n");
+            });
+            assert!(wan::native::verify(&pending, &client, &saved, address)
+                .unwrap()
+                .is_none());
+        });
+        assert_idle();
+        thread::scope(|scope| {
+            scope.spawn(|| {
+                reply("/serverinfo", &info);
+                assert_eq!(sidecar("OK\n"), "FLASHLINK_AUDIO_CAPS/2\n");
+                reply(
+                    "/applist",
+                    "<App><ID>42</ID><AppTitle>Desktop</AppTitle></App>",
+                );
+                reply(
+                    "/launch",
+                    &format!("<gamesession>1</gamesession><sessionUrl0>{url}</sessionUrl0>"),
+                );
+                assert_eq!(sidecar("PRIVACY/1 OFF\n"), "FLASHLINK_PRIVACY/1 query\n");
+            });
+            let verified = wan::native::verify(&pending, &client, &saved, address)
+                .unwrap()
+                .unwrap();
+            pending.native.set(verified.endpoint).unwrap();
+            let result = super::launch(
+                &pending,
+                &target,
+                &client,
+                saved,
+                Some((verified.info, verified.capability)),
+            )
+            .unwrap();
+            let params: Value = serde_json::from_slice(&result).unwrap();
+            assert_eq!(params["native"], true);
+            assert_eq!(params["native_base"], base);
+            assert_eq!(params["rtsp_url"], url);
+            assert_eq!(params["audio_capability"], 2);
+            assert_eq!(open_direct(req, attempt, 5), IGNORED);
+            let open =
+                unsafe { fl_client_session_open_link(req, attempt, 2, 10, b"ip".as_ptr(), 2) };
+            assert_eq!(open, ACCEPTED);
+            assert_eq!(fl_client_session_event(req, attempt, 2, 12, 0), ACCEPTED);
+            let query = json!({"address":"","port":47989,"id":input["id"],"action":"query"});
+            assert_eq!(
+                invoke_control(req, attempt, &identity, &query, &record, &cancelled),
+                Ok(json!({"status":"off"}))
+            );
+            assert_eq!(fl_client_session_event(req, attempt, 5, 15, 0), ACCEPTED);
+            assert_eq!(fl_client_session_finished(req, attempt, 25, 0, 0), STOP);
+            assert_eq!(fl_client_event(req, 2), 1);
+        });
+        assert_idle();
+    }
     // Older native callers omit settings entirely. Explicit profiles must reach
     // both the GameStream request and the player handoff on launch and resume.
     for (quality, audio, width, height, fps, bitrate) in [
@@ -1229,6 +1305,7 @@ fn lan_pairing_denial_and_verified_desktop_launch_or_resume() {
                     &target,
                     &client,
                     serde_json::from_value(record.clone()).unwrap(),
+                    None,
                 )
             };
             assert!(matches!(

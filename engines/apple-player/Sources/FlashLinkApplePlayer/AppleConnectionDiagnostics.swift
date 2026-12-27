@@ -6,7 +6,7 @@ import Foundation
 /// never a report field. Persist only closed categories, dates and counters.
 public struct AppleConnectionDiagnostics: Codable, Sendable {
     enum Event: String, Codable, Sendable {
-        case smart, lan, pairing, wan, fallback, retry, relayRetry, connected, frame, recovered, background, foreground
+        case smart, lan, pairing, wan, fallback, retry, bridgeRetry, relayRetry, connected, frame, recovered, background, foreground
         case lanUnavailable, network, signal, offline, direct, relay, configuration, identity, revoked, authorization
         case audioInUse, audioUnavailable, storage, busy, desktop, invalid, cancelled, player, decode, noVideo
         case interrupted, degraded, expired, ended, timeout, stopped
@@ -49,11 +49,12 @@ public struct AppleConnectionDiagnostics: Codable, Sendable {
     }
 
     enum Route: String, Codable, Sendable {
-        case lan, iceDirect = "ice_direct", fixed = "direct_udp", turn = "personal_turn"
+        case lan, ip, iceDirect = "ice_direct", fixed = "direct_udp", turn = "personal_turn"
 
         var title: String {
             switch self {
             case .lan: return "局域网"
+            case .ip: return "指定地址直连"
             case .iceDirect: return "跨网直连"
             case .fixed: return "指定 QUIC 直连"
             case .turn: return "个人中继"

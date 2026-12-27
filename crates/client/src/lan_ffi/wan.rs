@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 //! Signed Apple ICE and personal TURN connections. A pairing bridge carries only
 //! authorization traffic. Streaming always requires its own paired handshake.
+pub(super) mod native;
 mod settings;
 
 use crate::{

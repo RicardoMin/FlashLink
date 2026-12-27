@@ -26,6 +26,7 @@ struct LANPlaybackTarget: Sendable {
     // the per-computer preference again. No credentials live in this target.
     var forceRelay = false
     var smart = false
+    var bridgeOnly = false
     var audio: AppleAudioPreference?
     var compatibilityAudio = false
 }

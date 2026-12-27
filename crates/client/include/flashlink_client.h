@@ -402,13 +402,17 @@ int32_t fl_client_session_snapshot(
  * allows bounded registration retries only for the first WAN launch. Only the core
  * selects the bridge. Optional network is the validated object below. Only a
  * relay handoff or recovery may set force_relay:true (never with just_paired).
- * A WAN result adds wan:true, relay, relay_available, local_base, remote_base and
+ * A bridged WAN result adds wan:true, relay, relay_available, local_base, remote_base and
  * signed port_offset = local_base - remote_base. Its RTSP URL is loopback in
  * remote port space. Translate the RTSP port exactly once before playback.
  * For a paired LAN probe only, smart:true distinguishes an unreachable
  * server before launch. Never switch routes on identity or permission errors.
  * Optional network.endpoint pins an explicit signed QUIC IP:port (no relay).
- * WAN may return fixed:true and nonnegative ice_ms and quic_ms.
+ * Optional network.native names one user-configured GameStream host and
+ * optional base port. Probe with pinned TLS before bridge setup, never for
+ * relay-only or just_paired. A verified address returns wan:true, native:true,
+ * native_base and a numeric address. Use the public "ip" path with no offset.
+ * Bridged WAN may return fixed:true and nonnegative ice_ms and quic_ms.
  * Optional audio {route:controller|host|both,after:sync|mute,volume:0..100,
  * muted:bool} negotiates host control. Result audio_capability is 0 for a
  * legacy host, 1 for ordered reports, 2 for pre-launch mute support.
@@ -419,7 +423,8 @@ int32_t fl_client_session_snapshot(
  * -19 direct launch transport lost with unused relay (ask session policy
  * before retrying), -20 relay setup, -21 signaling network failure.
  * -22 audio in use, -23 audio negotiation failed, -24 smart LAN unavailable,
- * -25 invalid fixed endpoint. Launch and pair input max 65536 bytes. */
+ * -25 invalid fixed endpoint, -26 invalid GameStream endpoint.
+ * Launch and pair input max 65536 bytes. */
 int32_t fl_client_lan_identity(uint8_t *out, size_t capacity);
 typedef int32_t (*FlLanNotify)(void *context, int32_t kind, const uint8_t *data, size_t len);
 int32_t fl_client_lan_launch(
