@@ -32,7 +32,6 @@ struct ConnectionDiagnosticsView: View {
                         }
                     }
                     Section {
-                        CopyStreamReport { report.text }
                         Text(report.text)
                             .font(.footnote.monospaced()).textSelection(.enabled)
                             .fixedSize(horizontal: false, vertical: true)
@@ -49,7 +48,15 @@ struct ConnectionDiagnosticsView: View {
                 }
             }
             .navigationTitle("连接诊断").navigationBarTitleDisplayMode(.inline)
-            .toolbar { ToolbarItem(placement: .confirmationAction) { Button("完成") { dismiss() } } }
+            .toolbar {
+                if let report {
+                    ToolbarItem(placement: .navigationBarLeading) {
+                        CopyStreamReport { report.text }
+                            .labelStyle(.iconOnly)
+                    }
+                }
+                ToolbarItem(placement: .confirmationAction) { Button("完成") { dismiss() } }
+            }
             .onAppear { report = AppleConnectionDiagnostics.latest(for: host.id) }
             .confirmationDialog("清除这台电脑的诊断记录？", isPresented: $confirmClear, titleVisibility: .visible) {
                 Button("清除记录", role: .destructive) {

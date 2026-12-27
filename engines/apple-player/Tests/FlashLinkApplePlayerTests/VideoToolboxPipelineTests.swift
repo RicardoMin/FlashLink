@@ -496,7 +496,7 @@ final class VideoToolboxPipelineTests: XCTestCase {
     func testSlowSecondaryScreenKeepsOnlyLatestAndNeedsNewConsentAfterSuspend() throws {
         let presenter = simulatedVisiblePresenter()
         let started = DispatchSemaphore(value: 0)
-        let release = DispatchSemaphore(value: 0)
+        let busyScreen = NSLock()
         let latest = DispatchSemaphore(value: 0)
         let events = TestLockedBox<[Int64]>([])
         let output = ExternalVideoOutput(draw: { frame in
@@ -504,7 +504,13 @@ final class VideoToolboxPipelineTests: XCTestCase {
             events.withLock { $0.append(value) }
             if value == 1 {
                 started.signal()
-                XCTAssertEqual(release.wait(timeout: .now() + 3), .success)
+                // Model a renderer busy with its first image. Use an owned
+                // lock so the worker can donate priority to the producer.
+                if busyScreen.lock(before: Date(timeIntervalSinceNow: 3)) {
+                    busyScreen.unlock()
+                } else {
+                    XCTFail("A busy second screen blocked the primary presenter")
+                }
             }
             if value == 16 { latest.signal() }
         }, blank: { events.withLock { $0.append(-1) } })
@@ -516,10 +522,11 @@ final class VideoToolboxPipelineTests: XCTestCase {
         presenter.beginSession(token: 1)
         try send(0)
         XCTAssertTrue(presenter.setExternalOutput(output))
-        try send(1)
-        XCTAssertEqual(started.wait(timeout: .now() + 2), .success)
-        for index in 2...16 { try send(Int64(index)) }
-        release.signal()
+        try busyScreen.withLock {
+            try send(1)
+            XCTAssertEqual(started.wait(timeout: .now() + 2), .success)
+            for index in 2...16 { try send(Int64(index)) }
+        }
         XCTAssertEqual(latest.wait(timeout: .now() + 2), .success)
         XCTAssertEqual(events.withLock { $0 }, [1, 16])
         presenter.suspendForBackground(sessionToken: 1)
