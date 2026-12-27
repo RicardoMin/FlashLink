@@ -140,6 +140,7 @@ private func formatHardwareFlag(_ hw: Bool?) -> String {
 
 private func makeSyntheticH264AnnexBFrames(width: Int, height: Int, frameCount: Int, startPtsMs: UInt32) -> [EncodedVideoUnit] {
     final class CaptureBox {
+        let lock = NSLock()
         var units: [EncodedVideoUnit] = []
         var frameNumber: Int32 = 1
         var nextPtsMs: UInt32 = 0
@@ -152,6 +153,8 @@ private func makeSyntheticH264AnnexBFrames(width: Int, height: Int, frameCount: 
         guard status == noErr, let refCon, let sampleBuffer else { return }
         let box = Unmanaged<CaptureBox>.fromOpaque(refCon).takeUnretainedValue()
         guard let annexB = sampleBufferToAnnexB(sampleBuffer) else { return }
+        box.lock.lock()
+        defer { box.lock.unlock() }
         let unit = EncodedVideoUnit(
             frameNumber: box.frameNumber,
             isKeyFrame: annexB.isKeyFrame,
@@ -225,7 +228,7 @@ private func makeSyntheticH264AnnexBFrames(width: Int, height: Int, frameCount: 
 
     VTCompressionSessionCompleteFrames(compressionSession, untilPresentationTimeStamp: .invalid)
     VTCompressionSessionInvalidate(compressionSession)
-    return box.units
+    return box.lock.withLock { box.units }
 }
 
 private func sampleBufferToAnnexB(_ sampleBuffer: CMSampleBuffer) -> (data: Data, isKeyFrame: Bool)? {
