@@ -1,5 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-only
 //! Paired, single-request control over the active LAN endpoint or QUIC bridge.
+pub(super) mod audio;
+mod cover;
+mod shortcut;
+
 use super::*;
 use rustls::{pki_types::ServerName, ClientConnection, StreamOwned};
 use serde_json::{json, Value};
@@ -14,12 +18,24 @@ struct Input {
     address: String,
     port: u16,
     action: String,
+    #[serde(default, deserialize_with = "required")]
+    capture: Option<shortcut::Capture>,
+    #[serde(default, deserialize_with = "required")]
+    sample: Option<audio::Sample>,
+    #[serde(default, deserialize_with = "required")]
+    known: Option<cover::Known>,
     #[serde(default, deserialize_with = "display_id")]
     display_id: Option<String>,
     #[serde(default, deserialize_with = "dimension")]
     width: Option<u16>,
     #[serde(default, deserialize_with = "dimension")]
     height: Option<u16>,
+}
+
+pub(super) fn required<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(
+    d: D,
+) -> Result<Option<T>, D::Error> {
+    T::deserialize(d).map(Some)
 }
 
 // Only an omitted field may be None. Reject explicit null and invalid tokens.
@@ -53,6 +69,9 @@ fn valid_id(id: &str) -> bool {
 #[derive(Clone, Copy)]
 enum Reply {
     Heartbeat,
+    Audio,
+    Shortcut,
+    Cover,
     Privacy,
     Leave,
     Displays,
@@ -63,6 +82,21 @@ enum Reply {
 impl Input {
     fn command(&self) -> Result<(Reply, String), i32> {
         let action = self.action.as_str();
+        if self.known.is_some() || self.capture.is_some() || self.sample.is_some() {
+            if self.display_id.is_some() || self.width.is_some() || self.height.is_some() {
+                return Err(INVALID);
+            }
+            return match (action, &self.known, &self.capture, self.sample) {
+                ("cover", Some(known), None, None) => Ok((Reply::Cover, known.command()?)),
+                ("shortcut", None, Some(capture), None) => {
+                    Ok((Reply::Shortcut, capture.command()?))
+                }
+                ("live" | "end" | "handoff", None, None, Some(sample)) if sample.valid() => {
+                    Ok((Reply::Audio, String::new()))
+                } // sequenced under the playing seat below
+                _ => Err(INVALID),
+            };
+        }
         if self.width.is_some() || self.height.is_some() {
             let (width, height) = self.width.zip(self.height).ok_or(INVALID)?;
             if action != "virtual" || self.display_id.is_some() || !valid_mode(width, height) {
@@ -201,7 +235,9 @@ fn read_reply(kind: Reply, stream: impl Read) -> Result<Value, i32> {
     let header = line(&mut reader)?;
     let response = match (kind, header.as_str()) {
         (_, "NO") => json!({"status":"legacy"}),
-        (Reply::Heartbeat, "OK") => json!({"status":"ok"}),
+        (Reply::Heartbeat | Reply::Audio, "OK") => json!({"status":"ok"}),
+        (Reply::Audio, "AUDIO_ROUTE_IN_USE") => json!({"status":"in_use"}),
+        (Reply::Shortcut, line) => shortcut::reply(line)?,
         (Reply::Privacy, "PRIVACY/1 ON") => json!({"status":"on"}),
         (Reply::Privacy, "PRIVACY/1 OFF") => json!({"status":"off"}),
         (Reply::Privacy, "PRIVACY/1 PREPARING") => json!({"status":"preparing"}),
@@ -235,7 +271,7 @@ fn playing(
     address: &str,
     peer: &Peer,
     ip: Option<Ipv4Addr>,
-) -> Result<SocketAddr, i32> {
+) -> Result<(SocketAddr, Arc<PendingLaunch>), i32> {
     let client = CLIENT.lock().map_err(|_| BUSY)?;
     let seat = client
         .active
@@ -256,24 +292,40 @@ fn playing(
     if seat.host != seat_host(address) || pending.peer.get() != Some(peer) {
         return Err(IDENTITY);
     }
+    if let Some(native) = pending.native.get() {
+        return Ok((
+            SocketAddr::new(native.ip(), native.port() - 8),
+            pending.clone(),
+        ));
+    }
     #[cfg(feature = "apple-wan")]
     if let Some(bridge) = pending.bridge.get() {
         pending.channel_result().map_err(status)?;
-        return Ok((Ipv4Addr::LOCALHOST, bridge.local_base - 8).into());
+        return Ok((
+            (Ipv4Addr::LOCALHOST, bridge.local_base - 8).into(),
+            pending.clone(),
+        ));
     }
-    Ok((ip.ok_or(INVALID)?, peer.port - 8).into())
+    Ok(((ip.ok_or(INVALID)?, peer.port - 8).into(), pending.clone()))
 }
 
-fn exchange(
+fn pinned(config: Arc<rustls::ClientConfig>) -> Result<ClientConnection, i32> {
+    let name = ServerName::try_from("localhost").map_err(|_| PROTOCOL)?;
+    ClientConnection::new(config, name).map_err(|_| PROTOCOL)
+}
+
+fn exchange<'a>(
     address: SocketAddr,
     tls: ClientConnection,
     kind: Reply,
     command: &str,
-    cancelled: &dyn Fn() -> bool,
-) -> Result<Value, i32> {
+    cancelled: &'a dyn Fn() -> bool,
+) -> Result<StreamOwned<ClientConnection, gamestream::TimedSocket<'a>>, i32> {
     // Allow for the Windows operation plus the pinned handshake.
     let budget = match kind {
-        Reply::Heartbeat => Duration::from_secs(2),
+        Reply::Heartbeat | Reply::Shortcut => Duration::from_secs(2),
+        Reply::Audio => Duration::from_secs(3),
+        Reply::Cover => Duration::from_secs(8),
         Reply::Privacy | Reply::Leave | Reply::Desktop => Duration::from_secs(3),
         Reply::Displays | Reply::Virtual(..) => Duration::from_secs(6),
     };
@@ -302,7 +354,7 @@ fn exchange(
     conn.write_all(command.as_bytes())
         .and_then(|_| conn.flush())
         .map_err(io_error)?;
-    read_reply(kind, conn)
+    Ok(conn)
 }
 
 fn control(
@@ -318,7 +370,11 @@ fn control(
     }
     let input: Input = serde_json::from_slice(input).map_err(|_| INVALID)?;
     let ip = endpoint(&input.id, &input.address, input.port)?;
-    let (kind, command) = input.command()?;
+    let (kind, mut command) = input.command()?;
+    let home = matches!(kind, Reply::Cover) && request == 0 && attempt == 0;
+    if home && ip.is_none() {
+        return Err(INVALID);
+    }
     if cancelled() {
         return Err(CANCELLED);
     }
@@ -332,18 +388,38 @@ fn control(
         client_id: saved.client_id,
     };
     let check = || playing(request, attempt, &input.address, &peer, ip);
-    let destination = check()?;
-    let config = client
-        .tls_config_pinned(saved.certificate, true)
-        .map_err(|_| IDENTITY)?;
-    let name = ServerName::try_from("localhost").map_err(|_| PROTOCOL)?;
-    let tls = ClientConnection::new(config, name).map_err(|_| PROTOCOL)?;
-    let retired = || cancelled() || check().is_err();
+    let destination = if home {
+        (ip.ok_or(INVALID)?, peer.port - 8).into()
+    } else {
+        let (address, pending) = check()?;
+        if let Some(sample) = input.sample {
+            command = pending
+                .audio
+                .get()
+                .ok_or(INVALID)?
+                .report(&input.action, sample)?;
+        }
+        address
+    };
+    let tls = pinned(
+        client
+            .tls_config_pinned(saved.certificate, true)
+            .map_err(|_| IDENTITY)?,
+    )?;
+    let retired = || cancelled() || (!home && check().is_err());
     if retired() {
         return Err(CANCELLED);
     }
-    let response = exchange(destination, tls, kind, &command, &retired)
-        .and_then(|value| serde_json::to_vec(&value).map_err(|_| PROTOCOL));
+    let response = exchange(destination, tls, kind, &command, &retired).and_then(|conn| {
+        if let Some(known) = input.known {
+            return known.read(conn);
+        }
+        let value = read_reply(kind, conn)?;
+        if input.sample.is_some() && value["status"] == "ok" {
+            check()?.1.audio.get().ok_or(CANCELLED)?.confirmed();
+        }
+        serde_json::to_vec(&value).map_err(|_| PROTOCOL)
+    });
     if retired() {
         return Err(CANCELLED);
     }

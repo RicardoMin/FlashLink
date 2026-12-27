@@ -481,6 +481,87 @@ fn only_new_grants_retry_a_missing_registration_over_pinned_https() {
     });
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn fixed_quic_pins_the_signed_endpoint_and_port_block() {
+    let _serial = BRIDGES.lock().await;
+    let (client, host) = devices();
+    let h = host.fingerprint();
+    let c = client.fingerprint();
+    let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let addr = socket.local_addr().unwrap();
+    let (_grant, authorized) = watch::channel(true);
+    let cancel = Request::default();
+    let mut listener = Some((socket, authorized));
+    for (expected, base) in [
+        ("127.0.0.1:1".parse().unwrap(), BASE),
+        (addr, BASE + 1),
+        (addr, BASE),
+    ] {
+        let mut bridge = None;
+        let mut signed = None;
+        let result = Handshake::new(client, &cancel).unwrap().fixed(
+            h,
+            host.cert_der(),
+            base,
+            expected,
+            |msg| {
+                if msg.op == "read" {
+                    return Ok(signed.take());
+                }
+                assert_eq!(msg.op, "offer");
+                assert_eq!(msg.data, quic::OFFER);
+                let answer = host
+                    .wan_identity()
+                    .unwrap()
+                    .sign(
+                        "answer",
+                        h,
+                        c,
+                        &msg.session,
+                        &quic::answer_data(addr, BASE).unwrap(),
+                    )
+                    .unwrap();
+                if expected == addr && base == BASE {
+                    let session =
+                        flashlink_wan_tunnel::PairedSession::verify(msg, &answer, &msg.session)
+                            .unwrap();
+                    let (socket, permit) = listener.take().unwrap();
+                    let config = HostBridgeConfig {
+                        base_port: BASE,
+                        sidecar_port: BASE - 8,
+                        bind_addr: addr,
+                        expected_client_fingerprint: c.into(),
+                        tuning: TransportTuning::paired_streaming(),
+                    };
+                    bridge = Some(tokio::spawn(async move {
+                        HostBridge::start_bound(
+                            &host.tunnel_identity().unwrap(),
+                            config,
+                            socket,
+                            session,
+                            permit,
+                        )
+                        .await
+                        .unwrap()
+                    }));
+                }
+                signed = Some(json!(answer));
+                Ok(None)
+            },
+        );
+        if let Some(server) = bridge {
+            let opened = result.unwrap().ready().unwrap();
+            assert!(opened.fixed && !opened.relay && !opened.backup);
+            let host = server.await.unwrap();
+            assert_eq!(opened.playback_state(), 1);
+            opened.tunnel.close();
+            host.shutdown().await;
+        } else {
+            assert!(matches!(result, Err(Failure::Identity)));
+        }
+    }
+}
+
 // The first signed answer points to a silent socket on this machine. The
 // second uses the local TURN fixture. Both go through the real WAN open
 // entry point, including pinned TLS, fresh locate and capability probes.

@@ -25,6 +25,10 @@ struct LANPlaybackTarget: Sendable {
     // Sticky only within one run. The next explicit connection starts from
     // the per-computer preference again. No credentials live in this target.
     var forceRelay = false
+    var smart = false
+    var bridgeOnly = false
+    var audio: AppleAudioPreference?
+    var compatibilityAudio = false
 }
 
 typealias LANPrepare = @MainActor (

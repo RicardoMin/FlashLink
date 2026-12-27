@@ -38,7 +38,8 @@ private struct ConnectionView: View {
     @AppStorage("flashlink.mobile.picture") private var pictureData = Data()
     @Environment(\.displayScale) private var displayScale
     @State private var window = AppleVideoSize(width: 1920, height: 1080)
-    @AppStorage("flashlink.mobile.lan.computerAudio") private var computerAudio = true
+    @AppStorage("flashlink.mobile.lan.computerAudio") private var legacyAudio = true
+    @AppStorage("flashlink.mobile.audio") private var soundData = Data()
     @State private var hosts: [AppleDiscoveredHost] = []
     @State private var selection: String?
     @State private var loading = true
@@ -55,10 +56,11 @@ private struct ConnectionView: View {
     @State private var preparation: Task<Void, Never>?
     @State private var cancelling = false
     @State private var launchError: String?
+    @State private var retryAudio: Join?
 
     private enum DeviceSheet: Identifiable, Equatable {
         case search, pairCode, guide
-        case network(AppleDiscoveredHost)
+        case network(AppleDiscoveredHost), diagnostics(AppleDiscoveredHost)
 
         var id: String {
             switch self {
@@ -66,6 +68,7 @@ private struct ConnectionView: View {
             case .pairCode: return "pairCode"
             case .guide: return "guide"
             case .network(let host): return host.id
+            case .diagnostics(let host): return "diagnostics-" + host.id
             }
         }
     }
@@ -75,6 +78,22 @@ private struct ConnectionView: View {
         let pairing: Bool
         var wan = false
         var justPaired = false
+        var smart = false
+        var compatibilityAudio = false
+    }
+
+    private var audio: Binding<AppleAudioPreference> {
+        let data = $soundData
+        let old = legacyAudio
+        return Binding(get: {
+            AppleAudioPreference.load(data.wrappedValue, legacyComputerAudio: old)
+        }, set: { preference in
+            if let encoded = try? JSONEncoder().encode(preference) { data.wrappedValue = encoded }
+        })
+    }
+
+    private var showLast: Bool {
+        selection != nil && playback.lastHostID == selection
     }
 
     private var picture: Binding<AppleVideoPreferences> {
@@ -96,9 +115,11 @@ private struct ConnectionView: View {
             DeviceHome(
                 hosts: hosts, statuses: statuses, refreshing: check != nil,
                 loading: loading, feedback: feedback ?? refreshError,
-                previous: playback.lastTimeline, report: playback.lastReport, release: playback.lastRelease,
-                outcome: playback.outcome, selection: $selection, picture: picture,
-                window: window, computerAudio: $computerAudio,
+                previous: showLast ? playback.lastTimeline : nil, report: showLast ? playback.lastReport : nil,
+                release: showLast ? playback.lastRelease : nil, outcome: showLast ? playback.outcome : nil,
+                selection: $selection, picture: picture, window: window, audio: audio,
+                covers: .shared, coverRevision: savedRevision,
+                showingDevices: preparation == nil && playback.phase == .idle && sheet == nil && !forgetting,
                 add: {
                     cancelCheck()
                     sheet = .search
@@ -107,23 +128,25 @@ private struct ConnectionView: View {
                     cancelCheck()
                     sheet = .pairCode
                 },
-                connect: { connect(Join(host: $0, pairing: false)) },
+                connect: { connect(Join(host: $0, pairing: false, smart: true)) },
+                connectLAN: { connect(Join(host: $0, pairing: false)) },
                 connectWAN: { connect(Join(host: $0, pairing: false, wan: true)) },
                 configureWAN: { host in
                     cancelCheck()
                     sheet = .network(host)
                 },
+                diagnostics: { sheet = .diagnostics($0) },
                 forget: { forgetTarget = $0 }, refresh: refresh,
                 guide: { sheet = .guide }
             )
-            .disabled(preparation != nil || forgetting)
-            .accessibilityHidden(joining != nil)
+            .disabled(preparation != nil || forgetting || playback.phase != .idle)
+            .accessibilityHidden(joining != nil || playback.phase != .idle)
 
             if let joining {
                 Color.black.opacity(0.35).ignoresSafeArea()
                 JoinProgress(
                     name: joining.host.name, pairing: joining.pairing && !playback.pairingSaved,
-                    wan: joining.wan,
+                    wan: joining.wan || playback.connectingOverWAN,
                     code: scenePhase == .active && !cancelling ? playback.confirmationCode : nil,
                     cancelling: cancelling, cancel: cancelPreparation
                 )
@@ -144,6 +167,8 @@ private struct ConnectionView: View {
                 OperationGuide()
             case .network(let host):
                 WANSettingsSheet(source: .paired(host))
+            case .diagnostics(let host):
+                ConnectionDiagnosticsView(host: host) { playback.clearDiagnostics(for: host.id) }
             }
         }
         .confirmationDialog("忘记这台电脑？", isPresented: Binding(
@@ -152,13 +177,23 @@ private struct ConnectionView: View {
         ), titleVisibility: .visible, presenting: forgetTarget) { target in
             Button("忘记配对", role: .destructive) { forget(target) }
         } message: { target in
-            Text("将删除「\(target.name)」的本机配对、密钥与跨网设置。如需撤销 Windows 上的授权，请同时在电脑上移除此设备。")
+            Text("将删除「\(target.name)」的本机配对、密钥、跨网设置、封面和诊断记录。如需撤销 Windows 上的授权，请同时在电脑上移除此设备。")
         }
         .alert("未能连接", isPresented: Binding(
             get: { launchError != nil },
             set: { if !$0 { launchError = nil } }
         )) {
-            Button("好", role: .cancel) {}
+            if let retryAudio {
+                Button("重试声音控制") { connect(retryAudio) }
+                Button("仅本次使用兼容模式") {
+                    var retry = retryAudio
+                    // Never bypass audio negotiation on a new route.
+                    retry.smart = false
+                    retry.compatibilityAudio = true
+                    connect(retry)
+                }
+            }
+            Button("好", role: .cancel) { retryAudio = nil }
         } message: { Text(launchError ?? "") }
         .fullScreenCover(isPresented: Binding(
             get: { playback.phase != .idle },
@@ -261,7 +296,11 @@ private struct ConnectionView: View {
         let selected = next.host
         let saved = picture
         let choice = saved.wrappedValue.resolved(in: window)
-        let settings = AppleLANStreamSettings(video: choice.profile, playLocalAudio: computerAudio)
+        let sound = audio
+        let preference = sound.wrappedValue
+        let settings = AppleLANStreamSettings(video: choice.profile, playLocalAudio: preference.playLocalAudio)
+        playback.onAudioPreferenceChange = { sound.wrappedValue = $0 }
+        retryAudio = nil
         playback.onVideoPreferenceChange = { saved.wrappedValue = $0 }
         cancelCheck()
         launchError = nil
@@ -281,9 +320,10 @@ private struct ConnectionView: View {
                 try await playback.connect(
                     to: selected, pairing: next.pairing, settings: settings, wan: next.wan,
                     justPaired: next.justPaired, automaticBitrate: choice.automaticBitrate,
-                    fitDisplay: choice.fitDisplay
+                    fitDisplay: choice.fitDisplay, smart: next.smart, audio: preference,
+                    compatibilityAudio: next.compatibilityAudio
                 ) {
-                    if !next.wan { recordAddress(selected) }
+                    if let verified = playback.verifiedLANHost { recordAddress(verified) }
                 }
             } catch is CancellationError {
                 return
@@ -291,6 +331,10 @@ private struct ConnectionView: View {
                 launchError = "另一个会话正在使用播放器，请等它退出后再试。"
             } catch {
                 if !Task.isCancelled {
+                    if !next.compatibilityAudio, AppleLANPlayback.canRetryWithLegacyAudio(error) {
+                        // The host may already have accepted the pairing before audio negotiation.
+                        retryAudio = Join(host: selected, pairing: false, wan: next.wan, smart: next.smart)
+                    }
                     let reason = (error as? LocalizedError)?.errorDescription ?? "无法启动串流，请检查电脑后重试。"
                     launchError = next.justPaired ? "已保存配对，可从「我的设备」重试。\n\(reason)" : reason
                 }
@@ -312,6 +356,8 @@ private struct ConnectionView: View {
             defer { forgetting = false }
             do {
                 try await Task.detached { try AppleLANConnector.forget(host: selected) }.value
+                await AppleDeviceCovers.shared.remove(selected.id)
+                playback.clearDiagnostics(for: selected.id)
                 hosts.removeAll { $0.id == selected.id }
                 statuses.removeValue(forKey: selected.id)
                 savedRevision += 1

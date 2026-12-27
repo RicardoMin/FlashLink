@@ -10,7 +10,7 @@ import SwiftUI
 private struct HomeFixture: View {
     @State private var selection: String?
     @State private var picture = AppleVideoPreferences(stored: nil, legacy: nil)
-    @State private var computerAudio = true
+    @State private var audio = AppleAudioPreference()
     @State private var guide = false
     @State private var connecting: AppleDiscoveredHost?
     @State private var wan = false
@@ -34,12 +34,14 @@ private struct HomeFixture: View {
                 statuses: remoteOnly ? [:] : [desktop.id: .responded, notebook.id: .noResponse],
                 refreshing: false, loading: false, feedback: nil, previous: nil, report: nil, release: nil, outcome: nil,
                 selection: $selection, picture: $picture, window: .init(width: 2048, height: 1536),
-                computerAudio: $computerAudio, add: { wan = false; connecting = desktop },
+                audio: $audio, covers: nil, coverRevision: 0, showingDevices: false,
+                add: { wan = false; connecting = desktop },
                 addWAN: { wan = true; connecting = desktop },
                 connect: { wan = false; connecting = $0 },
+                connectLAN: { wan = false; connecting = $0 },
                 connectWAN: { wan = true; connecting = $0 },
                 configureWAN: { _ in configuring = true },
-                forget: { _ in }, refresh: {}, guide: { guide = true }
+                diagnostics: { _ in }, forget: { _ in }, refresh: {}, guide: { guide = true }
             ).disabled(connecting != nil)
             if let connecting {
                 Color.black.opacity(0.35).ignoresSafeArea()

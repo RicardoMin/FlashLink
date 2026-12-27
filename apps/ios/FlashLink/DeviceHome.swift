@@ -20,13 +20,22 @@ struct DeviceHome: View {
     @Binding var selection: String?
     @Binding var picture: AppleVideoPreferences
     let window: AppleVideoSize
-    @Binding var computerAudio: Bool
+    @Binding var audio: AppleAudioPreference
+    let covers: AppleDeviceCovers?
+    let coverRevision: Int
+    let showingDevices: Bool
+    @Environment(\.scenePhase) private var scenePhase
+    @State private var selectedCover: AppleDeviceCover?
+    @State private var thumbnails: [String: CGImage] = [:]
+    @State private var coverHost: String?
     @State private var editingPicture = false
     let add: () -> Void
     let addWAN: () -> Void
     let connect: (AppleDiscoveredHost) -> Void
+    let connectLAN: (AppleDiscoveredHost) -> Void
     let connectWAN: (AppleDiscoveredHost) -> Void
     let configureWAN: (AppleDiscoveredHost) -> Void
+    let diagnostics: (AppleDiscoveredHost) -> Void
     let forget: (AppleDiscoveredHost) -> Void
     let refresh: () async -> Void
     let guide: () -> Void
@@ -37,6 +46,60 @@ struct DeviceHome: View {
 
     private var current: AppleDiscoveredHost? {
         hosts.first { $0.id == selection } ?? hosts.first
+    }
+
+    private struct CoverRequest: Equatable {
+        let host: AppleDiscoveredHost?
+        let devices: [AppleDiscoveredHost]
+        let revision: Int
+        let visible: Bool
+        let refreshing: Bool
+    }
+
+    private var request: CoverRequest {
+        CoverRequest(host: current, devices: hosts, revision: coverRevision,
+                     visible: showingDevices && scenePhase == .active, refreshing: refreshing)
+    }
+
+    private func loadArtwork(_ request: CoverRequest) async {
+        guard request.visible, let covers, let host = request.host else { return }
+        let cached = await covers.cached(for: host.id)
+        guard !Task.isCancelled else { return }
+        coverHost = host.id
+        selectedCover = cached
+        guard !host.isWANOnly, !request.refreshing, statuses[host.id] != .differentHost else { return }
+        // Let a quick card change or an immediate connection cancel this read.
+        do { try await Task.sleep(nanoseconds: 300_000_000) } catch { return }
+        let fresh = await covers.refresh(host)
+        guard !Task.isCancelled, coverHost == host.id else { return }
+        selectedCover = fresh
+    }
+
+    private func loadThumbnails(_ request: CoverRequest) async {
+        guard request.visible, let covers, !request.refreshing else { return }
+        let others = request.devices.filter { $0.id != request.host?.id }
+        var images: [String: CGImage] = [:]
+        for host in others {
+            guard !Task.isCancelled else { return }
+            images[host.id] = await covers.thumbnail(for: host.id)
+        }
+        guard !Task.isCancelled else { return }
+        thumbnails = images
+        // Check other computers only after a positive response to a manual
+        // LAN refresh. Read them one at a time, away from the connection path.
+        for host in others where !host.isWANOnly && statuses[host.id] == .responded {
+            guard !Task.isCancelled else { return }
+            _ = await covers.refresh(host)
+            guard !Task.isCancelled else { return }
+            let image = await covers.thumbnail(for: host.id)
+            guard !Task.isCancelled else { return }
+            thumbnails[host.id] = image
+        }
+    }
+
+    private var artwork: AppleDeviceCover? {
+        guard scenePhase == .active, coverHost == current?.id else { return nil }
+        return selectedCover
     }
 
     var body: some View {
@@ -92,6 +155,8 @@ struct DeviceHome: View {
             .frame(maxWidth: .infinity)
         }
         .background(Color(uiColor: .systemGroupedBackground).ignoresSafeArea())
+        .task(id: request) { await loadArtwork(request) }
+        .task(id: request) { await loadThumbnails(request) }
     }
 
     private var header: some View {
@@ -136,11 +201,18 @@ struct DeviceHome: View {
                 HStack(spacing: 2) {
                     Button { selection = host.id } label: {
                         HStack(spacing: 12) {
-                            Image(systemName: "desktopcomputer")
-                                .font(.title3.weight(.medium)).foregroundStyle(Color.flashAction)
-                                .frame(width: 42, height: 42)
-                                .background(Color.accentColor.opacity(0.13), in: RoundedRectangle(cornerRadius: 13))
-                                .accessibilityHidden(true)
+                            Group {
+                                if scenePhase == .active, let poster = selected ? artwork?.poster : thumbnails[host.id] {
+                                    Image(decorative: poster, scale: 1).resizable().scaledToFill().privacySensitive()
+                                } else {
+                                    Image(systemName: "desktopcomputer")
+                                        .font(.title3.weight(.medium)).foregroundStyle(Color.flashAction)
+                                }
+                            }
+                            .frame(width: 42, height: 42)
+                            .background(Color.accentColor.opacity(0.13))
+                            .clipShape(RoundedRectangle(cornerRadius: 13))
+                            .accessibilityHidden(true)
                             VStack(alignment: .leading, spacing: 5) {
                                 Text(host.name).font(.body.weight(.semibold)).lineLimit(1)
                                 if host.isWANOnly {
@@ -167,7 +239,8 @@ struct DeviceHome: View {
                         Image(systemName: host.isWANOnly ? "globe" : "play.fill").frame(width: 44, height: 44)
                     }
                     .disabled(status == .differentHost)
-                    .accessibilityLabel(host.isWANOnly ? "跨网连接\(host.name)" : "连接\(host.name)")
+                    .accessibilityLabel(host.isWANOnly ? "跨网连接\(host.name)" : "智能连接\(host.name)")
+                    .accessibilityHint("跨网时可能使用蜂窝数据")
                 }
                 .padding(.leading, 14).padding(.trailing, 4).padding(.vertical, 12)
                 .background(Color(uiColor: .secondarySystemGroupedBackground),
@@ -175,7 +248,11 @@ struct DeviceHome: View {
                 .overlay(RoundedRectangle(cornerRadius: 18, style: .continuous)
                     .strokeBorder(selected ? Color.accentColor : .clear, lineWidth: 1.6))
                 .contextMenu {
+                    if !host.isWANOnly && status != .differentHost {
+                        Button("仅局域网连接") { connectLAN(host) }
+                    }
                     Button("跨网设置") { configureWAN(host) }
+                    Button("连接诊断") { diagnostics(host) }
                     Button("忘记这台电脑", role: .destructive) { forget(host) }
                 }
             }
@@ -217,7 +294,11 @@ struct DeviceHome: View {
                     Spacer()
                     if let current {
                         Menu {
+                            if !current.isWANOnly && status != .differentHost {
+                                Button("仅局域网连接") { connectLAN(current) }
+                            }
                             Button("跨网设置") { configureWAN(current) }
+                            Button("连接诊断") { diagnostics(current) }
                             Button(current.isWANOnly ? "添加局域网地址" : "使用新地址查找", action: add)
                             Button("忘记这台电脑", role: .destructive) { forget(current) }
                         } label: {
@@ -238,14 +319,35 @@ struct DeviceHome: View {
             }
             .padding(22)
             .frame(maxWidth: .infinity, minHeight: 224, alignment: .leading)
-            .background(DeviceCover())
+            .background {
+                if let artwork {
+                    DeviceArtwork(cover: artwork, animate: request.visible).id(artwork.id)
+                } else {
+                    DeviceCover()
+                }
+            }
             .clipShape(RoundedRectangle(cornerRadius: 24, style: .continuous))
             if let current {
-                Button { configureWAN(current) } label: {
-                    WANSettingsRow(detail: "信令服务器与个人中继")
+                if !current.isWANOnly && status != .differentHost {
+                    Text("智能连接优先使用局域网，不可达时尝试跨网，可能使用蜂窝数据。")
+                        .font(.footnote).foregroundStyle(.secondary)
+                }
+                VStack(spacing: 8) {
+                    Button { configureWAN(current) } label: {
+                        WANSettingsRow(detail: "信令服务器、指定直连与个人中继")
+                    }
+                    .accessibilityHint("仅调整\(current.name)的跨网设置")
+                    Divider()
+                    Button { diagnostics(current) } label: {
+                        HStack {
+                            Label("连接诊断", systemImage: "waveform.path.ecg")
+                            Spacer()
+                            Image(systemName: "chevron.right").font(.footnote).foregroundStyle(.secondary)
+                        }.contentShape(Rectangle()).frame(minHeight: 44)
+                    }
+                    .accessibilityIdentifier("home.diagnostics")
                 }
                 .buttonStyle(.plain)
-                .accessibilityHint("仅调整\(current.name)的跨网设置")
                 .panel(vertical: 8)
             }
             if status == .differentHost {
@@ -260,18 +362,32 @@ struct DeviceHome: View {
         if current?.isWANOnly != true {
             localAction(status: status)
         }
-        Button {
-            if let current { connectWAN(current) }
-            else { addWAN() }
-        } label: {
-            Label(current == nil ? "跨网配对" : "跨网连接", systemImage: "globe")
-                .font(.body.weight(.semibold))
-                .foregroundStyle(.white)
-                .padding(.horizontal, 16).frame(minHeight: 48)
-                .background(Color(red: 0.12, green: 0.18, blue: 0.40).opacity(0.88), in: Capsule())
+        if let current, !current.isWANOnly, status != .differentHost {
+            Menu {
+                Button("仅局域网连接") { connectLAN(current) }
+                Button("跨网连接") { connectWAN(current) }
+            } label: {
+                routeButton("手动连接", icon: "chevron.down")
+            }
+            .accessibilityHint("选择仅局域网或跨网连接")
+        } else {
+            Button {
+                if let current { connectWAN(current) }
+                else { addWAN() }
+            } label: {
+                routeButton(current == nil ? "跨网配对" : "跨网连接", icon: "globe")
+            }
+            .buttonStyle(.plain)
+            .accessibilityHint(current == nil ? "输入 Windows 端生成的配对码" : "按这台电脑的跨网设置连接，可能消耗蜂窝数据")
         }
-        .buttonStyle(.plain)
-        .accessibilityHint(current == nil ? "输入 Windows 端生成的配对码" : "按这台电脑的跨网设置连接，可能消耗蜂窝数据")
+    }
+
+    private func routeButton(_ title: String, icon: String) -> some View {
+        Label(title, systemImage: icon)
+            .font(.body.weight(.semibold))
+            .foregroundStyle(.white)
+            .padding(.horizontal, 16).frame(minHeight: 48)
+            .background(Color(red: 0.12, green: 0.18, blue: 0.40).opacity(0.88), in: Capsule())
     }
 
     private func localAction(status: AppleLANReachability?) -> some View {
@@ -288,7 +404,7 @@ struct DeviceHome: View {
                     Image(systemName: "magnifyingglass")
                 } else {
                     Image(systemName: "play.fill").font(.subheadline)
-                    Text("进入桌面")
+                    Text("智能连接")
                 }
             }
             .font(.body.weight(.semibold))
@@ -318,11 +434,10 @@ struct DeviceHome: View {
                 PictureEditor(picture.resolved(in: window), window: window) { next, _ in picture = next }
             }
             Divider()
-            Toggle(isOn: $computerAudio) {
-                Label("电脑同时播放声音", systemImage: "speaker.wave.2")
-            }
-            .font(.body)
-            .accessibilityHint("已有其他串流时，电脑可能保留原设置")
+            Label("声音设置", systemImage: "speaker.wave.2").font(.headline)
+            SoundControls(preference: $audio)
+            Text("串流中切换和断开后的声音控制需要 Windows 被控端支持。")
+                .font(.footnote).foregroundStyle(.secondary)
         }.panel()
     }
 

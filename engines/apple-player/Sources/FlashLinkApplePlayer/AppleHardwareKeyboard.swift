@@ -156,6 +156,11 @@ final class AppleHardwareKeyboard {
     }
 
     private func remap(_ usage: Int, _ flags: RemoteKeyModifiers) -> (Int, RemoteKeyModifiers) {
+        Self.remap(usage, flags, swapCommandAndControl: swapCommandAndControl)
+    }
+
+    static func remap(_ usage: Int, _ flags: RemoteKeyModifiers,
+                      swapCommandAndControl: Bool) -> (Int, RemoteKeyModifiers) {
         guard swapCommandAndControl else { return (usage, flags) }
         let mapped: Int
         switch usage {

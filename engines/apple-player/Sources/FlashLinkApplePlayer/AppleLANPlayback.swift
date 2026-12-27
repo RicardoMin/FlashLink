@@ -14,8 +14,23 @@ public final class AppleLANPlayback: ObservableObject {
     @Published public private(set) var phase = Phase.idle
     @Published public private(set) var isWAN = false
     @Published public private(set) var isRelay = false
+    @Published public private(set) var isFixed = false
+    @Published public private(set) var isNativeAddress = false
+    @Published public private(set) var connectingOverWAN = false
     @Published public private(set) var lastTimeline: PlayerTimelineSnapshot?
     @Published public private(set) var lastReport: String?
+    @Published public private(set) var lastHostID: String?
+
+    public func clearDiagnostics(for id: String) {
+        guard phase == .idle, preparingRequest == nil, lookup == nil else { return }
+        if let diagnosticsDefaults { AppleConnectionDiagnostics.clear(id, defaults: diagnosticsDefaults) }
+        if lastHostID == id {
+            lastHostID = nil
+            lastReport = nil
+            lastTimeline = nil
+            lastRelease = nil
+        }
+    }
     @Published public private(set) var lastFailure: PlayerFailureCategory?
     @Published public private(set) var timedOut = false
     @Published public private(set) var controlExitWarning: String?
@@ -30,7 +45,18 @@ public final class AppleLANPlayback: ObservableObject {
     /// keep all controls gated until the new desktop has been presented.
     public var desktopReady: Bool { phase == .playing && recovery == nil }
 
+    /// The first-frame callback can use this hint to persist a verified move.
+    /// Discovery replies and WAN endpoints alone are never sufficient.
+    public var verifiedLANHost: AppleDiscoveredHost? {
+        desktopReady && !isWAN ? target?.host : nil
+    }
+
     public var diagnosticReport: String {
+        guard let connectionLog else { return streamReport.text }
+        return connectionLog.record.text + "\n\n" + streamReport.text
+    }
+
+    private var streamReport: AppleStreamReport {
         let video = desktopControls.video
         return AppleStreamReport(
             wan: isWAN, relay: isRelay, recoveries: recoveredConnections,
@@ -38,18 +64,25 @@ public final class AppleLANPlayback: ObservableObject {
             window: video.lastWindow, cuts: video.automaticCuts, rises: video.automaticRises,
             reversals: video.probeReversals, keyframeRequests: keyframeRequests,
             degradedHandoffs: degradedHandoffs, lastRecoveryMs: lastRecoveryMs
-        ).text
+        )
     }
 
     public let player: AppleStreamPlayer
     public let desktopControls: AppleLANDesktopControls
     public var onVideoPreferenceChange: (@MainActor (AppleVideoPreferences) -> Void)?
+    public var onAudioPreferenceChange: (@MainActor (AppleAudioPreference) -> Void)?
     private let adapter: ApplePlayerSessionAdapter
     private let clock: MonotonicClock
     private var session: AppleClientSession?
     private var preparingRequest: Int64?
+    private var lookup: Task<AppleDiscoveredHost?, Never>?
+    private let locate: @Sendable (AppleDiscoveredHost) async -> AppleDiscoveredHost?
     private var preparation: Task<AppleLANLaunch, Error>?
     private var waitTask: Task<Void, Never>?
+    private var connectionLog: AppleConnectionLog?
+    private var diagnosticsDefaults: UserDefaults?
+    private var covers: AppleDeviceCovers?
+    private var coverTask: Task<Void, Never>?
     private var isInBackground = false
     private var isInactive = false
     private var pendingResumes = 0
@@ -76,20 +109,29 @@ public final class AppleLANPlayback: ObservableObject {
         let controls = AppleLANDesktopControls { action, target in
             try await AppleLANControlTransport.send(action, to: target)
         }
-        self.init(player: player, clock: clock, controls: controls) { target, request, generation, pairing, onCode in
+        self.init(player: player, clock: clock, controls: controls,
+                  locate: { await AppleLANDiscovery.relocated($0) }) { target, request, generation, pairing, onCode in
             try await AppleLANConnector.prepare(
                 host: target.host, requestID: request, attempt: generation, pairing: pairing,
                 settings: target.settings, wan: target.wan, justPaired: target.justPaired,
-                forceRelay: target.forceRelay, onCode: onCode
+                forceRelay: target.forceRelay, smart: target.smart,
+                audio: target.compatibilityAudio ? nil : target.audio.map { AppleAudioSample.current($0) },
+                bridgeOnly: target.bridgeOnly, onCode: onCode
             )
         }
+        diagnosticsDefaults = .standard
+        covers = .shared
     }
 
     init(player: AppleStreamPlayer, clock: MonotonicClock,
          controls: AppleLANDesktopControls? = nil,
+         diagnosticsDefaults: UserDefaults? = nil,
+         locate: @escaping @Sendable (AppleDiscoveredHost) async -> AppleDiscoveredHost? = { _ in nil },
          pathState: @escaping @MainActor (Int64, Int64) -> AppleWANPlaybackState = AppleWANPlaybackState.read,
          prepare: @escaping LANPrepare) {
+        self.locate = locate
         self.pathState = pathState
+        self.diagnosticsDefaults = diagnosticsDefaults
         // A stand-in prepare function must never opt in to real paired host I/O.
         desktopControls = controls ?? AppleLANDesktopControls { _, _ in .legacy }
         self.prepare = prepare
@@ -99,7 +141,7 @@ public final class AppleLANPlayback: ObservableObject {
     }
 
     private func begin(host: String) throws -> (AppleClientSession, Int64) {
-        guard session == nil, preparingRequest == nil, phase == .idle else {
+        guard session == nil, preparingRequest == nil, lookup == nil, phase == .idle else {
             throw AppleClientBeginError.busy
         }
         let next = try AppleClientSession(host: host)
@@ -111,15 +153,102 @@ public final class AppleLANPlayback: ObservableObject {
         return (next, generation)
     }
 
-    /// WAN requires an existing pairing. The first-frame address update is
-    /// LAN-only, and automatic recovery keeps the original connection mode.
+    public static func canRetryWithLegacyAudio(_ error: Error) -> Bool {
+        (error as? LANFailure) == .audioUnavailable
+    }
+
+    /// A smart tap may leave the LAN only before an authenticated launch.
+    /// The failed LAN seat is fully retired before opening a WAN room.
+    /// A pairing, an explicit route or a stream retry never opts into this.
     public func connect(
         to host: AppleDiscoveredHost, pairing: Bool, settings: AppleLANStreamSettings = .init(),
         wan: Bool = false, justPaired: Bool = false, automaticBitrate: Bool = false, fitDisplay: Bool = false,
+        smart: Bool = false, audio: AppleAudioPreference? = nil, compatibilityAudio: Bool = false,
         onFirstFrame: (@MainActor () -> Void)? = nil
     ) async throws {
         try Task.checkCancellation()
-        try AppleLANConnector.validate(host, pairing: pairing, wan: wan, justPaired: justPaired)
+        guard !smart || (!pairing && !wan && !justPaired) else { throw LANFailure.invalid }
+        guard phase == .idle, preparingRequest == nil, lookup == nil, session == nil else {
+            throw AppleClientBeginError.busy
+        }
+        let remote = wan || (smart && host.isWANOnly)
+        try AppleLANConnector.validate(host, pairing: pairing, wan: remote, justPaired: justPaired)
+        if compatibilityAudio && (remote || smart || pairing || AppleManagedAudio.known(host.id, defaults: diagnosticsDefaults)) {
+            throw LANFailure.audioUnconfirmed
+        }
+        let log = AppleConnectionLog(host, pairing: pairing, now: nowMs, defaults: diagnosticsDefaults)
+        connectionLog = log
+        if smart { log.mark(.smart, at: nowMs) }
+        var settings = settings
+        if let audio { settings.playLocalAudio = audio.playLocalAudio }
+        func open(_ candidate: AppleDiscoveredHost, wan: Bool) async throws {
+            connectingOverWAN = wan
+            log.mark(wan ? .wan : (pairing ? .pairing : .lan), at: nowMs)
+            let target = LANPlaybackTarget(
+                host: candidate, settings: settings, automaticBitrate: automaticBitrate, fitDisplay: fitDisplay,
+                wan: wan, justPaired: justPaired, smart: smart && !wan, audio: audio,
+                compatibilityAudio: compatibilityAudio
+            )
+            do {
+                try await connectOnce(target, pairing: pairing, onFirstFrame: onFirstFrame)
+            } catch LANFailure.audioUnavailable where wan || candidate != host
+                || AppleManagedAudio.known(host.id, defaults: diagnosticsDefaults) {
+                throw LANFailure.audioUnconfirmed
+            } catch let failure as LANFailure where failure == .audioInUse || failure == .audioUnconfirmed {
+                AppleManagedAudio.remember(host.id, defaults: diagnosticsDefaults)
+                throw failure
+            }
+        }
+        defer { connectingOverWAN = false }
+        do {
+            do {
+                try await open(host, wan: remote)
+            } catch LANFailure.lanUnreachable where smart && !remote {
+                try Task.checkCancellation()
+                guard !isInBackground, !isInactive else { throw CancellationError() }
+                log.mark(.lanUnavailable, at: nowMs)
+                if let moved = try await movedHost(host) {
+                    log.mark(.lanAddressRetry, at: nowMs)
+                    do {
+                        try await open(moved, wan: false)
+                        return
+                    } catch LANFailure.lanUnreachable {
+                        log.mark(.lanUnavailable, at: nowMs)
+                    }
+                }
+                try Task.checkCancellation()
+                guard !isInBackground, !isInactive else { throw CancellationError() }
+                log.mark(.fallback, at: nowMs)
+                try await open(host, wan: true)
+            }
+        } catch {
+            log.mark(.classify(error), at: nowMs)
+            connectionLog = nil
+            throw error
+        }
+    }
+
+    private func movedHost(_ host: AppleDiscoveredHost) async throws -> AppleDiscoveredHost? {
+        let operation = Task { [locate] in await locate(host) }
+        lookup = operation
+        defer { lookup = nil }
+        let reply = await withTaskCancellationHandler {
+            await operation.value
+        } onCancel: {
+            operation.cancel()
+        }
+        try Task.checkCancellation()
+        guard !operation.isCancelled, !isInactive, !isInBackground else { throw CancellationError() }
+        guard let reply, reply.id == host.id, reply.endpoint != host.endpoint,
+              LANKeychain.validHint(reply) else { return nil }
+        // Never take a name or pairing identity from an unverified UDP reply.
+        return AppleDiscoveredHost(id: host.id, name: host.name, address: reply.address, port: reply.port)
+    }
+
+    private func connectOnce(
+        _ original: LANPlaybackTarget, pairing: Bool, onFirstFrame: (@MainActor () -> Void)?
+    ) async throws {
+        let host = original.host
         let (next, generation) = try begin(host: host.isWANOnly ? "wan.invalid" : host.address)
         let request = next.requestId
         preparingRequest = request
@@ -129,14 +258,13 @@ public final class AppleLANPlayback: ObservableObject {
             confirmationCode = nil
             pairingSaved = false
         }
-        var target = LANPlaybackTarget(host: host, settings: settings, automaticBitrate: automaticBitrate,
-                                       fitDisplay: fitDisplay, wan: wan, justPaired: justPaired)
+        var target = original
         var attempt = generation
         do {
             let launch: AppleLANLaunch
             do {
                 launch = try await initialLaunch(target, request, attempt, pairing)
-            } catch LANFailure.wanBackup where wan && !pairing {
+            } catch LANFailure.wanBackup where original.wan && !pairing {
                 // Only an established direct tunnel with an unused TURN route
                 // can report this. Release it before opening the new room.
                 try Task.checkCancellation()
@@ -147,6 +275,7 @@ public final class AppleLANPlayback: ObservableObject {
                         previousAttempt: attempt, mode: .retryDue, nowMs: nowMs
                       ) else { throw LANFailure.wanDirect }
                 attempt = retry
+                connectionLog?.mark(.relayRetry, at: nowMs)
                 target.justPaired = false
                 target.forceRelay = true
                 launch = try await initialLaunch(target, request, attempt, false)
@@ -155,6 +284,7 @@ public final class AppleLANPlayback: ObservableObject {
         } catch {
             next.cancel(attempt: attempt, nowMs: nowMs)
             next.releaseSeat(failed: true)
+            if preparation?.isCancelled == true || Task.isCancelled { throw CancellationError() }
             throw error
         }
     }
@@ -162,7 +292,7 @@ public final class AppleLANPlayback: ObservableObject {
     private func initialLaunch(
         _ target: LANPlaybackTarget, _ request: Int64, _ generation: Int64, _ pairing: Bool
     ) async throws -> AppleLANLaunch {
-        let operation = Task {
+        let operation = Task { [prepare, weak self] in
             try Task.checkCancellation()
             return try await prepare(target, request, generation, pairing) { [weak self] code in
                 guard pairing else { return }
@@ -231,23 +361,44 @@ public final class AppleLANPlayback: ObservableObject {
                 self.desktopControls.video.receive(feedback)
             }
         }
-        let route: AppleSessionPlaybackRoute = launch.isWAN ? .bridge : (target == nil ? .once : .direct)
-        try adapter.startPlayback(
-            session: next, attempt: generation, route: route,
-            selectedPath: launch.isRelay ? "personal_turn" : (launch.isWAN ? "ice_direct" : "lan"),
-            relayAvailable: launch.relayAvailable, immediateRelay: launch.relayAvailable
-        ) { launch.parameters(attemptId: $0) }
+        let route: AppleSessionPlaybackRoute
+        if launch.native { route = .publicAddress }
+        else if launch.isWAN { route = .bridge }
+        else { route = target == nil ? .once : .direct }
+        if let target, (launch.audioCapability ?? 0) > 0 {
+            AppleManagedAudio.remember(target.host.id, defaults: diagnosticsDefaults)
+        }
+        desktopControls.audio.configure(target?.audio, capability: launch.audioCapability, player: player) {
+            [weak self] choice in
+            self?.target?.audio = choice
+            self?.target?.settings.playLocalAudio = choice.playLocalAudio
+            self?.onAudioPreferenceChange?(choice)
+        }
+        do {
+            try adapter.startPlayback(
+                session: next, attempt: generation, route: route, selectedPath: launch.path,
+                relayAvailable: launch.relayAvailable, immediateRelay: launch.relayAvailable
+            ) { launch.parameters(attemptId: $0) }
+        } catch {
+            if recoveryPlan == nil { desktopControls.audio.end() }
+            throw error
+        }
         _ = player.inputController.coordinateMapper.resetZoom()
         self.generation = generation
         self.target = target
         // The host registration grace period applies only to the first launch.
         self.target?.justPaired = false
+        self.target?.smart = false
         // A direct stream with an unused backup hands off on network loss.
         // Keep that relay for the rest of this run, never as a new preference.
         self.target?.forceRelay = launch.isRelay || launch.relayAvailable
         session = next
+        connectionLog?.mark(.connected, at: nowMs, launch: launch)
         isWAN = launch.isWAN
         isRelay = launch.isRelay
+        isFixed = launch.fixed
+        isNativeAddress = launch.native
+        self.target?.bridgeOnly = launch.isWAN && !launch.native
         // Bind success to this session even if the device view is covered by
         // the player. Foreground resumes must not repeat the address update.
         if recoveryPlan == nil {
@@ -257,6 +408,7 @@ public final class AppleLANPlayback: ObservableObject {
             userStopped = false
             lastTimeline = nil
             lastReport = nil
+            lastHostID = target?.host.id
             desktopControls.video.startSession()
             lastFailure = nil
             timedOut = false
@@ -282,6 +434,14 @@ public final class AppleLANPlayback: ObservableObject {
         guard desktopReady, !isInactive, !isInBackground, !userStopped, let session, let target else { return }
         // Rust resolves the paired host to the tunnel owned by this request and attempt.
         let peer = LANControlTarget(host: target.host, request: session.requestId, attempt: generation)
+        if isWAN, let covers, coverTask == nil {
+            // Only use the already authenticated bridge. Avoid competing
+            // with initial media and tear down with the current attempt.
+            coverTask = Task(priority: .utility) {
+                do { try await Task.sleep(nanoseconds: 3_000_000_000) } catch { return }
+                _ = await covers.refresh(peer)
+            }
+        }
         desktopControls.activate(peer) { [weak player] kind, id, value in
             player?.sendVideoSetting(kind, id: id, value: value) == true
         }
@@ -320,6 +480,7 @@ public final class AppleLANPlayback: ObservableObject {
     }
 
     public func stop() {
+        lookup?.cancel()
         preparation?.cancel()
         guard let session else { return }
         userStopped = true
@@ -357,9 +518,11 @@ public final class AppleLANPlayback: ObservableObject {
 
     public func enterBackground() {
         enterInactive()
+        lookup?.cancel()
         preparation?.cancel()
         guard !isInBackground else { return }
         isInBackground = true
+        if session != nil { connectionLog?.mark(.background, at: nowMs) }
         guard session != nil, phase != .recovering, phase != .stopping else { return }
         phase = .suspended
         player.handleDidEnterBackground()
@@ -375,6 +538,7 @@ public final class AppleLANPlayback: ObservableObject {
             updateRecovery()
             guard phase != .stopping, phase != .idle, phase != .recovering else { return }
         }
+        if wasBackground { connectionLog?.mark(.foreground, at: nowMs) }
         if wasInactive { startHealthChecks() }
         if wasInactive && !wasBackground && [.connecting, .waitingForFrame, .resuming].contains(phase) {
             armFrameTimeout()
@@ -430,6 +594,7 @@ public final class AppleLANPlayback: ObservableObject {
         case .playerConnected:
             if phase == .connecting { phase = .waitingForFrame }
         case .routeCommitted:
+            connectionLog?.mark(recoveryPlan == nil ? .frame : .recovered, at: nowMs)
             if recoveryPlan != nil {
                 lastRecoveryMs = recoveryStartedMs.map { max(0, nowMs - $0) }
                 recoveryStartedMs = nil
@@ -470,10 +635,17 @@ public final class AppleLANPlayback: ObservableObject {
             case .remoteClosed: lastFailure = .remoteGracefulTermination
             case .userClosed, .cancelledDuringStartup: break
             }
-            if action == .tryRelay, snapshot?.phase == .switching(.relay),
-               target?.forceRelay == true, !isRelay {
-                // Before the first frame there is one switch, not an unbounded
-                // reconnect loop. The old player and channel have drained.
+            if let lastFailure { connectionLog?.mark(.player(lastFailure), at: nowMs) }
+            let bridge = action == .tryBridge && snapshot?.phase == .switching(.bridge) && isNativeAddress
+            let relay = action == .tryRelay && snapshot?.phase == .switching(.relay)
+                && target?.forceRelay == true && !isRelay
+            if bridge || relay {
+                // The shared session permits a bounded address → bridge → relay
+                // handoff only after the old player and its channel have drained.
+                if bridge {
+                    target?.bridgeOnly = true
+                    connectionLog?.mark(.bridgeRetry, at: nowMs)
+                }
                 guard !isInactive, !isInBackground else {
                     session.cancel(attempt: attempt, nowMs: nowMs)
                     finishSession()
@@ -503,7 +675,15 @@ public final class AppleLANPlayback: ObservableObject {
     private func finishSession() {
         stopHealthChecks()
         networkUnavailable = false
-        if lastTimeline != nil { lastReport = diagnosticReport }
+        if timedOut { connectionLog?.mark(.timeout, at: nowMs) }
+        else if userStopped { connectionLog?.mark(.stopped, at: nowMs) }
+        else if recoveryError == Self.expiredMessage { connectionLog?.mark(.expired, at: nowMs) }
+        else if lastFailure == nil && recoveryError == nil { connectionLog?.mark(.ended, at: nowMs) }
+        if lastTimeline != nil {
+            connectionLog?.snapshot(streamReport)
+            lastReport = diagnosticReport
+        }
+        connectionLog = nil
         clearRecovery()
         player.setVideoFeedbackHandler(nil)
         desktopControls.end()
@@ -519,6 +699,8 @@ public final class AppleLANPlayback: ObservableObject {
         phase = .idle
         isWAN = false
         isRelay = false
+        isFixed = false
+        isNativeAddress = false
     }
 }
 
@@ -599,6 +781,7 @@ extension AppleLANPlayback {
             return
         }
         generation = attempt
+        connectionLog?.mark(target.forceRelay ? .relayRetry : .retry, at: nowMs)
         recoveryPlan?.stage = .preparing
         let request = current.requestId
         let operation = Task { [prepare] in
@@ -664,6 +847,7 @@ extension AppleLANPlayback {
     }
 
     private func retryFailed(_ failure: LANFailure, session: AppleClientSession) {
+        connectionLog?.mark(.classify(failure), at: nowMs)
         if failure == .wanBackup { target?.forceRelay = true }
         let action = session.preparationFailed(attempt: generation, nowMs: nowMs, kind: failure.recoveryKind)
         if scheduleRecovery(action, session.snapshot(attempt: generation)) { return }
@@ -684,6 +868,8 @@ extension AppleLANPlayback {
     }
 
     private func stopHealthChecks() {
+        coverTask?.cancel()
+        coverTask = nil
         healthTask?.cancel()
         healthTask = nil
         videoRecovery = AppleVideoRecovery()
@@ -717,7 +903,7 @@ extension AppleLANPlayback {
 
     func checkPlaybackHealth() {
         guard let id = activePlayerID, let session else { return }
-        if isWAN {
+        if isWAN && !isNativeAddress {
             switch pathState(session.requestId, generation) {
             case .lost:
                 interrupt(id, .wanTransportLost, "远程连接已中断。")

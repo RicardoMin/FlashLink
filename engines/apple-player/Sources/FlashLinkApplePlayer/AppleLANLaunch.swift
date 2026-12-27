@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
 import Foundation
+import Network
 
 /// Ephemeral parameters from the Rust GameStream launch/resume (crates/client/src/lan_ffi.rs).
 /// Keep this value only for the current attempt. Never persist or log the source JSON.
@@ -9,6 +10,18 @@ public struct AppleLANLaunch: Sendable, CustomStringConvertible, CustomReflectab
     let isWAN: Bool
     let isRelay: Bool
     let relayAvailable: Bool
+    let fixed: Bool
+    let native: Bool
+    let audioCapability: Int?
+    let iceMs: Int?
+    let quicMs: Int?
+
+    var path: String {
+        if isRelay { return "personal_turn" }
+        if fixed { return "direct_udp" }
+        if native { return "ip" }
+        return isWAN ? "ice_direct" : "lan"
+    }
     private let template: AppleStreamLaunchParameters
 
     public var description: String { "AppleLANLaunch(<redacted>)" }
@@ -19,7 +32,8 @@ public struct AppleLANLaunch: Sendable, CustomStringConvertible, CustomReflectab
         try self.init(data: Data(json.utf8))
     }
 
-    init(data: Data, expectedSettings: AppleLANStreamSettings? = nil, wan: Bool = false) throws {
+    init(data: Data, expectedSettings: AppleLANStreamSettings? = nil, wan: Bool = false,
+         allowNative: Bool = false) throws {
         // Bound the one-shot handoff and never forward Foundation errors containing input.
         guard data.count <= 8192,
               let payload = try? JSONDecoder().decode(Payload.self, from: data) else {
@@ -28,11 +42,26 @@ public struct AppleLANLaunch: Sendable, CustomStringConvertible, CustomReflectab
         // Only an explicit paired WAN request may consume a loopback handoff.
         guard (payload.wan ?? false) == wan, payload.watch_direct != true,
               wan || (payload.relay == nil && payload.relay_available == nil),
-              !(payload.relay == true && payload.relay_available == true) else {
+              !(payload.relay == true && payload.relay_available == true),
+              payload.fixed != true || (wan && payload.relay != true && payload.relay_available != true),
+              wan || (payload.ice_ms == nil && payload.quic_ms == nil),
+              (0...2).contains(payload.audio_capability ?? 0),
+              (payload.ice_ms ?? 0) >= 0, (payload.quic_ms ?? 0) >= 0 else {
             throw InvalidLaunch.address
         }
         let sessionURL: String
-        if wan {
+        native = payload.native == true
+        guard native || payload.native_base == nil else { throw InvalidLaunch.address }
+        if native {
+            guard allowNative, wan, payload.fixed == nil, payload.relay == nil, payload.relay_available == nil,
+                  payload.local_base == nil, payload.remote_base == nil, payload.port_offset == nil,
+                  payload.ice_ms == nil, payload.quic_ms == nil,
+                  let base = payload.native_base, (1032...65514).contains(base),
+                  let host = Self.nativeHost(payload.address) else { throw InvalidLaunch.address }
+            let scheme = payload.rtsp_url.hasPrefix("rtspenc:") ? "rtspenc" : "rtsp"
+            guard payload.rtsp_url == "\(scheme)://\(host):\(Int(base) + 21)" else { throw InvalidLaunch.rtsp }
+            sessionURL = payload.rtsp_url
+        } else if wan {
             guard payload.address == "127.0.0.1",
                   let local = payload.local_base, let remote = payload.remote_base,
                   (1032...65514).contains(local), (1032...65514).contains(remote),
@@ -93,18 +122,23 @@ public struct AppleLANLaunch: Sendable, CustomStringConvertible, CustomReflectab
         address = payload.address
         isWAN = wan
         isRelay = payload.relay == true
+        fixed = payload.fixed == true
+        audioCapability = payload.audio_capability
+        iceMs = payload.ice_ms
+        quicMs = payload.quic_ms
         relayAvailable = payload.relay_available == true
         template = AppleStreamLaunchParameters(
             attemptId: 1, address: payload.address, appVersion: appVersion, gfeVersion: gfeVersion,
             rtspSessionURL: sessionURL, serverCodecModeSupport: codecs, portOffset: payload.port_offset ?? 0,
             width: width, height: height, fps: fps, bitrateKbps: bitrate,
+            packetSize: native ? 1024 : nil, streamingMode: native ? .remote : nil,
             codec: .h264, remoteInputAesKey: key,
             remoteInputAesIv: AppleStreamLaunchParameters.makeAesIv(rikeyId: payload.aes_iv_u32)
         )
     }
 
-    func validateRoute(mode: AppleWANSettings.Mode, forceRelay: Bool) throws {
-        guard isWAN, mode != .direct || (!isRelay && !relayAvailable),
+    func validateRoute(mode: AppleWANSettings.Mode, forceRelay: Bool, expectedFixed: Bool = false) throws {
+        guard isWAN, native || fixed == expectedFixed, mode != .direct || (!isRelay && !relayAvailable),
               !(forceRelay || mode == .relay) || isRelay else { throw LANFailure.protocolError }
     }
 
@@ -122,6 +156,12 @@ public struct AppleLANLaunch: Sendable, CustomStringConvertible, CustomReflectab
         let aes_key_hex: String
         let aes_iv_u32: UInt32
         let wan: Bool?
+        let fixed: Bool?
+        let native: Bool?
+        let native_base: UInt16?
+        let audio_capability: Int?
+        let ice_ms: Int?
+        let quic_ms: Int?
         let relay: Bool?
         let relay_available: Bool?
         let local_base: UInt16?
@@ -135,6 +175,21 @@ public struct AppleLANLaunch: Sendable, CustomStringConvertible, CustomReflectab
         let height: Int32?
         let fps: Int32?
         let bitrate_kbps: Int32?
+    }
+
+    /// Only a paired, explicitly configured handoff can reach this branch.
+    /// Rust resolves the name once. The player receives a numeric endpoint.
+    private static func nativeHost(_ address: String) -> String? {
+        if let ip = IPv4Address(address) {
+            let bytes = ip.rawValue
+            guard !ip.isLoopback, !ip.isLinkLocal, !ip.isMulticast, bytes[0] != 0,
+                  bytes.contains(where: { $0 != 255 }) else { return nil }
+            return address
+        }
+        guard let ip = IPv6Address(address), !address.contains("%"), !ip.isLinkLocal, !ip.isLoopback,
+              !ip.isMulticast, !ip.isIPv4Mapped, ip.rawValue.prefix(12).contains(where: { $0 != 0 })
+        else { return nil }
+        return "[\(address)]"
     }
 
     private static func isLocalRTSPURL(_ url: String, address: String) -> Bool {

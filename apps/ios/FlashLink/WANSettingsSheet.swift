@@ -15,7 +15,7 @@ extension AppleWANSettings.Mode {
 
 extension AppleWANSettings {
     var summary: String {
-        "\(custom ? "自建信令" : "内置信令") · \(mode.title)"
+        "\(custom ? "自建信令" : "内置信令") · \(fixedEndpoint == nil ? mode.title : "指定 QUIC 直连")"
     }
 }
 
@@ -71,6 +71,10 @@ struct WANSettingsSheet: View {
                         scope
                         signaling
                         route
+                        if host != nil {
+                            directAddress
+                            endpoint
+                        }
                         if draft.mode != .direct || hasTURN { relay }
                     }
                     .disabled(saving)
@@ -154,6 +158,52 @@ struct WANSettingsSheet: View {
         }
     }
 
+    private var directAddress: some View {
+        Section {
+            TextField("IP 或域名，可带端口", text: Binding(
+                get: { draft.nativeAddress ?? "" },
+                set: { draft.nativeAddress = $0.isEmpty ? nil : $0 }
+            ))
+            .keyboardType(.asciiCapable)
+            .autocorrectionDisabled()
+            .textInputAutocapitalization(.never)
+            .disabled(draft.mode == .relay)
+            .accessibilityLabel("电脑直连地址")
+            if draft.nativeAddress != nil {
+                Button("清除电脑直连地址") { draft.nativeAddress = nil }
+            }
+        } header: {
+            Text("电脑直连地址（可选）")
+        } footer: {
+            Text(draft.mode == .relay
+                 ? "仅中继模式下不使用此地址。"
+                 : "已配置 GameStream 直连时填写，例如 pc.example.com:47989。跨网时先核对电脑和控制通道，不可达再尝试下方的 QUIC 方式。不要填写信令服务器地址。")
+        }
+    }
+
+    private var endpoint: some View {
+        Section {
+            TextField("IP:端口（留空自动协商）", text: Binding(
+                get: { draft.endpoint ?? "" },
+                set: { draft.endpoint = $0.isEmpty ? nil : $0 }
+            ))
+            .keyboardType(.asciiCapable)
+            .autocorrectionDisabled()
+            .textInputAutocapitalization(.never)
+            .disabled(draft.mode == .relay)
+            .accessibilityLabel("指定 QUIC 直连地址")
+            if draft.endpoint != nil {
+                Button("清除指定地址") { draft.endpoint = nil }
+            }
+        } header: {
+            Text("指定 QUIC 直连地址（可选）")
+        } footer: {
+            Text(draft.mode == .relay
+                 ? "仅中继模式下会保留指定地址，但不会使用。"
+                 : "仅在电脑已配置固定 UDP 入口时填写，例如 192.0.2.1:443。地址和端口必须与电脑签名确认的值一致。填写后 QUIC 只尝试此地址，不再尝试打洞或中继。")
+        }
+    }
+
     private var route: some View {
         Section {
             choices("连接方式", selection: $draft.mode) {
@@ -167,6 +217,8 @@ struct WANSettingsSheet: View {
             switch draft.mode {
             case .direct:
                 Text("只尝试直连，不使用个人中继。")
+            case .auto where draft.fixedEndpoint != nil:
+                Text("已指定 QUIC 地址，本次不会使用个人中继。")
             case .auto:
                 Text(host == nil
                      ? "首次配对只尝试直连。配对成功后，直连不通时自动尝试个人中继。"

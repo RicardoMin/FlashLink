@@ -29,6 +29,7 @@ final class AppleLANDesktopControlsTests: XCTestCase {
             }
             switch action {
             case .heartbeat: return .heartbeat
+            case .audio, .cover, .shortcut: return .legacy
             case .query: return self.privacy
             case .on: return .preparing
             case .off: return .off

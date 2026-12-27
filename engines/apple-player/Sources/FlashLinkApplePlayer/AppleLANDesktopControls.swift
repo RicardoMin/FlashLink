@@ -19,6 +19,8 @@ public final class AppleLANDesktopControls: ObservableObject {
     typealias Send = @MainActor (LANControlAction, LANControlTarget) async throws -> LANControlReply
 
     public let video = AppleLANVideoControls()
+    public let audio = AppleStreamAudio()
+    public let shortcutCapture = AppleShortcutCapture()
 
     @Published public private(set) var privacy: Privacy = .checking
     @Published public private(set) var displays: Displays = .idle
@@ -36,6 +38,7 @@ public final class AppleLANDesktopControls: ObservableObject {
     private let send: Send
     private var showingPanel = false
     private var heartbeatTask: Task<Void, Never>?
+    private var heartbeatDelay: Task<Void, Never>?
     private var privacyTask: Task<Void, Never>?
     private var queryingPrivacy = false
     private var displayTask: Task<Void, Never>?
@@ -47,9 +50,11 @@ public final class AppleLANDesktopControls: ObservableObject {
 
     init(send: @escaping Send) {
         self.send = send
+        audio.wake = { [weak self] in self?.heartbeatDelay?.cancel() }
     }
 
     deinit {
+        heartbeatDelay?.cancel()
         heartbeatTask?.cancel()
         privacyTask?.cancel()
         displayTask?.cancel()
@@ -87,6 +92,8 @@ public final class AppleLANDesktopControls: ObservableObject {
         guard target != next else { return }
         suspend()
         target = next
+        audio.resume()
+        shortcutCapture.bind(next, send: send)
         video.activate(send: sendVideo) { [send] action in try await send(action, next) }
         heartbeat()
         requestPrivacy(.query)
@@ -94,6 +101,10 @@ public final class AppleLANDesktopControls: ObservableObject {
 
     func suspend() {
         video.suspend()
+        audio.suspend()
+        shortcutCapture.unbind()
+        heartbeatDelay?.cancel()
+        heartbeatDelay = nil
         target = nil
         showingPanel = false
         heartbeatTask?.cancel()
@@ -119,6 +130,7 @@ public final class AppleLANDesktopControls: ObservableObject {
 
     func end() {
         suspend()
+        audio.end()
         expected = false
         wasPrivate = false
         requestedOff = false
@@ -181,17 +193,24 @@ public final class AppleLANDesktopControls: ObservableObject {
         guard let target else { return }
         heartbeatTask = Task { [weak self, send] in
             while !Task.isCancelled {
-                let reply = try? await send(.heartbeat, target)
+                guard let beat = self?.audio.live else { return }
+                let reply = try? await send(beat, target)
                 guard !Task.isCancelled, self?.target == target else { return }
+                self?.audio.received(reply, for: beat)
                 self?.receivedHeartbeat(reply)
                 if reply == .legacy { return }
-                do { try await Task.sleep(nanoseconds: 1_800_000_000) } catch { return }
+                // A change during a TLS exchange follows the reply immediately.
+                // Interrupt only the delay so live reports cannot race each other.
+                if self?.audio.pending != nil { continue }
+                let delay = Task { try? await Task.sleep(nanoseconds: 1_800_000_000); return () }
+                self?.heartbeatDelay = delay
+                await delay.value
             }
         }
     }
 
     private func receivedHeartbeat(_ reply: LANControlReply?) {
-        let alive = reply == .heartbeat
+        let alive = reply == .heartbeat || reply == .audioInUse
         guard alive != hasHeartbeat else { return }
         hasHeartbeat = alive
         guard !isLeaving, !changingPrivacy else { return }
@@ -325,19 +344,35 @@ public final class AppleLANDesktopControls: ObservableObject {
         if next != .legacy { requestDisplays(.list, delayMs: 3_000) }
     }
 
+    private static func report(_ action: LANControlAction?, to target: LANControlTarget, send: Send)
+        async -> LANControlReply? {
+        guard let action else { return nil }
+        return try? await send(action, target)
+    }
+
     /// Only a deliberate departure may request an unlocked restore. Keep the
     /// player alive for the host to identify this viewer, but bound the wait.
     func leave(lock: Bool, completion: @escaping @MainActor (Bool) -> Void) {
         guard !isLeaving else { return }
-        guard let target, privacy != .legacy else { completion(false); return }
+        guard let target, privacy != .legacy || audio.managed else { completion(false); return }
         let action: LANControlAction = !lock && canRestoreOnExit ? .leaveRestore : .leaveLock
+        let handlePrivacy = privacy != .legacy
+        let final = audio.finish(.end)
         isLeaving = true
         video.suspend()
+        audio.suspend()
+        shortcutCapture.unbind()
+        heartbeatTask?.cancel()
+        heartbeatDelay?.cancel()
         privacyTask?.cancel()
         displayTask?.cancel()
         leaveTask = Task { [weak self, send] in
             guard !Task.isCancelled else { return }
-            let reply = try? await send(action, target)
+            // Bound both exchanges by the existing exit deadline. A failed
+            // audio acknowledgement must not suppress a requested PC lock.
+            async let report: LANControlReply? = Self.report(final, to: target, send: send)
+            let reply = handlePrivacy ? try? await send(action, target) : nil
+            _ = await report
             guard !Task.isCancelled, self?.target == target else { return }
             self?.leaveTimeout?.cancel()
             completion(reply == .leaving)
