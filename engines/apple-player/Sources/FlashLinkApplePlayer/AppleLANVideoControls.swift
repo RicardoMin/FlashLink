@@ -411,6 +411,14 @@ public final class AppleLANVideoControls: ObservableObject {
         }
     }
     public func setFrameRate(_ fps: UInt32) { begin(.frameRate, value: fps) }
+    /// One explicit resize after moving to another window or display. Keep
+    /// launch preferences, deferred edits and the host desktop untouched.
+    public func fitStream(to pixels: AppleVideoSize) {
+        guard pixels.width > 0, pixels.height > 0,
+              let value = AppleVideoPreferences.fittedSize(in: pixels).packed else { return }
+        begin(.resolution, value: value, temporary: true)
+    }
+
     public func setResolution(_ size: AppleVideoSize) {
         if let value = size.packed { begin(.resolution, value: value) }
     }

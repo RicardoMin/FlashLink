@@ -12,6 +12,7 @@ import UIKit
 final class ApplePointerAdapterTests: XCTestCase {
     private enum Event: Equatable {
         case position(Int16, Int16)
+        case move(Int16, Int16)
         case button(RemoteMouseButton, Bool)
         case vertical(Int16)
         case horizontal(Int16)
@@ -39,8 +40,8 @@ final class ApplePointerAdapterTests: XCTestCase {
             return 0
         }
         func sendMouseMove(deltaX: Int16, deltaY: Int16) -> Int32 {
-            XCTFail("System pointers use absolute coordinates")
-            return -1
+            events.append(.move(deltaX, deltaY))
+            return 0
         }
         func sendTouchEvent(eventType: UInt8, pointerId: UInt32, x: Float, y: Float, pressure: Float,
                             contactAreaMajor: Float, contactAreaMinor: Float, rotation: UInt16) -> Int32 {
@@ -66,6 +67,61 @@ final class ApplePointerAdapterTests: XCTestCase {
         let input = AppleInputController(coordinateMapper: mapper, forwarder: sink)
         input.setInputEnabled(true)
         return (ApplePointerAdapter(input: input), input, sink)
+    }
+
+    func testRelativeMovementAccumulatesFractionsAndDoesNotJumpOnReentryOrEpochChange() {
+        let (pointer, input, sink) = makePointer()
+        pointer.settings = ApplePointerSettings(relative: true, sensitivity: 0.5)
+        pointer.hover(at: center)
+        pointer.hover(at: CGPoint(x: 101, y: 99))
+        pointer.hover(at: CGPoint(x: 102, y: 98))
+        pointer.hover(at: CGPoint(x: 115, y: 10)) // bar
+        pointer.hover(at: center)
+        pointer.hover(at: CGPoint(x: 101, y: 100))
+        pointer.endHover()
+        pointer.hover(at: CGPoint(x: 163, y: 72))
+        pointer.hover(at: CGPoint(x: 164, y: 72))
+        input.releaseAllInputs()
+        pointer.hover(at: center)
+        pointer.hover(at: CGPoint(x: 104, y: 102))
+        XCTAssertEqual(sink.events, [.move(1, -1), .move(2, 1)])
+        XCTAssertEqual(ApplePointerSettings(sensitivity: .nan).sensitivity, 1)
+        XCTAssertEqual(ApplePointerSettings(sensitivity: 1_000).sensitivity, 4)
+    }
+
+    func testRelativeDragUsesButtonEdgesWithoutWarpingAndCancelsOnModeChange() {
+        let (pointer, input, sink) = makePointer()
+        pointer.settings = ApplePointerSettings(relative: true, sensitivity: 2)
+        pointer.begin(first, buttons: [.left], at: CGPoint(x: 50, y: 5))
+        pointer.move(first, to: center)
+        pointer.end(first, at: center)
+        XCTAssertTrue(sink.events.isEmpty)
+        pointer.begin(first, buttons: [.right], at: center)
+        pointer.move(first, to: CGPoint(x: 101, y: 103), buttons: [.left, .right])
+        pointer.end(first, at: CGPoint(x: 101, y: 104))
+        pointer.begin(second, buttons: [.x1], at: center)
+        pointer.settings = ApplePointerSettings()
+        pointer.end(second, at: center)
+        pointer.hover(at: center)
+        XCTAssertFalse(input.hasHeldInputs)
+        XCTAssertEqual(sink.events, [.button(.right, true), .move(2, 6), .button(.left, true),
+                                     .move(0, 2), .button(.left, false), .button(.right, false),
+                                     .button(.x1, true), .button(.x1, false), .position(100, 50)])
+    }
+
+    func testReverseWheelOnRelativePointerNeverSendsAnAbsolutePosition() {
+        let (pointer, _, sink) = makePointer()
+        pointer.settings = ApplePointerSettings(relative: true, reverseScroll: true)
+        let config = MobileGestureConfiguration(scrollUnitsPerPoint: 1)
+        pointer.beginScroll(at: center)
+        pointer.scroll(by: CGPoint(x: 1, y: -1), discrete: true, configuration: config)
+        pointer.endScroll()
+        pointer.beginScroll(at: center)
+        pointer.scroll(by: CGPoint(x: -3, y: 7), discrete: false, configuration: config)
+        pointer.endScroll()
+        pointer.beginScroll(at: CGPoint(x: 0, y: 0))
+        pointer.scroll(by: CGPoint(x: 1, y: 1), discrete: true, configuration: config)
+        XCTAssertEqual(sink.events, [.vertical(120), .horizontal(120), .vertical(-7), .horizontal(-3)])
     }
 
     func testHoverAndSecondaryDragReleaseAcrossBlackBar() {

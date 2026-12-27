@@ -29,6 +29,10 @@ public final class DisplayLayerHostUIView: UIView {
     private let keyboardBridge: VirtualKeyboardBridge?
     private let hardwareKeyboard: AppleHardwareKeyboard?
     var onKeyboardToggle: (() -> Void)?
+    var onOpenControls: (() -> Void)?
+    var pointerSettings = ApplePointerSettings() {
+        didSet { pointer?.settings = pointerSettings }
+    }
     var onTextInputEnded: (() -> Void)?
     var swapCommandAndControl = false {
         didSet { hardwareKeyboard?.swapCommandAndControl = swapCommandAndControl }
@@ -175,6 +179,15 @@ public final class DisplayLayerHostUIView: UIView {
             return
         }
         let keys = presses.compactMap(\.key)
+        if let onOpenControls, keys.contains(where: {
+            AppleHardwareKeyboard.opensControls(usage: Int($0.keyCode.rawValue), modifiers: keyModifiers($0))
+        }) {
+            // Resign and unwind any earlier modifier events before the panel
+            // takes focus. Consume this chord locally.
+            cancelActiveInputs()
+            onOpenControls()
+            return
+        }
         if !keys.isEmpty {
             let current = keys.reduce(into: RemoteKeyModifiers()) { $0.formUnion(keyModifiers($1)) }
             hardwareKeyboard.reconcileModifiers(current)
@@ -358,6 +371,7 @@ public final class DisplayLayerHostUIView: UIView {
             // simulated left drag and a physical button release each other.
             guard pointer?.isTracking != true else { continue }
             pointer?.endScroll()
+            pointer?.endHover()
             let pointerId = nextPointerId
             nextPointerId &+= 1
             if nextPointerId == 0 { nextPointerId = 1 }
@@ -441,6 +455,7 @@ public final class DisplayLayerHostUIView: UIView {
     }
 
     @objc private func pointerHovered(_ gesture: UIHoverGestureRecognizer) {
+        if gesture.state != .changed { pointer?.endHover() }
         guard acceptsPointerInput, gesture.buttonMask.isEmpty,
               gesture.state == .began || gesture.state == .changed else { return }
         pointer?.hover(at: gesture.location(in: self))

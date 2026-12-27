@@ -23,6 +23,7 @@ public struct AppleStreamHostingConfiguration: Sendable, Equatable {
     public var forwardHardwareKeyboard: Bool
     /// Only affects hardware input. The on-screen PC keyboard keeps Windows positions.
     public var swapCommandAndControl: Bool
+    public var pointerSettings: ApplePointerSettings
 
     public init(
         prefersLandscapeOnPhone: Bool = true,
@@ -33,7 +34,8 @@ public struct AppleStreamHostingConfiguration: Sendable, Equatable {
         initialInteractionMode: ApplePointerInteractionMode = .directTouch,
         gestureConfiguration: MobileGestureConfiguration = MobileGestureConfiguration(),
         forwardHardwareKeyboard: Bool = false,
-        swapCommandAndControl: Bool = false
+        swapCommandAndControl: Bool = false,
+        pointerSettings: ApplePointerSettings = ApplePointerSettings()
     ) {
         self.prefersLandscapeOnPhone = prefersLandscapeOnPhone
         self.deferSystemEdges = deferSystemEdges
@@ -44,6 +46,7 @@ public struct AppleStreamHostingConfiguration: Sendable, Equatable {
         self.gestureConfiguration = gestureConfiguration
         self.forwardHardwareKeyboard = forwardHardwareKeyboard
         self.swapCommandAndControl = swapCommandAndControl
+        self.pointerSettings = pointerSettings
     }
 }
 
@@ -296,6 +299,10 @@ public final class AppleStreamPlayerViewController: UIViewController {
             if configuration.swapCommandAndControl != oldValue.swapCommandAndControl {
                 displayHostView.swapCommandAndControl = configuration.swapCommandAndControl
             }
+            if configuration.keepScreenAwake != oldValue.keepScreenAwake { updateIdleTimer() }
+            if configuration.pointerSettings != oldValue.pointerSettings {
+                displayHostView.pointerSettings = configuration.pointerSettings
+            }
             if configuration.forwardHardwareKeyboard != oldValue.forwardHardwareKeyboard {
                 displayHostView.forwardHardwareKeyboard = streamVisible && configuration.forwardHardwareKeyboard
             }
@@ -317,8 +324,7 @@ public final class AppleStreamPlayerViewController: UIViewController {
     private var previousIdleTimerDisabled: Bool?
     private var pendingKeyboardShow = false
     private var streamVisible = false
-    nonisolated(unsafe) private var keyboardWillShowObserver: NSObjectProtocol?
-    nonisolated(unsafe) private var keyboardWillHideObserver: NSObjectProtocol?
+    private var reportedKeyboardHeight: CGFloat?
 
     public init(
         presenter: AVSampleBufferDisplayLayerPresenter,
@@ -356,15 +362,6 @@ public final class AppleStreamPlayerViewController: UIViewController {
         fatalError("init(coder:) is not supported")
     }
 
-    deinit {
-        if let observer = keyboardWillShowObserver {
-            NotificationCenter.default.removeObserver(observer)
-        }
-        if let observer = keyboardWillHideObserver {
-            NotificationCenter.default.removeObserver(observer)
-        }
-    }
-
     public override var prefersStatusBarHidden: Bool { true }
 
     public override var prefersHomeIndicatorAutoHidden: Bool {
@@ -392,18 +389,25 @@ public final class AppleStreamPlayerViewController: UIViewController {
         displayHostView.translatesAutoresizingMaskIntoConstraints = false
         view.addSubview(displayHostView)
         updateHostConstraints()
-        installKeyboardObservers()
+        // Anchor a zero-width guide so keyboard movement relayouts *this*
+        // window, including when Stage Manager moves it to another screen.
+        let overlap = UILayoutGuide()
+        view.addLayoutGuide(overlap)
+        NSLayoutConstraint.activate([
+            overlap.leadingAnchor.constraint(equalTo: view.leadingAnchor),
+            overlap.widthAnchor.constraint(equalToConstant: 0),
+            overlap.topAnchor.constraint(equalTo: view.keyboardLayoutGuide.topAnchor),
+            overlap.bottomAnchor.constraint(equalTo: view.bottomAnchor)
+        ])
     }
 
     public override func viewDidAppear(_ animated: Bool) {
         super.viewDidAppear(animated)
         streamVisible = true
         displayHostView.swapCommandAndControl = configuration.swapCommandAndControl
+        displayHostView.pointerSettings = configuration.pointerSettings
         displayHostView.forwardHardwareKeyboard = configuration.forwardHardwareKeyboard
-        if configuration.keepScreenAwake {
-            previousIdleTimerDisabled = UIApplication.shared.isIdleTimerDisabled
-            UIApplication.shared.isIdleTimerDisabled = true
-        }
+        updateIdleTimer()
         setNeedsUpdateOfHomeIndicatorAutoHidden()
         setNeedsUpdateOfScreenEdgesDeferringSystemGestures()
         setNeedsUpdateOfSupportedInterfaceOrientations()
@@ -420,7 +424,7 @@ public final class AppleStreamPlayerViewController: UIViewController {
         pendingKeyboardShow = false
         displayHostView.hideOnScreenKeyboard()
         displayHostView.cancelActiveInputs()
-        restoreIdleTimer()
+        updateIdleTimer()
         requestPreferredOrientationIfNeeded(enteringStream: false)
     }
 
@@ -434,6 +438,7 @@ public final class AppleStreamPlayerViewController: UIViewController {
     }
 
     public func setKeyboardVisible(_ visible: Bool) {
+        reportedKeyboardHeight = nil
         if visible && displayHostView.allowsRemoteInput {
             pendingKeyboardShow = !streamVisible
             if streamVisible && !displayHostView.showOnScreenKeyboard() {
@@ -478,8 +483,12 @@ public final class AppleStreamPlayerViewController: UIViewController {
         NSLayoutConstraint.activate(activeConstraints)
     }
 
-    private func restoreIdleTimer() {
-        if let previous = previousIdleTimerDisabled {
+    private func updateIdleTimer() {
+        if streamVisible && configuration.keepScreenAwake {
+            guard previousIdleTimerDisabled == nil else { return }
+            previousIdleTimerDisabled = UIApplication.shared.isIdleTimerDisabled
+            UIApplication.shared.isIdleTimerDisabled = true
+        } else if let previous = previousIdleTimerDisabled {
             UIApplication.shared.isIdleTimerDisabled = previous
             previousIdleTimerDisabled = nil
         }
@@ -495,32 +504,19 @@ public final class AppleStreamPlayerViewController: UIViewController {
         windowScene.requestGeometryUpdate(.iOS(interfaceOrientations: targetMask)) { _ in }
     }
 
-    private func installKeyboardObservers() {
-        keyboardWillShowObserver = NotificationCenter.default.addObserver(
-            forName: UIResponder.keyboardWillShowNotification,
-            object: nil,
-            queue: .main
-        ) { [weak self] notification in
-            let height = (notification.userInfo?[UIResponder.keyboardFrameEndUserInfoKey] as? CGRect)?.height ?? 0
-            Task { @MainActor [weak self] in
-                // Keyboard notifications are process-wide and can outlive the original request.
-                guard let self, self.displayHostView.allowsRemoteInput,
-                      self.displayHostView.isOnScreenKeyboardActive else { return }
-                self.onKeyboardVisibilityChanged?(true, height)
-            }
-        }
-        keyboardWillHideObserver = NotificationCenter.default.addObserver(
-            forName: UIResponder.keyboardWillHideNotification,
-            object: nil,
-            queue: .main
-        ) { [weak self] _ in
-            Task { @MainActor [weak self] in
-                // An accessory can remain active with a hardware keyboard.
-                // Only the field's own end-editing callback can end text mode.
-                guard let self, self.displayHostView.isOnScreenKeyboardActive,
-                      self.displayHostView.allowsRemoteInput else { return }
-                self.onKeyboardVisibilityChanged?(true, 0)
-            }
+    public override func viewDidLayoutSubviews() {
+        super.viewDidLayoutSubviews()
+        // The layout guide ignores floating keyboards by default. A hardware
+        // keyboard can leave the field active with no bottom obstruction.
+        guard displayHostView.isOnScreenKeyboardActive, displayHostView.allowsRemoteInput else { return }
+        let overlap = view.bounds.intersection(view.keyboardLayoutGuide.layoutFrame).height
+        let height = overlap > view.safeAreaInsets.bottom ? overlap : 0
+        guard reportedKeyboardHeight != height else { return }
+        reportedKeyboardHeight = height
+        Task { @MainActor [weak self] in
+            guard let self, self.reportedKeyboardHeight == height, self.streamVisible,
+                  self.displayHostView.allowsRemoteInput, self.displayHostView.isOnScreenKeyboardActive else { return }
+            self.onKeyboardVisibilityChanged?(true, height)
         }
     }
 }
@@ -536,6 +532,7 @@ public struct AppleIOSStreamContainerView: UIViewControllerRepresentable {
     public let onMappedTouch: ((MappedVideoPoint) -> Void)?
     public let onViewportTransformChanged: ((VideoViewportTransform) -> Void)?
     public let onKeyboardHeightChanged: ((CGFloat) -> Void)?
+    public let onOpenControls: (() -> Void)?
     public let allowsRemoteInput: Bool
 
     public init(
@@ -548,6 +545,7 @@ public struct AppleIOSStreamContainerView: UIViewControllerRepresentable {
         onMappedTouch: ((MappedVideoPoint) -> Void)? = nil,
         onViewportTransformChanged: ((VideoViewportTransform) -> Void)? = nil,
         onKeyboardHeightChanged: ((CGFloat) -> Void)? = nil,
+        onOpenControls: (() -> Void)? = nil,
         allowsRemoteInput: Bool = true
     ) {
         self.presenter = presenter
@@ -559,6 +557,7 @@ public struct AppleIOSStreamContainerView: UIViewControllerRepresentable {
         self.onMappedTouch = onMappedTouch
         self.onViewportTransformChanged = onViewportTransformChanged
         self.onKeyboardHeightChanged = onKeyboardHeightChanged
+        self.onOpenControls = onOpenControls
         self.allowsRemoteInput = allowsRemoteInput
     }
 
@@ -591,6 +590,7 @@ public struct AppleIOSStreamContainerView: UIViewControllerRepresentable {
             onMappedTouch: onMappedTouch,
             onViewportTransformChanged: onViewportTransformChanged
         )
+        controller.displayHostView.onOpenControls = onOpenControls
         controller.setRemoteInputAllowed(allowsRemoteInput)
         let keyboardBinding = $isKeyboardPresented
         let coordinator = context.coordinator
@@ -605,6 +605,7 @@ public struct AppleIOSStreamContainerView: UIViewControllerRepresentable {
     }
 
     public func updateUIViewController(_ uiViewController: AppleStreamPlayerViewController, context: Context) {
+        uiViewController.displayHostView.onOpenControls = onOpenControls
         uiViewController.setRemoteInputAllowed(allowsRemoteInput)
         context.coordinator.onKeyboardHeightChanged = onKeyboardHeightChanged
         var updatedConfig = configuration
