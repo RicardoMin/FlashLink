@@ -83,6 +83,7 @@ private final class PlayerSessionCoordinator: @unchecked Sendable {
         var backgroundEpoch: UInt64 = 0
         var awaitingResumeFirstFrame = false
         var lastPresentedSize: AppleVideoSize?
+        var metrics = AppleStreamMetrics()
         var videoRequests: [AppleVideoSetting: UInt32] = [:]
         var videoEpoch: UInt64 = 0
         var canChangeVideo: Bool {
@@ -92,6 +93,7 @@ private final class PlayerSessionCoordinator: @unchecked Sendable {
 
         func cancelVideoSettings() {
             videoEpoch &+= 1
+            metrics = AppleStreamMetrics()
             videoRequests.removeAll()
             lastPresentedSize = nil
         }
@@ -163,6 +165,30 @@ private final class PlayerSessionCoordinator: @unchecked Sendable {
     func cancelVideoSettings() {
         stateLock.withLock {
             activeSession?.cancelVideoSettings()
+        }
+    }
+
+    /// RTT uses the same tokenless C connection as live encoder controls.
+    /// A queued read must never reach a new stream or a destroyed ENet mutex.
+    func sampleVideo() async -> AppleVideoWindow? {
+        guard let (session, epoch) = stateLock.withLock({
+            activeSession.flatMap { $0.canChangeVideo ? ($0, $0.videoEpoch) : nil }
+        }) else { return nil }
+        return await withCheckedContinuation { continuation in
+            startQueue.async { [self] in
+                let window: AppleVideoWindow? = mediaControlLock.withLock {
+                    let current = { [self] in
+                        activeSession === session && session.canChangeVideo && session.videoEpoch == epoch
+                    }
+                    guard stateLock.withLock(current) else { return nil }
+                    let rtt = (backend as? VideoSettingBackend)?.controlRTT(token: session.token)
+                    return stateLock.withLock {
+                        guard current() else { return nil }
+                        return session.metrics.take(nowMs: clock.nowNanoseconds() / 1_000_000, rttMs: rtt)
+                    }
+                }
+                continuation.resume(returning: window)
+            }
         }
     }
 
@@ -847,6 +873,7 @@ private final class PlayerSessionCoordinator: @unchecked Sendable {
                     return .ok
                 }
                 current.timeline.recordVideoUnitReceived()
+                current.metrics.receive(number: unit.frameNumber, bytes: unit.annexBData.count)
                 self.stateLock.unlock()
 
                 return self.decoder.submit(unit)
@@ -878,6 +905,14 @@ private final class PlayerSessionCoordinator: @unchecked Sendable {
                 self.audioRenderer.decodeAndPlay(packet: packet)
             }
         )
+        callbacks.onConnectionQuality = { [weak self] token, poor in
+            guard let self else { return }
+            self.stateLock.withLock {
+                guard let session = self.activeSession, session.token == token,
+                      !session.stopRequested, !session.isBackgroundSuspended else { return }
+                session.metrics.poor = poor
+            }
+        }
         callbacks.onVideoSettingResult = { [weak self] cbToken, kind, id, status, value in
             self?.videoSettingResult(token: cbToken, kind: kind, id: id, status: status, value: value)
         }
@@ -893,6 +928,7 @@ private final class PlayerSessionCoordinator: @unchecked Sendable {
             stateLock.unlock()
             return
         }
+        current.metrics.decode(nanoseconds: frame.decodeNanoseconds)
         firstDecodeElapsedMs = current.timeline.recordFrameDecoded(
             at: decodeNow,
             hardwareAccelerated: frame.hardwareAccelerated
@@ -947,6 +983,7 @@ private final class PlayerSessionCoordinator: @unchecked Sendable {
                    !active.stopRequested,
                    !active.isBackgroundSuspended {
                     firstPresentElapsedMs = active.timeline.recordFramePresented(at: presentNow)
+                    active.metrics.present()
                     if self.videoFeedbackHandler != nil, active.lastPresentedSize != size {
                         active.lastPresentedSize = size
                         sizeEpoch = active.videoEpoch
@@ -1136,6 +1173,10 @@ public final class AppleStreamPlayer: @unchecked Sendable {
 
     func cancelVideoSettings() {
         coordinator.cancelVideoSettings()
+    }
+
+    func sampleVideo() async -> AppleVideoWindow? {
+        await coordinator.sampleVideo()
     }
 
     func sendVideoSetting(_ kind: AppleVideoSetting, id: UInt32, value: UInt32) -> Bool {

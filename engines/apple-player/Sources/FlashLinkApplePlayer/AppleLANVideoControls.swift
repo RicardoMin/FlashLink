@@ -3,8 +3,8 @@
 import Combine
 import Foundation
 
-/// Session-only edits. The next launch (including recovery) always starts from
-/// the device page settings. Probing never replays a write.
+/// Confirmed manual edits update the launch preferences. Automatic changes,
+/// virtual display matching, failed writes and rollback never overwrite them.
 @MainActor
 public final class AppleLANVideoControls: ObservableObject {
     typealias Send = @MainActor (AppleVideoSetting, UInt32, UInt32) -> Bool
@@ -24,6 +24,8 @@ public final class AppleLANVideoControls: ObservableObject {
         var frame: AppleVideoSize?
         var syncVirtual = false
         var lostVirtualAccess = false
+        var automatic = false
+        var temporary = false
     }
 
     @Published public private(set) var values: [AppleVideoSetting: UInt32] = [:]
@@ -36,6 +38,24 @@ public final class AppleLANVideoControls: ObservableObject {
     @Published public private(set) var viewportRevision = 0
     @Published private var requests: [AppleVideoSetting: Request] = [:]
     @Published private var edit: Edit?
+    @Published public private(set) var preferred = AppleVideoPreferences(profile: AppleLANQuality.balanced.video)
+    public var profile: AppleVideoProfile { preferred.profile }
+    @Published public private(set) var automaticBitrate = false
+    public var ceilingKbps: Int { adaptive.ceiling }
+    @Published public private(set) var window: AppleVideoWindow?
+    public var automaticCuts: Int { adaptive.cuts }
+    public var automaticRises: Int { adaptive.rises }
+    public var probeReversals: Int { adaptive.reversals }
+
+    private var adaptive = AppleAdaptiveBitrate(ceiling: 15_000)
+    private var sampleTask: Task<Void, Never>?
+    private var save: (@MainActor (AppleVideoPreferences) -> Void)?
+    private var applying: AppleVideoPreferences?
+    private var remaining: [(AppleVideoSetting, UInt32)] = []
+    private var checks: [Int] = []
+    private var refreshAfterEdit = false
+    private var displayBusy: @MainActor () -> Bool = { false }
+    var now: @MainActor () -> Int = { Int(DispatchTime.now().uptimeNanoseconds / 1_000_000) }
 
     private var send: Send?
     private var host: Host?
@@ -47,6 +67,7 @@ public final class AppleLANVideoControls: ObservableObject {
     private var desktopTask: Task<Void, Never>?
 
     deinit {
+        sampleTask?.cancel()
         for timer in timers.values { timer.cancel() }
         resizeTimer?.cancel()
         desktopTask?.cancel()
@@ -75,6 +96,15 @@ public final class AppleLANVideoControls: ObservableObject {
     }
 
     func suspend() {
+        sampleTask?.cancel()
+        sampleTask = nil
+        window = nil
+        checks = []
+        save = nil
+        applying = nil
+        remaining.removeAll()
+        displayBusy = { false }
+        refreshAfterEdit = false
         send = nil
         host = nil
         visible = false
@@ -90,6 +120,145 @@ public final class AppleLANVideoControls: ObservableObject {
         // Never rewind sequence. A delayed callback can outlive a foreground cycle.
     }
 
+    func monitor(profile: AppleVideoProfile, automatic: Bool, fitDisplay: Bool = false,
+                 sample: @escaping @MainActor () async -> AppleVideoWindow?,
+                 busy: @escaping @MainActor () -> Bool,
+                 save: @escaping @MainActor (AppleVideoPreferences) -> Void) {
+        guard send != nil, sampleTask == nil else { return }
+        self.save = save
+        preferred = AppleVideoPreferences(profile: profile, fitDisplay: fitDisplay, automaticBitrate: automatic)
+        displayBusy = busy
+        automaticBitrate = automatic
+        adaptive = AppleAdaptiveBitrate(ceiling: profile.bitrateKbps)
+        if automatic { issue(.bitrate, .query) }
+        sampleTask = Task { [weak self] in
+            while !Task.isCancelled {
+                let window = await sample()
+                guard !Task.isCancelled else { return }
+                self?.observe(window)
+                do { try await Task.sleep(nanoseconds: 1_000_000_000) } catch { return }
+            }
+        }
+    }
+
+    func observe(_ sample: AppleVideoWindow?) {
+        guard send != nil else { return }
+        window = sample
+        guard automaticBitrate, !displayBusy(), !isBusy, !checking else {
+            adaptive.resetWindows()
+            return
+        }
+        let time = now()
+        if let first = checks.first, time >= first {
+            checks.removeAll { $0 <= time }
+            issue(.bitrate, .query)
+            return
+        }
+        guard let sample, let current = values[.bitrate], !unsupported.contains(.bitrate) else {
+            adaptive.resetWindows()
+            return
+        }
+        let fps = values[.frameRate].map(Int.init) ?? profile.fps
+        guard let next = adaptive.sample(sample, fps: fps, now: time) else { return }
+        edit = Edit(kind: .bitrate, requested: UInt32(next), previous: current,
+                    restoring: false, automatic: true)
+        issue(.bitrate, .set)
+    }
+
+    func displayChanged() {
+        guard send != nil else { return }
+        remaining.removeAll()
+        adaptive.resetWindows()
+        checks = []
+        if isBusy { refreshAfterEdit = true; return }
+        clearRequests()
+        values.removeAll()
+        unsupported.removeAll()
+        if visible { refresh() }
+        else if automaticBitrate { issue(.bitrate, .query) }
+    }
+
+    public func setAutomaticBitrate(_ enabled: Bool) {
+        guard visible, send != nil, !isBusy, !checking, !displayBusy(), enabled != automaticBitrate,
+              !enabled || canSet(.bitrate) else { return }
+        automaticBitrate = enabled
+        checks = []
+        adaptive = AppleAdaptiveBitrate(ceiling: profile.bitrateKbps)
+        preferred.automaticBitrate = enabled
+        save?(preferred)
+        if let current = values[.bitrate] {
+            adaptive.read(Int(current), now: now())
+            if !enabled || current > profile.bitrateKbps {
+                begin(.bitrate, value: UInt32(profile.bitrateKbps), temporary: true)
+            }
+        }
+    }
+
+    /// Lower FPS before a resize. Only raise it after a matching presentation.
+    /// Unrelated edits never restore a temporarily reduced bitrate.
+    private func plan(_ next: AppleVideoPreferences) -> [(AppleVideoSetting, UInt32)] {
+        let video = next.profile
+        let fps = UInt32(video.fps)
+        var changes: [(AppleVideoSetting, UInt32)] = []
+        let changeFPS = video.fps != profile.fps
+        let lower = fps < (values[.frameRate] ?? UInt32(profile.fps))
+        if changeFPS && lower { changes.append((.frameRate, fps)) }
+        if video.size != profile.size || next.fitDisplay != preferred.fitDisplay, let size = video.size.packed {
+            changes.append((.resolution, size))
+        }
+        if changeFPS && !lower { changes.append((.frameRate, fps)) }
+        if video.bitrateKbps != profile.bitrateKbps ||
+            (next.automaticBitrate != automaticBitrate &&
+                (!next.automaticBitrate || Int(values[.bitrate] ?? 0) > video.bitrateKbps)) {
+            changes.append((.bitrate, UInt32(video.bitrateKbps)))
+        }
+        return changes
+    }
+
+    public func canApply(_ next: AppleVideoPreferences) -> Bool {
+        visible && !isBusy && !checking && !displayBusy()
+            && (next.automaticBitrate == automaticBitrate || canSet(.bitrate))
+            && plan(next).allSatisfy { canSet($0.0) }
+    }
+
+    public func saveForNextConnection(_ next: AppleVideoPreferences) {
+        guard visible, !isBusy, send != nil else { return }
+        preferred = next
+        save?(next)
+        notice = "偏好已保存，下次连接生效。"
+    }
+
+    public func apply(_ next: AppleVideoPreferences) {
+        guard canApply(next) else { return }
+        remaining = plan(next)
+        applying = next
+        continueApplying()
+    }
+
+    private func continueApplying() {
+        guard let next = applying else { return }
+        while !remaining.isEmpty {
+            let (kind, value) = remaining.removeFirst()
+            guard canSet(kind) else {
+                applying = nil
+                remaining.removeAll()
+                notice = "已停止后续修改，请核对当前画质。"
+                return
+            }
+            if values[kind] == value {
+                saveConfirmed(kind, value)
+            } else {
+                begin(kind, value: value)
+                return
+            }
+        }
+        applying = nil
+        if preferred.automaticBitrate != next.automaticBitrate || automaticBitrate != next.automaticBitrate {
+            setAutomaticBitrate(next.automaticBitrate)
+        }
+        if !isBusy { notice = "画面设置已应用。" }
+    }
+
     private func clearRequests() {
         for timer in timers.values { timer.cancel() }
         timers.removeAll()
@@ -100,11 +269,15 @@ public final class AppleLANVideoControls: ObservableObject {
         guard send != nil, shown != visible else { return }
         visible = shown
         if shown {
+            if isBusy { refreshAfterEdit = true; return }
+            clearRequests()
             refresh()
         } else if !isBusy {
             // A different display can select a different encoder before we
             // reopen. Retire read-only probes without interrupting edits.
-            clearRequests()
+            for (kind, request) in requests where kind != .bitrate || !automaticBitrate {
+                _ = take(kind, id: request.id)
+            }
             cancelDesktop()
         }
     }
@@ -119,21 +292,50 @@ public final class AppleLANVideoControls: ObservableObject {
     }
 
     public func canSet(_ kind: AppleVideoSetting) -> Bool {
-        guard visible, !isBusy, !checking, values[kind] != nil else { return false }
+        guard visible, !isBusy, !checking, !displayBusy(), values[kind] != nil else { return false }
         return kind != .resolution || (resolution != nil && presented == resolution)
     }
 
-    public func setBitrate(_ kbps: UInt32) { begin(.bitrate, value: kbps) }
+    public func setBitrate(_ kbps: UInt32) {
+        if canSet(.bitrate), values[.bitrate] == kbps {
+            saveConfirmed(.bitrate, kbps)
+        } else {
+            begin(.bitrate, value: kbps)
+        }
+    }
     public func setFrameRate(_ fps: UInt32) { begin(.frameRate, value: fps) }
     public func setResolution(_ size: AppleVideoSize) {
         if let value = size.packed { begin(.resolution, value: value) }
     }
 
-    private func begin(_ kind: AppleVideoSetting, value: UInt32, syncVirtual: Bool = false) {
+    private func begin(_ kind: AppleVideoSetting, value: UInt32, syncVirtual: Bool = false, temporary: Bool = false) {
         guard canSet(kind), kind.accepts(value), let previous = values[kind], previous != value else { return }
         notice = nil
-        edit = Edit(kind: kind, requested: value, previous: previous, restoring: false, syncVirtual: syncVirtual)
+        edit = Edit(kind: kind, requested: value, previous: previous, restoring: false,
+                    syncVirtual: syncVirtual, temporary: temporary)
+        adaptive.resetWindows()
         issue(kind, .set)
+    }
+
+    private func saveConfirmed(_ kind: AppleVideoSetting, _ value: UInt32) {
+        let next: AppleVideoProfile?
+        switch kind {
+        case .bitrate:
+            next = profile.changing(bitrateKbps: Int(value))
+            automaticBitrate = applying?.automaticBitrate ?? false
+            preferred.automaticBitrate = automaticBitrate
+            adaptive = AppleAdaptiveBitrate(ceiling: Int(value))
+            adaptive.read(Int(value), now: now())
+            checks = []
+        case .frameRate: next = profile.changing(fps: Int(value))
+        case .resolution:
+            next = profile.changing(size: AppleVideoSize(packed: value))
+            preferred.fitDisplay = applying?.fitDisplay ?? false
+        }
+        if let next {
+            preferred.profile = next
+            save?(preferred)
+        }
     }
 
     // One request per channel. A SET timeout gets one readback under a new ID.
@@ -175,11 +377,21 @@ public final class AppleLANVideoControls: ObservableObject {
         case .set: issue(kind, .verify)
         case .verify:
             if kind != .resolution {
-                values[kind] = nil
-                finish("未能确认设置，请刷新查看电脑当前值。")
+                unconfirmed(kind)
             }
             // Uncertain resolution changes share the original frame deadline.
         }
+    }
+
+    private func unconfirmed(_ kind: AppleVideoSetting) {
+        values[kind] = nil
+        if edit?.automatic == true {
+            let time = now()
+            adaptive.complete(nil, now: time, uncertain: true)
+            // At most two further GETs. Never retransmit an uncertain SET.
+            checks = [time + 5_000, time + 15_000]
+        }
+        finish("未能确认设置，请刷新查看电脑当前值。")
     }
 
     func receive(_ feedback: AppleVideoFeedback) {
@@ -198,19 +410,40 @@ public final class AppleLANVideoControls: ObservableObject {
             if status == 1 { unsupported.insert(kind) }
             if request.operation == .query {
                 values[kind] = status == 0 ? value : nil
+                if kind == .bitrate {
+                    if status == 0 { adaptive.read(Int(value), now: now()) }
+                    if status == 0 || status == 1 { checks = [] }
+                }
                 return
             }
             guard let edit, edit.kind == kind else { return }
+            if kind != .resolution, request.operation == .verify, status > 1 {
+                unconfirmed(kind)
+                return
+            }
             if status == 0 && value == edit.requested {
                 if kind == .resolution {
                     self.edit?.acknowledged = true
                     confirmSize()
                 } else {
                     values[kind] = value
-                    finish("设置已生效。")
+                    if edit.automatic {
+                        adaptive.complete(Int(value), now: now())
+                    } else if !edit.temporary {
+                        saveConfirmed(kind, value)
+                    } else if kind == .bitrate {
+                        adaptive.read(Int(value), now: now())
+                    }
+                    finish("设置已生效。", applied: true)
                 }
             } else if kind != .resolution {
                 values[kind] = status != 1 && kind.accepts(value) ? value : nil
+                if edit.automatic {
+                    // A rejection with the requested value is still not an ACK.
+                    let actual = values[kind].map(Int.init)
+                    adaptive.complete(value == edit.requested ? nil : actual, now: now())
+                    if let actual { adaptive.read(actual, now: now()) }
+                }
                 finish("电脑未应用所选设置，请查看当前值或刷新。")
             } else if !edit.restoring, request.operation == .set, status != 0,
                       (value == 0 || value == edit.previous), presented?.packed == edit.previous {
@@ -223,8 +456,9 @@ public final class AppleLANVideoControls: ObservableObject {
     private func confirmSize() {
         guard let edit, edit.acknowledged, let frame = edit.frame, frame.packed == edit.requested else { return }
         values[.resolution] = edit.requested
+        if !edit.restoring && !edit.temporary { saveConfirmed(.resolution, edit.requested) }
         viewportRevision &+= 1
-        finish(edit.restoring ? "未能确认新画面，已恢复原分辨率。" : "串流分辨率已切换。")
+        finish(edit.restoring ? "未能确认新画面，已恢复原分辨率。" : "串流分辨率已切换。", applied: !edit.restoring)
         if edit.lostVirtualAccess { notice = "串流已调整，防窥状态变化，虚拟屏未同步。" }
         if edit.syncVirtual { resizeDesktop(frame) }
     }
@@ -243,11 +477,24 @@ public final class AppleLANVideoControls: ObservableObject {
         issue(.resolution, .set)
     }
 
-    private func finish(_ message: String) {
+    private func finish(_ message: String, applied: Bool = false) {
         resizeTimer?.cancel()
         resizeTimer = nil
+        let automatic = edit?.automatic == true
         edit = nil
-        notice = message
+        if !automatic { notice = message }
+        if applying != nil {
+            if applied && !refreshAfterEdit && visible {
+                continueApplying()
+            } else {
+                applying = nil
+                remaining.removeAll()
+            }
+        }
+        if refreshAfterEdit {
+            refreshAfterEdit = false
+            displayChanged()
+        }
     }
 
     // DESKTOP/1 PRIMARY names the Windows primary, which may differ from the
@@ -294,7 +541,7 @@ public final class AppleLANVideoControls: ObservableObject {
         if resolution == size {
             if desktop.size != size { resizeDesktop(size) }
         } else {
-            begin(.resolution, value: value, syncVirtual: desktop.size != size)
+            begin(.resolution, value: value, syncVirtual: desktop.size != size, temporary: true)
         }
     }
 

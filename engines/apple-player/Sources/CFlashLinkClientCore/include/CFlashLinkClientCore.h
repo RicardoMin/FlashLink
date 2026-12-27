@@ -198,6 +198,7 @@ typedef struct FLCoreCallbacks {
     FLAudioCleanupFn audio_cleanup;
     FLAudioDecodeAndPlayFn audio_decode_and_play;
     FLVideoSettingResultFn video_setting_result;
+    void (*connection_quality)(void* context, uint64_t token, bool poor);
 } FLCoreCallbacks;
 
 // Connection lifecycle
@@ -211,6 +212,8 @@ void fl_core_request_idr_frame(void);
 // Serialize with start/stop. Zero queries the current value. A successful send
 // only queues the request; video_setting_result reports the host response.
 int32_t fl_core_send_video_setting(uint64_t token, uint32_t kind, uint32_t id, uint32_t value);
+// Caller serializes with start/stop. The ENet peer may not have a sample yet.
+bool fl_core_control_rtt(uint64_t token, uint32_t* milliseconds);
 const char* fl_core_get_stage_name(int32_t stage);
 bool fl_core_abi_self_check(void);
 bool fl_core_has_active_callback_slot(void);

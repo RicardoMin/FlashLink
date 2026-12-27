@@ -12,6 +12,7 @@ public struct StreamingCoreCallbacks: Sendable {
     public var onConnectionTerminated: @Sendable (_ token: UInt64, _ errorCode: Int32, _ controlStreamLost: Bool) -> Void
     public var onLogMessage: @Sendable (_ token: UInt64, _ message: String) -> Void
     var onVideoSettingResult: (@Sendable (UInt64, AppleVideoSetting, UInt32, UInt32, UInt32) -> Void)?
+    var onConnectionQuality: (@Sendable (UInt64, Bool) -> Void)?
 
     public var onVideoSetup: @Sendable (_ token: UInt64, _ videoFormat: Int32, _ width: Int32, _ height: Int32, _ redrawRate: Int32) -> Int32
     public var onVideoStart: @Sendable (_ token: UInt64) -> Void
@@ -86,9 +87,19 @@ public extension StreamingCoreBackend {
 /// tokenless LiStartConnection and LiStopConnection operations.
 protocol VideoSettingBackend: StreamingCoreBackend {
     func sendVideoSetting(token: UInt64, kind: AppleVideoSetting, id: UInt32, value: UInt32) -> Bool
+    func controlRTT(token: UInt64) -> Int?
+}
+
+extension VideoSettingBackend {
+    func controlRTT(token: UInt64) -> Int? { nil }
 }
 
 extension ClientCoreStreamingBackend: VideoSettingBackend {
+    func controlRTT(token: UInt64) -> Int? {
+        var milliseconds: UInt32 = 0
+        return fl_core_control_rtt(token, &milliseconds) ? Int(milliseconds) : nil
+    }
+
     func sendVideoSetting(token: UInt64, kind: AppleVideoSetting, id: UInt32, value: UInt32) -> Bool {
         fl_core_send_video_setting(token, kind.rawValue, id, value) == 0
     }
@@ -261,6 +272,11 @@ public final class ClientCoreStreamingBackend: StreamingCoreBackend, @unchecked 
             guard let ctx, let msgPtr else { return }
             let box = Unmanaged<CallbackBox>.fromOpaque(ctx).takeUnretainedValue()
             box.callbacks.onLogMessage(tok, String(cString: msgPtr))
+        }
+        cCallbacks.connection_quality = { ctx, tok, poor in
+            guard let ctx else { return }
+            let box = Unmanaged<CallbackBox>.fromOpaque(ctx).takeUnretainedValue()
+            box.callbacks.onConnectionQuality?(tok, poor)
         }
         cCallbacks.video_setting_result = { ctx, tok, tag, id, status, value in
             guard let ctx, let kind = AppleVideoSetting(rawValue: tag), id != 0 else { return }

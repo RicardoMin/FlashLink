@@ -73,9 +73,10 @@ public struct AppleLANLaunch: Sendable, CustomStringConvertible, CustomReflectab
         let height = payload.height ?? 1080
         let fps = payload.fps ?? 60
         let bitrate = payload.bitrate_kbps ?? 15_000
-        // Match the Windows ClientStreamSettings LAN bounds.
-        guard (640...3840).contains(width), (480...2160).contains(height),
-              [30, 60, 90, 120, 144].contains(fps), (2000...80_000).contains(bitrate) else {
+        // Keep the conservative Windows bounds for standalone launch JSON.
+        // A verified handoff already matched all four locally validated fields.
+        if expectedSettings == nil && !((640...3840).contains(width) && (480...2160).contains(height)
+            && [30, 60, 90, 120, 144].contains(fps) && (2000...80_000).contains(bitrate)) {
             throw InvalidLaunch.video
         }
 

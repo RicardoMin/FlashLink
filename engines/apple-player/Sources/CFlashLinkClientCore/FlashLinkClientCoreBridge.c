@@ -222,6 +222,18 @@ static void bridge_connection_terminated(int error_code) {
     }
 }
 
+static void bridge_connection_quality(int status) {
+    uint64_t token = 0;
+    FLCoreCallbacks cb = {0};
+    FLBridgeSlot* slot = snapshot_bridge(&token, &cb);
+    if (slot) {
+        if (cb.connection_quality) {
+            cb.connection_quality(cb.context, token, status == CONN_STATUS_POOR);
+        }
+        release_bridge_snapshot(slot, &cb);
+    }
+}
+
 static void bridge_video_setting_result(uint32_t kind, uint32_t id, uint32_t status, uint32_t value) {
     uint64_t token = 0;
     FLCoreCallbacks cb = {0};
@@ -514,6 +526,7 @@ int32_t fl_core_start_connection(uint64_t token,
     cl_cb.stageFailed = bridge_stage_failed;
     cl_cb.connectionStarted = bridge_connection_started;
     cl_cb.connectionTerminated = bridge_connection_terminated;
+    cl_cb.connectionStatusUpdate = bridge_connection_quality;
     cl_cb.logMessage = bridge_log_message;
     cl_cb.bitrateResult = bridge_bitrate_result;
     cl_cb.frameRateResult = bridge_frame_rate_result;
@@ -576,6 +589,11 @@ void fl_core_detach_callbacks(uint64_t token) {
 
 void fl_core_request_idr_frame(void) {
     LiRequestIdrFrame();
+}
+
+bool fl_core_control_rtt(uint64_t token, uint32_t* milliseconds) {
+    return milliseconds && fl_core_is_callback_slot_active_for_token(token) &&
+           LiGetEstimatedRttInfo(milliseconds, NULL);
 }
 
 int32_t fl_core_send_video_setting(uint64_t token, uint32_t kind, uint32_t id, uint32_t value) {

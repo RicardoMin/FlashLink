@@ -21,10 +21,57 @@ final class AppleLANStreamSettingsTests: XCTestCase {
         ]
         settings.playLocalAudio = false
         for (quality, video) in presets {
-            settings.quality = quality
+            settings.video = quality.video
             XCTAssertEqual([settings.width, settings.height, settings.fps, settings.bitrateKbps], video)
             XCTAssertFalse(settings.playLocalAudio)
         }
+    }
+
+    func testCustomProfileRoundTripsAndMustMatchEveryLaunchField() throws {
+        for kbps in [500, 10_000, 42_125, 150_000] {
+            let video = try XCTUnwrap(AppleVideoProfile(width: 2560, height: 1600, fps: 120, bitrateKbps: kbps))
+            let settings = AppleLANStreamSettings(video: video, playLocalAudio: false)
+            let data = try AppleLANConnector.requestData(host: host, pairing: false, device: "iPad", settings: settings)
+            let request = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
+            let options = try XCTUnwrap(request["settings"] as? [String: Any])
+            XCTAssertEqual(options["quality"] as? String, "custom")
+            XCTAssertEqual(options["bitrate_kbps"] as? Int, kbps)
+            XCTAssertEqual(try JSONDecoder().decode(AppleLANStreamSettings.self,
+                                                   from: JSONSerialization.data(withJSONObject: options)), settings)
+            var payload: [String: Any] = [
+                "address": host.address, "rtsp_url": "rtspenc://192.168.1.8:48010",
+                "aes_key_hex": "00112233445566778899AABBCCDDEEFF", "aes_iv_u32": 123,
+                "width": 2560, "height": 1600, "fps": 120, "bitrate_kbps": kbps
+            ]
+            func verify() throws -> AppleStreamLaunchParameters {
+                try AppleLANConnector.verifiedLaunch(data: JSONSerialization.data(withJSONObject: payload),
+                                                     host: host, settings: settings).parameters(attemptId: 1)
+            }
+            XCTAssertEqual(try verify().bitrateKbps, Int32(kbps))
+            for field in ["width", "height", "fps", "bitrate_kbps"] {
+                let saved = payload.removeValue(forKey: field)
+                XCTAssertThrowsError(try verify())
+                payload[field] = 1
+                XCTAssertThrowsError(try verify())
+                payload[field] = saved
+            }
+        }
+    }
+
+    func testCustomBoundsAndIndependentEdits() throws {
+        let original = AppleLANQuality.balanced.video
+        for size in [AppleVideoSize(width: 721, height: 480), AppleVideoSize(width: Int.max, height: 480),
+                     AppleVideoSize(width: 4096, height: 2162), AppleVideoSize(width: 320, height: 240)] {
+            XCTAssertNil(original.changing(size: size))
+        }
+        XCTAssertNil(original.changing(bitrateKbps: 499))
+        XCTAssertNil(original.changing(bitrateKbps: 150_001))
+        XCTAssertNil(original.changing(fps: 0))
+        XCTAssertNil(original.changing(fps: 241))
+        let changed = try XCTUnwrap(original.changing(bitrateKbps: 10_123))
+        XCTAssertEqual(changed.size, original.size)
+        XCTAssertEqual(changed.fps, original.fps)
+        XCTAssertEqual(changed.bitrateKbps, 10_123)
     }
 
     func testRequestUsesOnlyPresetAndWindowsAudioPreference() throws {

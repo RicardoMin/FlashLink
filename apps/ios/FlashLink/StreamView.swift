@@ -243,15 +243,9 @@ struct StreamView: View {
 
     private var qualityPanel: some View {
         LiveQualityPanel(
-            values: video.values, unsupported: video.unsupported, resolution: video.resolution,
-            presented: video.presented, checking: video.checking, progress: video.progress,
-            notice: video.notice, privateScreen: desktop.canRestoreOnExit,
-            loadingDesktop: video.loadingDesktop, desktop: video.virtualDesktop,
-            matchedVirtualSize: video.matchedVirtualSize,
+            video: video, privateScreen: desktop.canRestoreOnExit,
             window: AppleVideoSize(width: Int(windowSize.width * displayScale),
-                                   height: Int(windowSize.height * displayScale)),
-            setResolution: video.setResolution, setFrameRate: video.setFrameRate,
-            setBitrate: video.setBitrate, matchVirtual: video.matchVirtual
+                                   height: Int(windowSize.height * displayScale))
         )
     }
 

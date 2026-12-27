@@ -31,6 +31,7 @@ public final class AppleLANPlayback: ObservableObject {
 
     public let player: AppleStreamPlayer
     public let desktopControls: AppleLANDesktopControls
+    public var onVideoPreferenceChange: (@MainActor (AppleVideoPreferences) -> Void)?
     private let adapter: ApplePlayerSessionAdapter
     private let clock: MonotonicClock
     private var session: AppleClientSession?
@@ -89,7 +90,8 @@ public final class AppleLANPlayback: ObservableObject {
     /// LAN-only, and automatic recovery keeps the original connection mode.
     public func connect(
         to host: AppleDiscoveredHost, pairing: Bool, settings: AppleLANStreamSettings = .init(),
-        wan: Bool = false, justPaired: Bool = false, onFirstFrame: (@MainActor () -> Void)? = nil
+        wan: Bool = false, justPaired: Bool = false, automaticBitrate: Bool = false, fitDisplay: Bool = false,
+        onFirstFrame: (@MainActor () -> Void)? = nil
     ) async throws {
         try Task.checkCancellation()
         try AppleLANConnector.validate(host, pairing: pairing, wan: wan, justPaired: justPaired)
@@ -102,7 +104,8 @@ public final class AppleLANPlayback: ObservableObject {
             confirmationCode = nil
             pairingSaved = false
         }
-        var target = LANPlaybackTarget(host: host, settings: settings, wan: wan, justPaired: justPaired)
+        var target = LANPlaybackTarget(host: host, settings: settings, automaticBitrate: automaticBitrate,
+                                       fitDisplay: fitDisplay, wan: wan, justPaired: justPaired)
         var attempt = generation
         do {
             let launch: AppleLANLaunch
@@ -249,6 +252,16 @@ public final class AppleLANPlayback: ObservableObject {
         let peer = LANControlTarget(host: target.host, request: session.requestId, attempt: generation)
         desktopControls.activate(peer) { [weak player] kind, id, value in
             player?.sendVideoSetting(kind, id: id, value: value) == true
+        }
+        desktopControls.video.monitor(
+            profile: target.settings.video, automatic: target.automaticBitrate, fitDisplay: target.fitDisplay,
+            sample: { [weak player] in await player?.sampleVideo() },
+            busy: { [weak desktopControls] in desktopControls?.videoBlocked ?? true }
+        ) { [weak self] next in
+            self?.target?.settings.video = next.profile
+            self?.target?.automaticBitrate = next.automaticBitrate
+            self?.target?.fitDisplay = next.fitDisplay
+            self?.onVideoPreferenceChange?(next)
         }
     }
 

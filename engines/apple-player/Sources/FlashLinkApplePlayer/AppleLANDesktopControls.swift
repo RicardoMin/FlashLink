@@ -24,7 +24,9 @@ public final class AppleLANDesktopControls: ObservableObject {
     @Published public private(set) var displays: Displays = .idle
     @Published public private(set) var switchingDisplay: String?
     @Published public private(set) var displayNotice: String?
-    @Published public private(set) var viewportRevision = 0
+    @Published public private(set) var viewportRevision = 0 {
+        didSet { video.displayChanged() }
+    }
     @Published public private(set) var isLeaving = false
     @Published public private(set) var hasHeartbeat = false
     @Published public private(set) var changingPrivacy = false
@@ -58,6 +60,10 @@ public final class AppleLANDesktopControls: ObservableObject {
     public var canTogglePrivacy: Bool {
         target != nil && showingPanel && hasHeartbeat && !isLeaving && !changingPrivacy && !video.isBusy
             && switchingDisplay == nil && (privacy == .on || privacy == .off)
+    }
+
+    var videoBlocked: Bool {
+        isLeaving || changingPrivacy || switchingDisplay != nil || privacy == .preparing
     }
 
     public var canRestoreOnExit: Bool {

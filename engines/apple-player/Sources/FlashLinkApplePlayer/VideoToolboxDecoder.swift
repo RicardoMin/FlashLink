@@ -16,6 +16,8 @@ public struct DecodedVideoFrame: @unchecked Sendable {
     public let isKeyFrame: Bool
     /// `nil` when hardware acceleration status is unavailable (e.g. iOS 16 or query failure).
     public let hardwareAccelerated: Bool?
+    /// Submission to asynchronous VT output. Includes time queued at the decoder.
+    public let decodeNanoseconds: UInt64?
 
     public init(
         pixelBuffer: CVPixelBuffer,
@@ -25,7 +27,8 @@ public struct DecodedVideoFrame: @unchecked Sendable {
         sessionToken: UInt64 = 1,
         formatGeneration: UInt64,
         isKeyFrame: Bool,
-        hardwareAccelerated: Bool?
+        hardwareAccelerated: Bool?,
+        decodeNanoseconds: UInt64? = nil
     ) {
         self.pixelBuffer = pixelBuffer
         self.presentationTimeStamp = presentationTimeStamp
@@ -35,6 +38,7 @@ public struct DecodedVideoFrame: @unchecked Sendable {
         self.formatGeneration = formatGeneration
         self.isKeyFrame = isKeyFrame
         self.hardwareAccelerated = hardwareAccelerated
+        self.decodeNanoseconds = decodeNanoseconds
     }
 }
 
@@ -96,6 +100,7 @@ public final class VideoToolboxDecoder: AppleVideoDecoding, @unchecked Sendable 
     }
 
     private final class DecodeFrameContext {
+        let submittedAt = DispatchTime.now().uptimeNanoseconds
         let sessionToken: UInt64
         let generation: UInt64
         let isKeyFrame: Bool
@@ -674,7 +679,8 @@ public final class VideoToolboxDecoder: AppleVideoDecoding, @unchecked Sendable 
             sessionToken: frameContext.sessionToken,
             formatGeneration: frameContext.generation,
             isKeyFrame: frameContext.isKeyFrame,
-            hardwareAccelerated: frameContext.hardwareAccelerated
+            hardwareAccelerated: frameContext.hardwareAccelerated,
+            decodeNanoseconds: DispatchTime.now().uptimeNanoseconds - frameContext.submittedAt
         )
         cb?.onFrameDecoded(decoded)
     }
