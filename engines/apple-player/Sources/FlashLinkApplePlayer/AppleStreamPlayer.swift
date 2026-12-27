@@ -102,7 +102,10 @@ private final class PlayerSessionCoordinator: @unchecked Sendable {
         init(token: UInt64, params: AppleStreamLaunchParameters, startedAtNs: UInt64) {
             self.token = token
             self.params = params
-            self.timeline = PlayerTimelineTracker(attemptId: params.attemptId, startedAtNs: startedAtNs)
+            self.timeline = PlayerTimelineTracker(
+                attemptId: params.attemptId, startedAtNs: startedAtNs, preferredCodec: params.codec,
+                launchFPS: Int(params.fps), clientRefreshRateX100: params.clientRefreshRateX100
+            )
             self.completionGroup.enter()
         }
     }
@@ -739,6 +742,7 @@ private final class PlayerSessionCoordinator: @unchecked Sendable {
     private func makeCoreCallbacks(for session: ActiveSession) -> StreamingCoreCallbacks {
         let token = session.token
         let attemptId = session.params.attemptId
+        let offeredFormats = session.params.supportedVideoFormats
 
         var callbacks = StreamingCoreCallbacks(
             onStageStarting: { [weak self] cbToken, stage, stageName in
@@ -762,7 +766,11 @@ private final class PlayerSessionCoordinator: @unchecked Sendable {
                 )
                 self.stateLock.lock()
                 if let current = self.activeSession, current.token == cbToken, !current.stopRequested {
-                    current.lastStageFailure = failure
+                    // A negative video setup result is followed by a generic
+                    // core stage error. Keep the specific local failure.
+                    if current.lastStageFailure?.category.isLocalDecodeFailure != true {
+                        current.lastStageFailure = failure
+                    }
                 }
                 self.stateLock.unlock()
             },
@@ -831,7 +839,8 @@ private final class PlayerSessionCoordinator: @unchecked Sendable {
             },
             onVideoSetup: { [weak self] cbToken, videoFormat, width, height, _ in
                 guard let self, self.isTokenCurrentAndActive(cbToken) else { return -1 }
-                guard let codec = AppleVideoCodec(limelightVideoFormat: videoFormat) else {
+                guard let codec = AppleVideoCodec(limelightVideoFormat: videoFormat),
+                      offeredFormats & videoFormat != 0 else {
                     let failure = PlayerFailure(
                         category: .firstFrameDecodeFailed(osStatus: nil),
                         message: "不支持的视频编码格式（0x\(String(videoFormat, radix: 16))）。"
@@ -839,6 +848,14 @@ private final class PlayerSessionCoordinator: @unchecked Sendable {
                     self.recordStageFailureIfActive(cbToken: cbToken, failure: failure)
                     return -1
                 }
+
+                self.stateLock.lock()
+                guard let current = self.activeSession, current.token == cbToken, !current.stopRequested else {
+                    self.stateLock.unlock()
+                    return -1
+                }
+                current.timeline.negotiatedCodec = codec
+                self.stateLock.unlock()
 
                 let decoderCallbacks = VideoDecoderCallbacks(
                     onFrameDecoded: { [weak self] frame in
@@ -880,10 +897,17 @@ private final class PlayerSessionCoordinator: @unchecked Sendable {
                     initialHeight: Int(height),
                     callbacks: decoderCallbacks
                 )
-                if ok && self.isSessionBackgroundSuspended(cbToken) {
+                guard ok else {
+                    self.recordStageFailureIfActive(cbToken: cbToken, failure: PlayerFailure(
+                        category: .firstFrameDecodeFailed(osStatus: nil),
+                        message: "无法配置本机视频解码器。"
+                    ))
+                    return -1
+                }
+                if self.isSessionBackgroundSuspended(cbToken) {
                     self.decoder.suspendForBackground()
                 }
-                return ok ? 0 : -1
+                return 0
             },
             onVideoStart: { _ in },
             onVideoStop: { [weak self] cbToken in

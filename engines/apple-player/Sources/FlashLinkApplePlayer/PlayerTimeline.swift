@@ -40,6 +40,10 @@ public struct PlayerTimelineSnapshot: Sendable, Equatable {
     public let presentedFrames: UInt64
     public let droppedFrames: UInt64
     public let usingHardwareDecoder: Bool?
+    public let preferredCodec: AppleVideoCodec
+    public let negotiatedCodec: AppleVideoCodec?
+    public let launchFPS: Int
+    public let clientRefreshRateX100: Int32
 
     public var connectionElapsedMs: Double? {
         connectionEstablishedAtNs.map { Double($0 &- startedAtNs) / 1_000_000.0 }
@@ -78,9 +82,18 @@ struct PlayerTimelineTracker {
     private(set) var droppedFrames: UInt64 = 0
     private(set) var usingHardwareDecoder: Bool?
 
-    init(attemptId: UInt64, startedAtNs: UInt64) {
+    let preferredCodec: AppleVideoCodec
+    var negotiatedCodec: AppleVideoCodec?
+    let launchFPS: Int
+    let clientRefreshRateX100: Int32
+
+    init(attemptId: UInt64, startedAtNs: UInt64, preferredCodec: AppleVideoCodec,
+         launchFPS: Int, clientRefreshRateX100: Int32) {
         self.attemptId = attemptId
         self.startedAtNs = startedAtNs
+        self.preferredCodec = preferredCodec
+        self.launchFPS = launchFPS
+        self.clientRefreshRateX100 = clientRefreshRateX100
     }
 
     mutating func markConnectionEstablished(at timestampNs: UInt64) -> Double? {
@@ -132,7 +145,11 @@ struct PlayerTimelineTracker {
             enqueuedFrames: enqueuedFrames,
             presentedFrames: presentedFrames,
             droppedFrames: droppedFrames,
-            usingHardwareDecoder: usingHardwareDecoder
+            usingHardwareDecoder: usingHardwareDecoder,
+            preferredCodec: preferredCodec,
+            negotiatedCodec: negotiatedCodec,
+            launchFPS: launchFPS,
+            clientRefreshRateX100: clientRefreshRateX100
         )
     }
 }

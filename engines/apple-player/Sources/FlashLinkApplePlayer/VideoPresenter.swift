@@ -66,6 +66,23 @@ public final class AVSampleBufferDisplayLayerPresenter: AppleVideoPresenting, @u
 
     private let canPresent: @MainActor @Sendable (AVSampleBufferDisplayLayer) -> Bool
 
+    // AVFoundation always receives the image immediately. For high-rate
+    // streams, only confirm the newest submission per display-link callback.
+    // Never retain a pixel buffer here or queue a second frame of latency.
+    @MainActor private var paced = false
+    @MainActor private var pendingCommit: (@MainActor () -> Void)?
+
+    @MainActor func setDisplayLinkActive(_ enabled: Bool) {
+        paced = enabled
+        if !enabled { displayTick() }
+    }
+
+    @MainActor func displayTick() {
+        let commit = pendingCommit
+        pendingCommit = nil
+        commit?()
+    }
+
     public convenience init(displayLayer: AVSampleBufferDisplayLayer = AVSampleBufferDisplayLayer()) {
         self.init(displayLayer: displayLayer, canPresent: { Self.hasVisibleOutput($0) })
     }
@@ -189,22 +206,21 @@ public final class AVSampleBufferDisplayLayerPresenter: AppleVideoPresenting, @u
         let height = frame.height
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
-            guard self.isDisplayLayerMountedAndVisibleOnMain(),
-                  self.isSnapshotValid(snapshot) else {
-                return
-            }
+            let commit = { @MainActor [weak self] in
+                guard let self, self.isDisplayLayerMountedAndVisibleOnMain(),
+                      self.isSnapshotValid(snapshot) else { return }
 
-            CATransaction.begin()
-            CATransaction.setCompletionBlock { [weak self] in
-                guard let self else { return }
-                guard self.isDisplayLayerMountedAndVisibleOnMain(),
-                      self.isSnapshotValid(snapshot) else {
-                    return
+                CATransaction.begin()
+                CATransaction.setCompletionBlock { [weak self] in
+                    guard let self, self.isDisplayLayerMountedAndVisibleOnMain(),
+                          self.isSnapshotValid(snapshot) else { return }
+                    onPresented(width, height)
                 }
-                onPresented(width, height)
+                self.displayLayer.setNeedsDisplay()
+                CATransaction.commit()
             }
-            self.displayLayer.setNeedsDisplay()
-            CATransaction.commit()
+            if self.paced { self.pendingCommit = commit }
+            else { commit() }
         }
 
         return true

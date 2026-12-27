@@ -184,7 +184,8 @@ struct AppleAdaptiveBitrate {
 
         let loss = missing >= (window.poor ? 1 : 2) && missing * 100 >= (received + missing) * 5
         let active = window.videoKbps >= confirmed / 8 && received >= min(5, fps)
-        let slow = window.decodeMs * fps > received * 1_000 || window.rendered * 2 < received
+        let presentations = window.expectedPresentations
+        let slow = window.decodeMs * fps > received * 1_000 || window.rendered * 2 < presentations
         let smooth = window.rttMs != nil && !window.poor && active && !slow
         if let rtt = window.rttMs {
             observePath(rtt, clean: smooth && missing == 0)
@@ -199,7 +200,7 @@ struct AppleAdaptiveBitrate {
         congested = pressure ? congested + 1 : 0
         healthy = stable && missing == 0 ? healthy + 1 : 0
         let measured = stable && fps > 0 && window.decoded > 0
-        loaded = measured && missing == 0 && window.rendered * 10 >= received * 9 &&
+        loaded = measured && missing == 0 && window.rendered * 10 >= presentations * 9 &&
             window.videoKbps * 3 >= confirmed * 2 && window.videoKbps > payloadBeforeProbe ? loaded + 1 : 0
         mildLoss = loss && measured && missing * 5 < received + missing &&
             window.videoKbps * 5 >= payloadBeforeProbe * 4 ? mildLoss + 1 : 0

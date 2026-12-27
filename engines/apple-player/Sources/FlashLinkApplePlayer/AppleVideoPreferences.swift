@@ -2,17 +2,36 @@
 
 import Foundation
 
+/// HEVC is offered alongside H.264 only when both endpoints support it.
+public enum AppleVideoCodecPreference: String, Codable, Sendable {
+    case automatic, h264
+}
+
 /// Local choices. The host only sees the resolved numbers at launch. Separate
 /// flags keep a fitted size and an adaptive ceiling distinct from live values.
 public struct AppleVideoPreferences: Equatable, Codable, Sendable {
     public var profile: AppleVideoProfile
     public var fitDisplay: Bool
     public var automaticBitrate: Bool
+    public var codec: AppleVideoCodecPreference
 
-    public init(profile: AppleVideoProfile, fitDisplay: Bool = false, automaticBitrate: Bool = false) {
+    public init(profile: AppleVideoProfile, fitDisplay: Bool = false, automaticBitrate: Bool = false,
+                codec: AppleVideoCodecPreference = .automatic) {
         self.profile = profile
         self.fitDisplay = fitDisplay
         self.automaticBitrate = automaticBitrate
+        self.codec = codec
+    }
+
+    private enum CodingKeys: String, CodingKey { case profile, fitDisplay, automaticBitrate, codec }
+
+    public init(from decoder: Decoder) throws {
+        let items = try decoder.container(keyedBy: CodingKeys.self)
+        profile = try items.decode(AppleVideoProfile.self, forKey: .profile)
+        fitDisplay = try items.decode(Bool.self, forKey: .fitDisplay)
+        automaticBitrate = try items.decode(Bool.self, forKey: .automaticBitrate)
+        // Preserve custom settings written before codec selection was added.
+        codec = try items.decodeIfPresent(AppleVideoCodecPreference.self, forKey: .codec) ?? .automatic
     }
 
     public init(stored: Data?, legacy: AppleLANQuality?) {
@@ -41,7 +60,7 @@ public struct AppleVideoPreferences: Equatable, Codable, Sendable {
 
     public func resolved(in window: AppleVideoSize) -> Self {
         guard fitDisplay, let fitted = profile.changing(size: Self.fittedSize(in: window)) else { return self }
-        return Self(profile: fitted, fitDisplay: true, automaticBitrate: automaticBitrate)
+        return Self(profile: fitted, fitDisplay: true, automaticBitrate: automaticBitrate, codec: codec)
     }
 
     /// Copy only the fields edited since the form opened. A deferred resize
@@ -55,7 +74,8 @@ public struct AppleVideoPreferences: Equatable, Codable, Sendable {
             bitrateKbps: rate ? edit.profile.bitrateKbps : nil
         ) else { return self }
         return Self(profile: changed, fitDisplay: resize ? edit.fitDisplay : fitDisplay,
-                    automaticBitrate: rate ? edit.automaticBitrate : automaticBitrate)
+                    automaticBitrate: rate ? edit.automaticBitrate : automaticBitrate,
+                    codec: original.codec != edit.codec ? edit.codec : codec)
     }
 
     /// Decimal entry without floating-point rounding, including keyboards

@@ -12,6 +12,17 @@ public struct AppleVideoWindow: Equatable, Sendable {
     public let poor: Bool
     let decodeMs: Int
     let decoded: Int
+    var displayLimitFPS: Int?
+
+    /// A 120 FPS stream on a 60 Hz screen intentionally confirms at most
+    /// 60 presentations per second. Discount only *decoded* frames over
+    /// that budget, never gaps, a slow decoder or missed display ticks.
+    var expectedPresentations: Int {
+        guard let limit = displayLimitFPS, (1...120).contains(limit),
+              (1_000...2_500).contains(durationMs) else { return received }
+        let budget = (durationMs * limit + 999) / 1_000
+        return received - max(0, min(received, decoded) - budget)
+    }
 
     public var receivedFPS: Int { (received * 1000 + durationMs / 2) / durationMs }
     public var renderedFPS: Int { (rendered * 1000 + durationMs / 2) / durationMs }

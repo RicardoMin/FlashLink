@@ -204,7 +204,7 @@ public final class ClientCoreStreamingBackend: StreamingCoreBackend, @unchecked 
                         cParams.bitrate_kbps = params.bitrateKbps
                         cParams.packet_size = params.packetSize
                         cParams.streaming_remotely = params.streamingMode.rawValue
-                        cParams.supported_video_formats = params.codec.limelightFormatMask
+                        cParams.supported_video_formats = params.supportedVideoFormats
                         cParams.client_refresh_rate_x100 = params.clientRefreshRateX100
                         cParams.color_space = params.colorSpace
                         cParams.color_range = params.colorRange

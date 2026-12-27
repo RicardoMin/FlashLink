@@ -76,6 +76,27 @@ final class AppleAdaptiveBitrateTests: XCTestCase {
         XCTAssertEqual(auto.reversals, 1)
     }
 
+    func testRefreshCeilingOnlyDiscountsSuccessfullyDecodedSurplusFrames() {
+        func window(decoded: Int, presented: Int) -> AppleVideoWindow {
+            AppleVideoWindow(durationMs: 1_000, received: 180, rendered: presented, missing: 60,
+                             videoKbps: 12_000, rttMs: 25, poor: false, decodeMs: 250, decoded: decoded,
+                             displayLimitFPS: 60)
+        }
+        let smooth = window(decoded: 180, presented: 60)
+        let delayed = window(decoded: 60, presented: 60)
+        let stalled = window(decoded: 180, presented: 5)
+        XCTAssertEqual(smooth.expectedPresentations, 60)
+        XCTAssertEqual(smooth.renderedFPS, 60)
+        XCTAssertEqual(smooth.receivedFPS, 180)
+        XCTAssertEqual(delayed.expectedPresentations, 180)
+        var auto = AppleAdaptiveBitrate(ceiling: 20_000)
+        auto.read(20_000, now: 0)
+        for (index, w) in [delayed, delayed, stalled, stalled, smooth].enumerated() {
+            XCTAssertNil(auto.sample(w, fps: 240, now: (index + 1) * 1000))
+        }
+        XCTAssertEqual(auto.sample(smooth, fps: 240, now: 6_000), 12_000)
+    }
+
     func testDecoderBacklogIdleDisplayAndPoorFlagAloneCannotCut() {
         var auto = AppleAdaptiveBitrate(ceiling: 20_000)
         auto.read(20_000, now: 0)

@@ -57,6 +57,7 @@ private struct ConnectionView: View {
     @State private var cancelling = false
     @State private var launchError: String?
     @State private var retryAudio: Join?
+    @State private var retryVideo: Join?
 
     private enum DeviceSheet: Identifiable, Equatable {
         case search, pairCode, guide
@@ -80,6 +81,7 @@ private struct ConnectionView: View {
         var justPaired = false
         var smart = false
         var compatibilityAudio = false
+        var compatibilityVideo = false
     }
 
     private var audio: Binding<AppleAudioPreference> {
@@ -155,6 +157,11 @@ private struct ConnectionView: View {
         .background(GeometryReader { proxy in
             Color.clear.onAppear { recordWindow(proxy.size) }.onChange(of: proxy.size, perform: recordWindow)
         })
+        .background {
+            if playback.phase == .idle {
+                AppleStreamDisplayMonitor(playback: playback)
+            }
+        }
         .task(id: savedRevision) { await reload() }
         .sheet(item: $sheet, onDismiss: openQueuedHost) { item in
             switch item {
@@ -179,10 +186,13 @@ private struct ConnectionView: View {
         } message: { target in
             Text("将删除「\(target.name)」的本机配对、密钥、跨网设置、封面和诊断记录。如需撤销 Windows 上的授权，请同时在电脑上移除此设备。")
         }
-        .alert("未能连接", isPresented: Binding(
+        .alert(retryVideo == nil ? "未能连接" : "HEVC 解码失败", isPresented: Binding(
             get: { launchError != nil },
             set: { if !$0 { launchError = nil } }
         )) {
+            if let retryVideo {
+                Button("仅本次用 H.264 重试") { connect(retryVideo) }
+            }
             if let retryAudio {
                 Button("重试声音控制") { connect(retryAudio) }
                 Button("仅本次使用兼容模式") {
@@ -193,12 +203,20 @@ private struct ConnectionView: View {
                     connect(retry)
                 }
             }
-            Button("好", role: .cancel) { retryAudio = nil }
+            Button(retryVideo == nil ? "好" : "取消", role: .cancel) {
+                retryAudio = nil
+                retryVideo = nil
+            }
         } message: { Text(launchError ?? "") }
         .fullScreenCover(isPresented: Binding(
             get: { playback.phase != .idle },
             set: { if !$0 { playback.stop() } }
-        )) {
+        ), onDismiss: {
+            guard scenePhase == .active, let retry = playback.h264Retry,
+                  selection == retry.host.id else { return }
+            retryVideo = Join(host: retry.host, pairing: false, wan: retry.wan, compatibilityVideo: true)
+            launchError = "本机未能解码电脑发来的 HEVC 画面。可改用 H.264 重新连接，已保存的画面偏好不变。"
+        }) {
             StreamView(playback: playback, presenter: presenter)
                 .interactiveDismissDisabled()
         }
@@ -301,6 +319,7 @@ private struct ConnectionView: View {
         let settings = AppleLANStreamSettings(video: choice.profile, playLocalAudio: preference.playLocalAudio)
         playback.onAudioPreferenceChange = { sound.wrappedValue = $0 }
         retryAudio = nil
+        retryVideo = nil
         playback.onVideoPreferenceChange = { saved.wrappedValue = $0 }
         cancelCheck()
         launchError = nil
@@ -320,7 +339,8 @@ private struct ConnectionView: View {
                 try await playback.connect(
                     to: selected, pairing: next.pairing, settings: settings, wan: next.wan,
                     justPaired: next.justPaired, automaticBitrate: choice.automaticBitrate,
-                    fitDisplay: choice.fitDisplay, smart: next.smart, audio: preference,
+                    fitDisplay: choice.fitDisplay, codec: choice.codec,
+                    h264ForThisConnection: next.compatibilityVideo, smart: next.smart, audio: preference,
                     compatibilityAudio: next.compatibilityAudio
                 ) {
                     if let verified = playback.verifiedLANHost { recordAddress(verified) }
@@ -333,7 +353,8 @@ private struct ConnectionView: View {
                 if !Task.isCancelled {
                     if !next.compatibilityAudio, AppleLANPlayback.canRetryWithLegacyAudio(error) {
                         // The host may already have accepted the pairing before audio negotiation.
-                        retryAudio = Join(host: selected, pairing: false, wan: next.wan, smart: next.smart)
+                        retryAudio = Join(host: selected, pairing: false, wan: next.wan, smart: next.smart,
+                                          compatibilityVideo: next.compatibilityVideo)
                     }
                     let reason = (error as? LocalizedError)?.errorDescription ?? "无法启动串流，请检查电脑后重试。"
                     launchError = next.justPaired ? "已保存配对，可从「我的设备」重试。\n\(reason)" : reason
@@ -380,7 +401,9 @@ private extension AppleLANPlayback {
         case .connectionFailed(_, let code, _): return "建流失败（\(code)），请检查主机和网络连接。"
         case .noVideoTraffic: return "已连接，但没有收到视频。请检查网络和主机防火墙。"
         case .noCompleteVideoFrame: return "未收到完整关键帧，请检查网络质量。"
-        case .firstFrameDecodeFailed, .localDecodeFailed: return "本机视频解码失败，请检查主机编码设置。"
+        case .firstFrameDecodeFailed, .localDecodeFailed:
+            if h264Retry != nil { return "HEVC 解码失败，可在画面设置中选择 H.264 兼容后重试。" }
+            return "本机视频解码失败，请检查主机编码设置。"
         case .streamInterrupted: return "串流中断，请重新启动主机会话。"
         case .wanTransportLost: return "远程连接已中断，请检查网络后重试。"
         case .wanChannelEnded: return "远程通道已关闭，请确认电脑在线且仍允许连接。"

@@ -11,7 +11,8 @@ extension AppleVideoPreferences {
     var summary: String {
         let size = (fitDisplay ? "自动 · " : "") + profile.size.pixels
         let rate = (automaticBitrate ? "最高 " : "") + Self.mbps(profile.bitrateKbps)
-        return "\(size) · \(profile.fps)\u{00a0}FPS · \(rate)\u{00a0}Mbps"
+        let format = codec == .h264 ? " · H.264" : ""
+        return "\(size) · \(profile.fps)\u{00a0}FPS · \(rate)\u{00a0}Mbps\(format)"
     }
 }
 
@@ -22,6 +23,7 @@ struct PictureEditor: View {
     @Environment(\.dismiss) private var dismiss
     @Environment(\.verticalSizeClass) private var verticalSize
     @Environment(\.dynamicTypeSize) private var fontSize
+    @State private var display = AppleDisplayCapabilities()
     @State private var draft: AppleVideoPreferences
     @State private var custom: Bool
     @State private var amount: String
@@ -74,9 +76,12 @@ struct PictureEditor: View {
         return value
     }
 
+    private var compact: Bool { verticalSize == .compact && fontSize <= .xLarge }
+
     private var sizePicker: some View {
         Picker("分辨率", selection: resolution) {
-            Text("自动 · " + AppleVideoPreferences.fittedSize(in: window).pixels)
+            // The landscape summary already shows the resolved pixel size.
+            Text(compact ? "自动" : "自动 · " + AppleVideoPreferences.fittedSize(in: window).pixels)
                 .tag(nil as AppleVideoSize?)
             ForEach(AppleVideoPreferences.sizes, id: \.self) { size in
                 Text(size.pixels).tag(Optional(size))
@@ -95,6 +100,46 @@ struct PictureEditor: View {
                 Text("\(fps) FPS").tag(fps)
             }
         }.accessibilityIdentifier("picture.fps")
+    }
+
+    private var codecPicker: some View {
+        Picker("视频编码", selection: $draft.codec) {
+            Text("自动 · HEVC").tag(AppleVideoCodecPreference.automatic)
+            Text("H.264 兼容").tag(AppleVideoCodecPreference.h264)
+        }.accessibilityIdentifier("picture.codec")
+    }
+
+    private var codecNote: String {
+        if draft.codec == .h264 { return "只使用 H.264。遇到 HEVC 解码问题时可选择此项。" }
+        if !VideoToolboxDecoder.supportsHardwareHEVC { return "此设备未报告 HEVC 硬解能力，将使用 H.264。" }
+        return "优先使用 HEVC 硬解，电脑不支持时自动使用 H.264。"
+    }
+
+    private var refreshNote: String {
+        let fps = draft.profile.fps
+        if display.maximumFPS == 0 { return "实际刷新率由系统根据当前屏幕和电量调节。" }
+        let ceiling = display.ceiling
+        if display.limit != .none && display.maximumFPS > ceiling {
+            let cause = display.limit == .thermal ? "设备温度较高" : "低电量模式已开启"
+            return "\(cause)，显示请求上限为 \(ceiling) Hz。串流帧率不变。"
+        }
+        if fps > ceiling {
+            return "显示上限为 \(ceiling) Hz，串流目标仍为 \(fps) FPS。"
+        }
+        if ceiling == 120 {
+            return fps <= 60 ? "选择 120 FPS 可在 ProMotion 屏幕上启用高刷新率。"
+                : "播放时请求 120 Hz，ProMotion 会根据系统状态调节刷新率。"
+        }
+        if fps > 60 { return "播放时最高请求 \(ceiling) Hz，实际刷新率由系统调节。" }
+        return "当前屏幕最高 \(display.maximumFPS) Hz。"
+    }
+
+    private var displayNotes: some View {
+        VStack(alignment: .leading, spacing: 5) {
+            Label(refreshNote, systemImage: "speedometer")
+            Label(codecNote, systemImage: "film")
+            if live { Text("更改编码将在下次连接时生效。") }
+        }.font(.footnote).foregroundStyle(.secondary)
     }
 
     private var presetChooser: some View {
@@ -164,8 +209,9 @@ struct PictureEditor: View {
             Section {
                 sizePicker
                 fpsPicker
+                codecPicker
             } footer: {
-                Text("自动按窗口像素选择串流尺寸，电脑桌面布局保持不变。实际帧率取决于电脑和本机屏幕。")
+                displayNotes
             }
             Section {
                 presetChooser
@@ -186,13 +232,20 @@ struct PictureEditor: View {
         ScrollView {
             VStack(alignment: .leading, spacing: 12) {
                 HStack(spacing: 24) {
-                    LabeledContent("分辨率") { sizePicker.labelsHidden() }
+                    LabeledContent("分辨率") {
+                        sizePicker.labelsHidden().lineLimit(1).minimumScaleFactor(0.8)
+                    }
                     Divider().frame(height: 22)
                     LabeledContent("帧率") { fpsPicker.labelsHidden() }
                 }
                 .pickerStyle(.menu)
                 .frame(minHeight: 40)
-                presetChooser
+                HStack(spacing: 24) {
+                    LabeledContent("视频编码") { codecPicker.labelsHidden() }
+                        .pickerStyle(.menu)
+                    Divider().frame(height: 22)
+                    presetChooser.frame(maxWidth: .infinity)
+                }.frame(minHeight: 42)
                 HStack(spacing: 24) {
                     rateField.frame(maxWidth: .infinity)
                     Divider().frame(height: 22)
@@ -200,6 +253,7 @@ struct PictureEditor: View {
                 }.frame(minHeight: 42)
                 Divider()
                 summary
+                displayNotes
                 explanation.font(.footnote).foregroundStyle(.secondary)
             }
             .padding(.horizontal, 20)
@@ -210,9 +264,10 @@ struct PictureEditor: View {
     var body: some View {
         NavigationStack {
             Group {
-                if verticalSize == .compact && fontSize <= .xLarge { landscape }
+                if compact { landscape }
                 else { form }
             }
+            .background { AppleStreamDisplayMonitor { display = $0 } }
             .scrollDismissesKeyboard(.interactively)
             .navigationTitle("画面设置")
             .navigationBarTitleDisplayMode(.inline)

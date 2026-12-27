@@ -109,8 +109,8 @@ public struct AppleLANLaunch: Sendable, CustomStringConvertible, CustomReflectab
             throw InvalidLaunch.video
         }
 
-        // Match parse_server_info in crates/client/src/gamestream.rs. Preserve all
-        // host capabilities, but advertise only H.264 in the player's format mask.
+        // Keep the complete server mask for RTSP. H.264 must remain
+        // available as a fallback even when we also offer HEVC Main.
         let appVersion = payload.app_version ?? AppleStreamLaunchParameters.defaultSunshineAppVersion
         let gfeVersion = payload.gfe_version ?? "3.23.0.74"
         let codecs = payload.server_codec_mode_support ?? 0x03
@@ -144,8 +144,20 @@ public struct AppleLANLaunch: Sendable, CustomStringConvertible, CustomReflectab
 
     /// Use only the attempt ID allocated by ApplePlayerSessionAdapter.
     public func parameters(attemptId: UInt64) -> AppleStreamLaunchParameters {
+        parameters(attemptId: attemptId, preference: .h264, hardwareHEVC: false, display: .init())
+    }
+
+    // Resolve these local choices again for every fresh launch or resume.
+    // Never infer HEVC from Main10, 4:4:4, or the legacy serverinfo default.
+    func parameters(attemptId: UInt64, preference: AppleVideoCodecPreference,
+                    hardwareHEVC: Bool, display: AppleDisplayCapabilities) -> AppleStreamLaunchParameters {
         var parameters = template
         parameters.attemptId = attemptId
+        let hevcMain: Int32 = 0x00100 // SCM_HEVC in Limelight.h
+        if preference == .automatic, hardwareHEVC, parameters.serverCodecModeSupport & hevcMain != 0 {
+            parameters.codec = .hevc
+        }
+        parameters.clientRefreshRateX100 = display.clientRefreshRateX100
         return parameters
     }
 

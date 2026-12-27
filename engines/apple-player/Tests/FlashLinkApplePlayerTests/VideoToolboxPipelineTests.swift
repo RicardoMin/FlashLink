@@ -48,9 +48,65 @@ final class VideoToolboxPipelineTests: XCTestCase {
         withExtendedLifetime(root) { wait(for: [presented], timeout: 0.15) }
     }
 
+    func testRealHEVCMainHardwareDecodeAt120FPSTimestampsAfterResizeAndResume() throws {
+        try XCTSkipUnless(VideoToolboxDecoder.supportsHardwareHEVC, "Requires hardware HEVC on a physical client")
+        let initial = encodeAnnexB(width: 640, height: 360, count: 12, basePtsMs: 0, codec: .hevc, fps: 120)
+        let resized = encodeAnnexB(width: 1280, height: 720, count: 4, basePtsMs: 100, codec: .hevc, fps: 120)
+        try XCTSkipIf(initial.isEmpty && resized.isEmpty, "A local HEVC encoder is required to create test input")
+        XCTAssertEqual(initial.count, 12)
+        XCTAssertEqual(resized.count, 4)
+        let first = try XCTUnwrap(initial.first)
+        XCTAssertTrue(AnnexBParser.parse(annexB: first.annexBData, codec: .hevc).hasParameterSets)
+
+        let decoder = VideoToolboxDecoder()
+        defer { decoder.shutdown() }
+        let frames = TestLockedBox<[DecodedVideoFrame]>([])
+        let available = DispatchSemaphore(value: 0)
+        XCTAssertTrue(decoder.configure(
+            sessionToken: 42, codec: .hevc, initialWidth: 640, initialHeight: 360,
+            callbacks: VideoDecoderCallbacks(
+                onFrameDecoded: { frame in
+                    frames.withLock { $0.append(frame) }
+                    available.signal()
+                },
+                onFormatChanged: { _, _, _, _ in },
+                onDecodeFailure: { _, status, message in XCTFail("\(status) \(message)") },
+                onFrameDropped: { XCTFail("Unexpected VT drop") }
+            )
+        ))
+        enum DecodeError: Error { case outputTimeout }
+        func decode(_ units: [EncodedVideoUnit]) throws -> DecodedVideoFrame {
+            for unit in units { XCTAssertEqual(decoder.submit(unit), .ok) }
+            for _ in units {
+                guard available.wait(timeout: .now() + 5) == .success else {
+                    throw DecodeError.outputTimeout
+                }
+            }
+            return try XCTUnwrap(frames.withLock { $0.last })
+        }
+        let a = try decode(initial)
+        XCTAssertEqual(a.width, 640)
+        XCTAssertEqual(a.presentationTimeStamp, CMTime(value: 92, timescale: 1000))
+        let b = try decode(resized)
+        XCTAssertGreaterThan(b.formatGeneration, a.formatGeneration)
+        XCTAssertEqual(b.width, 1280)
+        decoder.suspendForBackground()
+        XCTAssertFalse(decoder.hasActiveSession)
+        decoder.resumeFromBackground()
+        let c = try decode([first])
+        XCTAssertGreaterThan(c.formatGeneration, b.formatGeneration)
+        XCTAssertEqual(c.width, 640)
+        for frame in frames.withLock({ $0 }) {
+            XCTAssertEqual(frame.sessionToken, 42)
+            XCTAssertEqual(CVPixelBufferGetPixelFormatType(frame.pixelBuffer), kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange)
+            if #available(iOS 17.0, macOS 10.9, *) { XCTAssertEqual(frame.hardwareAccelerated, true) }
+            else { XCTAssertNil(frame.hardwareAccelerated) }
+        }
+    }
+
     func testDecodesRealH264StreamPresentsOnMountedLayerAndHandlesResolutionChange() throws {
-        let frames360p = encodeRealH264AnnexB(width: 640, height: 360, count: 3, basePtsMs: 0)
-        let frames720p = encodeRealH264AnnexB(width: 1280, height: 720, count: 3, basePtsMs: 64)
+        let frames360p = encodeAnnexB(width: 640, height: 360, count: 3, basePtsMs: 0)
+        let frames720p = encodeAnnexB(width: 1280, height: 720, count: 3, basePtsMs: 64)
         XCTAssertEqual(frames360p.count, 3)
         XCTAssertEqual(frames720p.count, 3)
 
@@ -153,7 +209,7 @@ final class VideoToolboxPipelineTests: XCTestCase {
     /// Regression test for P0-3: repeated early connection failures (before video setup) must NOT
     /// drift the presenter's format generation ahead of the decoder and cause a black screen on retry.
     func testRepeatedEarlyFailuresBeforeVideoSetupDoNotCauseBlackScreenOnThirdAttempt() throws {
-        let frames = encodeRealH264AnnexB(width: 640, height: 360, count: 6, basePtsMs: 0)
+        let frames = encodeAnnexB(width: 640, height: 360, count: 6, basePtsMs: 0)
         XCTAssertEqual(frames.count, 6)
 
         final class SequenceBackend: StreamingCoreBackend, @unchecked Sendable {
@@ -321,6 +377,55 @@ final class VideoToolboxPipelineTests: XCTestCase {
         XCTAssertFalse(presented.withLock { $0 }, "Frame flushed immediately after enqueue must not report presentation")
     }
 
+    @MainActor
+    func testHighRatePresentationConfirmsOnlyLatestFramePerTickAndDropsFlushedFrames() async throws {
+        let presenter = simulatedVisiblePresenter()
+        let root = CALayer()
+        root.bounds = CGRect(x: 0, y: 0, width: 320, height: 180)
+        presenter.displayLayer.frame = root.bounds
+        root.addSublayer(presenter.displayLayer)
+        defer { root.sublayers = nil }
+        presenter.beginSession(token: 1)
+        presenter.setDisplayLinkActive(true)
+        let enqueued = TestLockedBox<[Int]>([])
+        let presented = TestLockedBox<[Int]>([])
+        let latest = expectation(description: "newest frame committed")
+        let immediate = expectation(description: "ordinary presentation restored")
+        func submit(_ index: Int) throws {
+            let frame = try makeTestDecodedFrame(sessionToken: 1, generation: 1)
+            XCTAssertTrue(presenter.enqueue(frame, onEnqueued: { _, _ in
+                enqueued.withLock { $0.append(index) }
+            }, onPresented: { _, _ in
+                presented.withLock { $0.append(index) }
+                switch index {
+                case 2: latest.fulfill()
+                case 4: immediate.fulfill()
+                default: XCTFail("Unexpected presentation of frame \(index)")
+                }
+            }))
+        }
+        func drainMainQueue() async {
+            await withCheckedContinuation { continuation in
+                DispatchQueue.main.async { continuation.resume() }
+            }
+        }
+        try submit(1)
+        try submit(2)
+        await drainMainQueue()
+        XCTAssertEqual(enqueued.withLock { $0 }, [1, 2])
+        XCTAssertEqual(presented.withLock { $0 }, [])
+        presenter.displayTick()
+        presenter.displayTick()
+        await fulfillment(of: [latest], timeout: 2)
+        try submit(3)
+        await drainMainQueue()
+        presenter.flushAndClear(sessionToken: 1)
+        presenter.setDisplayLinkActive(false)
+        try submit(4)
+        await fulfillment(of: [immediate], timeout: 2)
+        XCTAssertEqual(presented.withLock { $0 }, [2, 4])
+    }
+
     func testStaleGenerationAndStaleSessionFramesAreRejectedByPresenter() throws {
         let presenter = AVSampleBufferDisplayLayerPresenter()
         presenter.beginSession(token: 2)
@@ -436,16 +541,17 @@ final class VideoToolboxPipelineTests: XCTestCase {
         )
     }
 
-    private func encodeRealH264AnnexB(width: Int, height: Int, count: Int, basePtsMs: UInt32) -> [EncodedVideoUnit] {
+    private func encodeAnnexB(width: Int, height: Int, count: Int, basePtsMs: UInt32,
+                              codec: AppleVideoCodec = .h264, fps: Int32 = 60) -> [EncodedVideoUnit] {
         final class Box {
             let lock = NSLock()
             var units: [EncodedVideoUnit] = []
             var frameNumber: Int32 = 1
-            var nextPtsMs: UInt32 = 0
+            var basePtsMs: UInt32 = 0
         }
 
         let box = Box()
-        box.nextPtsMs = basePtsMs
+        box.basePtsMs = basePtsMs
 
         let callback: VTCompressionOutputCallback = { refCon, _, status, _, sampleBuffer in
             guard status == noErr, let refCon, let sampleBuffer else { return }
@@ -460,26 +566,15 @@ final class VideoToolboxPipelineTests: XCTestCase {
 
             var annexB = Data()
             if isKeyFrame, let fmt = CMSampleBufferGetFormatDescription(sampleBuffer) {
+                let getSet = CMFormatDescriptionGetMediaSubType(fmt) == kCMVideoCodecType_HEVC
+                    ? CMVideoFormatDescriptionGetHEVCParameterSetAtIndex
+                    : CMVideoFormatDescriptionGetH264ParameterSetAtIndex
                 var paramCount = 0
-                CMVideoFormatDescriptionGetH264ParameterSetAtIndex(
-                    fmt,
-                    parameterSetIndex: 0,
-                    parameterSetPointerOut: nil,
-                    parameterSetSizeOut: nil,
-                    parameterSetCountOut: &paramCount,
-                    nalUnitHeaderLengthOut: nil
-                )
+                guard getSet(fmt, 0, nil, nil, &paramCount, nil) == noErr else { return }
                 for idx in 0..<paramCount {
                     var ptr: UnsafePointer<UInt8>?
                     var size = 0
-                    let st = CMVideoFormatDescriptionGetH264ParameterSetAtIndex(
-                        fmt,
-                        parameterSetIndex: idx,
-                        parameterSetPointerOut: &ptr,
-                        parameterSetSizeOut: &size,
-                        parameterSetCountOut: nil,
-                        nalUnitHeaderLengthOut: nil
-                    )
+                    let st = getSet(fmt, idx, &ptr, &size, nil, nil)
                     if st == noErr, let ptr, size > 0 {
                         annexB.append(contentsOf: startCode)
                         annexB.append(ptr, count: size)
@@ -515,11 +610,12 @@ final class VideoToolboxPipelineTests: XCTestCase {
             box.units.append(EncodedVideoUnit(
                 frameNumber: box.frameNumber,
                 isKeyFrame: isKeyFrame,
-                presentationTimeMs: box.nextPtsMs,
+                presentationTimeMs: box.basePtsMs &+ UInt32(CMTimeConvertScale(
+                    CMSampleBufferGetPresentationTimeStamp(sampleBuffer), timescale: 1000, method: .default
+                ).value),
                 annexBData: annexB
             ))
             box.frameNumber += 1
-            box.nextPtsMs &+= 16
         }
 
         var session: VTCompressionSession?
@@ -527,7 +623,7 @@ final class VideoToolboxPipelineTests: XCTestCase {
             allocator: kCFAllocatorDefault,
             width: Int32(width),
             height: Int32(height),
-            codecType: kCMVideoCodecType_H264,
+            codecType: codec == .hevc ? kCMVideoCodecType_HEVC : kCMVideoCodecType_H264,
             encoderSpecification: nil,
             imageBufferAttributes: nil,
             compressedDataAllocator: nil,
@@ -539,7 +635,9 @@ final class VideoToolboxPipelineTests: XCTestCase {
 
         VTSessionSetProperty(comp, key: kVTCompressionPropertyKey_RealTime, value: kCFBooleanTrue)
         VTSessionSetProperty(comp, key: kVTCompressionPropertyKey_AllowFrameReordering, value: kCFBooleanFalse)
-        VTSessionSetProperty(comp, key: kVTCompressionPropertyKey_ProfileLevel, value: kVTProfileLevel_H264_Baseline_AutoLevel)
+        let profile = codec == .hevc ? kVTProfileLevel_HEVC_Main_AutoLevel : kVTProfileLevel_H264_Baseline_AutoLevel
+        VTSessionSetProperty(comp, key: kVTCompressionPropertyKey_ProfileLevel, value: profile)
+        VTSessionSetProperty(comp, key: kVTCompressionPropertyKey_ExpectedFrameRate, value: NSNumber(value: fps))
         VTCompressionSessionPrepareToEncodeFrames(comp)
 
         for i in 0..<count {
@@ -569,7 +667,7 @@ final class VideoToolboxPipelineTests: XCTestCase {
             VTCompressionSessionEncodeFrame(
                 comp,
                 imageBuffer: pixelBuffer,
-                presentationTimeStamp: CMTime(value: Int64(i) * 16, timescale: 1000),
+                presentationTimeStamp: CMTime(value: Int64(i), timescale: fps),
                 duration: .invalid,
                 frameProperties: props as CFDictionary?,
                 sourceFrameRefcon: nil,

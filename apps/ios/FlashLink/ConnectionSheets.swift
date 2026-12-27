@@ -470,7 +470,8 @@ struct OperationGuide: View {
                     Label("连接鼠标或触控板后，可用指针移动、点击、右键、拖动和滚动。", systemImage: "computermouse")
                 }
                 Section("画面和声音") {
-                    Label("在设备页或控制中心打开「画面设置」。分辨率、帧率和目标码率可分别设置。串流中手动调整的项目经电脑确认后会保存。", systemImage: "slider.horizontal.3")
+                    Label("在「画面设置」中分别调整分辨率、帧率和目标码率。使用 ProMotion 屏幕时，选择 120 FPS 即可请求高刷新率。", systemImage: "slider.horizontal.3")
+                    Label("自动编码优先使用 HEVC 硬解。如果画面异常，可以选择「H.264 兼容」后重新连接。", systemImage: "film")
                     Text("开启「自动调节码率」后，画质档位或自定义码率就是上限。网络拥堵时会降低码率，恢复后逐步回升。")
                     Text("开启防窥后，可以选择电脑支持的尺寸，同步串流与虚拟屏。只有你一人观看时才能修改虚拟屏。")
                     Label("在「声音」选择仅本机、仅电脑或两端同时播放。电脑确认后才会切换并保存。兼容模式下，切换播放位置需要重新连接。", systemImage: "speaker.wave.2")
