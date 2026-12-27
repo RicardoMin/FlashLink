@@ -72,6 +72,7 @@ public final class AppleLANVideoControls: ObservableObject {
     private var host: Host?
     private var visible = false
     private var editorVisible = false
+    private var editorWindow: AppleVideoWindow?
     private var virtualAccess = false
     private var sequence: UInt32 = 0
     private var timers: [AppleVideoSetting: Task<Void, Never>] = [:]
@@ -113,6 +114,7 @@ public final class AppleLANVideoControls: ObservableObject {
         sampleTask?.cancel()
         sampleTask = nil
         window = nil
+        editorWindow = nil
         checks = []
         save = nil
         applying = nil
@@ -167,7 +169,11 @@ public final class AppleLANVideoControls: ObservableObject {
     func observe(_ sample: AppleVideoWindow?) {
         guard send != nil else { return }
         if let sample { lastWindow = sample }
-        window = sample
+        // Refreshing the obscured panel can rebuild a SwiftUI picker menu
+        // between touch down and touch up. Keep sampling for diagnostics
+        // and the RTT floor, then publish the latest window on dismissal.
+        if editorVisible { editorWindow = sample }
+        else { window = sample }
         guard automaticBitrate, !editorVisible, !displayBusy(), !isBusy, !checking else {
             adaptive.resetWindows(observingRTT: sample?.rttMs)
             return
@@ -316,14 +322,22 @@ public final class AppleLANVideoControls: ObservableObject {
     }
 
     public func setEditorVisible(_ shown: Bool) {
-        editorVisible = visible && shown
-        if editorVisible { adaptive.resetWindows() }
+        let editing = visible && shown
+        guard editorVisible != editing else { return }
+        editorVisible = editing
+        if editing {
+            editorWindow = window
+            adaptive.resetWindows()
+        } else {
+            if window != editorWindow { window = editorWindow }
+            editorWindow = nil
+        }
     }
 
     public func setPanelVisible(_ shown: Bool) {
         guard send != nil, shown != visible else { return }
         visible = shown
-        if !shown { editorVisible = false }
+        if !shown { setEditorVisible(false) }
         if shown {
             if isBusy {
                 if applying == nil { refreshAfterEdit = true }

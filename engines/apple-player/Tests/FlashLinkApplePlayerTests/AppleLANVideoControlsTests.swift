@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
+import Combine
 @testable import FlashLinkApplePlayer
 import XCTest
 
@@ -284,6 +285,43 @@ final class AppleLANVideoControlsTests: XCTestCase {
         XCTAssertEqual(cut.value, 9_000)
         peer.reply(cut)
         XCTAssertEqual(video.automaticCuts, 1)
+    }
+
+    @MainActor
+    func testEditorCoalescesStatsUntilDismissalButKeepsSampling() async throws {
+        let peer = Peer()
+        defer { peer.finish() }
+        try peer.open()
+        let video = peer.controls
+        let initial = AppleVideoWindow.trace(rtt: 10)
+        let latest = AppleVideoWindow.trace(rtt: 25)
+        video.observe(initial)
+        video.setEditorVisible(true)
+        var updates = 0
+        let listener = video.objectWillChange.sink { updates += 1 }
+        defer { listener.cancel() }
+        video.observe(.trace(rtt: 40))
+        video.observe(latest)
+        XCTAssertEqual(updates, 0)
+        XCTAssertEqual(video.window, initial)
+        XCTAssertEqual(video.lastWindow, latest)
+        video.setEditorVisible(false)
+        XCTAssertEqual(updates, 1)
+        XCTAssertEqual(video.window, latest)
+
+        video.setEditorVisible(true)
+        video.observe(nil)
+        video.setPanelVisible(false)
+        XCTAssertNil(video.window)
+        XCTAssertEqual(video.lastWindow, latest)
+        video.observe(initial)
+        XCTAssertEqual(video.window, initial)
+        video.setPanelVisible(true)
+        video.setEditorVisible(true)
+        video.observe(latest)
+        video.suspend()
+        video.setEditorVisible(false)
+        XCTAssertNil(video.window)
     }
 
     @MainActor
