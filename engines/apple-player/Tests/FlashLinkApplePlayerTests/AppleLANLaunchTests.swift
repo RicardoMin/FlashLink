@@ -175,7 +175,38 @@ final class AppleLANLaunchTests: XCTestCase {
         XCTAssertEqual(Mirror(reflecting: launch).children.count, 0)
     }
 
-    func testRustLaunchPreservesHostCapabilitiesButOnlyOffersH264() throws {
+    func testAutomaticCodecRequiresBothHardwareAndMainOnLANAndWAN() throws {
+        for wan in [false, true] {
+            for (mask, offered) in [(0x01, false), (0x03, false), (0x201, false),
+                                    (0x301, true), (0x101, true), (0x30001, false)] {
+                let json = (wan ? tunnel : minimal).replacingOccurrences(
+                    of: "{\"address\"", with: "{\"server_codec_mode_support\":\(mask),\"address\""
+                )
+                let launch = try AppleLANLaunch(data: Data(json.utf8), wan: wan)
+                for hardware in [false, true] {
+                    for choice in [AppleVideoCodecPreference.h264, .automatic] {
+                        let useHEVC = offered && hardware && choice == .automatic
+                        let config = launch.parameters(attemptId: 5, preference: choice,
+                                                       hardwareHEVC: hardware, display: .init(maximumFPS: 120))
+                        XCTAssertEqual(config.supportedVideoFormats, useHEVC ? 0x101 : 1)
+                        XCTAssertEqual(config.codec, useHEVC ? .hevc : .h264)
+                        XCTAssertEqual(config.serverCodecModeSupport, Int32(mask))
+                        XCTAssertEqual(config.clientRefreshRateX100, 12_000)
+                        XCTAssertEqual(config.fps, 60)
+                        XCTAssertEqual(config.portOffset, wan ? -989 : 0)
+                        XCTAssertEqual(config.attemptId, 5)
+                    }
+                }
+            }
+        }
+        XCTAssertEqual(AppleVideoCodec(limelightVideoFormat: 0x100), .hevc)
+        XCTAssertEqual(AppleVideoCodec(limelightVideoFormat: 1), .h264)
+        for invalid: Int32 in [-1, 0, 2, 0x101, 0x200, 0x1000] {
+            XCTAssertNil(AppleVideoCodec(limelightVideoFormat: invalid))
+        }
+    }
+
+    func testStandaloneLaunchPreservesHostCapabilitiesButOnlyOffersH264() throws {
         // lan_ffi::prepare omits port_offset and watch_direct for a real LAN route.
         let data = Data("""
         {"address":"10.1.2.3","rtsp_url":"rtspenc://10.1.2.3:65535",

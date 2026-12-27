@@ -93,6 +93,15 @@ public struct AppleConnectionDiagnostics: Codable, Sendable {
         let kbps: Int?
         let refreshes: Int
         let audioErrors: Int
+        // Optional so previous on-device diagnostics remain readable.
+        let codec: AppleVideoCodec?
+        let hardware: Bool?
+        let launchFPS: Int?
+        let preferredHz: Int?
+        let callbackFPS: Int?
+        let receivedFPS: Int?
+        let presentedFPS: Int?
+        let averageDecodeMs: Double?
 
         var text: String {
             var line = "last_playback path=\(route.rawValue) recoveries=\(recoveries) presented=\(presented)"
@@ -100,6 +109,15 @@ public struct AppleConnectionDiagnostics: Codable, Sendable {
             if let missing { line += " last_window_missing=\(missing)" }
             if let rtt { line += " rtt_ms=\(rtt)" }
             if let kbps { line += " video_kbps=\(kbps)" }
+            if let codec {
+                line += " negotiated=\(codec.rawValue) hw=" + (hardware.map { $0 ? "yes" : "no" } ?? "unknown")
+            }
+            if let launchFPS { line += " launch_fps=\(launchFPS)" }
+            if let preferredHz { line += " preferred_hz=\(preferredHz)" }
+            if let callbackFPS { line += " callbacks_fps=\(callbackFPS)" }
+            if let receivedFPS { line += " received_fps=\(receivedFPS)" }
+            if let presentedFPS { line += " presented_fps=\(presentedFPS)" }
+            if let averageDecodeMs { line += String(format: " avg_decode_ms=%.2f", averageDecodeMs) }
             return line
         }
     }
@@ -196,7 +214,11 @@ final class AppleConnectionLog {
             started: record.started, route: route, recoveries: sample.recoveries,
             presented: Int(clamping: timeline.presentedFrames), dropped: Int(clamping: timeline.droppedFrames),
             missing: sample.window?.missing, rtt: sample.window?.rttMs, kbps: sample.window?.videoKbps,
-            refreshes: sample.keyframeRequests, audioErrors: Int(clamping: sample.audio.decodeErrors)
+            refreshes: sample.keyframeRequests, audioErrors: Int(clamping: sample.audio.decodeErrors),
+            codec: timeline.negotiatedCodec, hardware: timeline.usingHardwareDecoder,
+            launchFPS: timeline.launchFPS, preferredHz: sample.timing?.preferredFPS,
+            callbackFPS: sample.timing?.callbackFPS, receivedFPS: sample.window?.receivedFPS,
+            presentedFPS: sample.window?.renderedFPS, averageDecodeMs: sample.window?.averageDecodeMs
         )
         save()
     }

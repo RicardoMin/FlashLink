@@ -82,7 +82,7 @@ public extension AppleVideoDecoding {
     var hasActiveSession: Bool { false }
 }
 
-/// Hardware-accelerated VideoToolbox decoder for H.264 (PR 1 primary) and HEVC.
+/// Real-time VideoToolbox decoder for H.264 and HEVC Main.
 ///
 /// Key invariants:
 /// - Explicit buffer ownership: incoming Annex B bytes are converted and copied into an owned
@@ -93,6 +93,16 @@ public extension AppleVideoDecoding {
 /// - Clean shutdown: `shutdown()` synchronously invalidates the session on the decode queue and
 ///   suppresses all subsequent callbacks.
 public final class VideoToolboxDecoder: AppleVideoDecoding, @unchecked Sendable {
+    /// A simulator may report the Mac's capabilities. Only advertise
+    /// hardware HEVC to a host when running on the client itself.
+    public static let supportsHardwareHEVC: Bool = {
+        #if targetEnvironment(simulator)
+        return false
+        #else
+        return VTIsHardwareDecodeSupported(kCMVideoCodecType_HEVC)
+        #endif
+    }()
+
     private struct ParameterSetSignature: Equatable {
         let vps: [Data]
         let sps: [Data]
@@ -284,7 +294,9 @@ public final class VideoToolboxDecoder: AppleVideoDecoding, @unchecked Sendable 
             )
             let rawFrameContext = Unmanaged.passRetained(frameContext).toOpaque()
 
-            let flags: VTDecodeFrameFlags = [._EnableAsynchronousDecompression, ._EnableTemporalProcessing]
+            // The host streams progressive frames without B-frame reordering.
+            // Do not permit VT to hold output for multi-frame processing.
+            let flags: VTDecodeFrameFlags = [._EnableAsynchronousDecompression]
             var infoFlags = VTDecodeInfoFlags()
             let status = VTDecompressionSessionDecodeFrame(
                 session,
@@ -304,7 +316,8 @@ public final class VideoToolboxDecoder: AppleVideoDecoding, @unchecked Sendable 
                     stateLock.unlock()
                     invalidateSessionLockedOnQueue()
                     parameterSignature = nil
-                    return .needIDR
+                    // One transient reset can recover at the next IDR. Count
+                    // persistent hardware faults across session rebuilds too.
                 }
 
                 let shouldFailHard = recordDecodeErrorAndCheckFatal()
@@ -363,9 +376,15 @@ public final class VideoToolboxDecoder: AppleVideoDecoding, @unchecked Sendable 
         }
 
         var decoderSpec: [CFString: Any] = [:]
-        #if os(macOS)
-        decoderSpec[kVTVideoDecoderSpecification_EnableHardwareAcceleratedVideoDecoder] = kCFBooleanTrue
-        #endif
+        if #available(iOS 17.0, macOS 10.9, *) {
+            if codec == .hevc && Self.supportsHardwareHEVC {
+                // Reapply on every resize and foreground rebuild. Silently
+                // switching to software at 120 fps can swamp the device.
+                decoderSpec[kVTVideoDecoderSpecification_RequireHardwareAcceleratedVideoDecoder] = kCFBooleanTrue
+            } else {
+                decoderSpec[kVTVideoDecoderSpecification_EnableHardwareAcceleratedVideoDecoder] = kCFBooleanTrue
+            }
+        }
 
         let destinationAttributes: [CFString: Any] = [
             kCVPixelBufferPixelFormatTypeKey: NSNumber(value: kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange),
@@ -638,7 +657,9 @@ public final class VideoToolboxDecoder: AppleVideoDecoding, @unchecked Sendable 
         let cb = callbacks
         stateLock.unlock()
 
-        if infoFlags.contains(.frameDropped) {
+        // A VT error can also carry the dropped flag. Don't swallow a
+        // hardware failure as an ordinary real-time frame skip.
+        if status == noErr, infoFlags.contains(.frameDropped) {
             cb?.onFrameDropped()
             return
         }

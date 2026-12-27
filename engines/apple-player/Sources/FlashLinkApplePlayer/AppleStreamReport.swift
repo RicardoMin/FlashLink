@@ -17,6 +17,8 @@ struct AppleStreamReport {
     var keyframeRequests = 0
     var degradedHandoffs = 0
     var lastRecoveryMs: Int64? = nil
+    var display = AppleDisplayCapabilities()
+    var timing: AppleDisplayTiming?
 
     var text: String {
         let route = relay ? "relay" : (wan ? "direct" : "lan")
@@ -28,15 +30,26 @@ struct AppleStreamReport {
         lines.append("recovery keyframe_requests=\(keyframeRequests) " +
                      "degraded_handoffs=\(degradedHandoffs) last_recovery_ms=\(elapsed)")
         if let timeline {
+            let hardware = timeline.usingHardwareDecoder.map { $0 ? "yes" : "no" } ?? "unknown"
+            let actual = timeline.negotiatedCodec?.rawValue ?? "unknown"
+            lines.append("video preferred=\(timeline.preferredCodec.rawValue) negotiated=\(actual) hw=\(hardware) " +
+                         "launch_fps=\(timeline.launchFPS) client_hz_x100=\(timeline.clientRefreshRateX100)")
             let ms = timeline.firstFramePresentElapsedMs.map { String(format: "%.1f", $0) } ?? "-"
             lines.append("first_frame_ms=\(ms) decoded=\(timeline.decodedFrames) " +
                          "presented=\(timeline.presentedFrames) dropped=\(timeline.droppedFrames)")
         }
+        if display.maximumFPS > 0 {
+            let requested = timing.map { String($0.preferredFPS) } ?? "system"
+            let observed = timing?.callbackFPS.map(String.init) ?? "-"
+            lines.append("display max_hz=\(display.maximumFPS) limit=\(display.limit.rawValue) " +
+                         "preferred_hz=\(requested) callbacks_fps=\(observed)")
+        }
         if let window {
             let rtt = window.rttMs.map(String.init) ?? "-"
+            let decode = window.averageDecodeMs.map { String(format: "%.2f", $0) } ?? "-"
             lines.append("last_window_ms=\(window.durationMs) received_fps=\(window.receivedFPS) " +
                          "presented_fps=\(window.renderedFPS) missing=\(window.missing) " +
-                         "video_kbps=\(window.videoKbps) rtt_ms=\(rtt)")
+                         "video_kbps=\(window.videoKbps) rtt_ms=\(rtt) avg_decode_ms=\(decode)")
         }
         lines.append("audio packets=\(audio.decodedPackets) errors=\(audio.decodeErrors) " +
                      "underruns=\(audio.underrunInterruptions) overflow=\(audio.overflowDrops)")

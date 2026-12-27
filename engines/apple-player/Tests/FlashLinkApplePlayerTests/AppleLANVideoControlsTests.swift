@@ -191,6 +191,9 @@ final class AppleLANVideoControlsTests: XCTestCase {
         XCTAssertEqual(peer.commands.count, 5)
         XCTAssertEqual(video.automaticCuts, 1)
         XCTAssertEqual(video.lastWindow?.missing, 10)
+        video.startSession(recovering: true)
+        XCTAssertNil(video.lastWindow)
+        XCTAssertEqual(video.automaticCuts, 1)
         video.startSession()
         XCTAssertNil(video.lastWindow)
         XCTAssertEqual(video.automaticCuts, 0)
@@ -469,6 +472,65 @@ final class AppleLANVideoControlsTests: XCTestCase {
         video.apply(active)
         XCTAssertNil(video.deferred)
         XCTAssertEqual(saved.last?.1, active)
+        XCTAssertEqual(peer.commands.count, 5)
+    }
+
+    @MainActor
+    func testHighRateLaunchChecksHostCeilingWithoutOverwritingSavedPreference() async throws {
+        let peer = Peer()
+        defer { peer.finish() }
+        peer.activate()
+        let video = peer.controls
+        let profile = try XCTUnwrap(video.profile.changing(fps: 120))
+        video.monitor(profile: profile, automatic: false, sample: { nil }, busy: { false }) { _, _ in
+            XCTFail("A read-only FPS response must not save a change")
+        }
+        XCTAssertEqual(video.streamFPS, 120)
+        let query = try peer.last(.frameRate)
+        XCTAssertEqual(query.value, 0)
+        peer.reply(query, value: 60)
+        XCTAssertEqual(video.streamFPS, 60)
+        XCTAssertEqual(video.profile.fps, 120)
+        video.displayChanged()
+        let afterSwitch = try peer.last(.frameRate)
+        XCTAssertNotEqual(afterSwitch.id, query.id)
+        peer.reply(afterSwitch, value: 90)
+        peer.reply(query, value: 120)
+        XCTAssertEqual(video.streamFPS, 90)
+        XCTAssertEqual(video.profile.fps, 120)
+        video.setPanelVisible(true)
+        XCTAssertNil(video.values[.frameRate])
+        XCTAssertEqual(video.streamFPS, 90)
+        try peer.reply(peer.last(.frameRate), value: 60)
+        XCTAssertEqual(video.streamFPS, 60)
+        video.suspend()
+        XCTAssertEqual(video.streamFPS, 120)
+    }
+
+    @MainActor
+    func testCodecOnlyTakesEffectOnNewLaunchWhileConfirmedFPSUpdatesDisplay() async throws {
+        let peer = Peer()
+        defer { peer.finish() }
+        try peer.open()
+        let video = peer.controls
+        var next = video.preferred
+        next.codec = .h264
+        XCTAssertFalse(video.canApply(next))
+        video.apply(next)
+        XCTAssertNil(video.deferred)
+        video.saveForNextConnection(next)
+        XCTAssertEqual(peer.commands.count, 3)
+        next.profile = try XCTUnwrap(next.profile.changing(fps: 120))
+        XCTAssertTrue(video.canApply(next))
+        video.apply(next)
+        XCTAssertEqual(video.streamFPS, 60)
+        try peer.reply(peer.last(.frameRate), status: 2, value: 60)
+        XCTAssertEqual(video.streamFPS, 60)
+        video.apply(next)
+        try peer.reply(peer.last(.frameRate))
+        XCTAssertEqual(video.streamFPS, 120)
+        XCTAssertEqual(video.preferred.codec, .automatic)
+        XCTAssertEqual(video.deferred, next)
         XCTAssertEqual(peer.commands.count, 5)
     }
 

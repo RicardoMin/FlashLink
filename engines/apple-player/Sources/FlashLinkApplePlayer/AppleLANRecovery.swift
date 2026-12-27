@@ -20,6 +20,9 @@ struct LANPlaybackTarget: Sendable {
     var settings: AppleLANStreamSettings
     var automaticBitrate = false
     var fitDisplay = false
+    var codec: AppleVideoCodecPreference = .automatic
+    var h264ForThisConnection = false
+    var launchCodec: AppleVideoCodecPreference { h264ForThisConnection ? .h264 : codec }
     let wan: Bool
     var justPaired = false
     // Sticky only within one run. The next explicit connection starts from

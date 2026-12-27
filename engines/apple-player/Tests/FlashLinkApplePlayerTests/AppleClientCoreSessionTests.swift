@@ -429,17 +429,17 @@ final class AppleClientCoreSessionTests: XCTestCase {
             presenter.autoPresent = false
         }
 
-        func launch() throws -> AppleLANLaunch {
+        func launch(codecs: Int = 3) throws -> AppleLANLaunch {
             try AppleLANLaunch(json: """
-                {"address":"192.168.1.8","rtsp_url":"rtspenc://192.168.1.8:48010",
+                {"address":"192.168.1.8","rtsp_url":"rtspenc://192.168.1.8:48010","server_codec_mode_support":\(codecs),
                  "aes_key_hex":"0123456789abcdef0123456789abcdef","aes_iv_u32":1}
                 """)
         }
 
-        func wanLaunch(local: Int, relay: Bool = false, backup: Bool = false) throws -> AppleLANLaunch {
+        func wanLaunch(local: Int, relay: Bool = false, backup: Bool = false, codecs: Int = 3) throws -> AppleLANLaunch {
             try AppleLANLaunch(data: Data("""
                 {"address":"127.0.0.1","rtsp_url":"rtspenc://127.0.0.1:48010",
-                 "relay":\(relay),"relay_available":\(backup),
+                 "relay":\(relay),"relay_available":\(backup),"server_codec_mode_support":\(codecs),
                  "wan":true,"local_base":\(local),"remote_base":47989,"port_offset":\(local - 47989),
                  "aes_key_hex":"0123456789abcdef0123456789abcdef","aes_iv_u32":1}
                 """.utf8), wan: true)
@@ -541,6 +541,132 @@ final class AppleClientCoreSessionTests: XCTestCase {
         }
         let retry = try AppleClientSession(host: target.address)
         XCTAssertTrue(retry.releaseSeat())
+    }
+
+    @MainActor
+    func testRecoveryReevaluatesServerCodecsAndScreenWithoutReusingLastOffer() async throws {
+        let f = LANFixture()
+        var count = 0
+        let playback = AppleLANPlayback(player: f.player, clock: f.clock, hardwareHEVC: true) { _, _, _, _, _ in
+            count += 1
+            return try f.launch(codecs: count == 1 ? 0x301 : 3)
+        }
+        playback.displayCapabilities = .init(maximumFPS: 120)
+        try await playback.connect(to: recoveryHost, pairing: false)
+        defer { playback.stop() }
+        await awaitPhase(.waitingForFrame, on: playback)
+        let first = try XCTUnwrap(f.player.currentTimeline)
+        XCTAssertEqual(first.preferredCodec, .hevc)
+        XCTAssertEqual(first.negotiatedCodec, .hevc)
+        XCTAssertEqual(first.clientRefreshRateX100, 12_000)
+        try await interruptLAN(playback, fixture: f)
+        playback.displayCapabilities = .init(maximumFPS: 120, lowPower: true)
+        f.clock.advance(ms: 750)
+        playback.updateRecovery()
+        await awaitPhase(.waitingForFrame, on: playback)
+        let retry = try XCTUnwrap(f.player.currentTimeline)
+        XCTAssertNotEqual(first.attemptId, retry.attemptId)
+        XCTAssertEqual(retry.preferredCodec, .h264)
+        XCTAssertEqual(retry.negotiatedCodec, .h264)
+        XCTAssertNil(retry.usingHardwareDecoder)
+        XCTAssertEqual(retry.clientRefreshRateX100, 6_000)
+        XCTAssertEqual(count, 2)
+        playback.stop()
+        await awaitPhase(.idle, on: playback)
+    }
+
+    @MainActor
+    func testNegotiatedH264IsAuthoritativeWhenRTSPDeclinesHEVC() async throws {
+        let f = LANFixture()
+        f.backend.startHandler = { token, params, callbacks in
+            XCTAssertEqual(params.supportedVideoFormats, 0x101)
+            XCTAssertEqual(callbacks.onVideoSetup(token, 1, params.width, params.height, params.fps), 0)
+            callbacks.onConnectionStarted(token)
+            return 0
+        }
+        let playback = AppleLANPlayback(player: f.player, clock: f.clock, hardwareHEVC: true) { _, _, _, _, _ in
+            try f.launch(codecs: 0x101)
+        }
+        try await playback.connect(to: recoveryHost, pairing: false)
+        defer { playback.stop() }
+        await awaitPhase(.waitingForFrame, on: playback)
+        XCTAssertEqual(f.player.currentTimeline?.negotiatedCodec, .h264)
+        XCTAssertTrue(playback.diagnosticReport.contains("preferred=hevc negotiated=h264 hw=unknown"))
+        playback.stop()
+        await awaitPhase(.idle, on: playback)
+        XCTAssertEqual(playback.lastTimeline?.negotiatedCodec, .h264)
+    }
+
+    @MainActor
+    func testHEVCFailureNeedsExplicitRetryAndH264OverrideSurvivesRecoveryOnly() async throws {
+        let f = LANFixture()
+        var attempts = 0
+        let playback = AppleLANPlayback(player: f.player, clock: f.clock, hardwareHEVC: true) { target, _, _, pairing, _ in
+            attempts += 1
+            XCTAssertFalse(pairing)
+            XCTAssertEqual(target.codec, .automatic)
+            XCTAssertFalse(target.forceRelay)
+            return try f.wanLaunch(local: 47000 + attempts, codecs: 0x101)
+        }
+        try await playback.connect(to: recoveryHost, pairing: false, wan: true)
+        defer { playback.stop() }
+        await awaitPhase(.waitingForFrame, on: playback)
+        XCTAssertEqual(f.player.currentTimeline?.negotiatedCodec, .hevc)
+        let callbacks = try XCTUnwrap(f.decoder.lock.withLock { f.decoder.callbacks })
+        callbacks.onDecodeFailure(true, -12913, "unavailable")
+        await awaitPhase(.idle, on: playback)
+        XCTAssertEqual(attempts, 1)
+        XCTAssertEqual(AppleClientSession.currentSeatPhase, .idle)
+        let retry = try XCTUnwrap(playback.h264Retry)
+        XCTAssertEqual(retry.host, recoveryHost)
+        XCTAssertTrue(retry.wan)
+
+        try await playback.connect(to: retry.host, pairing: false, wan: retry.wan, h264ForThisConnection: true)
+        await awaitPhase(.waitingForFrame, on: playback)
+        XCTAssertNil(playback.h264Retry)
+        XCTAssertEqual(f.player.currentTimeline?.preferredCodec, .h264)
+        try await interruptLAN(playback, fixture: f)
+        f.clock.advance(ms: 750)
+        playback.updateRecovery()
+        await awaitPhase(.waitingForFrame, on: playback)
+        XCTAssertEqual(f.player.currentTimeline?.negotiatedCodec, .h264)
+        try f.submit(3)
+        f.presenter.triggerPresent()
+        await awaitPhase(.playing, on: playback)
+        XCTAssertEqual(playback.desktopControls.video.preferred.codec, .automatic)
+        playback.stop()
+        await awaitPhase(.idle, on: playback)
+        try await playback.connect(to: retry.host, pairing: false, wan: retry.wan)
+        await awaitPhase(.waitingForFrame, on: playback)
+        XCTAssertEqual(f.player.currentTimeline?.negotiatedCodec, .hevc)
+        XCTAssertEqual(attempts, 4)
+        playback.stop()
+        await awaitPhase(.idle, on: playback)
+        XCTAssertNil(playback.h264Retry)
+    }
+
+    @MainActor
+    func testUnadvertisedDecoderIsRejectedAsLocalFailureWithoutRoutingRetry() async throws {
+        let f = LANFixture()
+        f.backend.startHandler = { token, params, callbacks in
+            XCTAssertEqual(params.supportedVideoFormats, 1)
+            XCTAssertEqual(callbacks.onVideoSetup(token, 0x100, params.width, params.height, params.fps), -1)
+            callbacks.onStageFailed(token, 7, "video", -1)
+            return -1
+        }
+        var requests = 0
+        let playback = AppleLANPlayback(player: f.player, clock: f.clock, hardwareHEVC: true) { target, _, _, _, _ in
+            requests += 1
+            XCTAssertEqual(target.codec, .h264)
+            return try f.wanLaunch(local: 47000, backup: true, codecs: 0x101)
+        }
+        try await playback.connect(to: recoveryHost, pairing: false, wan: true, codec: .h264)
+        defer { playback.stop() }
+        await awaitPhase(.idle, on: playback)
+        XCTAssertTrue(playback.lastFailure?.isLocalDecodeFailure == true)
+        XCTAssertEqual(requests, 1)
+        XCTAssertNil(playback.lastTimeline?.negotiatedCodec)
+        XCTAssertEqual(AppleClientSession.currentSeatPhase, .idle)
     }
 
     @MainActor
@@ -1045,6 +1171,14 @@ final class AppleClientCoreSessionTests: XCTestCase {
         await awaitPhase(.idle, on: playback)
     }
 
+    func testOldPlaybackDiagnosticsOmitUnknownCodecAndCadence() throws {
+        let legacy = Data("""
+            {"started":1,"route":"lan","recoveries":0,"presented":125,"dropped":0,"refreshes":0,"audioErrors":0}
+            """.utf8)
+        let playback = try JSONDecoder().decode(AppleConnectionDiagnostics.Playback.self, from: legacy)
+        XCTAssertEqual(playback.text, "last_playback path=lan recoveries=0 presented=125 dropped=0 keyframe_requests=0 audio_errors=0")
+    }
+
     @MainActor
     func testSmartTapReleasesLANBeforeWANAndRecordsOnlySafeMilestones() async throws {
         let f = LANFixture()
@@ -1077,6 +1211,14 @@ final class AppleClientCoreSessionTests: XCTestCase {
         await awaitPhase(.playing, on: playback)
         XCTAssertTrue(playback.isWAN)
         XCTAssertEqual(frames, 0, "A loopback handoff cannot update the saved address")
+        playback.displayCapabilities = .init(maximumFPS: 120)
+        playback.displayTiming = AppleDisplayTiming(streamFPS: 120, preferredFPS: 120, callbackFPS: 80)
+        playback.desktopControls.video.observe(AppleVideoWindow(
+            durationMs: 1_250, received: 150, rendered: 100, missing: 0, videoKbps: 20_000,
+            rttMs: 11, poor: false, decodeMs: 225, decoded: 150
+        ))
+        XCTAssertTrue(playback.diagnosticReport.contains("max_hz=120 limit=none preferred_hz=120 callbacks_fps=80"))
+        XCTAssertTrue(playback.diagnosticReport.contains("avg_decode_ms=1.50"))
         playback.stop()
         await awaitPhase(.idle, on: playback)
         let first = try XCTUnwrap(AppleConnectionDiagnostics.latest(for: recoveryHost.id, defaults: defaults))
@@ -1084,6 +1226,8 @@ final class AppleClientCoreSessionTests: XCTestCase {
         XCTAssertTrue(first.usedFallback)
         XCTAssertEqual(first.route, "跨网直连")
         XCTAssertTrue(first.text.contains("last_playback path=ice_direct"))
+        XCTAssertTrue(first.text.contains("negotiated=h264 hw=yes launch_fps=60 preferred_hz=120 callbacks_fps=80"))
+        XCTAssertTrue(first.text.contains("received_fps=120 presented_fps=80 avg_decode_ms=1.50"))
         XCTAssertFalse(first.text.contains("previous_stream"))
         for sensitive in ["127.0.0.1", recoveryHost.address, recoveryHost.id, recoveryHost.name, "aes_", "0123456789"] {
             XCTAssertFalse(first.text.contains(sensitive))

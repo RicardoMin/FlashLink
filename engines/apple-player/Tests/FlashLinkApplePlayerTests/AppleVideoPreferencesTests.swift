@@ -33,6 +33,26 @@ final class AppleVideoPreferencesTests: XCTestCase {
                        AppleLANQuality.clarity.video)
     }
 
+    func testLegacyCustomProfileDefaultsToAutomaticCodecWithoutChangingOtherFields() throws {
+        let previous = Data("""
+        {"profile":{"size":{"width":1920,"height":1080},"fps":120,"bitrateKbps":32125},
+         "fitDisplay":true,"automaticBitrate":true}
+        """.utf8)
+        var saved = AppleVideoPreferences(stored: previous, legacy: .economy)
+        XCTAssertEqual(saved.codec, .automatic)
+        XCTAssertEqual(saved.profile.fps, 120)
+        XCTAssertEqual(saved.profile.bitrateKbps, 32_125)
+        XCTAssertTrue(saved.automaticBitrate)
+        saved.codec = .h264
+        let fitted = saved.resolved(in: .init(width: 2048, height: 1536))
+        XCTAssertEqual(fitted.profile.size.width, 2048)
+        XCTAssertEqual(fitted.codec, .h264)
+        let encoded = try JSONEncoder().encode(fitted)
+        XCTAssertEqual(AppleVideoPreferences(stored: encoded, legacy: nil), fitted)
+        let payload = try JSONEncoder().encode(AppleLANStreamSettings(video: fitted.profile))
+        XCTAssertFalse(String(decoding: payload, as: UTF8.self).contains("codec"))
+    }
+
     func testAutomaticWindowFitsAnIPhoneOrTabletWithoutChangingBitrateOrFps() {
         let choice = AppleVideoPreferences(stored: nil, legacy: nil)
         let phone = choice.resolved(in: .init(width: 1170, height: 2532))

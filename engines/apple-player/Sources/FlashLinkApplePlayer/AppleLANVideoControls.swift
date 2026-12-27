@@ -42,6 +42,10 @@ public final class AppleLANVideoControls: ObservableObject {
     @Published public private(set) var preferred = AppleVideoPreferences(profile: AppleLANQuality.balanced.video)
     @Published public private(set) var deferred: AppleVideoPreferences?
     public var profile: AppleVideoProfile { preferred.profile }
+    // Opening the panel clears current readings while its GETs are pending.
+    // Do not briefly restore an unconfirmed high refresh rate during a probe.
+    private var lastKnownFPS: Int?
+    public var streamFPS: Int { values[.frameRate].map(Int.init) ?? lastKnownFPS ?? profile.fps }
     @Published public private(set) var automaticBitrate = false
     public var ceilingKbps: Int { adaptive.ceiling }
     @Published public private(set) var window: AppleVideoWindow?
@@ -135,6 +139,7 @@ public final class AppleLANVideoControls: ObservableObject {
         resizeTimer?.cancel()
         resizeTimer = nil
         edit = nil
+        lastKnownFPS = nil
         values.removeAll()
         unsupported.removeAll()
         presented = nil
@@ -144,6 +149,7 @@ public final class AppleLANVideoControls: ObservableObject {
     }
 
     func monitor(profile: AppleVideoProfile, automatic: Bool, fitDisplay: Bool = false,
+                 codec: AppleVideoCodecPreference = .automatic,
                  sample: @escaping @MainActor () async -> AppleVideoWindow?,
                  busy: @escaping @MainActor () -> Bool,
                  maySwitchRoute: @escaping @MainActor () -> Bool = { false },
@@ -151,13 +157,16 @@ public final class AppleLANVideoControls: ObservableObject {
                  save: @escaping Save) {
         guard send != nil, sampleTask == nil else { return }
         self.save = save
-        preferred = AppleVideoPreferences(profile: profile, fitDisplay: fitDisplay, automaticBitrate: automatic)
+        preferred = AppleVideoPreferences(profile: profile, fitDisplay: fitDisplay, automaticBitrate: automatic, codec: codec)
         displayBusy = busy
         self.maySwitchRoute = maySwitchRoute
         self.switchRoute = switchRoute
         automaticBitrate = automatic
         adaptive = AppleAdaptiveBitrate(ceiling: profile.bitrateKbps)
         if automatic { issue(.bitrate, .query) }
+        // A host may cap a 120 FPS request. Follow its confirmed target
+        // even if the user never opens the video panel.
+        if profile.fps > 60 { issue(.frameRate, .query) }
         sampleTask = Task { [weak self] in
             while !Task.isCancelled {
                 let window = await sample()
@@ -168,12 +177,15 @@ public final class AppleLANVideoControls: ObservableObject {
         }
     }
 
-    func startSession() {
+    func startSession(recovering: Bool = false) {
+        // The new attempt may use a different codec or route. Don't pair its
+        // timeline with the old decoder's last sample in copied diagnostics.
+        lastWindow = nil
+        guard !recovering else { return }
         deferred = nil
         automaticCuts = 0
         automaticRises = 0
         probeReversals = 0
-        lastWindow = nil
     }
 
     func observe(_ sample: AppleVideoWindow?) {
@@ -185,7 +197,7 @@ public final class AppleLANVideoControls: ObservableObject {
         if editorVisible { editorWindow = sample }
         else { window = sample }
         let time = now()
-        let fps = values[.frameRate].map(Int.init) ?? profile.fps
+        let fps = streamFPS
         let adjusting = edit?.automatic == true
         let eligible = !visible && !displayBusy() && !checking && (!isBusy || adjusting) && maySwitchRoute()
         if relayHealth.shouldSwitch(at: time, window: sample, fps: fps, eligible: eligible,
@@ -219,10 +231,14 @@ public final class AppleLANVideoControls: ObservableObject {
         checks = []
         if isBusy { refreshAfterEdit = true; return }
         clearRequests()
+        lastKnownFPS = nil
         values.removeAll()
         unsupported.removeAll()
         if visible { refresh() }
-        else if automaticBitrate { issue(.bitrate, .query) }
+        else {
+            if automaticBitrate { issue(.bitrate, .query) }
+            if profile.fps > 60 { issue(.frameRate, .query) }
+        }
     }
 
     public func setAutomaticBitrate(_ enabled: Bool) {
@@ -271,7 +287,9 @@ public final class AppleLANVideoControls: ObservableObject {
 
     public func canApply(_ choice: AppleVideoPreferences) -> Bool {
         let next = liveTarget(choice)
-        return visible && !isBusy && !checking && !displayBusy()
+        // Codec changes need a new DESCRIBE. A deferred codec must
+        // never leak into live edits or an automatic network recovery.
+        return next.codec == preferred.codec && visible && !isBusy && !checking && !displayBusy()
             && (next.automaticBitrate == automaticBitrate || canSet(.bitrate))
             && plan(next).allSatisfy { canSet($0.0) }
     }
@@ -502,6 +520,7 @@ public final class AppleLANVideoControls: ObservableObject {
             }
             guard status <= 3, status != 0 || kind.accepts(value),
                   let request = take(kind, id: id) else { return }
+            if kind == .frameRate && status == 0 { lastKnownFPS = Int(value) }
             if status == 1 { unsupported.insert(kind) }
             if request.operation == .query {
                 values[kind] = status == 0 ? value : nil

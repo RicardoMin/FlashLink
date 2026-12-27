@@ -21,11 +21,16 @@ public final class AppleLANPlayback: ObservableObject {
     @Published public private(set) var lastReport: String?
     @Published public private(set) var lastHostID: String?
 
+    /// An explicit retry must request a fresh paired launch on the same
+    /// LAN/WAN route. Never replay the original session or its pairing.
+    public private(set) var h264Retry: (host: AppleDiscoveredHost, wan: Bool)?
+
     public func clearDiagnostics(for id: String) {
         guard phase == .idle, preparingRequest == nil, lookup == nil else { return }
         if let diagnosticsDefaults { AppleConnectionDiagnostics.clear(id, defaults: diagnosticsDefaults) }
         if lastHostID == id {
             lastHostID = nil
+            h264Retry = nil
             lastReport = nil
             lastTimeline = nil
             lastRelease = nil
@@ -63,10 +68,15 @@ public final class AppleLANPlayback: ObservableObject {
             timeline: player.currentTimeline ?? lastTimeline, audio: player.audioDiagnostics,
             window: video.lastWindow, cuts: video.automaticCuts, rises: video.automaticRises,
             reversals: video.probeReversals, keyframeRequests: keyframeRequests,
-            degradedHandoffs: degradedHandoffs, lastRecoveryMs: lastRecoveryMs
+            degradedHandoffs: degradedHandoffs, lastRecoveryMs: lastRecoveryMs,
+            display: displayCapabilities, timing: displayTiming
         )
     }
 
+    /// Read on the main actor during each launch, including automatic recovery.
+    public internal(set) var displayCapabilities = AppleDisplayCapabilities()
+    public internal(set) var displayTiming: AppleDisplayTiming?
+    private let hardwareHEVC: Bool
     public let player: AppleStreamPlayer
     public let desktopControls: AppleLANDesktopControls
     public var onVideoPreferenceChange: (@MainActor (AppleVideoPreferences) -> Void)?
@@ -125,10 +135,12 @@ public final class AppleLANPlayback: ObservableObject {
 
     init(player: AppleStreamPlayer, clock: MonotonicClock,
          controls: AppleLANDesktopControls? = nil,
+         hardwareHEVC: Bool = VideoToolboxDecoder.supportsHardwareHEVC,
          diagnosticsDefaults: UserDefaults? = nil,
          locate: @escaping @Sendable (AppleDiscoveredHost) async -> AppleDiscoveredHost? = { _ in nil },
          pathState: @escaping @MainActor (Int64, Int64) -> AppleWANPlaybackState = AppleWANPlaybackState.read,
          prepare: @escaping LANPrepare) {
+        self.hardwareHEVC = hardwareHEVC
         self.locate = locate
         self.pathState = pathState
         self.diagnosticsDefaults = diagnosticsDefaults
@@ -163,6 +175,7 @@ public final class AppleLANPlayback: ObservableObject {
     public func connect(
         to host: AppleDiscoveredHost, pairing: Bool, settings: AppleLANStreamSettings = .init(),
         wan: Bool = false, justPaired: Bool = false, automaticBitrate: Bool = false, fitDisplay: Bool = false,
+        codec: AppleVideoCodecPreference = .automatic, h264ForThisConnection: Bool = false,
         smart: Bool = false, audio: AppleAudioPreference? = nil, compatibilityAudio: Bool = false,
         onFirstFrame: (@MainActor () -> Void)? = nil
     ) async throws {
@@ -176,6 +189,7 @@ public final class AppleLANPlayback: ObservableObject {
         if compatibilityAudio && (remote || smart || pairing || AppleManagedAudio.known(host.id, defaults: diagnosticsDefaults)) {
             throw LANFailure.audioUnconfirmed
         }
+        h264Retry = nil
         let log = AppleConnectionLog(host, pairing: pairing, now: nowMs, defaults: diagnosticsDefaults)
         connectionLog = log
         if smart { log.mark(.smart, at: nowMs) }
@@ -186,6 +200,7 @@ public final class AppleLANPlayback: ObservableObject {
             log.mark(wan ? .wan : (pairing ? .pairing : .lan), at: nowMs)
             let target = LANPlaybackTarget(
                 host: candidate, settings: settings, automaticBitrate: automaticBitrate, fitDisplay: fitDisplay,
+                codec: codec, h264ForThisConnection: h264ForThisConnection,
                 wan: wan, justPaired: justPaired, smart: smart && !wan, audio: audio,
                 compatibilityAudio: compatibilityAudio
             )
@@ -378,13 +393,18 @@ public final class AppleLANPlayback: ObservableObject {
             try adapter.startPlayback(
                 session: next, attempt: generation, route: route, selectedPath: launch.path,
                 relayAvailable: launch.relayAvailable, immediateRelay: launch.relayAvailable
-            ) { launch.parameters(attemptId: $0) }
+            ) { [hardwareHEVC, displayCapabilities] in
+                launch.parameters(attemptId: $0, preference: target?.launchCodec ?? .h264,
+                                  hardwareHEVC: hardwareHEVC, display: displayCapabilities)
+            }
         } catch {
             if recoveryPlan == nil { desktopControls.audio.end() }
             throw error
         }
         _ = player.inputController.coordinateMapper.resetZoom()
         self.generation = generation
+        displayTiming = nil
+        desktopControls.video.startSession(recovering: recoveryPlan != nil)
         self.target = target
         // The host registration grace period applies only to the first launch.
         self.target?.justPaired = false
@@ -408,8 +428,8 @@ public final class AppleLANPlayback: ObservableObject {
             userStopped = false
             lastTimeline = nil
             lastReport = nil
+            h264Retry = nil
             lastHostID = target?.host.id
-            desktopControls.video.startSession()
             lastFailure = nil
             timedOut = false
             lastRelease = nil
@@ -447,7 +467,14 @@ public final class AppleLANPlayback: ObservableObject {
         }
         desktopControls.video.monitor(
             profile: target.settings.video, automatic: target.automaticBitrate, fitDisplay: target.fitDisplay,
-            sample: { [weak player] in await player?.sampleVideo() },
+            codec: target.codec,
+            sample: { [weak self, weak player] in
+                guard var sample = await player?.sampleVideo() else { return nil }
+                if let timing = self?.displayTiming, timing.streamFPS > timing.preferredFPS {
+                    sample.displayLimitFPS = timing.preferredFPS
+                }
+                return sample
+            },
             busy: { [weak desktopControls] in desktopControls?.videoBlocked ?? true },
             maySwitchRoute: { [weak self] in self?.maySwitchToRelay == true },
             switchRoute: { [weak self] in self?.switchToRelay() == true }
@@ -688,6 +715,10 @@ public final class AppleLANPlayback: ObservableObject {
         player.setVideoFeedbackHandler(nil)
         desktopControls.end()
         firstFrameHandler = nil
+        if !userStopped, !timedOut, let target, target.launchCodec == .automatic,
+           lastTimeline?.negotiatedCodec == .hevc, lastFailure?.isLocalDecodeFailure == true {
+            h264Retry = (target.host, target.wan)
+        }
         target = nil
         if userStopped && !timedOut {
             lastFailure = nil

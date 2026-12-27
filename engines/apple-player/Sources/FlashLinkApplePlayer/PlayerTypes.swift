@@ -3,7 +3,7 @@
 import CFlashLinkClientCore
 import Foundation
 
-public enum AppleVideoCodec: String, Sendable, CaseIterable {
+public enum AppleVideoCodec: String, Sendable, CaseIterable, Codable {
     case h264
     case hevc
 
@@ -17,12 +17,12 @@ public enum AppleVideoCodec: String, Sendable, CaseIterable {
     }
 
     public init?(limelightVideoFormat: Int32) {
-        if (limelightVideoFormat & 0x000F) != 0 {
-            self = .h264
-        } else if (limelightVideoFormat & 0x0F00) != 0 {
-            self = .hevc
-        } else {
-            return nil
+        // Setup receives one negotiated format, not the client's offer. In
+        // particular Main10 cannot use our 8-bit SDR decode/output path.
+        switch limelightVideoFormat {
+        case FL_VIDEO_FORMAT_H264: self = .h264
+        case FL_VIDEO_FORMAT_H265: self = .hevc
+        default: return nil
         }
     }
 }
@@ -55,7 +55,9 @@ public struct AppleStreamLaunchParameters: Sendable, Equatable {
     public var bitrateKbps: Int32
     public var packetSize: Int32
     public var streamingMode: AppleStreamingMode
+    /// The preferred format. RTSP may still choose H.264 during DESCRIBE.
     public var codec: AppleVideoCodec
+    var supportedVideoFormats: Int32 { codec.limelightFormatMask | FL_VIDEO_FORMAT_H264 }
     public var clientRefreshRateX100: Int32
     public var colorSpace: Int32
     public var colorRange: Int32

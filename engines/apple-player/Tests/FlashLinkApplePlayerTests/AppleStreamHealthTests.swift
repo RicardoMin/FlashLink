@@ -29,6 +29,21 @@ final class AppleStreamHealthTests: XCTestCase {
         }
     }
 
+    func testHandoffAccountsFor120FPSOn60HzButStillRejectsDecoderOrPresenterBacklog() {
+        for (decoded, presented, limit, expected) in [(96, 60, 60, true), (60, 60, 60, false),
+                                                       (96, 47, 60, false), (96, 60, 120, false)] {
+            var health = AppleRelayHealth()
+            let window = AppleVideoWindow(durationMs: 1_000, received: 96, rendered: presented, missing: 24,
+                                          videoKbps: 9_000, rttMs: 50, poor: true, decodeMs: 200,
+                                          decoded: decoded, displayLimitFPS: limit)
+            for i in 1...8 {
+                let switchNow = health.shouldSwitch(at: i * 1_000, window: window, fps: 120,
+                                                    eligible: true, adjusting: false)
+                XCTAssertEqual(switchNow, expected && i == 8)
+            }
+        }
+    }
+
     func testHandoffWaitsForAFullWindowAfterAutoWriteAndResetsOnGapsAndEdits() {
         var health = AppleRelayHealth()
         func observe(_ ms: Int, _ eligible: Bool = true, adjusting: Bool = false) -> Bool {

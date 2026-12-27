@@ -32,7 +32,7 @@ struct AppleRelayHealth {
     ) -> Bool {
         guard eligible, let w = window, w.poor, fps > 0, (1_000...2_500).contains(w.durationMs),
               w.received >= 5, w.missing >= 2, w.missing * 5 >= w.received + w.missing,
-              w.rendered * 5 >= w.received * 4, w.decoded > 0,
+              w.rendered * 5 >= w.expectedPresentations * 4, w.decoded > 0,
               w.decodeMs >= 0, w.decodeMs * fps <= w.received * 1_000 else {
             reset()
             return false
