@@ -69,7 +69,8 @@ def main():
         subprocess.run(["javac", "-d", directory, HERE / "Replay.java",
                         *(JAVA / f"FlashLink{name}.java" for name in sources)], check=True)
         subprocess.run(["swiftc", "-O", SWIFT / "AppleAdaptiveBitrate.swift",
-                        SWIFT / "AppleStreamMetrics.swift", HERE / "main.swift", "-o", binary], check=True)
+                        SWIFT / "AppleVideoLatency.swift", SWIFT / "AppleStreamMetrics.swift",
+                        HERE / "main.swift", "-o", binary], check=True)
         data = "".join(" ".join(map(str, row)) + "\n" for row in windows()).encode()
         android = subprocess.check_output(
             ["java", "-ea", "-cp", directory, "com.limelight.Replay"], input=data

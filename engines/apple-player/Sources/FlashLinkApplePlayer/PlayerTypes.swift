@@ -365,6 +365,7 @@ public struct EncodedVideoUnit: Sendable {
     public let hdrActive: Bool
     public let colorspace: UInt8
     public let annexBData: Data
+    var arrival: AppleFrameArrival?
 
     public init(
         frameNumber: Int32,

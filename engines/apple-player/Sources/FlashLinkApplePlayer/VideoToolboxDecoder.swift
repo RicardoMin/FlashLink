@@ -18,6 +18,7 @@ public struct DecodedVideoFrame: @unchecked Sendable {
     public let hardwareAccelerated: Bool?
     /// Submission to asynchronous VT output. Includes time queued at the decoder.
     public let decodeNanoseconds: UInt64?
+    var frameTiming: AppleFrameTiming?
 
     public init(
         pixelBuffer: CVPixelBuffer,
@@ -111,6 +112,7 @@ public final class VideoToolboxDecoder: AppleVideoDecoding, @unchecked Sendable 
 
     private final class DecodeFrameContext {
         let submittedAt = DispatchTime.now().uptimeNanoseconds
+        let arrival: AppleFrameArrival?
         let sessionToken: UInt64
         let generation: UInt64
         let isKeyFrame: Bool
@@ -118,12 +120,14 @@ public final class VideoToolboxDecoder: AppleVideoDecoding, @unchecked Sendable 
         let hardwareAccelerated: Bool?
 
         init(
+            arrival: AppleFrameArrival?,
             sessionToken: UInt64,
             generation: UInt64,
             isKeyFrame: Bool,
             presentationTimeStamp: CMTime,
             hardwareAccelerated: Bool?
         ) {
+            self.arrival = arrival
             self.sessionToken = sessionToken
             self.generation = generation
             self.isKeyFrame = isKeyFrame
@@ -235,7 +239,7 @@ public final class VideoToolboxDecoder: AppleVideoDecoding, @unchecked Sendable 
                 return .ok
             }
 
-            let parsed = AnnexBParser.parse(annexB: unit.annexBData, codec: codec)
+            let parsed = AnnexBParser.parse(annexB: unit.annexBData, codec: codec, forDecoder: true)
 
             if parsed.hasParameterSets {
                 let signature = ParameterSetSignature(vps: parsed.vps, sps: parsed.sps, pps: parsed.pps)
@@ -261,14 +265,9 @@ public final class VideoToolboxDecoder: AppleVideoDecoding, @unchecked Sendable 
                 return .ok
             }
 
-            let lengthPrefixed = parsed.makeLengthPrefixedPayload()
-            guard !lengthPrefixed.isEmpty else {
-                return .ok
-            }
-
             let pts = convertPresentationTimestampOnQueue(unit.presentationTimeMs)
             guard let sampleBuffer = createOwnedSampleBuffer(
-                lengthPrefixedData: lengthPrefixed,
+                slices: parsed.sliceNALUs,
                 formatDescription: formatDescription,
                 pts: pts,
                 isKeyFrame: unit.isKeyFrame || parsed.containsKeyFrameSlice
@@ -286,6 +285,7 @@ public final class VideoToolboxDecoder: AppleVideoDecoding, @unchecked Sendable 
             stateLock.unlock()
 
             let frameContext = DecodeFrameContext(
+                arrival: unit.arrival,
                 sessionToken: sessionToken,
                 generation: generation,
                 isKeyFrame: unit.isKeyFrame || parsed.containsKeyFrameSlice,
@@ -501,52 +501,56 @@ public final class VideoToolboxDecoder: AppleVideoDecoding, @unchecked Sendable 
         }
     }
 
-    /// Creates a CMSampleBuffer backed by a CMBlockBuffer that owns its own copied memory block,
-    /// guaranteeing lifetime safety across asynchronous VideoToolbox decoding.
+    /// Copy directly from the received access unit into one CoreMedia-owned
+    /// block. No intermediate AVCC/HVCC Data or borrowed bytes survive submit.
+    static func makeOwnedBlock(slices: [Data]) -> CMBlockBuffer? {
+        var length = 0
+        for nalu in slices {
+            guard !nalu.isEmpty, nalu.count <= UInt32.max,
+                  length <= Int.max - nalu.count - 4 else { return nil }
+            length += 4 + nalu.count
+        }
+        guard length > 0 else { return nil }
+        var block: CMBlockBuffer?
+        guard CMBlockBufferCreateWithMemoryBlock(
+            allocator: kCFAllocatorDefault, memoryBlock: nil, blockLength: length,
+            blockAllocator: kCFAllocatorDefault, customBlockSource: nil,
+            offsetToData: 0, dataLength: length, flags: kCMBlockBufferAssureMemoryNowFlag,
+            blockBufferOut: &block
+        ) == noErr, let block else { return nil }
+        var bytes: UnsafeMutablePointer<Int8>?
+        var contiguous = 0
+        guard CMBlockBufferGetDataPointer(block, atOffset: 0, lengthAtOffsetOut: &contiguous,
+                                          totalLengthOut: nil, dataPointerOut: &bytes) == noErr,
+              let bytes, contiguous >= length else { return nil }
+        let destination = UnsafeMutableRawPointer(bytes)
+        var offset = 0
+        for nalu in slices {
+            // Successive length fields need not be aligned.
+            var size = UInt32(nalu.count).bigEndian
+            destination.advanced(by: offset).copyMemory(from: &size, byteCount: 4)
+            offset += 4
+            nalu.copyBytes(to: UnsafeMutableRawBufferPointer(start: destination + offset, count: nalu.count))
+            offset += nalu.count
+        }
+        return block
+    }
+
     private func createOwnedSampleBuffer(
-        lengthPrefixedData: Data,
+        slices: [Data],
         formatDescription: CMVideoFormatDescription,
         pts: CMTime,
         isKeyFrame: Bool
     ) -> CMSampleBuffer? {
-        var blockBuffer: CMBlockBuffer?
-        let length = lengthPrefixedData.count
-        var status = CMBlockBufferCreateWithMemoryBlock(
-            allocator: kCFAllocatorDefault,
-            memoryBlock: nil,
-            blockLength: length,
-            blockAllocator: kCFAllocatorDefault,
-            customBlockSource: nil,
-            offsetToData: 0,
-            dataLength: length,
-            flags: 0,
-            blockBufferOut: &blockBuffer
-        )
-        guard status == kCMBlockBufferNoErr, let ownedBlockBuffer = blockBuffer else {
-            return nil
-        }
-
-        status = lengthPrefixedData.withUnsafeBytes { raw in
-            guard let src = raw.baseAddress else { return kCMBlockBufferBadPointerParameterErr }
-            return CMBlockBufferReplaceDataBytes(
-                with: src,
-                blockBuffer: ownedBlockBuffer,
-                offsetIntoDestination: 0,
-                dataLength: length
-            )
-        }
-        guard status == kCMBlockBufferNoErr else {
-            return nil
-        }
-
+        guard let ownedBlockBuffer = Self.makeOwnedBlock(slices: slices) else { return nil }
         var timing = CMSampleTimingInfo(
             duration: .invalid,
             presentationTimeStamp: pts,
             decodeTimeStamp: .invalid
         )
-        var sampleSize = length
+        var sampleSize = CMBlockBufferGetDataLength(ownedBlockBuffer)
         var sampleBuffer: CMSampleBuffer?
-        status = CMSampleBufferCreateReady(
+        let status = CMSampleBufferCreateReady(
             allocator: kCFAllocatorDefault,
             dataBuffer: ownedBlockBuffer,
             formatDescription: formatDescription,
@@ -692,7 +696,8 @@ public final class VideoToolboxDecoder: AppleVideoDecoding, @unchecked Sendable 
         let width = CVPixelBufferGetWidth(pixelBuffer)
         let height = CVPixelBufferGetHeight(pixelBuffer)
 
-        let decoded = DecodedVideoFrame(
+        let outputNs = DispatchTime.now().uptimeNanoseconds
+        var decoded = DecodedVideoFrame(
             pixelBuffer: pixelBuffer,
             presentationTimeStamp: pts,
             width: width,
@@ -701,8 +706,12 @@ public final class VideoToolboxDecoder: AppleVideoDecoding, @unchecked Sendable 
             formatGeneration: frameContext.generation,
             isKeyFrame: frameContext.isKeyFrame,
             hardwareAccelerated: frameContext.hardwareAccelerated,
-            decodeNanoseconds: DispatchTime.now().uptimeNanoseconds - frameContext.submittedAt
+            decodeNanoseconds: outputNs - frameContext.submittedAt
         )
+        if let arrival = frameContext.arrival {
+            decoded.frameTiming = AppleFrameTiming(arrival: arrival, submitNs: frameContext.submittedAt,
+                                                   outputNs: outputNs)
+        }
         cb?.onFrameDecoded(decoded)
     }
 }

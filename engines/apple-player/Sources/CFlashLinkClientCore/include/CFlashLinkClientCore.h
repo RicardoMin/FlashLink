@@ -131,6 +131,8 @@ typedef struct FLCoreDecodeUnit {
     uint8_t colorspace;
     const uint8_t* data;
     size_t length;
+    // Local delivery time, in the same clock domain as receive_time_ms.
+    uint64_t callback_time_ms;
 } FLCoreDecodeUnit;
 
 typedef struct FLOpusConfig {

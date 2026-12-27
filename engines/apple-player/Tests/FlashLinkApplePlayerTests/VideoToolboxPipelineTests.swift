@@ -76,7 +76,13 @@ final class VideoToolboxPipelineTests: XCTestCase {
         ))
         enum DecodeError: Error { case outputTimeout }
         func decode(_ units: [EncodedVideoUnit]) throws -> DecodedVideoFrame {
-            for unit in units { XCTAssertEqual(decoder.submit(unit), .ok) }
+            for var unit in units {
+                unit.arrival = AppleFrameArrival(
+                    receiveMs: 51, enqueueMs: 53, callbackMs: 54,
+                    callbackNs: DispatchTime.now().uptimeNanoseconds, hostTenthsMs: 23
+                )
+                XCTAssertEqual(decoder.submit(unit), .ok)
+            }
             for _ in units {
                 guard available.wait(timeout: .now() + 5) == .success else {
                     throw DecodeError.outputTimeout
@@ -98,6 +104,11 @@ final class VideoToolboxPipelineTests: XCTestCase {
         XCTAssertEqual(c.width, 640)
         for frame in frames.withLock({ $0 }) {
             XCTAssertEqual(frame.sessionToken, 42)
+            let timing = try XCTUnwrap(frame.frameTiming)
+            XCTAssertEqual(timing.arrival.hostMs, 2.3)
+            XCTAssertEqual(timing.arrival.assemblyMs, 2)
+            XCTAssertLessThanOrEqual(timing.arrival.callbackNs, timing.submitNs)
+            XCTAssertEqual(timing.outputNs - timing.submitNs, frame.decodeNanoseconds)
             XCTAssertEqual(CVPixelBufferGetPixelFormatType(frame.pixelBuffer), kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange)
             if #available(iOS 17.0, macOS 10.9, *) { XCTAssertEqual(frame.hardwareAccelerated, true) }
             else { XCTAssertNil(frame.hardwareAccelerated) }
@@ -426,6 +437,105 @@ final class VideoToolboxPipelineTests: XCTestCase {
         XCTAssertEqual(presented.withLock { $0 }, [2, 4])
     }
 
+    @MainActor
+    func testStalledMainQueueConfirmsOnlyNewestWithoutWaitingForAnotherTick() async throws {
+        let presenter = simulatedVisiblePresenter()
+        let root = CALayer()
+        root.bounds = CGRect(x: 0, y: 0, width: 320, height: 180)
+        presenter.displayLayer.frame = root.bounds
+        root.addSublayer(presenter.displayLayer)
+        defer { root.sublayers = nil }
+        presenter.beginSession(token: 1)
+        let latest = expectation(description: "latest unpaced submission")
+        let count = TestLockedBox(0)
+        for index in 1...24 {
+            let frame = try makeTestDecodedFrame(sessionToken: 1, generation: 1, pts: Int64(index))
+            XCTAssertTrue(presenter.enqueue(frame, onEnqueued: { _, _ in
+                count.withLock { $0 += 1 }
+            }, onPresented: { _, _ in
+                XCTAssertEqual(index, 24)
+                if index == 24 { latest.fulfill() }
+            }))
+        }
+        XCTAssertEqual(count.withLock { $0 }, 24)
+        let late = try makeTestDecodedFrame(sessionToken: 1, generation: 1, pts: 20)
+        XCTAssertFalse(presenter.enqueue(late, onEnqueued: { _, _ in XCTFail() }, onPresented: { _, _ in XCTFail() }))
+        await fulfillment(of: [latest], timeout: 2)
+        presenter.resetForFormatChange(sessionToken: 1, generation: 2)
+        let reset = try makeTestDecodedFrame(sessionToken: 1, generation: 2, pts: 0)
+        XCTAssertTrue(presenter.enqueue(reset, onEnqueued: { _, _ in }, onPresented: { _, _ in XCTFail() }))
+        presenter.suspendForBackground(sessionToken: 1)
+    }
+
+    @MainActor
+    func testReentrantEnqueueAndStaleResizeCannotReplaceNewerConfirmation() async throws {
+        let presenter = simulatedVisiblePresenter()
+        let root = CALayer()
+        root.bounds = CGRect(x: 0, y: 0, width: 320, height: 180)
+        presenter.displayLayer.frame = root.bounds
+        root.addSublayer(presenter.displayLayer)
+        defer { root.sublayers = nil }
+        let noSession = try makeTestDecodedFrame(sessionToken: 0, generation: 1)
+        XCTAssertFalse(presenter.enqueue(noSession, onEnqueued: { _, _ in XCTFail() }, onPresented: { _, _ in XCTFail() }))
+        presenter.beginSession(token: 1)
+        presenter.setDisplayLinkActive(true)
+        let first = try makeTestDecodedFrame(sessionToken: 1, generation: 1, pts: 1)
+        let newest = try makeTestDecodedFrame(sessionToken: 1, generation: 1, pts: 3)
+        let stale = try makeTestDecodedFrame(sessionToken: 1, generation: 1, pts: 2, width: 640)
+        let confirmed = expectation(description: "reentrant latest frame")
+        XCTAssertTrue(presenter.enqueue(first, onEnqueued: { _, _ in
+            XCTAssertTrue(presenter.enqueue(newest, onEnqueued: { _, _ in }, onPresented: { _, _ in
+                confirmed.fulfill()
+            }))
+        }, onPresented: { _, _ in XCTFail("The older callback must not replace the newer one") }))
+        XCTAssertFalse(presenter.enqueue(stale, onEnqueued: { _, _ in XCTFail() }, onPresented: { _, _ in XCTFail() }))
+        presenter.displayTick()
+        await fulfillment(of: [confirmed], timeout: 2)
+    }
+
+    func testSlowSecondaryScreenKeepsOnlyLatestAndNeedsNewConsentAfterSuspend() throws {
+        let presenter = simulatedVisiblePresenter()
+        let started = DispatchSemaphore(value: 0)
+        let release = DispatchSemaphore(value: 0)
+        let latest = DispatchSemaphore(value: 0)
+        let events = TestLockedBox<[Int64]>([])
+        let output = ExternalVideoOutput(draw: { frame in
+            let value = frame.presentationTimeStamp.value
+            events.withLock { $0.append(value) }
+            if value == 1 {
+                started.signal()
+                XCTAssertEqual(release.wait(timeout: .now() + 3), .success)
+            }
+            if value == 16 { latest.signal() }
+        }, blank: { events.withLock { $0.append(-1) } })
+        func send(_ pts: Int64, token: UInt64 = 1) throws {
+            let frame = try makeTestDecodedFrame(sessionToken: token, generation: 1, pts: pts)
+            XCTAssertTrue(presenter.enqueue(frame, onEnqueued: { _, _ in }, onPresented: { _, _ in }))
+        }
+        XCTAssertFalse(presenter.setExternalOutput(output))
+        presenter.beginSession(token: 1)
+        try send(0)
+        XCTAssertTrue(presenter.setExternalOutput(output))
+        try send(1)
+        XCTAssertEqual(started.wait(timeout: .now() + 2), .success)
+        for index in 2...16 { try send(Int64(index)) }
+        release.signal()
+        XCTAssertEqual(latest.wait(timeout: .now() + 2), .success)
+        XCTAssertEqual(events.withLock { $0 }, [1, 16])
+        presenter.suspendForBackground(sessionToken: 1)
+        XCTAssertFalse(presenter.setExternalOutput(output))
+        presenter.resumeFromBackground(sessionToken: 1)
+        try send(17)
+        presenter.beginSession(token: 2)
+        try send(18, token: 2)
+        XCTAssertEqual(events.withLock { $0 }, [1, 16, -1])
+        XCTAssertTrue(presenter.setExternalOutput(output))
+        presenter.beginSession(token: 3)
+        try send(19, token: 3)
+        presenter.flushAndClear()
+        XCTAssertEqual(events.withLock { $0 }, [1, 16, -1, -1])
+    }
+
     func testStaleGenerationAndStaleSessionFramesAreRejectedByPresenter() throws {
         let presenter = AVSampleBufferDisplayLayerPresenter()
         presenter.beginSession(token: 2)
@@ -517,11 +627,12 @@ final class VideoToolboxPipelineTests: XCTestCase {
 
     // MARK: - Helpers
 
-    private func makeTestDecodedFrame(sessionToken: UInt64, generation: UInt64) throws -> DecodedVideoFrame {
+    private func makeTestDecodedFrame(sessionToken: UInt64, generation: UInt64, pts: Int64 = 16,
+                                      width: Int = 320) throws -> DecodedVideoFrame {
         var pb: CVPixelBuffer?
         let status = CVPixelBufferCreate(
             kCFAllocatorDefault,
-            320,
+            width,
             180,
             kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
             nil,
@@ -531,8 +642,8 @@ final class VideoToolboxPipelineTests: XCTestCase {
         let pixelBuffer = try XCTUnwrap(pb)
         return DecodedVideoFrame(
             pixelBuffer: pixelBuffer,
-            presentationTimeStamp: CMTime(value: 16, timescale: 1000),
-            width: 320,
+            presentationTimeStamp: CMTime(value: pts, timescale: 1000),
+            width: width,
             height: 180,
             sessionToken: sessionToken,
             formatGeneration: generation,

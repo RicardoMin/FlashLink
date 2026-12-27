@@ -397,6 +397,7 @@ static int bridge_dr_submit_decode_unit(PDECODE_UNIT du) {
     unit.colorspace = du->colorspace;
     unit.data = g_decode_buf;
     unit.length = offset;
+    unit.callback_time_ms = LiGetMillis();
 
     int32_t result = cb.video_submit_decode_unit(cb.context, token, &unit);
     pthread_mutex_unlock(&g_decode_buf_mutex);

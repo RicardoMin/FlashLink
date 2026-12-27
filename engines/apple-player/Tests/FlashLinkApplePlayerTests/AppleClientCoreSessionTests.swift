@@ -1215,10 +1215,13 @@ final class AppleClientCoreSessionTests: XCTestCase {
         playback.displayTiming = AppleDisplayTiming(streamFPS: 120, preferredFPS: 120, callbackFPS: 80)
         playback.desktopControls.video.observe(AppleVideoWindow(
             durationMs: 1_250, received: 150, rendered: 100, missing: 0, videoKbps: 20_000,
-            rttMs: 11, poor: false, decodeMs: 225, decoded: 150
+            rttMs: 11, poor: false, decodeMs: 225, decoded: 150,
+            latency: AppleVideoLatency(samples: 96, hostSamples: 82, assemblyMs: 2, queueMs: 0.5,
+                                       decodeMs: 1.5, displayMs: 5, hostMs: 3, estimatedVideoMs: 17.5, clientP95Ms: 12.25)
         ))
         XCTAssertTrue(playback.diagnosticReport.contains("max_hz=120 limit=none preferred_hz=120 callbacks_fps=80"))
         XCTAssertTrue(playback.diagnosticReport.contains("avg_decode_ms=1.50"))
+        XCTAssertTrue(playback.diagnosticReport.contains("client_ms=9.00 client_p95_ms=12.25 estimated_video_ms=17.50"))
         playback.stop()
         await awaitPhase(.idle, on: playback)
         let first = try XCTUnwrap(AppleConnectionDiagnostics.latest(for: recoveryHost.id, defaults: defaults))
@@ -1228,6 +1231,10 @@ final class AppleClientCoreSessionTests: XCTestCase {
         XCTAssertTrue(first.text.contains("last_playback path=ice_direct"))
         XCTAssertTrue(first.text.contains("negotiated=h264 hw=yes launch_fps=60 preferred_hz=120 callbacks_fps=80"))
         XCTAssertTrue(first.text.contains("received_fps=120 presented_fps=80 avg_decode_ms=1.50"))
+        XCTAssertTrue(first.text.contains("latency samples=96 host_samples=82 host_ms=3.00"))
+        XCTAssertEqual(first.lastVideoLatency?.clientMs, 9)
+        XCTAssertEqual(first.lastVideoLatency?.clientP95Ms, 12.25)
+        XCTAssertEqual(first.lastPlaybackStarted, first.started)
         XCTAssertFalse(first.text.contains("previous_stream"))
         for sensitive in ["127.0.0.1", recoveryHost.address, recoveryHost.id, recoveryHost.name, "aes_", "0123456789"] {
             XCTAssertFalse(first.text.contains(sensitive))
@@ -1243,6 +1250,8 @@ final class AppleClientCoreSessionTests: XCTestCase {
         XCTAssertEqual(failed.steps.last?.event, .revoked)
         XCTAssertNil(failed.firstFrameMs)
         XCTAssertTrue(failed.text.contains("previous_stream"))
+        XCTAssertEqual(failed.lastPlaybackStarted, first.lastPlaybackStarted)
+        XCTAssertEqual(failed.lastVideoLatency, first.lastVideoLatency)
         XCTAssertFalse(failed.usedFallback)
         playback.clearDiagnostics(for: recoveryHost.id)
         XCTAssertNil(playback.lastReport)

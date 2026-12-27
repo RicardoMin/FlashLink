@@ -51,6 +51,7 @@ struct AppleStreamReport {
                          "presented_fps=\(window.renderedFPS) missing=\(window.missing) " +
                          "video_kbps=\(window.videoKbps) rtt_ms=\(rtt) avg_decode_ms=\(decode)")
         }
+        if let latency = window?.latency { lines.append(latency.text) }
         lines.append("audio packets=\(audio.decodedPackets) errors=\(audio.decodeErrors) " +
                      "underruns=\(audio.underrunInterruptions) overflow=\(audio.overflowDrops)")
         return lines.joined(separator: "\n")
