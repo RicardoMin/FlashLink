@@ -950,6 +950,14 @@ fn lan_pairing_denial_and_verified_desktop_launch_or_resume() {
                 invoke_attempt(req, attempt, &identity, &modern, Some(&record), &mut vec![])
                     .unwrap();
             assert_eq!(payload["audio_capability"], 2);
+            #[cfg(feature = "apple-wan")]
+            {
+                // SAFETY: the two-byte path literal lives throughout the call.
+                let wrong = unsafe {
+                    fl_client_session_open_link(req, attempt, 2, 1_800, b"ip".as_ptr(), 2)
+                };
+                assert_eq!(wrong, IGNORED);
+            }
             assert_eq!(open_direct(req, attempt, 1_900), ACCEPTED);
             assert_eq!(fl_client_session_event(req, attempt, 2, 1_950, 0), ACCEPTED);
             command["sample"] = modern["audio"].clone();

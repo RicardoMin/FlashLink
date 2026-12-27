@@ -110,7 +110,7 @@ pub(in crate::lan_ffi) fn verify(
     pending.check()?;
     let gs = GameStreamClient::new(
         client,
-        &endpoint.ip().to_string(),
+        endpoint.ip().to_string(),
         endpoint.port(),
         Some(saved.certificate.clone()),
     )

@@ -374,19 +374,17 @@ impl PendingLaunch {
 
     #[cfg(feature = "apple-wan")]
     pub(super) fn matches_path(&self, selected: &str) -> bool {
+        // A prepared LAN address must never be promoted to a public
+        // route by changing the label in the player's open call.
         if self.native.get().is_some() {
             return selected == "ip";
         }
-        self.bridge.get().is_none_or(|bridge| {
-            selected
-                == if bridge.relay {
-                    "personal_turn"
-                } else if bridge.fixed {
-                    "direct_udp"
-                } else {
-                    "ice_direct"
-                }
-        })
+        match self.bridge.get() {
+            Some(bridge) if bridge.relay => selected == "personal_turn",
+            Some(bridge) if bridge.fixed => selected == "direct_udp",
+            Some(_) => selected == "ice_direct",
+            None => selected == "lan",
+        }
     }
 
     // A session may be released or re-prepared during blocking GameStream I/O
