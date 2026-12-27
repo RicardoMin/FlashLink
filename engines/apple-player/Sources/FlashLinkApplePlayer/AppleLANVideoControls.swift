@@ -44,11 +44,19 @@ public final class AppleLANVideoControls: ObservableObject {
     public var ceilingKbps: Int { adaptive.ceiling }
     @Published public private(set) var window: AppleVideoWindow?
     public let cursor = AppleCursorControls()
-    public var automaticCuts: Int { adaptive.cuts }
-    public var automaticRises: Int { adaptive.rises }
-    public var probeReversals: Int { adaptive.reversals }
+    public private(set) var automaticCuts = 0
+    public private(set) var automaticRises = 0
+    public private(set) var probeReversals = 0
+    private(set) var lastWindow: AppleVideoWindow?
 
-    private var adaptive = AppleAdaptiveBitrate(ceiling: 15_000)
+    private var adaptive = AppleAdaptiveBitrate(ceiling: 15_000) {
+        didSet {
+            // Count confirmations across foreground cycles, edits and retries.
+            automaticCuts += max(0, adaptive.cuts - oldValue.cuts)
+            automaticRises += max(0, adaptive.rises - oldValue.rises)
+            probeReversals += max(0, adaptive.reversals - oldValue.reversals)
+        }
+    }
     private var sampleTask: Task<Void, Never>?
     private var save: (@MainActor (AppleVideoPreferences) -> Void)?
     private var applying: AppleVideoPreferences?
@@ -144,8 +152,16 @@ public final class AppleLANVideoControls: ObservableObject {
         }
     }
 
+    func resetStatistics() {
+        automaticCuts = 0
+        automaticRises = 0
+        probeReversals = 0
+        lastWindow = nil
+    }
+
     func observe(_ sample: AppleVideoWindow?) {
         guard send != nil else { return }
+        if let sample { lastWindow = sample }
         window = sample
         guard automaticBitrate, !displayBusy(), !isBusy, !checking else {
             adaptive.resetWindows()

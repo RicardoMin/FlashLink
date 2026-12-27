@@ -32,7 +32,7 @@ private struct HomeFixture: View {
                     AppleDiscoveredHost(id: desktop.id, name: desktop.name, address: "", port: desktop.port)
                 ] : [desktop, notebook],
                 statuses: remoteOnly ? [:] : [desktop.id: .responded, notebook.id: .noResponse],
-                refreshing: false, loading: false, feedback: nil, previous: nil, release: nil, outcome: nil,
+                refreshing: false, loading: false, feedback: nil, previous: nil, report: nil, release: nil, outcome: nil,
                 selection: $selection, picture: $picture, window: .init(width: 2048, height: 1536),
                 computerAudio: $computerAudio, add: { wan = false; connecting = desktop },
                 addWAN: { wan = true; connecting = desktop },

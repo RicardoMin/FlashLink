@@ -96,7 +96,7 @@ private struct ConnectionView: View {
             DeviceHome(
                 hosts: hosts, statuses: statuses, refreshing: check != nil,
                 loading: loading, feedback: feedback ?? refreshError,
-                previous: playback.lastTimeline, release: playback.lastRelease,
+                previous: playback.lastTimeline, report: playback.lastReport, release: playback.lastRelease,
                 outcome: playback.outcome, selection: $selection, picture: picture,
                 window: window, computerAudio: $computerAudio,
                 add: {

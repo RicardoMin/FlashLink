@@ -710,6 +710,13 @@ final class AppleClientCoreSessionTests: XCTestCase {
         playback.stop()
         await awaitPhase(.idle, on: playback)
         XCTAssertFalse(video.isBusy)
+        let report = try XCTUnwrap(playback.lastReport)
+        XCTAssertTrue(report.contains("· lan · recoveries=0"))
+        XCTAssertTrue(report.contains("first_frame_ms="))
+        XCTAssertTrue(report.contains("presented=1"))
+        for sensitive in [recoveryHost.address, recoveryHost.name, recoveryHost.id, "aes_key"] {
+            XCTAssertFalse(report.contains(sensitive))
+        }
     }
 
     @MainActor

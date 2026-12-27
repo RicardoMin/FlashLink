@@ -14,6 +14,7 @@ struct DeviceHome: View {
     let loading: Bool
     let feedback: String?
     let previous: PlayerTimelineSnapshot?
+    let report: String?
     let release: PlayerResourceDiagnostics?
     let outcome: String?
     @Binding var selection: String?
@@ -339,6 +340,7 @@ struct DeviceHome: View {
             if let previous {
                 DisclosureGroup(isExpanded: $expanded) {
                     StreamMetrics(timeline: previous)
+                    if let report { CopyStreamReport { report } }
                     if let release {
                         let clean = release.isCleanlyReleased && release.callbackBridgeStatus.isVerifiedZero
                         Label(clean ? "播放器与回调已释放" : "资源释放未确认",

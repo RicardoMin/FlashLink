@@ -49,13 +49,23 @@ final class AudioPipelineTests: XCTestCase {
         renderer.decodeAndPlay(packet: nil)
         XCTAssertEqual(renderer.diagnostics.decodeErrors, 0)
         XCTAssertEqual(renderer.diagnostics.decodedPackets, 5)
+        for _ in 0..<30 { renderer.decodeAndPlay(packet: packet) }
+        _ = renderer.pullDecodedInterleavedPCMForTesting(frameCount: 12_000)
+        let final = renderer.diagnostics
+        XCTAssertGreaterThan(final.renderedFrames, 960)
+        XCTAssertGreaterThan(final.overflowDrops, 0)
+        XCTAssertEqual(final.underrunInterruptions, 1)
 
         renderer.cleanup()
         renderer.cleanup()
         XCTAssertFalse(renderer.diagnostics.isRunning)
-        XCTAssertEqual(renderer.diagnostics.renderedFrames, 960)
+        XCTAssertEqual(renderer.diagnostics.renderedFrames, final.renderedFrames)
+        XCTAssertEqual(renderer.diagnostics.overflowDrops, final.overflowDrops)
+        XCTAssertEqual(renderer.diagnostics.underrunInterruptions, final.underrunInterruptions)
         XCTAssertTrue(renderer.initialize(config: .stereo48k()))
         XCTAssertEqual(renderer.diagnostics.renderedFrames, 0)
+        XCTAssertEqual(renderer.diagnostics.overflowDrops, 0)
+        XCTAssertEqual(renderer.diagnostics.underrunInterruptions, 0)
         renderer.cleanup()
     }
 

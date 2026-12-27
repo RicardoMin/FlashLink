@@ -15,6 +15,7 @@ public final class AppleLANPlayback: ObservableObject {
     @Published public private(set) var isWAN = false
     @Published public private(set) var isRelay = false
     @Published public private(set) var lastTimeline: PlayerTimelineSnapshot?
+    @Published public private(set) var lastReport: String?
     @Published public private(set) var lastFailure: PlayerFailureCategory?
     @Published public private(set) var timedOut = false
     @Published public private(set) var controlExitWarning: String?
@@ -28,6 +29,16 @@ public final class AppleLANPlayback: ObservableObject {
     /// The core may already be connected during startup. The LAN view must
     /// keep all controls gated until the new desktop has been presented.
     public var desktopReady: Bool { phase == .playing && recovery == nil }
+
+    public var diagnosticReport: String {
+        let video = desktopControls.video
+        return AppleStreamReport(
+            wan: isWAN, relay: isRelay, recoveries: recoveredConnections,
+            timeline: player.currentTimeline ?? lastTimeline, audio: player.audioDiagnostics,
+            window: video.lastWindow, cuts: video.automaticCuts, rises: video.automaticRises,
+            reversals: video.probeReversals
+        ).text
+    }
 
     public let player: AppleStreamPlayer
     public let desktopControls: AppleLANDesktopControls
@@ -231,6 +242,8 @@ public final class AppleLANPlayback: ObservableObject {
             controlExitWarning = nil
             userStopped = false
             lastTimeline = nil
+            lastReport = nil
+            desktopControls.video.resetStatistics()
             lastFailure = nil
             timedOut = false
             lastRelease = nil
@@ -457,6 +470,7 @@ public final class AppleLANPlayback: ObservableObject {
     }
 
     private func finishSession() {
+        if lastTimeline != nil { lastReport = diagnosticReport }
         clearRecovery()
         player.setVideoFeedbackHandler(nil)
         desktopControls.end()

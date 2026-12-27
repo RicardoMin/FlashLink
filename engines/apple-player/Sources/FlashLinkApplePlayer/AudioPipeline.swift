@@ -349,6 +349,8 @@ public final class AVAudioEngineAudioRenderer: AppleAudioRendering, @unchecked S
     private var backgroundSuspended = false
     private var decodedPackets: UInt64 = 0
     private var finalRenderedFrames: UInt64 = 0
+    private var finalUnderruns: UInt64 = 0
+    private var finalOverflowDrops: UInt64 = 0
     private var decodeErrors: UInt64 = 0
     private var systemInterruptions: UInt64 = 0
     private var routeChanges: UInt64 = 0
@@ -410,6 +412,8 @@ public final class AVAudioEngineAudioRenderer: AppleAudioRendering, @unchecked S
             self.ringBuffer = newRing
             self.decodedPackets = 0
             self.finalRenderedFrames = 0
+            self.finalUnderruns = 0
+            self.finalOverflowDrops = 0
             self.decodeErrors = 0
             self.systemInterruptions = 0
             self.routeChanges = 0
@@ -578,8 +582,8 @@ public final class AVAudioEngineAudioRenderer: AppleAudioRendering, @unchecked S
             decodedPackets: decodedPackets,
             renderedFrames: ringBuffer?.renderedFrames ?? finalRenderedFrames,
             decodeErrors: decodeErrors,
-            underrunInterruptions: ringBuffer?.underrunInterruptions ?? 0,
-            overflowDrops: ringBuffer?.overflowDrops ?? 0,
+            underrunInterruptions: ringBuffer?.underrunInterruptions ?? finalUnderruns,
+            overflowDrops: ringBuffer?.overflowDrops ?? finalOverflowDrops,
             systemInterruptions: systemInterruptions,
             routeChanges: routeChanges,
             isMuted: muted,
@@ -821,6 +825,8 @@ public final class AVAudioEngineAudioRenderer: AppleAudioRendering, @unchecked S
         // Keep the final count for the stopped event, including after repeated cleanup.
         if let ringBuffer {
             finalRenderedFrames = ringBuffer.renderedFrames
+            finalUnderruns = ringBuffer.underrunInterruptions
+            finalOverflowDrops = ringBuffer.overflowDrops
             ringBuffer.clear(consumerStopped: true)
         }
         ringBuffer = nil
