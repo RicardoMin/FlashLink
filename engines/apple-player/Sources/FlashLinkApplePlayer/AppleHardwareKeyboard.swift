@@ -6,12 +6,18 @@
 final class AppleHardwareKeyboard {
     private struct HeldKey {
         let code: Int16
+        let owner: UInt64
         let modifier: RemoteKeyModifiers
         var owners: Set<ObjectIdentifier>
         var synthetic: Bool
     }
 
     private let input: AppleInputController
+    var swapCommandAndControl = false {
+        didSet {
+            if oldValue != swapCommandAndControl { reset() }
+        }
+    }
     // Several presses can own one Windows VK (e.g. Return and keypad Enter).
     // Keep insertion order for unwinding a chord on cancellation.
     private var held: [HeldKey] = []
@@ -25,6 +31,20 @@ final class AppleHardwareKeyboard {
         (0xE0...0xE7).contains(usage)
     }
 
+    /// UIKit can deliver a previous modifier's UP after the next shortcut.
+    /// Reconcile the whole pressesBegan batch first. Retire only modifiers
+    /// excluded by its current flags and consume their eventual late UP.
+    func reconcileModifiers(_ flags: RemoteKeyModifiers) {
+        let current = remap(0, flags).1
+        func stale(_ key: HeldKey) -> Bool {
+            !key.modifier.isEmpty && !current.contains(key.modifier)
+        }
+        for key in held where !key.synthetic && stale(key) {
+            for id in key.owners { rejected[id] = [] }
+        }
+        releaseKeys(where: stale)
+    }
+
     /// True means consume this press, including repeats and rejected sends.
     /// The Windows host repeats held keys. Replaying a rejected down could
     /// convert a failed shortcut into a different command.
@@ -35,8 +55,11 @@ final class AppleHardwareKeyboard {
             return false
         }
         // The controller can release everything before UIKit reports focus loss.
-        held.removeAll { !input.isKeyPressed($0.code) }
+        held.removeAll { !input.ownsKey($0.code, owner: $0.owner) }
         if rejected[id] != nil || held.contains(where: { $0.owners.contains(id) }) { return true }
+        // Apply the same mapping to both USB modifier positions and the
+        // aggregate UIKit flags used by keyboards without modifier presses.
+        let (usage, modifiers) = remap(usage, modifiers)
         guard let vk = Self.virtualKey(usage: usage) else { return false }
         let modifier = Self.modifier(usage: usage)
         if !modifier.isEmpty {
@@ -120,27 +143,37 @@ final class AppleHardwareKeyboard {
             held[index].owners.insert(id)
             return true
         }
-        guard !input.isKeyPressed(code) else { return false }
-        input.handleKey(keyCode: code, pressed: true, modifiers: activeModifiers.union(modifier))
-        guard input.isKeyPressed(code) else { return false }
-        held.append(HeldKey(code: code, modifier: modifier, owners: [id], synthetic: synthetic))
+        guard let owner = input.claimKey(code, modifiers: activeModifiers.union(modifier)) else { return false }
+        held.append(HeldKey(code: code, owner: owner, modifier: modifier, owners: [id], synthetic: synthetic))
         return true
     }
 
     private func releaseKeys(where shouldRelease: (HeldKey) -> Bool) {
         for index in held.indices.reversed() where shouldRelease(held[index]) {
             let key = held.remove(at: index)
-            if input.isKeyPressed(key.code) {
-                input.handleKey(keyCode: key.code, pressed: false, modifiers: activeModifiers)
-            }
+            input.releaseKey(key.code, owner: key.owner, modifiers: activeModifiers)
         }
+    }
+
+    private func remap(_ usage: Int, _ flags: RemoteKeyModifiers) -> (Int, RemoteKeyModifiers) {
+        guard swapCommandAndControl else { return (usage, flags) }
+        let mapped: Int
+        switch usage {
+        case 0xE0, 0xE4: mapped = usage + 3 // Left/right Control to Win
+        case 0xE3, 0xE7: mapped = usage - 3 // Left/right Command to Control
+        default: mapped = usage
+        }
+        var result = flags.subtracting([.ctrl, .meta])
+        if flags.contains(.ctrl) { result.insert(.meta) }
+        if flags.contains(.meta) { result.insert(.ctrl) }
+        return (mapped, result)
     }
 
     private static let fallback: [(RemoteKeyModifiers, RemoteVirtualKey)] = [
         (.ctrl, .leftControl), (.shift, .leftShift), (.alt, .leftAlt), (.meta, .leftWin)
     ]
 
-    private static func modifier(usage: Int) -> RemoteKeyModifiers {
+    static func modifier(usage: Int) -> RemoteKeyModifiers {
         switch usage {
         case 0xE0, 0xE4: return .ctrl
         case 0xE1, 0xE5: return .shift

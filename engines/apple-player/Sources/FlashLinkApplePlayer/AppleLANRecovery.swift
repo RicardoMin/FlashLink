@@ -5,7 +5,7 @@ import Foundation
 /// Public UI state intentionally excludes addresses, pairing data and raw errors.
 public struct AppleLANRecoveryProgress: Equatable, Sendable {
     public enum Stage: Equatable, Sendable {
-        case waiting, preparing, waitingForFrame, noRetryScheduled
+        case waiting, waitingForNetwork, preparing, waitingForFrame, noRetryScheduled
     }
 
     public let attempt: Int
@@ -48,19 +48,24 @@ struct LANRecoveryPlan {
         attempt = Int(snapshot.retryCount) + 1
     }
 
-    func progress(at now: Int64) -> AppleLANRecoveryProgress {
+    func progress(at now: Int64, offline: Bool = false) -> AppleLANRecoveryProgress {
         let remaining = max(0, deadlineMs - now)
+        var visibleStage = stage
+        if stage == .waiting {
+            if retryAtMs == nil { visibleStage = .noRetryScheduled }
+            else if offline { visibleStage = .waitingForNetwork }
+        }
         return AppleLANRecoveryProgress(
-            attempt: attempt, stage: stage == .waiting && retryAtMs == nil ? .noRetryScheduled : stage,
+            attempt: attempt, stage: visibleStage,
             remainingSeconds: Int((remaining + 999) / 1000)
         )
     }
 
-    func nextWakeMs(at now: Int64) -> Int64 {
+    func nextWakeMs(at now: Int64, offline: Bool = false) -> Int64 {
         let remaining = deadlineMs - now
         guard remaining > 0 else { return 0 }
         let nextSecond = (remaining - 1) % 1000 + 1
-        guard stage == .waiting, let retryAtMs else { return nextSecond }
+        guard !offline, stage == .waiting, let retryAtMs else { return nextSecond }
         return min(nextSecond, max(0, retryAtMs - now))
     }
 }

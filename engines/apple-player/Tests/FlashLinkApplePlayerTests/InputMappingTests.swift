@@ -139,8 +139,10 @@ final class InputMappingTests: XCTestCase {
         @discardableResult
         func sendMultiControllerEvent(controllerNumber: Int16, activeGamepadMask: Int16, state: RemoteGamepadState) -> Int32 {
             lock.lock()
+            defer { lock.unlock() }
+            guard !queueFull else { return FL_INPUT_QUEUE_FULL }
             events.append(.gamepad(controller: controllerNumber, mask: activeGamepadMask, state: state))
-            lock.unlock()
+            if state.isNeutral { releaseAccepted.signal() }
             return 0
         }
 
@@ -821,6 +823,105 @@ extension InputMappingTests {
             .key(code: a, pressed: true, mods: []), .key(code: a, pressed: false, mods: [])
         ])
         XCTAssertFalse(input.hasHeldInputs)
+    }
+
+    @MainActor
+    func testHeldHardwareAtRebindOnlyRearmsAfterIndividualRelease() async {
+        let sink = MockInputForwarder()
+        let input = AppleInputController(forwarder: sink)
+        input.setInputEnabled(true)
+        let pad = AppleGamepad(input: input)
+        let held = RemoteGamepadState(buttonFlags: 0x1000, leftTrigger: 125, leftStickX: 100)
+        pad.configure(mode: .off, physicalHeld: held)
+        pad.physical(RemoteGamepadState(buttonFlags: 0x3000, leftTrigger: 240, rightTrigger: 50,
+                                        leftStickY: 4_000, rightStickX: 300))
+        XCTAssertEqual(sink.snapshot(), [
+            .gamepad(controller: 0, mask: 1, state: .neutral),
+            .gamepad(controller: 0, mask: 1, state: .init(buttonFlags: 0x2000, rightTrigger: 50, rightStickX: 300))
+        ])
+        pad.physical(.neutral)
+        pad.physical(held)
+        XCTAssertEqual(sink.snapshot().last, .gamepad(controller: 0, mask: 1, state: held))
+        pad.suspend()
+        pad.configure(mode: .off, physicalHeld: held)
+        pad.physical(held)
+        XCTAssertFalse(input.hasHeldInputs)
+        pad.disconnect()
+        XCTAssertEqual(sink.snapshot().last, .gamepad(controller: 0, mask: 0, state: .neutral))
+    }
+
+    @MainActor
+    func testReconnectedGamepadSendsANewNeutralWithoutReassertingOldTouches() async {
+        let sink = MockInputForwarder()
+        let input = AppleInputController(forwarder: sink)
+        input.setInputEnabled(true)
+        let pad = AppleGamepad(input: input)
+        pad.setMode(.gamepad)
+        pad.button(.y, pressed: true)
+        pad.physical(.init(buttonFlags: 0x1000))
+        input.setInputEnabled(false)
+        sink.clear()
+        input.setInputEnabled(true)
+        pad.setMode(.gamepad)
+        pad.physical(.init(buttonFlags: 0x1000))
+        XCTAssertEqual(sink.snapshot(), [.gamepad(controller: 0, mask: 1, state: .neutral)])
+        pad.physical(.neutral)
+        pad.button(.x, pressed: true)
+        XCTAssertEqual(sink.snapshot().last, .gamepad(controller: 0, mask: 1, state: .init(buttonFlags: 0x4000)))
+        pad.disconnect()
+    }
+
+    @MainActor
+    func testUnplugDuringFocusLossRetiresTheLastAnnouncedSlot() async {
+        let sink = MockInputForwarder()
+        let input = AppleInputController(forwarder: sink)
+        input.setInputEnabled(true)
+        let pad = AppleGamepad(input: input)
+        pad.configure(mode: .off, physicalHeld: .neutral)
+        pad.physical(.init(buttonFlags: 0x1000))
+        input.releaseAllInputs()
+        pad.suspend()
+        sink.clear()
+        pad.configure(mode: .off, physicalHeld: nil)
+        pad.disconnect()
+        XCTAssertEqual(sink.snapshot(), [.gamepad(controller: 0, mask: 0, state: .neutral)])
+    }
+
+    @MainActor
+    func testPendingNeutralIsReplacedByDetachWhenQueueIsFull() async throws {
+        let sink = MockInputForwarder()
+        let input = AppleInputController(forwarder: sink)
+        input.setInputEnabled(true)
+        let pad = AppleGamepad(input: input)
+        pad.physical(.init(buttonFlags: 0x1000))
+        sink.clear()
+        sink.setQueueFull(true)
+        pad.suspend()
+        pad.disconnect()
+        sink.setQueueFull(false)
+        for _ in 0..<200 where sink.snapshot().isEmpty { try await Task.sleep(nanoseconds: 1_000_000) }
+        XCTAssertFalse(input.hasHeldInputs)
+        XCTAssertEqual(sink.snapshot(), [.gamepad(controller: 0, mask: 0, state: .neutral)])
+    }
+
+    @MainActor
+    func testLostPartialReleaseRetriesOnlyNeutralEvenIfNoMoreEventsArrive() async throws {
+        let sink = MockInputForwarder()
+        let input = AppleInputController(forwarder: sink)
+        input.setInputEnabled(true)
+        let pad = AppleGamepad(input: input)
+        pad.physical(.init(buttonFlags: 0x3000))
+        sink.clear()
+        sink.setQueueFull(true)
+        pad.physical(.init(buttonFlags: 0x5000))
+        XCTAssertTrue(input.hasHeldInputs, "The neutral packet is still pending")
+        sink.setQueueFull(false)
+        for _ in 0..<200 where sink.snapshot().isEmpty { try await Task.sleep(nanoseconds: 1_000_000) }
+        XCTAssertEqual(sink.snapshot(), [.gamepad(controller: 0, mask: 1, state: .neutral)])
+        XCTAssertFalse(input.hasHeldInputs)
+        pad.physical(.init(buttonFlags: 0x5000, rightTrigger: 128))
+        XCTAssertEqual(sink.snapshot().last, .gamepad(controller: 0, mask: 1, state: .init(rightTrigger: 128)))
+        pad.disconnect()
     }
 
     @MainActor

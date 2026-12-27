@@ -421,6 +421,17 @@ int32_t fl_client_lan_launch(
 );
 void fl_client_lan_cancel(int64_t request, int64_t attempt);
 
+/* Non-blocking observation of the active Apple WAN player, never a retry
+ * decision. No sample for LAN, stale generations, teardown or a busy tunnel.
+ * Only network loss and timeout are recoverable. Consult session_event and
+ * wait for session_finished before starting any other attempt. */
+#define FL_CLIENT_WAN_NO_SAMPLE 0
+#define FL_CLIENT_WAN_READY 1
+#define FL_CLIENT_WAN_DIRECT_WITH_RELAY 2
+#define FL_CLIENT_WAN_LOST (-1)
+#define FL_CLIENT_WAN_ENDED (-2)
+int32_t fl_client_wan_playback_state(int64_t request, int64_t attempt);
+
 /* Offline validation of a per-host network JSON object, max 65536 bytes.
  * mode: direct | auto | relay, profile?: pinned signaling JSON string,
  * address, username, password: TURN/UDP strings. Never log these inputs.

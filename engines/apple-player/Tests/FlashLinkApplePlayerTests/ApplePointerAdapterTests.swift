@@ -71,7 +71,7 @@ final class ApplePointerAdapterTests: XCTestCase {
     func testHoverAndSecondaryDragReleaseAcrossBlackBar() {
         let (pointer, input, sink) = makePointer()
         pointer.hover(at: CGPoint(x: 0, y: 50))
-        pointer.begin(first, button: .right, at: center)
+        pointer.begin(first, buttons: [.right], at: center)
         pointer.hover(at: CGPoint(x: 10, y: 60))
         pointer.move(first, to: CGPoint(x: 200, y: 150))
         pointer.end(first, at: CGPoint(x: 200, y: 170))
@@ -87,12 +87,12 @@ final class ApplePointerAdapterTests: XCTestCase {
         let (pointer, _, sink) = makePointer()
         let bar = CGPoint(x: 90, y: 40)
         pointer.hover(at: bar)
-        pointer.begin(first, button: .left, at: bar)
+        pointer.begin(first, buttons: [.left], at: bar)
         pointer.move(first, to: center)
         pointer.end(first, at: center)
         pointer.beginScroll(at: bar)
         pointer.scroll(by: CGPoint(x: 0, y: 3), discrete: true, configuration: .init())
-        pointer.begin(second, button: nil, at: center)
+        pointer.begin(second, buttons: [], at: center)
         pointer.end(second, at: center)
         XCTAssertTrue(sink.events.isEmpty)
     }
@@ -100,7 +100,7 @@ final class ApplePointerAdapterTests: XCTestCase {
     func testZoomedDragClampsToVisiblePartOfDesktop() {
         let (pointer, input, sink) = makePointer()
         _ = input.coordinateMapper.updateZoomTransform(.init(scale: 2, translation: CGPoint(x: -100, y: -50)))
-        pointer.begin(first, button: .left, at: .zero)
+        pointer.begin(first, buttons: [.left], at: .zero)
         pointer.move(first, to: CGPoint(x: -70, y: 100))
         pointer.end(first, at: CGPoint(x: 310, y: 280))
         XCTAssertEqual(sink.events, [
@@ -111,17 +111,17 @@ final class ApplePointerAdapterTests: XCTestCase {
 
     func testCancelReleasesOnceAndStaleUpCannotEndNextDrag() {
         let (pointer, input, sink) = makePointer()
-        pointer.begin(first, button: .left, at: center)
+        pointer.begin(first, buttons: [.left], at: center)
         pointer.cancel()
         input.releaseAllInputs()
-        pointer.begin(second, button: .left, at: center)
+        pointer.begin(second, buttons: [.left], at: center)
         pointer.move(first, to: CGPoint(x: 30, y: 60))
         pointer.end(first, at: center)
         XCTAssertTrue(input.hasHeldInputs)
         input.setInputEnabled(false)
         pointer.cancel()
         pointer.hover(at: center)
-        pointer.begin(first, button: .right, at: center)
+        pointer.begin(first, buttons: [.right], at: center)
         XCTAssertFalse(pointer.isTracking)
         XCTAssertFalse(input.hasHeldInputs)
         let once: [Event] = [.position(100, 50), .button(.left, true), .button(.left, false)]
@@ -131,19 +131,85 @@ final class ApplePointerAdapterTests: XCTestCase {
     func testRejectedPressAndExistingGestureDoNotSendExtraUp() {
         let (pointer, input, sink) = makePointer()
         sink.rejectDown = true
-        pointer.begin(first, button: .left, at: center)
+        pointer.begin(first, buttons: [.left], at: center)
         pointer.move(first, to: center)
         pointer.end(first, at: center)
         XCTAssertFalse(input.hasHeldInputs)
         sink.rejectDown = false
         input.handleMouseButton(.left, pressed: true)
-        pointer.begin(second, button: .left, at: center)
+        pointer.begin(second, buttons: [.left], at: center)
         pointer.cancel()
         XCTAssertTrue(input.hasHeldInputs)
         input.releaseAllInputs()
         XCTAssertEqual(sink.events, [
             .position(100, 50), .button(.left, true), .button(.left, true), .button(.left, false)
         ])
+    }
+
+    func testUIKitMaskOrderAndIndependentReleasesForChordsAndExtraButtons() {
+        XCTAssertEqual(ApplePointerAdapter.buttons(mask: 1), [.left])
+        XCTAssertEqual(ApplePointerAdapter.buttons(mask: 2), [.right])
+        XCTAssertEqual(ApplePointerAdapter.buttons(mask: 4), [.middle])
+        XCTAssertEqual(ApplePointerAdapter.buttons(mask: 8 | 16 | 32), [.x1, .x2])
+        let (pointer, input, sink) = makePointer()
+        pointer.begin(first, buttons: [.left], at: center)
+        pointer.move(first, to: center, buttons: [.left, .right])
+        pointer.move(first, to: center, buttons: [.left, .right])
+        pointer.move(first, to: center, buttons: [.right, .middle, .x2])
+        XCTAssertFalse(input.isMouseButtonPressed(.left))
+        XCTAssertTrue(input.isMouseButtonPressed(.right))
+        pointer.cancel()
+        pointer.end(first, at: center)
+        XCTAssertFalse(input.hasHeldInputs)
+        XCTAssertEqual(sink.events.filter { if case .button = $0 { return true }; return false }, [
+            .button(.left, true), .button(.right, true), .button(.left, false),
+            .button(.middle, true), .button(.x2, true),
+            .button(.x2, false), .button(.middle, false), .button(.right, false)
+        ])
+    }
+
+    func testNewDragCanBeginAfterResetEvenIfUIKitNeverEndedOldContact() {
+        let (pointer, input, _) = makePointer()
+        pointer.begin(first, buttons: [.left], at: center)
+        input.releaseAllInputs()
+        XCTAssertFalse(pointer.isTracking)
+        pointer.begin(second, buttons: [.left], at: center)
+        pointer.end(first, at: center)
+        XCTAssertTrue(input.isMouseButtonPressed(.left))
+        pointer.end(second, at: center)
+        XCTAssertFalse(input.hasHeldInputs)
+    }
+
+    func testRejectedSecondaryDownCannotReplayOnDragOrEmitUnmatchedUp() {
+        let (pointer, input, sink) = makePointer()
+        pointer.begin(first, buttons: [.left], at: center)
+        sink.rejectDown = true
+        pointer.move(first, to: center, buttons: [.left, .right])
+        sink.rejectDown = false
+        pointer.move(first, to: center, buttons: [.left, .right])
+        XCTAssertFalse(input.isMouseButtonPressed(.right))
+        pointer.cancel()
+        XCTAssertEqual(sink.events.filter { if case .button = $0 { return true }; return false }, [
+            .button(.left, true), .button(.right, true), .button(.left, false)
+        ])
+    }
+
+    func testStaleScrollAndDragAfterFocusResetCannotMoveOrReleaseReplacementInput() {
+        let (pointer, input, sink) = makePointer()
+        pointer.beginScroll(at: center)
+        input.releaseAllInputs()
+        pointer.scroll(by: CGPoint(x: 0, y: 12), discrete: true, configuration: .init())
+        XCTAssertEqual(sink.events, [.position(100, 50)])
+        pointer.begin(first, buttons: [.left], at: center)
+        input.setInputEnabled(false)
+        input.setInputEnabled(true)
+        input.handleMouseButton(.left, pressed: true)
+        let before = sink.events
+        pointer.move(first, to: center, buttons: [.left, .middle])
+        pointer.end(first, at: center)
+        XCTAssertEqual(before, sink.events)
+        XCTAssertTrue(input.isMouseButtonPressed(.left))
+        input.releaseAllInputs()
     }
 
     func testDiscreteWheelAndFractionalTrackpadScrollStopOnCancel() {

@@ -33,6 +33,28 @@ pub(super) struct Open {
     pub backup: bool,
 }
 
+impl Open {
+    pub(super) fn playback_state(&self) -> i32 {
+        playback_state(self.tunnel.playback_state(), !self.relay && self.backup)
+    }
+}
+
+pub(super) fn transport_lost(error: TunnelError) -> bool {
+    matches!(error, TunnelError::Network | TunnelError::Timeout)
+}
+
+// Match Android FlashLinkReconnect.tunnelStatus. Setup errors such as
+// ICE silence have separate rules before admission, never during playback.
+fn playback_state(sample: Option<Result<(), TunnelError>>, direct_with_backup: bool) -> i32 {
+    match sample {
+        None => 0,
+        Some(Ok(())) if direct_with_backup => 2,
+        Some(Ok(())) => 1,
+        Some(Err(error)) if transport_lost(error) => -1,
+        Some(Err(_)) => -2,
+    }
+}
+
 pub(super) struct PairOpen {
     pub bridge: Open,
     pub id: String,

@@ -193,6 +193,74 @@ final class AppleHardwareKeyboardTests: XCTestCase {
     }
 
     @MainActor
+    func testNewShortcutDropsLateModifierBeforeNextKeyButRespectsRealChords() async {
+        let (keys, input, sink) = keyboard()
+        keys.press(id: first, usage: 0xE3)
+        keys.press(id: second, usage: 0x19, modifiers: .meta)
+        keys.release(id: second)
+        keys.reconcileModifiers(.ctrl)
+        keys.press(id: third, usage: 0xE0)
+        keys.press(id: fourth, usage: 0x1B, modifiers: .ctrl)
+        keys.release(id: fourth)
+        XCTAssertTrue(keys.release(id: first))
+        keys.reconcileModifiers([.ctrl, .meta])
+        keys.press(id: first, usage: 0xE3, modifiers: [.ctrl, .meta])
+        keys.press(id: second, usage: 0x4F, modifiers: [.ctrl, .meta])
+        keys.reset()
+        XCTAssertEqual(sink.events, [
+            .down(0x5B, .meta), .down(0x56, .meta), .up(0x56, .meta), .up(0x5B, []),
+            .down(0xA2, .ctrl), .down(0x58, .ctrl), .up(0x58, .ctrl),
+            .down(0x5B, [.ctrl, .meta]), .down(0x27, [.ctrl, .meta]), .up(0x27, [.ctrl, .meta]),
+            .up(0x5B, .ctrl), .up(0xA2, [])
+        ])
+        XCTAssertFalse(input.hasHeldInputs)
+    }
+
+    @MainActor
+    func testCommandControlSwapPreservesSideFlagsAndUnwindsOldMapping() async {
+        let (keys, input, sink) = keyboard()
+        keys.press(id: first, usage: 0xE3)
+        keys.swapCommandAndControl = true
+        XCTAssertFalse(input.hasHeldInputs)
+        keys.press(id: second, usage: 0xE7)
+        keys.press(id: third, usage: 0x06, modifiers: .meta)
+        keys.release(id: first)
+        keys.release(id: third)
+        keys.release(id: second)
+        keys.press(id: fourth, usage: 0xE4)
+        keys.release(id: fourth)
+        keys.press(id: first, usage: 0x19, modifiers: [.meta, .shift])
+        keys.release(id: first)
+        XCTAssertEqual(sink.events, [
+            .down(0x5B, .meta), .up(0x5B, []),
+            .down(0xA3, .ctrl), .down(0x43, .ctrl), .up(0x43, .ctrl), .up(0xA3, []),
+            .down(0x5C, .meta), .up(0x5C, []),
+            .down(0xA2, .ctrl), .down(0xA0, [.ctrl, .shift]), .down(0x56, [.ctrl, .shift]),
+            .up(0x56, [.ctrl, .shift]), .up(0xA0, .ctrl), .up(0xA2, [])
+        ])
+        XCTAssertFalse(input.hasHeldInputs)
+    }
+
+    @MainActor
+    func testLateHardwareUpAndDisconnectCannotReleaseReclaimedVirtualKeys() async throws {
+        let (keys, input, sink) = keyboard()
+        keys.press(id: first, usage: 0xE0)
+        keys.press(id: second, usage: 0x2B, modifiers: .ctrl)
+        input.releaseAllInputs()
+        let tab = RemoteVirtualKey.tab.moonlightKeyCode
+        let ctrl = RemoteVirtualKey.leftControl.moonlightKeyCode
+        let ctrlOwner = try XCTUnwrap(input.claimKey(ctrl, modifiers: .ctrl))
+        let tabOwner = try XCTUnwrap(input.claimKey(tab, modifiers: .ctrl))
+        let before = sink.events
+        keys.release(id: second)
+        keys.reset()
+        XCTAssertEqual(before, sink.events)
+        XCTAssertTrue(input.ownsKey(ctrl, owner: ctrlOwner))
+        XCTAssertTrue(input.ownsKey(tab, owner: tabOwner))
+        input.releaseAllInputs()
+    }
+
+    @MainActor
     func testRejectedShortcutReleasesOnlySyntheticModifiersAndNeverReplays() async {
         let (keys, input, sink) = keyboard()
         sink.rejectDown = 0x43

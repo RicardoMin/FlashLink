@@ -65,6 +65,9 @@ public final class AppleLANVideoControls: ObservableObject {
     private var remaining: [(AppleVideoSetting, UInt32)] = []
     private var checks: [Int] = []
     private var refreshAfterEdit = false
+    private var relayHealth = AppleRelayHealth()
+    private var maySwitchRoute: @MainActor () -> Bool = { false }
+    private var switchRoute: @MainActor () -> Bool = { false }
     private var displayBusy: @MainActor () -> Bool = { false }
     var now: @MainActor () -> Int = { Int(DispatchTime.now().uptimeNanoseconds / 1_000_000) }
 
@@ -120,6 +123,9 @@ public final class AppleLANVideoControls: ObservableObject {
         applying = nil
         remaining.removeAll()
         displayBusy = { false }
+        relayHealth = AppleRelayHealth()
+        maySwitchRoute = { false }
+        switchRoute = { false }
         refreshAfterEdit = false
         send = nil
         host = nil
@@ -140,11 +146,15 @@ public final class AppleLANVideoControls: ObservableObject {
     func monitor(profile: AppleVideoProfile, automatic: Bool, fitDisplay: Bool = false,
                  sample: @escaping @MainActor () async -> AppleVideoWindow?,
                  busy: @escaping @MainActor () -> Bool,
+                 maySwitchRoute: @escaping @MainActor () -> Bool = { false },
+                 switchRoute: @escaping @MainActor () -> Bool = { false },
                  save: @escaping Save) {
         guard send != nil, sampleTask == nil else { return }
         self.save = save
         preferred = AppleVideoPreferences(profile: profile, fitDisplay: fitDisplay, automaticBitrate: automatic)
         displayBusy = busy
+        self.maySwitchRoute = maySwitchRoute
+        self.switchRoute = switchRoute
         automaticBitrate = automatic
         adaptive = AppleAdaptiveBitrate(ceiling: profile.bitrateKbps)
         if automatic { issue(.bitrate, .query) }
@@ -174,11 +184,16 @@ public final class AppleLANVideoControls: ObservableObject {
         // and the RTT floor, then publish the latest window on dismissal.
         if editorVisible { editorWindow = sample }
         else { window = sample }
+        let time = now()
+        let fps = values[.frameRate].map(Int.init) ?? profile.fps
+        let adjusting = edit?.automatic == true
+        let eligible = !visible && !displayBusy() && !checking && (!isBusy || adjusting) && maySwitchRoute()
+        if relayHealth.shouldSwitch(at: time, window: sample, fps: fps, eligible: eligible,
+                                    adjusting: adjusting), switchRoute() { return }
         guard automaticBitrate, !editorVisible, !displayBusy(), !isBusy, !checking else {
             adaptive.resetWindows(observingRTT: sample?.rttMs)
             return
         }
-        let time = now()
         if let first = checks.first, time >= first {
             checks.removeAll { $0 <= time }
             adaptive.resetWindows(observingRTT: sample?.rttMs)
@@ -189,7 +204,6 @@ public final class AppleLANVideoControls: ObservableObject {
             adaptive.resetWindows(observingRTT: sample?.rttMs)
             return
         }
-        let fps = values[.frameRate].map(Int.init) ?? profile.fps
         guard let next = adaptive.sample(sample, fps: fps, now: time) else { return }
         edit = Edit(kind: .bitrate, requested: UInt32(next), previous: current,
                     restoring: false, automatic: true)
@@ -199,6 +213,7 @@ public final class AppleLANVideoControls: ObservableObject {
     func displayChanged() {
         guard send != nil else { return }
         cursor.refresh()
+        relayHealth.reset()
         remaining.removeAll()
         adaptive.resetWindows()
         checks = []
@@ -337,6 +352,7 @@ public final class AppleLANVideoControls: ObservableObject {
     public func setPanelVisible(_ shown: Bool) {
         guard send != nil, shown != visible else { return }
         visible = shown
+        relayHealth.reset()
         if !shown { setEditorVisible(false) }
         if shown {
             if isBusy {
@@ -560,6 +576,7 @@ public final class AppleLANVideoControls: ObservableObject {
         resizeTimer?.cancel()
         resizeTimer = nil
         let automatic = edit?.automatic == true
+        if automatic { relayHealth.automaticResult(at: now()) }
         edit = nil
         if !automatic { notice = message }
         if applying != nil {

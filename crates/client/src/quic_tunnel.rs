@@ -471,10 +471,16 @@ impl QuicTunnel {
     }
 
     pub fn close_reason(&self) -> Option<TunnelError> {
+        self.playback_state()?.err()
+    }
+
+    // Take one snapshot. A contended lock or an incomplete handshake is
+    // neither a healthy direct route nor permission to retry.
+    pub(crate) fn playback_state(&self) -> Option<Result<(), TunnelError>> {
         let phase = self.phase.try_lock().ok()?;
         match &*phase {
-            Phase::Ready(bridge, _) => bridge.close_reason(),
-            Phase::Ended => Some(TunnelError::Closed),
+            Phase::Ready(bridge, _) => Some(bridge.close_reason().map_or(Ok(()), Err)),
+            Phase::Ended => Some(Err(TunnelError::Closed)),
             _ => None,
         }
     }

@@ -680,6 +680,7 @@ final class InterruptionAndReleaseStressTests: XCTestCase {
 
     private func encodeRealH264AnnexB(width: Int, height: Int, count: Int, basePtsMs: UInt32) -> [EncodedVideoUnit] {
         final class Box {
+            let lock = NSLock()
             var units: [EncodedVideoUnit] = []
             var frameNumber: Int32 = 1
             var nextPtsMs: UInt32 = 0
@@ -751,6 +752,8 @@ final class InterruptionAndReleaseStressTests: XCTestCase {
                 offset += len
             }
 
+            box.lock.lock()
+            defer { box.lock.unlock() }
             box.units.append(EncodedVideoUnit(
                 frameNumber: box.frameNumber,
                 isKeyFrame: isKeyFrame,
@@ -818,6 +821,6 @@ final class InterruptionAndReleaseStressTests: XCTestCase {
 
         VTCompressionSessionCompleteFrames(comp, untilPresentationTimeStamp: .invalid)
         VTCompressionSessionInvalidate(comp)
-        return box.units
+        return box.lock.withLock { box.units }
     }
 }

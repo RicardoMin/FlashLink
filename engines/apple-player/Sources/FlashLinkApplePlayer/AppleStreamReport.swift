@@ -14,6 +14,9 @@ struct AppleStreamReport {
     let cuts: Int
     let rises: Int
     let reversals: Int
+    var keyframeRequests = 0
+    var degradedHandoffs = 0
+    var lastRecoveryMs: Int64? = nil
 
     var text: String {
         let route = relay ? "relay" : (wan ? "direct" : "lan")
@@ -21,6 +24,9 @@ struct AppleStreamReport {
             "FlashLink Apple · \(route) · recoveries=\(recoveries)",
             "adaptive cuts=\(cuts) rises=\(rises) reversals=\(reversals)"
         ]
+        let elapsed = lastRecoveryMs.map(String.init) ?? "-"
+        lines.append("recovery keyframe_requests=\(keyframeRequests) " +
+                     "degraded_handoffs=\(degradedHandoffs) last_recovery_ms=\(elapsed)")
         if let timeline {
             let ms = timeline.firstFramePresentElapsedMs.map { String(format: "%.1f", $0) } ?? "-"
             lines.append("first_frame_ms=\(ms) decoded=\(timeline.decodedFrames) " +

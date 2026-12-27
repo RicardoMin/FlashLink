@@ -2,6 +2,7 @@
 
 import FlashLinkApplePlayer
 import Foundation
+import Network
 import SwiftUI
 import UniformTypeIdentifiers
 
@@ -39,7 +40,9 @@ struct StreamView: View {
     @AppStorage("flashlink.mobile.directCursor") private var directCursor = true
     @AppStorage("flashlink.mobile.trackpadSensitivityTenths") private var speed = 10
     @AppStorage("flashlink.mobile.hardwareKeyboard") private var forwardHardwareKeyboard = true
+    @AppStorage("flashlink.mobile.swapCommandControl") private var swapCommandAndControl = false
     @State private var controlsOpen = false
+    @State private var refreshRequested: Date?
     @AppStorage("flashlink.mobile.streamHUD") private var showHUD = false
     @AppStorage("flashlink.mobile.orb.opacity") private var idleOpacity = 0.46
     @AppStorage("flashlink.mobile.overlay.haptics") private var overlayHaptics = true
@@ -77,7 +80,8 @@ struct StreamView: View {
                 configuration: AppleStreamHostingConfiguration(
                     prefersLandscapeOnPhone: true, respectSafeAreaForVideo: true,
                     gestureConfiguration: MobileGestureConfiguration(trackpadSensitivity: CGFloat(speedTenths) / 10),
-                    forwardHardwareKeyboard: forwardHardwareKeyboard
+                    forwardHardwareKeyboard: forwardHardwareKeyboard,
+                    swapCommandAndControl: swapCommandAndControl
                 ),
                 interactionMode: $mode,
                 isKeyboardPresented: $keyboardVisible,
@@ -94,7 +98,8 @@ struct StreamView: View {
                       playback.phase != .stopping && playback.phase != .idle && playback.phase != .suspended {
                 // Keep covering the old desktop through reconnect and first-frame wait.
                 StreamRecoveryView(stage: recovery.stage, attempt: recovery.attempt,
-                                   remainingSeconds: recovery.remainingSeconds) {
+                                   remainingSeconds: recovery.remainingSeconds,
+                                   switchingToRelay: playback.lastFailure == .directPathDegraded) {
                     playback.stop()
                 }
                 .transition(.identity)
@@ -155,6 +160,21 @@ struct StreamView: View {
         .onChange(of: mode) { _ in updateCursor() }
         .onChange(of: directCursor) { _ in updateCursor() }
         .onDisappear { pad.disconnect() }
+        .task(id: playback.isWAN) {
+            guard playback.isWAN else { return }
+            let monitor = NWPathMonitor()
+            let updates = AsyncStream<Bool>(bufferingPolicy: .bufferingNewest(1)) { continuation in
+                monitor.pathUpdateHandler = { path in
+                    continuation.yield(path.status == .unsatisfied)
+                }
+                monitor.start(queue: DispatchQueue(label: "FlashLink.Stream.NetworkPath"))
+            }
+            defer { monitor.cancel() }
+            for await unavailable in updates {
+                guard !Task.isCancelled else { break }
+                playback.setNetworkUnavailable(unavailable)
+            }
+        }
         .onChange(of: keyboardVisible) { shown in
             if shown { pcKeyboard = false }
         }
@@ -469,6 +489,14 @@ struct StreamView: View {
                 }
             }
             Toggle("外接键盘控制电脑", isOn: $forwardHardwareKeyboard)
+            if forwardHardwareKeyboard {
+                Toggle("交换 ⌘ 和 Control", isOn: $swapCommandAndControl)
+                    .accessibilityHint("将外接键盘的 Command 发送为 Ctrl，Control 发送为 Windows 键")
+                if swapCommandAndControl {
+                    Text("⌘C、⌘V 对应电脑的复制和粘贴。Control 对应 Win 键。系统保留的快捷键仍由本机处理。")
+                        .font(.footnote).foregroundStyle(.secondary)
+                }
+            }
             Toggle("虚拟按键触感", isOn: $overlayHaptics)
             Toggle("顶部显示帧率和网络延迟", isOn: $showHUD)
             Divider()
@@ -508,6 +536,17 @@ struct StreamView: View {
         let audio = playback.player.audioDiagnostics
         return VStack(spacing: 8) {
             CopyStreamReport { playback.diagnosticReport }
+            let sent = refreshRequested.map { Date().timeIntervalSince($0) < 2 } ?? false
+            Button {
+                if playback.refreshVideo() { refreshRequested = Date() }
+            } label: {
+                Label(sent ? "已请求关键帧" : "刷新画面", systemImage: sent ? "checkmark" : "arrow.clockwise")
+                    .frame(maxWidth: .infinity, minHeight: 36)
+            }
+            .buttonStyle(.bordered)
+            .disabled(sent || video.resizing || desktop.switchingDisplay != nil || desktop.changingPrivacy)
+            .accessibilityHint("画面卡住时，向电脑请求新的完整画面")
+            LabeledContent("本次自动重连", value: "\(playback.recoveredConnections) 次")
             LabeledContent("连接方式", value: playback.isWAN
                            ? (playback.isRelay ? "个人中继 · QUIC" : "跨网直连 · QUIC") : "局域网")
             if let window = video.window {

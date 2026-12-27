@@ -24,9 +24,10 @@ struct GameControllerBridge: UIViewRepresentable {
     final class Receiver: UIView {
         private let pad: AppleGamepad
         private weak var bound: GCExtendedGamepad?
-        private var mode = ApplePadMode.off
+        private var mode: ApplePadMode?
         private var enabled = false
         private var deadZone = 0.14
+        private var boundDeadZone: Double?
         private var generation = 0
 
         init(pad: AppleGamepad) {
@@ -78,23 +79,27 @@ struct GameControllerBridge: UIViewRepresentable {
         }
 
         @objc private func bind() {
+            guard let mode else { return }
             guard hasFocus else { stop(); return }
-            pad.setMode(mode)
             let profile = enabled ? GCController.controllers().compactMap(\.extendedGamepad).first : nil
             guard let profile else {
                 generation &+= 1
                 bound?.valueChangedHandler = nil
                 bound = nil
-                pad.physical(nil)
+                pad.configure(mode: mode, physicalHeld: nil)
                 return
             }
-            guard profile !== bound else { return }
+            if profile === bound && boundDeadZone == deadZone {
+                pad.setMode(mode)
+                return
+            }
             generation &+= 1
             let ticket = generation
             let threshold = deadZone
             bound?.valueChangedHandler = nil
             bound = profile
-            pad.physical(.neutral)
+            boundDeadZone = threshold
+            pad.configure(mode: mode, physicalHeld: Self.read(profile, deadZone: threshold))
             profile.valueChangedHandler = { [weak self] profile, _ in
                 let state = Self.read(profile, deadZone: threshold)
                 DispatchQueue.main.async { [weak self] in

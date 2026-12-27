@@ -8,46 +8,78 @@ import Foundation
 final class ApplePointerAdapter {
     private let input: AppleInputController
     private var contact: ObjectIdentifier?
-    private var heldButton: RemoteMouseButton?
-    private var scrolling = false
+    private var epoch: UInt64?
+    private var buttons: Set<RemoteMouseButton> = []
+    private var held: [RemoteMouseButton] = []
+    private var scrollEpoch: UInt64?
     private var remainder: CGPoint = .zero
 
     init(input: AppleInputController) {
         self.input = input
     }
 
-    var isTracking: Bool { contact != nil }
+    var isTracking: Bool { contact != nil && epoch == input.inputEpoch }
 
     func hover(at point: CGPoint) {
         guard !isTracking, point.x.isFinite, point.y.isFinite else { return }
         input.handlePointerMoved(to: point, clampToVideoBounds: false)
     }
 
-    func begin(_ id: ObjectIdentifier, button: RemoteMouseButton?, at point: CGPoint) {
-        guard !isTracking, input.isInputEnabled else { return }
-        endScroll()
-        // Remember even a rejected press until UP. Entering the image from a
-        // black bar must never manufacture a new click or an unpaired release.
-        contact = id
-        guard let button, point.x.isFinite, point.y.isFinite,
-              !input.isMouseButtonPressed(button) else { return }
-        input.handleMouseButton(button, pressed: true, at: point)
-        if input.isMouseButtonPressed(button) { heldButton = button }
+    // UIEvent.ButtonMask is one-based: primary, secondary, then buttons 3...5.
+    // The wire format uses a different order for right and middle.
+    static func buttons(mask: Int) -> Set<RemoteMouseButton> {
+        let order: [RemoteMouseButton] = [.left, .right, .middle, .x1, .x2]
+        return Set(order.enumerated().compactMap { mask & (1 << $0.offset) == 0 ? nil : $0.element })
     }
 
-    func move(_ id: ObjectIdentifier, to point: CGPoint) {
-        guard contact == id, let button = heldButton, input.isMouseButtonPressed(button),
-              let point = visiblePoint(point) else { return }
-        input.handlePointerMoved(to: point)
+    func begin(_ id: ObjectIdentifier, buttons next: Set<RemoteMouseButton>, at point: CGPoint) {
+        guard !isTracking, let epoch = input.inputEpoch else { return }
+        cancel()
+        contact = id
+        self.epoch = epoch
+        // Even a rejected initial press owns this contact until UP. Dragging
+        // out of a black bar must not acquire new buttons over the image.
+        input.performIfCurrent(epoch) {
+            update(next, at: point)
+        }
+    }
+
+    func move(_ id: ObjectIdentifier, to point: CGPoint, buttons next: Set<RemoteMouseButton>? = nil) {
+        guard contact == id, !held.isEmpty, let point = visiblePoint(point) else { return }
+        input.performIfCurrent(epoch) {
+            if let next, next != buttons { update(next, at: point) }
+            else { input.handlePointerMoved(to: point) }
+        }
+    }
+
+    private func update(_ next: Set<RemoteMouseButton>, at point: CGPoint) {
+        for button in held.reversed() where !next.contains(button) {
+            input.handleMouseButton(button, pressed: false, at: visiblePoint(point))
+        }
+        held.removeAll { !next.contains($0) }
+        // Record rejected buttons in the mask too. Repeats cannot replay a
+        // queue-full DOWN or release a button owned by a different gesture.
+        let pressed = next.subtracting(buttons)
+        buttons = next
+        guard point.x.isFinite, point.y.isFinite else { return }
+        for button in RemoteMouseButton.allCases where pressed.contains(button) {
+            guard !input.isMouseButtonPressed(button) else { continue }
+            input.handleMouseButton(button, pressed: true, at: point)
+            if input.isMouseButtonPressed(button) { held.append(button) }
+        }
     }
 
     func end(_ id: ObjectIdentifier, at point: CGPoint?) {
         guard contact == id else { return }
+        input.performIfCurrent(epoch) {
+            for button in held.reversed() {
+                input.handleMouseButton(button, pressed: false, at: point.flatMap(visiblePoint))
+            }
+        }
         contact = nil
-        let button = heldButton
-        heldButton = nil
-        guard let button, input.isMouseButtonPressed(button) else { return }
-        input.handleMouseButton(button, pressed: false, at: point.flatMap(visiblePoint))
+        epoch = nil
+        buttons.removeAll()
+        held.removeAll()
     }
 
     func cancel() {
@@ -71,17 +103,22 @@ final class ApplePointerAdapter {
         endScroll()
         guard !isTracking, point.x.isFinite, point.y.isFinite else { return }
         // The pointer can already be stationary when the stream becomes active.
-        scrolling = input.handlePointerMoved(to: point, clampToVideoBounds: false) != nil
+        guard let epoch = input.inputEpoch else { return }
+        input.performIfCurrent(epoch) {
+            if input.handlePointerMoved(to: point, clampToVideoBounds: false) != nil { scrollEpoch = epoch }
+        }
     }
 
     func scroll(by delta: CGPoint, discrete: Bool, configuration: MobileGestureConfiguration) {
-        guard scrolling, input.isInputEnabled else { endScroll(); return }
+        guard let scrollEpoch, scrollEpoch == input.inputEpoch else { endScroll(); return }
         let scale = configuration.scrollUnitsPerPoint * (configuration.naturalScrolling ? 1 : -1)
         guard delta.x.isFinite, delta.y.isFinite, scale.isFinite else { return }
         // Positive Windows wheel units move up vertically and right horizontally.
         let vertical = Self.wheelUnits(delta.y * scale, discrete: discrete, remainder: &remainder.y)
         let horizontal = Self.wheelUnits(-delta.x * scale, discrete: discrete, remainder: &remainder.x)
-        input.handleScroll(vertical: vertical, horizontal: horizontal)
+        input.performIfCurrent(scrollEpoch) {
+            input.handleScroll(vertical: vertical, horizontal: horizontal)
+        }
     }
 
     private static func wheelUnits(_ value: CGFloat, discrete: Bool, remainder: inout CGFloat) -> Int16 {
@@ -94,7 +131,7 @@ final class ApplePointerAdapter {
     }
 
     func endScroll() {
-        scrolling = false
+        scrollEpoch = nil
         remainder = .zero
     }
 }

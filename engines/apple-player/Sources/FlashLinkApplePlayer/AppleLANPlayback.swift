@@ -36,7 +36,8 @@ public final class AppleLANPlayback: ObservableObject {
             wan: isWAN, relay: isRelay, recoveries: recoveredConnections,
             timeline: player.currentTimeline ?? lastTimeline, audio: player.audioDiagnostics,
             window: video.lastWindow, cuts: video.automaticCuts, rises: video.automaticRises,
-            reversals: video.probeReversals
+            reversals: video.probeReversals, keyframeRequests: keyframeRequests,
+            degradedHandoffs: degradedHandoffs, lastRecoveryMs: lastRecoveryMs
         ).text
     }
 
@@ -59,6 +60,16 @@ public final class AppleLANPlayback: ObservableObject {
     private var recoveryPlan: LANRecoveryPlan?
     private var recoveryTimer: Task<Void, Never>?
     private var userStopped = false
+    private let pathState: @MainActor (Int64, Int64) -> AppleWANPlaybackState
+    private var healthTask: Task<Void, Never>?
+    private var videoRecovery = AppleVideoRecovery()
+    private var networkUnavailable = false
+    private var keyframeRequests = 0
+    private var degradedHandoffs = 0
+    private var lastRecoveryMs: Int64?
+    private var recoveryStartedMs: Int64?
+    private var playingSinceMs: Int64?
+    private var lastRefreshMs: Int64?
     private var nowMs: Int64 { Int64(clock.nowNanoseconds() / 1_000_000) }
 
     public convenience init(player: AppleStreamPlayer, clock: MonotonicClock = SystemMonotonicClock()) {
@@ -75,7 +86,10 @@ public final class AppleLANPlayback: ObservableObject {
     }
 
     init(player: AppleStreamPlayer, clock: MonotonicClock,
-         controls: AppleLANDesktopControls? = nil, prepare: @escaping LANPrepare) {
+         controls: AppleLANDesktopControls? = nil,
+         pathState: @escaping @MainActor (Int64, Int64) -> AppleWANPlaybackState = AppleWANPlaybackState.read,
+         prepare: @escaping LANPrepare) {
+        self.pathState = pathState
         // A stand-in prepare function must never opt in to real paired host I/O.
         desktopControls = controls ?? AppleLANDesktopControls { _, _ in .legacy }
         self.prepare = prepare
@@ -249,9 +263,14 @@ public final class AppleLANPlayback: ObservableObject {
             lastRelease = nil
             recoveryError = nil
             recoveredConnections = 0
+            keyframeRequests = 0
+            degradedHandoffs = 0
+            lastRecoveryMs = nil
+            recoveryStartedMs = nil
         }
         pendingResumes = 0
         phase = .connecting
+        startHealthChecks()
         if recoveryPlan == nil {
             armFrameTimeout()
         } else {
@@ -269,7 +288,9 @@ public final class AppleLANPlayback: ObservableObject {
         desktopControls.video.monitor(
             profile: target.settings.video, automatic: target.automaticBitrate, fitDisplay: target.fitDisplay,
             sample: { [weak player] in await player?.sampleVideo() },
-            busy: { [weak desktopControls] in desktopControls?.videoBlocked ?? true }
+            busy: { [weak desktopControls] in desktopControls?.videoBlocked ?? true },
+            maySwitchRoute: { [weak self] in self?.maySwitchToRelay == true },
+            switchRoute: { [weak self] in self?.switchToRelay() == true }
         ) { [weak self] active, next in
             self?.target?.settings.video = active.profile
             self?.target?.automaticBitrate = active.automaticBitrate
@@ -283,6 +304,7 @@ public final class AppleLANPlayback: ObservableObject {
         guard !userStopped, !desktopControls.isLeaving else { return }
         guard desktopReady, let request = session?.requestId, target != nil else { stop(); return }
         userStopped = true
+        stopHealthChecks()
         let attempt = generation
         player.cancelVideoSettings()
         player.handleFocusLost()
@@ -301,6 +323,7 @@ public final class AppleLANPlayback: ObservableObject {
         preparation?.cancel()
         guard let session else { return }
         userStopped = true
+        stopHealthChecks()
         desktopControls.suspend()
         recoveryTimer?.cancel()
         waitTask?.cancel()
@@ -323,6 +346,7 @@ public final class AppleLANPlayback: ObservableObject {
     /// A frame cannot be confirmed on an inactive scene.
     public func enterInactive() {
         isInactive = true
+        stopHealthChecks()
         player.cancelVideoSettings()
         if desktopControls.isLeaving { stop(); return }
         desktopControls.suspend()
@@ -351,6 +375,7 @@ public final class AppleLANPlayback: ObservableObject {
             updateRecovery()
             guard phase != .stopping, phase != .idle, phase != .recovering else { return }
         }
+        if wasInactive { startHealthChecks() }
         if wasInactive && !wasBackground && [.connecting, .waitingForFrame, .resuming].contains(phase) {
             armFrameTimeout()
         }
@@ -380,6 +405,7 @@ public final class AppleLANPlayback: ObservableObject {
         guard !isInBackground, pendingResumes == 0, phase != .stopping else { return }
         waitTask?.cancel()
         phase = .playing
+        playingSinceMs = nowMs
         activateDesktopControls()
         let presented = firstFrameHandler
         firstFrameHandler = nil
@@ -405,6 +431,8 @@ public final class AppleLANPlayback: ObservableObject {
             if phase == .connecting { phase = .waitingForFrame }
         case .routeCommitted:
             if recoveryPlan != nil {
+                lastRecoveryMs = recoveryStartedMs.map { max(0, nowMs - $0) }
+                recoveryStartedMs = nil
                 clearRecovery()
                 recoveredConnections += 1
                 lastFailure = nil
@@ -414,11 +442,13 @@ public final class AppleLANPlayback: ObservableObject {
             }
             showFrame()
         case .playerFailureRecorded:
+            stopHealthChecks()
             desktopControls.suspend()
             waitTask?.cancel()
             recoveryTimer?.cancel()
             phase = .stopping
         case .recoveryExpiredInPlayer:
+            stopHealthChecks()
             desktopControls.suspend()
             recoveryError = Self.expiredMessage
             recoveryTimer?.cancel()
@@ -426,6 +456,7 @@ public final class AppleLANPlayback: ObservableObject {
             phase = .stopping
         case let .attemptFinished(attempt, action, reason, snapshot):
             guard attempt == generation, let session else { return }
+            stopHealthChecks()
             desktopControls.suspend()
             waitTask?.cancel()
             waitTask = nil
@@ -470,6 +501,8 @@ public final class AppleLANPlayback: ObservableObject {
     }
 
     private func finishSession() {
+        stopHealthChecks()
+        networkUnavailable = false
         if lastTimeline != nil { lastReport = diagnosticReport }
         clearRecovery()
         player.setVideoFeedbackHandler(nil)
@@ -496,6 +529,7 @@ extension AppleLANPlayback {
         guard target != nil, !userStopped, let plan = LANRecoveryPlan(action: action, snapshot: snapshot) else {
             return false
         }
+        if recoveryStartedMs == nil { recoveryStartedMs = nowMs }
         recoveryPlan = plan
         phase = .recovering
         updateRecovery()
@@ -508,14 +542,16 @@ extension AppleLANPlayback {
         recoveryTimer?.cancel()
         guard let session, let plan = recoveryPlan, !userStopped, phase != .stopping else { return }
         let now = nowMs
-        let progress = plan.progress(at: now)
+        // A default Internet path says nothing about reachability of a LAN peer.
+        let offline = isWAN && networkUnavailable
+        let progress = plan.progress(at: now, offline: offline)
         if recovery != progress { recovery = progress }
         guard !isInactive, !isInBackground else { return }
         if now >= plan.deadlineMs {
             expireRecovery(session, stage: plan.stage)
             return
         }
-        let delay = plan.nextWakeMs(at: now)
+        let delay = plan.nextWakeMs(at: now, offline: offline)
         if delay == 0 {
             beginRetry(session)
             return
@@ -633,5 +669,125 @@ extension AppleLANPlayback {
         if scheduleRecovery(action, session.snapshot(attempt: generation)) { return }
         recoveryError = action == .expired ? Self.expiredMessage : failure.errorDescription
         finishSession()
+    }
+}
+
+// MARK: - Foreground transport and presentation health
+
+extension AppleLANPlayback {
+    /// An unsatisfied default path can defer the next WAN dial. It cannot end
+    /// a working session, arm a retry, or extend the Rust recovery deadline.
+    public func setNetworkUnavailable(_ unavailable: Bool) {
+        guard isWAN, networkUnavailable != unavailable else { return }
+        networkUnavailable = unavailable
+        if recoveryPlan?.stage == .waiting { updateRecovery() }
+    }
+
+    private func stopHealthChecks() {
+        healthTask?.cancel()
+        healthTask = nil
+        videoRecovery = AppleVideoRecovery()
+        playingSinceMs = nil
+        lastRefreshMs = nil
+    }
+
+    private func startHealthChecks() {
+        stopHealthChecks()
+        guard let session, !isInactive, !isInBackground, !userStopped else { return }
+        let request = session.requestId
+        let attempt = generation
+        if desktopReady { playingSinceMs = nowMs }
+        healthTask = Task { [weak self] in
+            while !Task.isCancelled {
+                do { try await Task.sleep(nanoseconds: 500_000_000) } catch { return }
+                guard !Task.isCancelled, let self, self.session?.requestId == request,
+                      self.generation == attempt else { return }
+                self.checkPlaybackHealth()
+            }
+        }
+    }
+
+    private var activePlayerID: UInt64? {
+        guard !isInactive, !isInBackground, !userStopped, !desktopControls.isLeaving,
+              [.connecting, .waitingForFrame, .playing, .resuming].contains(phase),
+              let bound = adapter.boundAttempt, session?.requestId == bound.requestId,
+              generation == bound.attempt else { return nil }
+        return bound.playerAttemptId
+    }
+
+    func checkPlaybackHealth() {
+        guard let id = activePlayerID, let session else { return }
+        if isWAN {
+            switch pathState(session.requestId, generation) {
+            case .lost:
+                interrupt(id, .wanTransportLost, "远程连接已中断。")
+                return
+            case .ended:
+                interrupt(id, .wanChannelEnded, "远程通道已关闭。")
+                return
+            case .unknown, .ready, .directWithRelay: break
+            }
+        }
+        guard phase != .connecting, let timeline = player.currentTimeline, timeline.attemptId == id,
+              timeline.connectionEstablishedAtNs != nil, !desktopControls.videoBlocked,
+              !desktopControls.video.resizing else {
+            videoRecovery = AppleVideoRecovery()
+            return
+        }
+        if videoRecovery.needsKeyframe(at: nowMs, presented: timeline.presentedFrames,
+                                       received: timeline.receivedVideoUnits, waitingForFrame: !desktopReady) {
+            requestRefresh(timeline)
+        }
+    }
+
+    /// Also available from diagnostics if the user can see a frozen desktop
+    /// but no packets are arriving to distinguish it from an idle one.
+    @discardableResult
+    public func refreshVideo() -> Bool {
+        guard desktopReady, let id = activePlayerID, let timeline = player.currentTimeline,
+              timeline.attemptId == id, !desktopControls.videoBlocked, !desktopControls.video.resizing else {
+            return false
+        }
+        return requestRefresh(timeline)
+    }
+
+    @discardableResult
+    private func requestRefresh(_ timeline: PlayerTimelineSnapshot) -> Bool {
+        let now = nowMs
+        guard lastRefreshMs.map({ now - $0 >= 2_000 }) ?? true,
+              player.requestVideoRefresh(attempt: timeline.attemptId, presented: timeline.presentedFrames) else {
+            return false
+        }
+        lastRefreshMs = now
+        keyframeRequests += 1
+        return true
+    }
+
+    private var maySwitchToRelay: Bool {
+        guard isWAN, !isRelay, target?.forceRelay == true, !networkUnavailable,
+              let since = playingSinceMs, nowMs - since >= 15_000, desktopReady,
+              desktopControls.privacy == .off, desktopControls.warning == nil,
+              desktopControls.hasHeartbeat, !desktopControls.videoBlocked, activePlayerID != nil else { return false }
+        return true
+    }
+
+    private func switchToRelay() -> Bool {
+        guard maySwitchToRelay, let session, let id = activePlayerID,
+              pathState(session.requestId, generation) == .directWithRelay,
+              interrupt(id, .directPathDegraded, "直连持续丢帧，正在切换个人中继。") else { return false }
+        degradedHandoffs += 1
+        return true
+    }
+
+    @discardableResult
+    private func interrupt(_ id: UInt64, _ category: PlayerFailureCategory, _ message: String) -> Bool {
+        let failure = PlayerFailure(category: category, message: message)
+        guard player.interruptPlayback(attempt: id, failure: failure) else { return false }
+        // Session ownership stays with the adapter until the old player drains.
+        stopHealthChecks()
+        desktopControls.suspend()
+        waitTask?.cancel()
+        phase = .stopping
+        return true
     }
 }

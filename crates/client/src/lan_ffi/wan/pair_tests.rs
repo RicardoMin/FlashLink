@@ -18,6 +18,35 @@ const STUN: &str = "stun:127.0.0.1:1";
 const BASE: u16 = 52637;
 static BRIDGES: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
+#[test]
+fn only_confirmed_transport_loss_can_recover_an_admitted_player() {
+    use TunnelError::*;
+    for backup in [false, true] {
+        assert_eq!(playback_state(None, backup), 0);
+        assert_eq!(
+            playback_state(Some(Ok(())), backup),
+            if backup { 2 } else { 1 }
+        );
+        for error in [Network, Timeout] {
+            assert_eq!(playback_state(Some(Err(error)), backup), -1);
+        }
+        for error in [
+            Identity,
+            Revoked,
+            Binding,
+            Protocol,
+            Local,
+            Cancelled,
+            Closed,
+            Unknown,
+            IceNoResponse,
+            NoResponse,
+        ] {
+            assert_eq!(playback_state(Some(Err(error)), backup), -2);
+        }
+    }
+}
+
 fn devices() -> &'static (ClientIdentity, ClientIdentity) {
     static DEVICES: OnceLock<(ClientIdentity, ClientIdentity)> = OnceLock::new();
     let generate =
@@ -283,6 +312,7 @@ async fn exercise_pair(turn: Option<&Turn<'_>>) {
     assert_eq!(pair.certificate, host.cert_der());
     assert_eq!(pair.name, "书房电脑");
     assert_eq!(pair.bridge.relay, turn.is_some());
+    assert_eq!(pair.bridge.playback_state(), 1);
     assert!(!pair.bridge.backup);
     assert_eq!(pair.bridge.tunnel.video_packet_size(), None);
     timeout(Duration::from_secs(5), async {
@@ -542,7 +572,9 @@ async fn exercise_handoff(ip: Ipv4Addr, server: PinnedServer, settings: Settings
     .unwrap();
     assert!(opened.relay && !opened.backup);
     assert!(opened.tunnel.stats().contains("path=personal_turn"));
+    assert_eq!(opened.playback_state(), 1);
     let bridge = task.await.unwrap().await.unwrap();
     opened.tunnel.close();
+    assert_eq!(opened.playback_state(), -2);
     bridge.shutdown().await;
 }

@@ -332,7 +332,20 @@ impl PendingLaunch {
     pub(super) fn channel_result(&self) -> Result<(), Failure> {
         if let Some(bridge) = self.bridge.get() {
             if let Some(error) = bridge.tunnel.close_reason() {
-                return Err(crate::quic_tunnel::failure_from_tunnel(error, bridge.relay));
+                let cause = crate::quic_tunnel::failure_from_tunnel(error, bridge.relay);
+                // A localhost reset can beat the WAN watcher. After a verified
+                // launch only an actual transport loss may authorize recovery.
+                // Preserve the more precise identity and revocation failures.
+                if self.peer.get().is_some()
+                    && !wan::transport_lost(error)
+                    && !matches!(
+                        cause,
+                        Failure::Identity | Failure::Revoked | Failure::Protocol(_)
+                    )
+                {
+                    return Err(Failure::Protocol("tunnel ended".into()));
+                }
+                return Err(cause);
             }
         }
         Ok(())
@@ -376,6 +389,40 @@ impl Drop for PendingLaunch {
                 .name("flashlink-close".into())
                 .spawn(move || drop(bridge));
         }
+    }
+}
+
+/// Read only the already admitted, paired transport. Do not retain the
+/// launch across callbacks or contend with a retiring seat on the UI thread.
+#[no_mangle]
+pub extern "C" fn fl_client_wan_playback_state(request: i64, attempt: i64) -> i32 {
+    #[cfg(feature = "apple-wan")]
+    {
+        use session::Phase::{Playing, Starting, WaitingForFrame};
+        let Ok(client) = CLIENT.try_lock() else {
+            return 0;
+        };
+        let Some(seat) = client.active.as_ref().filter(|s| s.id == request) else {
+            return 0;
+        };
+        if u64::try_from(attempt) != Ok(seat.session.id().generation())
+            || !matches!(
+                seat.session.phase(),
+                SessionPhase::Player(Starting | WaitingForFrame | Playing)
+            )
+        {
+            return 0;
+        }
+        seat.lan
+            .as_ref()
+            .filter(|p| p.attempt == attempt && p.peer.get().is_some())
+            .and_then(|p| p.bridge.get())
+            .map_or(0, wan::Open::playback_state)
+    }
+    #[cfg(not(feature = "apple-wan"))]
+    {
+        let _ = (request, attempt);
+        0
     }
 }
 

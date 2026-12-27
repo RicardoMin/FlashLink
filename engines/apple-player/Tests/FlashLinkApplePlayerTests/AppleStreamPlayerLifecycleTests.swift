@@ -105,7 +105,9 @@ final class AppleStreamPlayerLifecycleTests: XCTestCase {
             lock.unlock()
         }
 
-        func requestIdrFrame() {}
+        private var refreshes = 0
+        var refreshCount: Int { lock.withLock { refreshes } }
+        func requestIdrFrame() { lock.withLock { refreshes += 1 } }
         func stageName(for stage: Int32) -> String { "stage_\(stage)" }
     }
 
@@ -386,6 +388,45 @@ final class AppleStreamPlayerLifecycleTests: XCTestCase {
         XCTAssertTrue(bridge.callbackBridgeStatus.isVerifiedZero)
     }
 
+    func testQueuedKeyframeRequestsRecheckPresentationAndFocusAfterStartReturns() throws {
+        let backend = MockStreamingBackend()
+        let decoder = MockDecoder()
+        let player = AppleStreamPlayer(backend: backend, decoder: decoder, presenter: MockPresenter(),
+                                       sessionGate: ProcessStreamingSessionGate())
+        let firstFrame = DispatchSemaphore(value: 0)
+        let finishStart = DispatchSemaphore(value: 0)
+        let drained = DispatchSemaphore(value: 0)
+        backend.startHandler = { token, params, cb in
+            _ = cb.onVideoSetup(token, params.codec.limelightFormatMask, params.width, params.height, params.fps)
+            cb.onConnectionStarted(token)
+            let video = decoder.lock.withLock { decoder.callbacks }
+            video?.onFrameDecoded(Self.makeDecodedFrame(sessionToken: token))
+            firstFrame.signal()
+            XCTAssertEqual(finishStart.wait(timeout: .now() + 4), .success)
+            return 0
+        }
+        // A live settings read is a fence on the same serial queue as IDR.
+        player.setVideoFeedbackHandler { _ in }
+        backend.onSetting = { _, _, _, _ in drained.signal(); return false }
+        try player.start(with: makeParams(attemptId: 303))
+        defer { player.stopAndWait() }
+        XCTAssertEqual(firstFrame.wait(timeout: .now() + 2), .success)
+        XCTAssertFalse(player.requestVideoRefresh(attempt: 302, presented: 1))
+        XCTAssertTrue(player.requestVideoRefresh(attempt: 303, presented: 1))
+        player.cancelVideoSettings()
+        XCTAssertTrue(player.requestVideoRefresh(attempt: 303, presented: 1))
+        let token = backend.lock.withLock { backend.lastToken }
+        let video = decoder.lock.withLock { decoder.callbacks }
+        video?.onFrameDecoded(Self.makeDecodedFrame(sessionToken: token))
+        XCTAssertFalse(player.requestVideoRefresh(attempt: 303, presented: 1))
+        XCTAssertTrue(player.requestVideoRefresh(attempt: 303, presented: 2))
+        XCTAssertTrue(player.sendVideoSetting(.bitrate, id: 1, value: 0))
+        XCTAssertEqual(backend.refreshCount, 0)
+        finishStart.signal()
+        XCTAssertEqual(drained.wait(timeout: .now() + 2), .success)
+        XCTAssertEqual(backend.refreshCount, 1)
+    }
+
     func testLiveVideoRequestsSerializeWithStartAndStopAndDropQueuedWork() throws {
         let backend = MockStreamingBackend()
         let decoder = MockDecoder()
@@ -583,6 +624,8 @@ final class AppleStreamPlayerLifecycleTests: XCTestCase {
         XCTAssertEqual(enteredStart.wait(timeout: .now() + 2), .success)
 
         player.stop()
+        let loss = PlayerFailure(category: .wanTransportLost, message: "late WAN poll")
+        XCTAssertFalse(player.interruptPlayback(attempt: 1, failure: loss))
         XCTAssertEqual(backend.interruptCalls, 1)
         XCTAssertEqual(backend.stopCalls, 0)
         XCTAssertFalse(player.isAcceptingInput)

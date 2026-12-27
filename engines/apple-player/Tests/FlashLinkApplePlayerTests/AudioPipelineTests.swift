@@ -166,7 +166,8 @@ final class AudioPipelineTests: XCTestCase {
                         guard let raw else { return }
                         let b = Unmanaged<WriteBarrier>.fromOpaque(raw).takeUnretainedValue()
                         b.writerEntered.signal()
-                        b.allowWriterFinish.wait()
+                        // Fail a blocking regression without hanging the entire test worker.
+                        XCTAssertEqual(b.allowWriterFinish.wait(timeout: .now() + 3), .success)
                     },
                     hookContext: ctx
                 )
@@ -179,9 +180,7 @@ final class AudioPipelineTests: XCTestCase {
         // Perform a planar CoreAudio AudioBufferList pull while the writer is paused mid-write.
         var leftOut = [Float](repeating: 0, count: 240)
         var rightOut = [Float](repeating: 0, count: 240)
-        let startNs = DispatchTime.now().uptimeNanoseconds
-
-        leftOut.withUnsafeMutableBufferPointer { lPtr in
+        let elapsedNs = leftOut.withUnsafeMutableBufferPointer { lPtr in
             rightOut.withUnsafeMutableBufferPointer { rPtr in
                 let abl = AudioBufferList.allocate(maximumBuffers: 2)
                 defer { free(abl.unsafeMutablePointer) }
@@ -195,11 +194,15 @@ final class AudioPipelineTests: XCTestCase {
                     mDataByteSize: UInt32(240 * MemoryLayout<Float>.size),
                     mData: UnsafeMutableRawPointer(rPtr.baseAddress)
                 )
+                // CoreAudio supplies a ready buffer list. Charge only the render pull
+                // against the quantum, excluding test allocations and deallocation.
+                let startNs = DispatchTime.now().uptimeNanoseconds
                 buffer.read(into: abl.unsafeMutablePointer, frameCount: 240)
+                return DispatchTime.now().uptimeNanoseconds &- startNs
             }
         }
 
-        let elapsedMs = Double(DispatchTime.now().uptimeNanoseconds &- startNs) / 1_000_000.0
+        let elapsedMs = Double(elapsedNs) / 1_000_000.0
         XCTAssertLessThan(elapsedMs, 5.0, "Real-time audio read blocked for \(elapsedMs) ms while writer was paused")
         XCTAssertEqual(leftOut[0], 0.3, accuracy: 0.0001)
         XCTAssertEqual(rightOut[239], 0.3, accuracy: 0.0001)
