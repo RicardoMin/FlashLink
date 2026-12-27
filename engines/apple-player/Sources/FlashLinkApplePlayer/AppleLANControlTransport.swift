@@ -12,6 +12,14 @@ struct LANControlTarget: Equatable, Sendable {
 enum LANControlAction: Equatable, Sendable {
     case heartbeat, query, on, off, leaveRestore, leaveLock, list, select(String)
     case desktop, virtual(AppleVideoSize)
+    case audio(LANAudioPhase, AppleAudioSample)
+    case shortcut(ShortcutRequest)
+    case cover(CoverTags)
+
+    var isCover: Bool {
+        if case .cover = self { return true }
+        return false
+    }
 }
 
 /// Windows primary desktop pixels, independent of the encoded frame size.
@@ -43,6 +51,9 @@ enum LANControlReply: Equatable, Sendable {
     case displays(current: String?, items: [AppleLANDisplay])
     case privateDisplay, legacy
     case desktop(AppleLANDesktop)
+    case audioInUse
+    case shortcut(ShortcutReply)
+    case cover(CoverReply)
 }
 
 enum AppleLANControlTransport {
@@ -95,7 +106,7 @@ enum AppleLANControlTransport {
                         try token.check()
                         let pair = try store().credentials(id: target.host.id, pairing: false)
                         try token.check()
-                        var output = Data(count: capacity)
+                        var output = Data(count: action.isCover ? CoverReply.capacity : capacity)
                         let size = invoke(target, input, pair, token, &output)
                         try token.check()
                         guard size > 0 else { throw LANFailure.from(size) }
@@ -126,16 +137,35 @@ enum AppleLANControlTransport {
             let display_id: String?
             let width: Int?
             let height: Int?
+            var sample: AppleAudioSample?
+            var capture: ShortcutRequest?
+            var known: CoverTags?
         }
 
         let host = target.host
-        guard target.request > 0, target.attempt > 0, LANKeychain.validHint(host, allowWANOnly: true) else {
+        let home = action.isCover && target.request == 0 && target.attempt == 0
+        guard home || (target.request > 0 && target.attempt > 0),
+              LANKeychain.validHint(host, allowWANOnly: !home) else {
             throw LANFailure.invalid
         }
         let verb: String
         var displayID: String?
         var size: AppleVideoSize?
+        var sample: AppleAudioSample?
+        var capture: ShortcutRequest?
+        var known: CoverTags?
         switch action {
+        case let .audio(phase, report):
+            verb = phase.rawValue
+            sample = report
+        case .shortcut(let request):
+            guard request.isValid else { throw LANFailure.invalid }
+            verb = "shortcut"
+            capture = request
+        case .cover(let tags):
+            guard tags.isValid else { throw LANFailure.invalid }
+            verb = "cover"
+            known = tags
         case .heartbeat: verb = "heartbeat"
         case .query: verb = "query"
         case .on: verb = "on"
@@ -155,7 +185,8 @@ enum AppleLANControlTransport {
         }
         return try JSONEncoder().encode(Request(id: host.id, address: host.address, port: host.port,
                                                 action: verb, display_id: displayID,
-                                                width: size?.width, height: size?.height))
+                                                width: size?.width, height: size?.height,
+                                                sample: sample, capture: capture, known: known))
     }
 
     private static func validText(_ text: String) -> Bool {
@@ -173,11 +204,20 @@ enum AppleLANControlTransport {
             let current: String?
             let displays: [AppleLANDisplay]?
             let desktop: AppleLANDesktop?
+            let vk: UInt8?
+            let modifiers: UInt8?
         }
 
+        if case .cover(let known) = action { return .cover(try CoverReply(data, known: known)) }
         guard data.count <= capacity, let response = try? JSONDecoder().decode(Response.self, from: data) else {
             throw LANFailure.protocolError
         }
+        if case .shortcut = action, response.status != "legacy" {
+            guard response.desktop == nil, response.displays == nil, response.reason == nil, response.current == nil
+            else { throw LANFailure.protocolError }
+            return .shortcut(try ShortcutReply(status: response.status, vk: response.vk, flags: response.modifiers))
+        }
+        guard response.vk == nil, response.modifiers == nil else { throw LANFailure.protocolError }
         if let desktop = response.desktop {
             let size = desktop.size
             guard response.status == "ok", response.reason == nil, response.displays == nil,
@@ -229,7 +269,8 @@ enum AppleLANControlTransport {
         }
         switch (action, response.status) {
         case (_, "legacy"): return .legacy
-        case (.heartbeat, "ok"): return .heartbeat
+        case (.heartbeat, "ok"), (.audio, "ok"): return .heartbeat
+        case (.audio, "in_use"): return .audioInUse
         case (.list, "private"), (.select, "private"): return .privateDisplay
         case (.list, "unavailable"), (.select, "unavailable"): return .unavailable("")
         case (.desktop, "unavailable"), (.virtual, "unavailable"): return .unavailable("")

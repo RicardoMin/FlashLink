@@ -9,6 +9,16 @@ public struct AppleLANLaunch: Sendable, CustomStringConvertible, CustomReflectab
     let isWAN: Bool
     let isRelay: Bool
     let relayAvailable: Bool
+    let fixed: Bool
+    let audioCapability: Int?
+    let iceMs: Int?
+    let quicMs: Int?
+
+    var path: String {
+        if isRelay { return "personal_turn" }
+        if fixed { return "direct_udp" }
+        return isWAN ? "ice_direct" : "lan"
+    }
     private let template: AppleStreamLaunchParameters
 
     public var description: String { "AppleLANLaunch(<redacted>)" }
@@ -28,7 +38,11 @@ public struct AppleLANLaunch: Sendable, CustomStringConvertible, CustomReflectab
         // Only an explicit paired WAN request may consume a loopback handoff.
         guard (payload.wan ?? false) == wan, payload.watch_direct != true,
               wan || (payload.relay == nil && payload.relay_available == nil),
-              !(payload.relay == true && payload.relay_available == true) else {
+              !(payload.relay == true && payload.relay_available == true),
+              payload.fixed != true || (wan && payload.relay != true && payload.relay_available != true),
+              wan || (payload.ice_ms == nil && payload.quic_ms == nil),
+              (0...2).contains(payload.audio_capability ?? 0),
+              (payload.ice_ms ?? 0) >= 0, (payload.quic_ms ?? 0) >= 0 else {
             throw InvalidLaunch.address
         }
         let sessionURL: String
@@ -93,6 +107,10 @@ public struct AppleLANLaunch: Sendable, CustomStringConvertible, CustomReflectab
         address = payload.address
         isWAN = wan
         isRelay = payload.relay == true
+        fixed = payload.fixed == true
+        audioCapability = payload.audio_capability
+        iceMs = payload.ice_ms
+        quicMs = payload.quic_ms
         relayAvailable = payload.relay_available == true
         template = AppleStreamLaunchParameters(
             attemptId: 1, address: payload.address, appVersion: appVersion, gfeVersion: gfeVersion,
@@ -103,8 +121,8 @@ public struct AppleLANLaunch: Sendable, CustomStringConvertible, CustomReflectab
         )
     }
 
-    func validateRoute(mode: AppleWANSettings.Mode, forceRelay: Bool) throws {
-        guard isWAN, mode != .direct || (!isRelay && !relayAvailable),
+    func validateRoute(mode: AppleWANSettings.Mode, forceRelay: Bool, expectedFixed: Bool = false) throws {
+        guard isWAN, fixed == expectedFixed, mode != .direct || (!isRelay && !relayAvailable),
               !(forceRelay || mode == .relay) || isRelay else { throw LANFailure.protocolError }
     }
 
@@ -122,6 +140,10 @@ public struct AppleLANLaunch: Sendable, CustomStringConvertible, CustomReflectab
         let aes_key_hex: String
         let aes_iv_u32: UInt32
         let wan: Bool?
+        let fixed: Bool?
+        let audio_capability: Int?
+        let ice_ms: Int?
+        let quic_ms: Int?
         let relay: Bool?
         let relay_available: Bool?
         let local_base: UInt16?

@@ -11,7 +11,20 @@ public struct AppleWANSettings: Codable, Sendable, Equatable, CustomStringConver
     }
 
     public var mode: Mode = .direct
+    public var endpoint: String?
     public var custom = false
+
+    public var fixedEndpoint: String? {
+        guard mode != .relay else { return nil }
+        return trimmedEndpoint
+    }
+
+    private var trimmedEndpoint: String? {
+        guard let value = endpoint?.trimmingCharacters(in: .whitespacesAndNewlines), !value.isEmpty else {
+            return nil
+        }
+        return value
+    }
     public var profile = ""
     public var address = ""
     public var username = ""
@@ -38,6 +51,7 @@ public struct AppleWANSettings: Codable, Sendable, Equatable, CustomStringConver
 
     struct Transport: Encodable, CustomStringConvertible, CustomReflectable {
         let mode: Mode
+        let endpoint: String?
         let profile: String?
         let address: String
         let username: String
@@ -65,8 +79,16 @@ public struct AppleWANSettings: Codable, Sendable, Equatable, CustomStringConver
             guard address.utf8.count <= 512, username.utf8.count <= 512,
                   password.utf8.count <= 255 else { throw WANSettingsError.relay }
         }
+        let fixed = includeDisabled ? trimmedEndpoint : fixedEndpoint
+        guard (fixed?.utf8.count ?? 0) <= 64, (endpoint?.utf8.count ?? 0) <= 256 else {
+            throw WANSettingsError.endpoint
+        }
+        // When retaining inactive fields, validate both independently without
+        // ever sending the inactive endpoint on a relay connection.
+        let checkBoth = includeDisabled && useTurn && (mode == .direct || fixed != nil)
         let wire = Transport(
-            mode: useTurn && mode == .direct ? .auto : mode,
+            mode: checkBoth ? .auto : mode,
+            endpoint: fixed,
             profile: useProfile ? profile : nil,
             address: useTurn ? address.trimmingCharacters(in: .whitespacesAndNewlines) : "",
             username: useTurn ? username.trimmingCharacters(in: .whitespacesAndNewlines) : "",
@@ -75,7 +97,7 @@ public struct AppleWANSettings: Codable, Sendable, Equatable, CustomStringConver
         if useTurn && (wire.address.isEmpty || wire.username.isEmpty || wire.password.isEmpty) {
             throw WANSettingsError.incomplete
         }
-        guard useProfile || useTurn else { return wire }
+        guard useProfile || useTurn || fixed != nil else { return wire }
         var input = try JSONEncoder().encode(wire)
         defer { input.resetBytes(in: 0..<input.count) }
         let result = withDataBytes(input) { fl_client_wan_validate($0, $1) }
@@ -85,10 +107,12 @@ public struct AppleWANSettings: Codable, Sendable, Equatable, CustomStringConver
 }
 
 enum WANSettingsError: LocalizedError, Equatable {
-    case profile, incomplete, relay, pairDirect
+    case profile, incomplete, relay, pairDirect, endpoint
 
     var errorDescription: String? {
         switch self {
+        case .endpoint:
+            return "指定直连地址无效。请填写 IP 和 UDP 端口，例如 192.0.2.1:443 或 [2001:db8::1]:443。"
         case .profile:
             return "自建信令配置无效。请粘贴完整的 JSON 配置，核对证书和指纹，文件大小不能超过 16 KiB。"
         case .incomplete:

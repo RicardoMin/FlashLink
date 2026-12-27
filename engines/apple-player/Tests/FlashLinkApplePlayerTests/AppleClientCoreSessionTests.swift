@@ -1046,6 +1046,182 @@ final class AppleClientCoreSessionTests: XCTestCase {
     }
 
     @MainActor
+    func testSmartTapReleasesLANBeforeWANAndRecordsOnlySafeMilestones() async throws {
+        let f = LANFixture()
+        let suite = "flashlink.test." + UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        var requests: [Int64] = []
+        var frames = 0
+        let playback = AppleLANPlayback(player: f.player, clock: f.clock, diagnosticsDefaults: defaults) {
+            target, request, _, pairing, _ in
+            XCTAssertFalse(pairing)
+            XCTAssertEqual(target.host, self.recoveryHost)
+            requests.append(request)
+            if !target.wan {
+                XCTAssertTrue(target.smart)
+                f.clock.advance(ms: 800)
+                throw LANFailure.lanUnreachable
+            }
+            XCTAssertFalse(target.smart)
+            XCTAssertFalse(target.forceRelay)
+            f.clock.advance(ms: 250)
+            return try f.wanLaunch(local: 47000)
+        }
+        try await playback.connect(to: recoveryHost, pairing: false, smart: true) { frames += 1 }
+        XCTAssertEqual(requests.count, 2)
+        XCTAssertEqual(Set(requests).count, 2)
+        await awaitPhase(.waitingForFrame, on: playback)
+        try f.submit(1)
+        f.presenter.triggerPresent()
+        await awaitPhase(.playing, on: playback)
+        XCTAssertTrue(playback.isWAN)
+        XCTAssertEqual(frames, 0, "A loopback handoff cannot update the saved address")
+        playback.stop()
+        await awaitPhase(.idle, on: playback)
+        let first = try XCTUnwrap(AppleConnectionDiagnostics.latest(for: recoveryHost.id, defaults: defaults))
+        XCTAssertEqual(first.firstFrameMs, 1050)
+        XCTAssertTrue(first.usedFallback)
+        XCTAssertEqual(first.route, "跨网直连")
+        XCTAssertTrue(first.text.contains("last_playback path=ice_direct"))
+        XCTAssertFalse(first.text.contains("previous_stream"))
+        for sensitive in ["127.0.0.1", recoveryHost.address, recoveryHost.id, recoveryHost.name, "aes_", "0123456789"] {
+            XCTAssertFalse(first.text.contains(sensitive))
+        }
+        let rejected = AppleLANPlayback(player: f.player, clock: f.clock, diagnosticsDefaults: defaults) {
+            _, _, _, _, _ in throw LANFailure.revoked
+        }
+        do {
+            try await rejected.connect(to: recoveryHost, pairing: false, smart: true)
+            XCTFail("revoked")
+        } catch { XCTAssertEqual(error as? LANFailure, .revoked) }
+        let failed = try XCTUnwrap(AppleConnectionDiagnostics.latest(for: recoveryHost.id, defaults: defaults))
+        XCTAssertEqual(failed.steps.last?.event, .revoked)
+        XCTAssertNil(failed.firstFrameMs)
+        XCTAssertTrue(failed.text.contains("previous_stream"))
+        XCTAssertFalse(failed.usedFallback)
+        playback.clearDiagnostics(for: recoveryHost.id)
+        XCTAssertNil(playback.lastReport)
+        XCTAssertNil(AppleConnectionDiagnostics.latest(for: recoveryHost.id, defaults: defaults))
+    }
+
+    @MainActor
+    func testSmartTapNeverReplaysAnAmbiguousLaunchOrAnExplicitRoute() async throws {
+        let f = LANFixture()
+        for failure in [LANFailure.network, .identity, .authorization, .busy, .desktop, .audioUnavailable,
+                        .audioInUse, .protocolError, .revoked, .lanUnreachable] {
+            var count = 0
+            let playback = AppleLANPlayback(player: f.player, clock: f.clock) { target, _, _, _, _ in
+                count += 1
+                XCTAssertFalse(target.wan)
+                throw failure
+            }
+            do {
+                try await playback.connect(to: recoveryHost, pairing: false, smart: failure != .lanUnreachable)
+                XCTFail("Unexpected success")
+            } catch { XCTAssertEqual(error as? LANFailure, failure) }
+            XCTAssertEqual(count, 1)
+            XCTAssertEqual(AppleClientSession.currentSeatPhase, .idle)
+        }
+        let remote = AppleDiscoveredHost(id: recoveryHost.id, name: "Desk", address: "", port: 47989)
+        var count = 0
+        let playback = AppleLANPlayback(player: f.player, clock: f.clock) { target, _, _, _, _ in
+            count += 1
+            XCTAssertTrue(target.wan)
+            XCTAssertFalse(target.smart)
+            throw LANFailure.wanOffline
+        }
+        do { try await playback.connect(to: remote, pairing: false, smart: true) }
+        catch { XCTAssertEqual(error as? LANFailure, .wanOffline) }
+        do { try await playback.connect(to: recoveryHost, pairing: true, smart: true) }
+        catch { XCTAssertEqual(error as? LANFailure, .invalid) }
+        XCTAssertEqual(count, 1)
+    }
+
+    @MainActor
+    func testCancelledSmartProbeCannotOpenAnotherRoom() async throws {
+        let f = LANFixture()
+        let entered = expectation(description: "probing")
+        var count = 0
+        let playback = AppleLANPlayback(player: f.player, clock: f.clock) { _, _, _, _, _ in
+            count += 1
+            entered.fulfill()
+            try? await Task.sleep(nanoseconds: 2_000_000_000)
+            throw LANFailure.lanUnreachable
+        }
+        let task = Task { try await playback.connect(to: recoveryHost, pairing: false, smart: true) }
+        await fulfillment(of: [entered], timeout: 1)
+        playback.stop()
+        do { try await task.value; XCTFail("Expected cancellation") } catch is CancellationError {}
+        XCTAssertEqual(count, 1)
+        XCTAssertEqual(AppleClientSession.currentSeatPhase, .idle)
+    }
+
+    @MainActor
+    func testManagedAudioWaitsForAckUsesLastAcceptedPolicyAndEndsBeforeRelease() async throws {
+        let f = LANFixture()
+        let live = expectation(description: "live")
+        let changed = expectation(description: "changed")
+        let ended = expectation(description: "ended")
+        let preference = AppleAudioPreference(route: .host, after: .mute)
+        let updated = AppleAudioPreference(route: .controller, after: .sync)
+        var changes: [AppleAudioPreference] = []
+        var reports: [LANAudioPhase] = []
+        let controls = AppleLANDesktopControls { action, _ in
+            switch action {
+            case .audio(let phase, let sample):
+                reports.append(phase)
+                switch phase {
+                case .live:
+                    if reports.count == 1 {
+                        XCTAssertEqual(sample.route, .host)
+                        live.fulfill()
+                    } else {
+                        XCTAssertEqual(sample.route, .controller)
+                        XCTAssertTrue(f.player.isAudioMuted)
+                    }
+                case .end:
+                    XCTAssertEqual(sample.route, .controller)
+                    XCTAssertEqual(sample.after, .sync)
+                    XCTAssertEqual(AppleClientSession.currentSeatPhase, .player)
+                    ended.fulfill()
+                case .handoff: XCTFail("Not a handoff")
+                }
+                return .heartbeat
+            case .heartbeat: XCTFail("Managed audio already renews the lease"); return .heartbeat
+            case .leaveLock: return .leaving
+            case .query: return .off
+            default: return .legacy
+            }
+        }
+        let playback = AppleLANPlayback(player: f.player, clock: f.clock, controls: controls) { target, _, _, _, _ in
+            XCTAssertEqual(target.audio, preference)
+            return try AppleLANLaunch(json: """
+                {"address":"192.168.1.8","rtsp_url":"rtspenc://192.168.1.8:48010",
+                 "audio_capability":2,"aes_key_hex":"0123456789abcdef0123456789abcdef","aes_iv_u32":1}
+                """)
+        }
+        playback.onAudioPreferenceChange = { changes.append($0); changed.fulfill() }
+        try await playback.connect(to: recoveryHost, pairing: false, audio: preference)
+        await awaitPhase(.waitingForFrame, on: playback)
+        XCTAssertTrue(f.player.isAudioMuted)
+        XCTAssertTrue(reports.isEmpty)
+        try f.submit(1)
+        f.presenter.triggerPresent()
+        await awaitPhase(.playing, on: playback)
+        await fulfillment(of: [live], timeout: 1)
+        controls.audio.apply(updated)
+        XCTAssertTrue(changes.isEmpty)
+        await fulfillment(of: [changed], timeout: 1)
+        XCTAssertEqual(changes, [updated])
+        XCTAssertFalse(f.player.isAudioMuted)
+        playback.leaveDesktop()
+        await fulfillment(of: [ended], timeout: 1)
+        await awaitPhase(.idle, on: playback)
+        XCTAssertEqual(reports, [.live, .live, .end])
+    }
+
+    @MainActor
     func testWANPreparationSwitchRequiresExplicitBackupAndFreshGeneration() async throws {
         let f = LANFixture()
         var attempts: [Int64] = []

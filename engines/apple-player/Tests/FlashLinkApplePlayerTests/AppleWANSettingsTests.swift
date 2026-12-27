@@ -71,6 +71,38 @@ final class AppleWANSettingsTests: XCTestCase {
         return result
     }
 
+    func testFixedEndpointIsVerifiedOfflineAndNeverEntersPairHintsOrRelayTraffic() throws {
+        var settings = AppleWANSettings()
+        settings.endpoint = " 192.0.2.44:54321 "
+        do { try settings.validate() }
+        catch LANFailure.wanUnavailable { throw XCTSkip("An Apple WAN build is required.") }
+        XCTAssertEqual(try settings.transport().endpoint, "192.0.2.44:54321")
+        XCTAssertFalse(String(reflecting: settings).contains("54321"))
+        let store = Memory()
+        try store.store.save(host: host, identity: Data([1]), record: Data([2]), settings: settings)
+        let read = try store.store.credentials(id: host.id, pairing: false)
+        XCTAssertEqual(read.wan.endpoint, settings.endpoint)
+        let hint = try XCTUnwrap(store.items[host.id]?[kSecAttrGeneric as String] as? Data)
+        XCTAssertNil(hint.range(of: Data("54321".utf8)))
+        let lan = try AppleLANConnector.requestData(host: host, pairing: false, device: "iPad",
+                                                   settings: .init(), network: settings, smart: true)
+        XCTAssertNil(lan.range(of: Data("54321".utf8)))
+        XCTAssertThrowsError(try AppleLANConnector.requestData(
+            host: host, pairing: false, device: "iPad", settings: .init(), wan: true, network: settings, forceRelay: true
+        ))
+        settings.mode = .relay
+        settings.address = "turn:192.0.2.1:3478"
+        settings.username = "viewer"
+        settings.password = "pass"
+        try settings.validate()
+        XCTAssertNil(try settings.transport().endpoint)
+        for invalid in ["127.0.0.1:42", "private.example:443", "192.0.2.1", "[::]:42",
+                        "192.0.2.1:1\nhost", "192.0.2.1:0"] {
+            settings.endpoint = invalid
+            XCTAssertThrowsError(try settings.validate()) { XCTAssertEqual($0 as? WANSettingsError, .endpoint) }
+        }
+    }
+
     func testLegacyGrantDefaultsToDirectButMalformedSettingsCannotDowngrade() throws {
         let memory = Memory()
         let store = memory.store
