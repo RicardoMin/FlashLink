@@ -33,7 +33,7 @@ struct DeviceArtwork: View {
         }
         .task(id: running) {
             frame = nil
-            guard running, let data = cover.motion, let decoder = AppleCoverAnimation(data) else { return }
+            guard running, let data = cover.motion, let decoder = await AppleCoverAnimation.open(data) else { return }
             while let next = await decoder.next() {
                 guard !Task.isCancelled else { return }
                 frame = next.image

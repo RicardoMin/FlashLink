@@ -85,13 +85,16 @@ final class AppleDeviceCoverTests: XCTestCase {
         let result = await store.refresh(host)
         XCTAssertEqual(result?.poster.width, 8)
         XCTAssertEqual(result?.motion, motion)
-        let decoder = try XCTUnwrap(AppleCoverAnimation(motion))
+        let animation = await AppleCoverAnimation.open(motion)
+        let decoder = try XCTUnwrap(animation)
         for _ in 0..<3 {
             let frame = await decoder.next()
             XCTAssertEqual(frame?.image.height, 4)
             XCTAssertGreaterThan(try XCTUnwrap(frame?.delay), 0)
         }
         let reopened = AppleDeviceCovers(directory: url) { try await remote.fetch($0, $1) }
+        let thumbnail = await reopened.thumbnail(for: host.id)
+        XCTAssertEqual(thumbnail?.width, 8)
         await remote.add(.assets(tags, nil, nil))
         let cached = await reopened.refresh(host)
         XCTAssertEqual(cached?.motion, motion)
@@ -105,6 +108,8 @@ final class AppleDeviceCoverTests: XCTestCase {
         XCTAssertNil(denied)
         let saved = await store.cached(for: host.id)
         XCTAssertNil(saved)
+        let deleted = await store.thumbnail(for: host.id)
+        XCTAssertNil(deleted)
         let requests = await remote.sent
         XCTAssertEqual(requests, [CoverTags(), tags, tags, still])
     }

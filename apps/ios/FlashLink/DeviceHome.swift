@@ -26,6 +26,7 @@ struct DeviceHome: View {
     let showingDevices: Bool
     @Environment(\.scenePhase) private var scenePhase
     @State private var selectedCover: AppleDeviceCover?
+    @State private var thumbnails: [String: CGImage] = [:]
     @State private var coverHost: String?
     @State private var editingPicture = false
     let add: () -> Void
@@ -49,13 +50,14 @@ struct DeviceHome: View {
 
     private struct CoverRequest: Equatable {
         let host: AppleDiscoveredHost?
+        let devices: [AppleDiscoveredHost]
         let revision: Int
         let visible: Bool
         let refreshing: Bool
     }
 
     private var request: CoverRequest {
-        CoverRequest(host: current, revision: coverRevision,
+        CoverRequest(host: current, devices: hosts, revision: coverRevision,
                      visible: showingDevices && scenePhase == .active, refreshing: refreshing)
     }
 
@@ -71,6 +73,28 @@ struct DeviceHome: View {
         let fresh = await covers.refresh(host)
         guard !Task.isCancelled, coverHost == host.id else { return }
         selectedCover = fresh
+    }
+
+    private func loadThumbnails(_ request: CoverRequest) async {
+        guard request.visible, let covers, !request.refreshing else { return }
+        let others = request.devices.filter { $0.id != request.host?.id }
+        var images: [String: CGImage] = [:]
+        for host in others {
+            guard !Task.isCancelled else { return }
+            images[host.id] = await covers.thumbnail(for: host.id)
+        }
+        guard !Task.isCancelled else { return }
+        thumbnails = images
+        // Check other computers only after a positive response to a manual
+        // LAN refresh. Read them one at a time, away from the connection path.
+        for host in others where !host.isWANOnly && statuses[host.id] == .responded {
+            guard !Task.isCancelled else { return }
+            _ = await covers.refresh(host)
+            guard !Task.isCancelled else { return }
+            let image = await covers.thumbnail(for: host.id)
+            guard !Task.isCancelled else { return }
+            thumbnails[host.id] = image
+        }
     }
 
     private var artwork: AppleDeviceCover? {
@@ -132,6 +156,7 @@ struct DeviceHome: View {
         }
         .background(Color(uiColor: .systemGroupedBackground).ignoresSafeArea())
         .task(id: request) { await loadArtwork(request) }
+        .task(id: request) { await loadThumbnails(request) }
     }
 
     private var header: some View {
@@ -176,11 +201,18 @@ struct DeviceHome: View {
                 HStack(spacing: 2) {
                     Button { selection = host.id } label: {
                         HStack(spacing: 12) {
-                            Image(systemName: "desktopcomputer")
-                                .font(.title3.weight(.medium)).foregroundStyle(Color.flashAction)
-                                .frame(width: 42, height: 42)
-                                .background(Color.accentColor.opacity(0.13), in: RoundedRectangle(cornerRadius: 13))
-                                .accessibilityHidden(true)
+                            Group {
+                                if scenePhase == .active, let poster = selected ? artwork?.poster : thumbnails[host.id] {
+                                    Image(decorative: poster, scale: 1).resizable().scaledToFill().privacySensitive()
+                                } else {
+                                    Image(systemName: "desktopcomputer")
+                                        .font(.title3.weight(.medium)).foregroundStyle(Color.flashAction)
+                                }
+                            }
+                            .frame(width: 42, height: 42)
+                            .background(Color.accentColor.opacity(0.13))
+                            .clipShape(RoundedRectangle(cornerRadius: 13))
+                            .accessibilityHidden(true)
                             VStack(alignment: .leading, spacing: 5) {
                                 Text(host.name).font(.body.weight(.semibold)).lineLimit(1)
                                 if host.isWANOnly {

@@ -31,7 +31,6 @@ enum CoverReply: Equatable, Sendable {
         guard data.count <= Self.capacity, let lf = data.prefix(256).firstIndex(of: 10),
               let header = String(data: data[..<lf], encoding: .ascii) else { throw LANFailure.protocolError }
         var start = lf + 1
-        defer { assert(start <= data.endIndex) }
         if start == data.endIndex {
             switch header {
             case "PENDING": self = .pending; return
@@ -87,12 +86,12 @@ public struct AppleDeviceCover: Identifiable, Sendable {
         return source
     }
 
-    static func image(_ source: CGImageSource, index: Int) -> CGImage? {
+    static func image(_ source: CGImageSource, index: Int, maxPixels: Int = 960) -> CGImage? {
         CGImageSourceCreateThumbnailAtIndex(source, index, [
             kCGImageSourceCreateThumbnailFromImageAlways: true,
             kCGImageSourceShouldCacheImmediately: true,
             kCGImageSourceCreateThumbnailWithTransform: true,
-            kCGImageSourceThumbnailMaxPixelSize: 960
+            kCGImageSourceThumbnailMaxPixelSize: maxPixels
         ] as CFDictionary)
     }
 }
@@ -103,7 +102,14 @@ public actor AppleCoverAnimation {
     private let source: CGImageSource
     private var index = 0
 
-    public init?(_ data: Data) {
+    /// ImageIO's format and metadata reads can be expensive even before
+    /// frame zero is decoded. Keep them off the caller's main actor.
+    public static func open(_ data: Data) async -> AppleCoverAnimation? {
+        guard !Task.isCancelled else { return nil }
+        return AppleCoverAnimation(data)
+    }
+
+    init?(_ data: Data) {
         guard data.count <= CoverReply.motionLimit,
               let source = AppleDeviceCover.source(data, animated: true) else { return nil }
         self.source = source
@@ -130,12 +136,13 @@ public actor AppleDeviceCovers {
         let poster: Data
         let motion: Data?
 
-        func decoded() -> AppleDeviceCover? {
+        func decoded(thumbnail: Bool = false) -> AppleDeviceCover? {
             guard tags.isValid, (1...CoverReply.posterLimit).contains(poster.count),
                   (motion?.count ?? 0) <= CoverReply.motionLimit, CoverTags.digest(poster) == tags.poster,
                   (motion.map(CoverTags.digest) ?? "-") == tags.motion,
                   let source = AppleDeviceCover.source(poster, animated: false),
-                  let image = AppleDeviceCover.image(source, index: 0) else { return nil }
+                  let image = AppleDeviceCover.image(source, index: 0, maxPixels: thumbnail ? 128 : 960) else { return nil }
+            if thumbnail { return AppleDeviceCover(id: tags.poster, poster: image, motion: nil) }
             // Keep an invalid animation's digest to avoid repeated downloads.
             let playable = motion.flatMap { AppleDeviceCover.source($0, animated: true) == nil ? nil : $0 }
             return AppleDeviceCover(id: tags.poster + tags.motion, poster: image, motion: playable)
@@ -154,14 +161,14 @@ public actor AppleDeviceCovers {
 
     private func file(_ id: String) -> URL { directory.appendingPathComponent(id + ".plist") }
 
-    private func load(_ id: String) -> (Cached, AppleDeviceCover)? {
+    private func load(_ id: String, thumbnail: Bool = false) -> (Cached, AppleDeviceCover)? {
         guard LANKeychain.validID(id),
               let handle = try? FileHandle(forReadingFrom: file(id)) else { return nil }
         defer { try? handle.close() }
         let limit = CoverReply.capacity + 4096
         guard let data = try? handle.read(upToCount: limit + 1), data.count <= limit,
               let entry = try? PropertyListDecoder().decode(Cached.self, from: data),
-              let cover = entry.decoded() else {
+              let cover = entry.decoded(thumbnail: thumbnail) else {
             try? FileManager.default.removeItem(at: file(id))
             return nil
         }
@@ -169,6 +176,9 @@ public actor AppleDeviceCovers {
     }
 
     public func cached(for id: String) -> AppleDeviceCover? { load(id)?.1 }
+
+    /// Rows never keep an animation or a full-size poster in memory.
+    public func thumbnail(for id: String) -> CGImage? { load(id, thumbnail: true)?.1.poster }
 
     public func remove(_ id: String) {
         guard LANKeychain.validID(id) else { return }
