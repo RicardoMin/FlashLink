@@ -555,8 +555,60 @@ fn custom_video_requires_a_complete_bounded_profile() {
     }
 }
 
+// Run with the other single-seat cases. A native control disconnect may
+// race the next QUIC poll. A closed channel must win even in that order.
+#[cfg(feature = "apple-wan")]
+fn closed_tunnel_suppresses_provisional_retry() {
+    let req = unsafe { fl_client_begin(ADDRESS.as_ptr(), ADDRESS.len()) };
+    let attempt = fl_client_session_prepare(req, 0, 1, 0);
+    let pending = reserve(req, attempt, ADDRESS).unwrap();
+    let tunnel = Arc::new(crate::quic_tunnel::QuicTunnel::new().unwrap());
+    tunnel.close();
+    assert!(pending
+        .bridge
+        .set(wan::Open {
+            tunnel,
+            local_base: 50000,
+            remote_base: 48000,
+            relay: false,
+            backup: true
+        })
+        .is_ok());
+    assert!(pending
+        .peer
+        .set(Peer {
+            id: "test".into(),
+            port: 48000,
+            uuid: UUID.into(),
+            client_id: "test".into()
+        })
+        .is_ok());
+    assert_eq!(fl_client_wan_playback_state(req, attempt), 0);
+    assert_eq!(
+        c_api::session_open_link(req, attempt, 3, 100, "ice_direct"),
+        ACCEPTED
+    );
+    assert_eq!(fl_client_wan_playback_state(req, attempt), -2);
+    assert_eq!(fl_client_wan_playback_state(req, attempt + 1), 0);
+    assert_eq!(fl_client_wan_playback_state(req + 1, attempt), 0);
+    {
+        let _guard = CLIENT.lock().unwrap();
+        assert_eq!(fl_client_wan_playback_state(req, attempt), 0);
+    }
+    assert_eq!(fl_client_session_event(req, attempt, 1, 150, 0), ACCEPTED);
+    assert_eq!(fl_client_session_event(req, attempt, 2, 200, 0), ACCEPTED);
+    assert_eq!(fl_client_wan_playback_state(req, attempt), -2);
+    assert_eq!(fl_client_session_event(req, attempt, 3, 1_000, 1), 66_000);
+    assert_eq!(fl_client_wan_playback_state(req, attempt), 0);
+    assert_eq!(fl_client_session_finished(req, attempt, 1_050, 1, 1), STOP);
+    assert_eq!(fl_client_event(req, 2), 1);
+    assert_eq!(fl_client_wan_playback_state(req, attempt), 0);
+}
+
 #[test]
 fn lan_pairing_denial_and_verified_desktop_launch_or_resume() {
+    #[cfg(feature = "apple-wan")]
+    closed_tunnel_suppresses_provisional_retry();
     let mut identity = vec![0; 16_384];
     let n = unsafe { fl_client_lan_identity(identity.as_mut_ptr(), identity.len()) };
     assert!(n > 0);
@@ -822,6 +874,8 @@ fn lan_pairing_denial_and_verified_desktop_launch_or_resume() {
             } else {
                 assert!(first_key.as_deref() != Some(param("rikey=")));
                 assert_eq!(open_direct(req, attempt, 1_900), ACCEPTED);
+                assert_eq!(fl_client_wan_playback_state(req, attempt), 0);
+                assert_eq!(fl_client_wan_playback_state(req, first), 0);
                 if quality.is_none() {
                     exercise_controls(
                         (req, attempt),
