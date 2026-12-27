@@ -12,10 +12,12 @@ struct StreamView: View {
     @ObservedObject private var desktop: AppleLANDesktopControls
     private enum Page: String {
         case input = "控制中心", desktop = "显示器与防窥", quality = "画面设置"
+        case gamepad = "虚拟操控"
         case shortcuts = "组合键", options = "操作设置", diagnostics = "串流诊断"
     }
     @StateObject private var shortcuts: StreamShortcuts
     @ObservedObject private var video: AppleLANVideoControls
+    @ObservedObject private var cursor: AppleCursorControls
     @State private var page = Page.input
     @State private var windowSize: CGSize = .zero
     @Environment(\.displayScale) private var displayScale
@@ -26,11 +28,14 @@ struct StreamView: View {
         self.presenter = presenter
         desktop = playback.desktopControls
         video = playback.desktopControls.video
+        cursor = playback.desktopControls.video.cursor
+        _pad = State(initialValue: AppleGamepad(input: playback.player.inputController))
         _shortcuts = StateObject(wrappedValue: StreamShortcuts(input: playback.player.inputController))
     }
 
     @Environment(\.scenePhase) private var scenePhase
     @AppStorage("flashlink.mobile.pointerMode") private var mode = ApplePointerInteractionMode.directTouch
+    @AppStorage("flashlink.mobile.directCursor") private var directCursor = true
     @AppStorage("flashlink.mobile.trackpadSensitivityTenths") private var speed = 10
     @AppStorage("flashlink.mobile.hardwareKeyboard") private var forwardHardwareKeyboard = true
     @State private var controlsOpen = false
@@ -39,13 +44,20 @@ struct StreamView: View {
     @AppStorage("flashlink.mobile.overlay.haptics") private var overlayHaptics = true
     @State private var pcKeyboard = false
     @State private var arranging = false
+    @State private var arrangingPad = false
+    @State private var pad: AppleGamepad
+    @AppStorage("flashlink.mobile.pad.mode") private var padMode = ApplePadMode.off
+    @AppStorage("flashlink.mobile.pad.physical") private var physicalPad = true
+    @AppStorage("flashlink.mobile.pad.opacity") private var padOpacity = 0.76
+    @AppStorage("flashlink.mobile.pad.scale") private var padScale = 1.0
+    @AppStorage("flashlink.mobile.pad.deadZone") private var deadZone = 0.14
     @State private var keyboardVisible = false
     @State private var keyboardHeight: CGFloat = 0
     @State private var resetTrigger = 0
     @State private var muted = false
 
     private var allowsInput: Bool {
-        playback.desktopReady && scenePhase == .active && !controlsOpen && !arranging && !desktop.isLeaving
+        playback.desktopReady && scenePhase == .active && !controlsOpen && !arranging && !arrangingPad && !desktop.isLeaving
             && desktop.switchingDisplay == nil && !desktop.changingPrivacy && !video.resizing
     }
 
@@ -132,12 +144,17 @@ struct StreamView: View {
                 .onAppear { windowSize = geometry.size }
                 .onChange(of: geometry.size) { windowSize = $0 }
         })
+        .onAppear { updateCursor() }
+        .onChange(of: mode) { _ in updateCursor() }
+        .onChange(of: directCursor) { _ in updateCursor() }
+        .onDisappear { pad.disconnect() }
         .onChange(of: keyboardVisible) { shown in
             if shown { pcKeyboard = false }
         }
         .onChange(of: page) { next in
             desktop.setPanelVisible(next == .desktop)
             video.setPanelVisible(next == .quality)
+            if next == .options { cursor.refresh() }
         }
         .onChange(of: video.viewportRevision) { _ in resetTrigger &+= 1 }
         .onChange(of: desktop.viewportRevision) { _ in resetTrigger &+= 1 }
@@ -149,30 +166,54 @@ struct StreamView: View {
         }
     }
 
+    private func updateCursor() {
+        cursor.update(directVisible: directCursor, trackpad: mode == .trackpad)
+    }
+
+    private var padInset: CGFloat {
+        guard padMode == .gamepad && !pcKeyboard else { return 0 }
+        // Keep the orb and pinned keys clear of the shoulder and face buttons.
+        return min(windowSize.width * 0.30, min(185, windowSize.height * 0.36 + 22))
+    }
+
     @ViewBuilder
     private var streamOverlays: some View {
-        if arranging {
+        if arranging || arrangingPad {
             Color.black.opacity(0.42).ignoresSafeArea()
-            PinnedShortcuts(shortcuts: shortcuts, arranging: true)
-            Button("完成调整") { arranging = false }
+            if arrangingPad { padOverlay }
+            else { PinnedShortcuts(shortcuts: shortcuts, arranging: true).padding(.horizontal, padInset) }
+            Button("完成调整") { arranging = false; arrangingPad = false }
                 .buttonStyle(.borderedProminent).buttonBorderShape(.capsule)
-                .frame(maxHeight: .infinity, alignment: .top).padding(.top, 6)
+                .frame(maxHeight: .infinity, alignment: arrangingPad ? .center : .bottom).padding(.bottom, 6)
         } else {
             if allowsInput && !keyboardVisible {
+                GameControllerBridge(pad: pad, mode: pcKeyboard ? .off : padMode,
+                                     physicalEnabled: physicalPad, deadZone: deadZone)
+                    .frame(width: 1, height: 1).allowsHitTesting(false)
                 if pcKeyboard {
                     DesktopKeyboardView(input: playback.player.inputController, useIME: {
                         pcKeyboard = false
                         keyboardVisible = true
                     }, hide: { pcKeyboard = false })
-                } else if shortcuts.pinnedCount > 0 {
-                    PinnedShortcuts(shortcuts: shortcuts, arranging: false)
+                } else {
+                    if padMode != .off { padOverlay }
+                    if shortcuts.pinnedCount > 0 {
+                        PinnedShortcuts(shortcuts: shortcuts, arranging: false).padding(.horizontal, padInset)
+                    }
                 }
             }
             if showHUD, desktop.warning == nil, !keyboardVisible, let window = video.window {
                 StreamStatusHUD(window: window)
             }
             StreamControlButton { openControls() }
+                .padding(.horizontal, padInset)
+                .padding(.bottom, pcKeyboard ? min(400, windowSize.height * 0.68 + 8) : 0)
         }
+    }
+
+    private var padOverlay: some View {
+        VirtualGamepad(pad: pad, mode: padMode, scale: padScale, opacity: padOpacity,
+                       deadZone: deadZone, haptics: overlayHaptics, arranging: arrangingPad)
     }
 
     private var waitingOverlay: some View {
@@ -259,6 +300,16 @@ struct StreamView: View {
                         notice: desktop.displayNotice, changePrivacy: desktop.setPrivacy,
                         acknowledge: desktop.acknowledgePrivacyOff, select: desktop.selectDisplay
                     )
+                } else if page == .gamepad {
+                    GamepadPanel(mode: $padMode, scale: $padScale, opacity: $padOpacity, deadZone: $deadZone,
+                                 physical: $physicalPad, haptics: $overlayHaptics, arrange: {
+                        pcKeyboard = false
+                        arrangingPad = true
+                        closeControls()
+                    }, close: {
+                        pcKeyboard = false
+                        closeControls()
+                    })
                 } else if page == .shortcuts {
                     ShortcutPanel(shortcuts: shortcuts, arrange: {
                         closeControls()
@@ -367,6 +418,7 @@ struct StreamView: View {
                 muted.toggle()
                 playback.player.setAudioMuted(muted)
             }
+            tile("虚拟操控", "gamecontroller", active: padMode != .off) { page = .gamepad }
             tile("串流状态", "speedometer", active: showHUD) { showHUD.toggle() }
             tile("操作设置", "gearshape") { page = .options }
             tile("串流诊断", "waveform.path.ecg") { page = .diagnostics }
@@ -381,7 +433,17 @@ struct StreamView: View {
                 Text("触控板").tag(ApplePointerInteractionMode.trackpad)
             }
             .pickerStyle(.segmented)
-            if mode == .trackpad { trackpadSpeed }
+            if mode == .trackpad {
+                trackpadSpeed
+            } else {
+                Toggle("直接触控时显示电脑光标", isOn: $directCursor)
+                    .disabled(cursor.unsupported || cursor.checking || cursor.visible == nil)
+                if cursor.unsupported {
+                    Text("电脑端不支持控制光标。").font(.footnote).foregroundStyle(.secondary)
+                } else if cursor.failed {
+                    Button("未能确认光标状态，点此重试") { cursor.refresh() }.font(.footnote)
+                }
+            }
             Toggle("外接键盘控制电脑", isOn: $forwardHardwareKeyboard)
             Toggle("虚拟按键触感", isOn: $overlayHaptics)
             Toggle("顶部显示帧率和网络延迟", isOn: $showHUD)
@@ -462,6 +524,8 @@ struct StreamView: View {
     private func suspendInput() {
         pcKeyboard = false
         arranging = false
+        arrangingPad = false
+        pad.suspend()
         keyboardVisible = false
         closeControls()
         playback.player.handleFocusLost()

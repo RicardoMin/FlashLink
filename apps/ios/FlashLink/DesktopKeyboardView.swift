@@ -20,7 +20,7 @@ struct DesktopKeyboardView: View {
         GeometryReader { proxy in
             let available = proxy.size
             let w = min(available.width, max(min(520, available.width), min(1100, available.width) * width))
-            let h = min(available.height, max(210, min(w * 0.34 + 46, 390)), available.height * 0.78)
+            let h = min(available.height, max(210, min(w * 0.34 + 46, 390)), available.height * (available.width > available.height ? 0.68 : 0.56))
             let placement = OverlayPlacement(size: CGSize(width: w, height: h),
                                              bounds: available, x: $x, y: $y)
             VStack(spacing: 0) {

@@ -250,7 +250,7 @@ final class AppleLANVideoControlsTests: XCTestCase {
         peer.activate()
         let video = peer.controls
         video.setPanelVisible(true)
-        for kind in AppleVideoSetting.allCases { try peer.reply(peer.last(kind), status: 1) }
+        for kind in AppleVideoSetting.allCases where kind != .cursor { try peer.reply(peer.last(kind), status: 1) }
         let next = AppleVideoPreferences(profile: AppleLANQuality.clarity.video, automaticBitrate: true)
         XCTAssertFalse(video.canApply(next))
         video.saveForNextConnection(next)

@@ -258,6 +258,10 @@ static void bridge_resolution_result(uint32_t id, uint32_t status, uint32_t valu
     bridge_video_setting_result(FL_VIDEO_SETTING_RESOLUTION, id, status, value);
 }
 
+static void bridge_cursor_result(uint32_t id, uint32_t status, uint32_t value) {
+    bridge_video_setting_result(FL_VIDEO_SETTING_CURSOR, id, status, value);
+}
+
 static void bridge_log_message(const char* format, ...) {
     uint64_t token = 0;
     FLCoreCallbacks cb = {0};
@@ -531,6 +535,7 @@ int32_t fl_core_start_connection(uint64_t token,
     cl_cb.bitrateResult = bridge_bitrate_result;
     cl_cb.frameRateResult = bridge_frame_rate_result;
     cl_cb.resolutionResult = bridge_resolution_result;
+    cl_cb.cursorResult = bridge_cursor_result;
 
     DECODER_RENDERER_CALLBACKS dr_cb;
     LiInitializeVideoCallbacks(&dr_cb);
@@ -604,6 +609,7 @@ int32_t fl_core_send_video_setting(uint64_t token, uint32_t kind, uint32_t id, u
         case FL_VIDEO_SETTING_BITRATE: return LiSendBitrateRequest(id, value);
         case FL_VIDEO_SETTING_FRAME_RATE: return LiSendFrameRateRequest(id, value);
         case FL_VIDEO_SETTING_RESOLUTION: return LiSendResolutionRequest(id, value);
+        case FL_VIDEO_SETTING_CURSOR: return LiSendCursorRequest(id, value);
         default: return -1;
     }
 }
@@ -1050,6 +1056,7 @@ void fl_core_test_dispatch_video_setting_result(uint32_t kind, uint32_t id, uint
         case FL_VIDEO_SETTING_BITRATE: bridge_bitrate_result(id, status, value); break;
         case FL_VIDEO_SETTING_FRAME_RATE: bridge_frame_rate_result(id, status, value); break;
         case FL_VIDEO_SETTING_RESOLUTION: bridge_resolution_result(id, status, value); break;
+        case FL_VIDEO_SETTING_CURSOR: bridge_cursor_result(id, status, value); break;
     }
 }
 

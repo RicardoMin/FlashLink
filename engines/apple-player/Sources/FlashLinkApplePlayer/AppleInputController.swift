@@ -206,6 +206,7 @@ public final class AppleInputController: @unchecked Sendable {
     private enum Release {
         case key(Int16, RemoteKeyModifiers, Int8)
         case mouse(RemoteMouseButton)
+        case gamepad(Int16, Int16)
         case cancelTouch(UInt32)
         case cancelAllTouches
     }
@@ -533,7 +534,14 @@ public final class AppleInputController: @unchecked Sendable {
 
     public func handleGamepad(controllerNumber: Int16, activeGamepadMask: Int16, state: RemoteGamepadState) {
         withSerializedInput {
-            guard acceptingInput else { return }
+            guard acceptingInput, (0..<16).contains(controllerNumber) else { return }
+            if state.isNeutral {
+                retryReleasesLocked()
+                activeGamepads[controllerNumber] = (activeGamepadMask, .neutral)
+                sendReleaseLocked(.gamepad(controllerNumber, activeGamepadMask))
+                return
+            }
+            guard readyForPressLocked() else { return }
             activeGamepads[controllerNumber] = (activeGamepadMask, state)
             forwarder.sendMultiControllerEvent(
                 controllerNumber: controllerNumber,
@@ -621,6 +629,9 @@ public final class AppleInputController: @unchecked Sendable {
             status = forwarder.sendKeyboardEvent(keyCode: code, pressed: false, modifiers: modifiers, flags: flags)
         case let .mouse(button):
             status = forwarder.sendMouseButton(pressed: false, button: button)
+        case let .gamepad(number, mask):
+            status = forwarder.sendMultiControllerEvent(controllerNumber: number, activeGamepadMask: mask,
+                                                       state: .neutral)
         case let .cancelTouch(pointerId):
             status = sendTouchLocked(UInt8(FL_TOUCH_EVENT_CANCEL), pointerId: pointerId)
         case .cancelAllTouches:
@@ -672,11 +683,7 @@ public final class AppleInputController: @unchecked Sendable {
             sendReleaseLocked(.cancelAllTouches)
         }
         for (controller, entry) in gamepadsToNeutralize.sorted(by: { $0.key < $1.key }) {
-            forwarder.sendMultiControllerEvent(
-                controllerNumber: controller,
-                activeGamepadMask: entry.mask,
-                state: .neutral
-            )
+            sendReleaseLocked(.gamepad(controller, entry.mask))
         }
     }
 }

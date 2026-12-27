@@ -2,13 +2,14 @@
 
 /// Encoder control messages travel on the active stream, not the pairing socket.
 public enum AppleVideoSetting: UInt32, CaseIterable, Sendable {
-    case bitrate = 1, frameRate = 2, resolution = 3
+    case bitrate = 1, frameRate = 2, resolution = 3, cursor = 4
 
     func accepts(_ value: UInt32) -> Bool {
         switch self {
         case .bitrate: return (500...150_000).contains(value)
         case .frameRate: return (1...240).contains(value)
         case .resolution: return AppleVideoSize(packed: value) != nil
+        case .cursor: return value == 1 || value == 2
         }
     }
 }

@@ -159,6 +159,7 @@ typedef void (*FLLogMessageFn)(void* context, uint64_t token, const char* messag
 #define FL_VIDEO_SETTING_BITRATE     1
 #define FL_VIDEO_SETTING_FRAME_RATE  2
 #define FL_VIDEO_SETTING_RESOLUTION  3
+#define FL_VIDEO_SETTING_CURSOR      4
 typedef void (*FLVideoSettingResultFn)(void* context, uint64_t token,
                                        uint32_t kind, uint32_t id, uint32_t status, uint32_t value);
 

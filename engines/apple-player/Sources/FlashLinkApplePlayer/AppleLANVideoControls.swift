@@ -43,6 +43,7 @@ public final class AppleLANVideoControls: ObservableObject {
     @Published public private(set) var automaticBitrate = false
     public var ceilingKbps: Int { adaptive.ceiling }
     @Published public private(set) var window: AppleVideoWindow?
+    public let cursor = AppleCursorControls()
     public var automaticCuts: Int { adaptive.cuts }
     public var automaticRises: Int { adaptive.rises }
     public var probeReversals: Int { adaptive.reversals }
@@ -93,9 +94,11 @@ public final class AppleLANVideoControls: ObservableObject {
         suspend()
         self.send = send
         self.host = host
+        cursor.activate(send)
     }
 
     func suspend() {
+        cursor.suspend()
         sampleTask?.cancel()
         sampleTask = nil
         window = nil
@@ -167,6 +170,7 @@ public final class AppleLANVideoControls: ObservableObject {
 
     func displayChanged() {
         guard send != nil else { return }
+        cursor.refresh()
         remaining.removeAll()
         adaptive.resetWindows()
         checks = []
@@ -287,7 +291,7 @@ public final class AppleLANVideoControls: ObservableObject {
         notice = nil
         values.removeAll()
         unsupported.removeAll()
-        for kind in AppleVideoSetting.allCases { issue(kind, .query) }
+        for kind in AppleVideoSetting.allCases where kind != .cursor { issue(kind, .query) }
         queryDesktop()
     }
 
@@ -328,6 +332,7 @@ public final class AppleLANVideoControls: ObservableObject {
             adaptive.read(Int(value), now: now())
             checks = []
         case .frameRate: next = profile.changing(fps: Int(value))
+        case .cursor: return
         case .resolution:
             next = profile.changing(size: AppleVideoSize(packed: value))
             preferred.fitDisplay = applying?.fitDisplay ?? false
@@ -405,6 +410,10 @@ public final class AppleLANVideoControls: ObservableObject {
                 confirmSize()
             }
         case let .result(kind, id, status, value):
+            if kind == .cursor {
+                cursor.receive(id: id, status: status, value: value)
+                return
+            }
             guard status <= 3, status != 0 || kind.accepts(value),
                   let request = take(kind, id: id) else { return }
             if status == 1 { unsupported.insert(kind) }

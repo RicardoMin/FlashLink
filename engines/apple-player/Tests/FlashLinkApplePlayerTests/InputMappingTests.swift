@@ -783,3 +783,97 @@ final class InputMappingTests: XCTestCase {
         XCTAssertTrue(forwarder.snapshot().isEmpty)
     }
 }
+
+extension InputMappingTests {
+    func testStickRadialDeadZoneAndNormalizedRange() {
+        XCTAssertEqual(AppleStick(x: 0.09, y: 0.09), .center)
+        XCTAssertEqual(AppleStick(x: .infinity, y: .nan), .center)
+        XCTAssertEqual(AppleStick(x: -5, y: 0).x, -32_766)
+        XCTAssertEqual(AppleStick(x: 0, y: 1).y, 32_766)
+        let diagonal = AppleStick(x: 1, y: 1)
+        XCTAssertEqual(diagonal.x, diagonal.y)
+        XCTAssertEqual(hypot(Double(diagonal.x), Double(diagonal.y)), 32_766, accuracy: 1)
+    }
+
+    @MainActor
+    func testWheelHysteresisOppositeDirectionAndCancel() async {
+        let forwarder = MockInputForwarder()
+        let input = AppleInputController(forwarder: forwarder)
+        input.setInputEnabled(true)
+        let pad = AppleGamepad(input: input)
+        let d = RemoteVirtualKey.moonlightKeyCode(windowsVirtualKey: 0x44)
+        let w = RemoteVirtualKey.moonlightKeyCode(windowsVirtualKey: 0x57)
+        let a = RemoteVirtualKey.moonlightKeyCode(windowsVirtualKey: 0x41)
+        pad.setMode(.wasd)
+        pad.move(left: true, x: 0.13, y: 0, deadZone: 0.14)
+        XCTAssertTrue(forwarder.snapshot().isEmpty)
+        pad.move(left: true, x: 0.15, y: 0, deadZone: 0.14)
+        pad.move(left: true, x: 0.12, y: 0, deadZone: 0.14)
+        pad.move(left: true, x: 1, y: 0.45, deadZone: 0.14)
+        XCTAssertEqual(forwarder.snapshot().count, 1)
+        pad.move(left: true, x: 1, y: 0.65, deadZone: 0.14)
+        pad.move(left: true, x: -1, y: 0, deadZone: 0.14)
+        pad.suspend()
+        pad.suspend()
+        XCTAssertEqual(forwarder.snapshot(), [
+            .key(code: d, pressed: true, mods: []), .key(code: w, pressed: true, mods: []),
+            .key(code: d, pressed: false, mods: []), .key(code: w, pressed: false, mods: []),
+            .key(code: a, pressed: true, mods: []), .key(code: a, pressed: false, mods: [])
+        ])
+        XCTAssertFalse(input.hasHeldInputs)
+    }
+
+    @MainActor
+    func testPhysicalAndVirtualGamepadSourcesMergeAndDetachIndependently() async {
+        let forwarder = MockInputForwarder()
+        let input = AppleInputController(forwarder: forwarder)
+        input.setInputEnabled(true)
+        let pad = AppleGamepad(input: input)
+        pad.setMode(.gamepad)
+        pad.physical(RemoteGamepadState(buttonFlags: 0x2000, leftTrigger: 126, leftStickY: 200))
+        pad.button(.a, pressed: true)
+        pad.move(left: true, x: 1, y: 0, deadZone: 0.14)
+        pad.trigger(left: true, pressed: true)
+        XCTAssertEqual(forwarder.snapshot().last, .gamepad(controller: 0, mask: 1,
+            state: RemoteGamepadState(buttonFlags: 0x3000, leftTrigger: 255, leftStickX: 32_766)))
+        pad.setMode(.off)
+        XCTAssertEqual(forwarder.snapshot().last, .gamepad(controller: 0, mask: 1,
+            state: RemoteGamepadState(buttonFlags: 0x2000, leftTrigger: 126, leftStickY: 200)))
+        pad.physical(nil)
+        XCTAssertEqual(forwarder.snapshot().last, .gamepad(controller: 0, mask: 0, state: .neutral))
+        XCTAssertFalse(input.hasHeldInputs)
+    }
+
+    @MainActor
+    func testChangingOverlayDoesNotUnplugAConnectedPhysicalController() async {
+        let forwarder = MockInputForwarder()
+        let input = AppleInputController(forwarder: forwarder)
+        input.setInputEnabled(true)
+        let pad = AppleGamepad(input: input)
+        pad.physical(.neutral)
+        pad.setMode(.gamepad)
+        pad.suspend()
+        pad.setMode(.wasd)
+        pad.physical(.neutral)
+        XCTAssertEqual(forwarder.snapshot(), [.gamepad(controller: 0, mask: 1, state: .neutral)])
+        pad.physical(nil)
+        XCTAssertEqual(forwarder.snapshot().last, .gamepad(controller: 0, mask: 0, state: .neutral))
+    }
+
+    @MainActor
+    func testMenuNeutralizesAnActivePadAndAStoppedSessionRejectsInput() async {
+        let forwarder = MockInputForwarder()
+        let input = AppleInputController(forwarder: forwarder)
+        input.setInputEnabled(true)
+        let pad = AppleGamepad(input: input)
+        pad.setMode(.gamepad)
+        pad.button(.a, pressed: true)
+        pad.suspend()
+        XCTAssertEqual(forwarder.snapshot().last, .gamepad(controller: 0, mask: 1, state: .neutral))
+        let before = forwarder.snapshot()
+        input.setInputEnabled(false)
+        pad.button(.x, pressed: true)
+        pad.disconnect()
+        XCTAssertEqual(forwarder.snapshot(), before)
+    }
+}

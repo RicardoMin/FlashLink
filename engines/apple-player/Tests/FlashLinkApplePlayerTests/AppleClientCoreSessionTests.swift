@@ -73,6 +73,7 @@ final class AppleClientCoreSessionTests: XCTestCase {
             case .resolution: initial = (1920 << 16) | 1080
             case .bitrate: initial = 15000
             case .frameRate: initial = 60
+            case .cursor: initial = 1
             }
             callback?(token, kind, id, 0, value == 0 ? initial : value)
             return callback != nil
