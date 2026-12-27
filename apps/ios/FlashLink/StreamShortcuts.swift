@@ -45,6 +45,7 @@ final class StreamShortcuts: ObservableObject {
 
 struct ShortcutPanel: View {
     @ObservedObject var shortcuts: StreamShortcuts
+    let capture: AppleShortcutCapture
     let arrange: () -> Void
     let close: () -> Void
     @State private var adding = false
@@ -98,12 +99,15 @@ struct ShortcutPanel: View {
                 .font(.caption.monospacedDigit()).foregroundStyle(.secondary)
         }
         .padding(.bottom, 12)
-        .sheet(isPresented: $adding) { ShortcutEditor(shortcuts: shortcuts) }
+        .sheet(isPresented: $adding) { ShortcutEditor(shortcuts: shortcuts, capture: capture) }
     }
 }
 
 private struct ShortcutEditor: View {
     @ObservedObject var shortcuts: StreamShortcuts
+    @ObservedObject var capture: AppleShortcutCapture
+    @Environment(\.scenePhase) private var scenePhase
+    @State private var source: ShortcutRecorder.Source?
     @Environment(\.dismiss) private var dismiss
     @State private var flags: RemoteKeyModifiers = []
     @State private var vk: UInt16 = 0x1B
@@ -131,38 +135,20 @@ private struct ShortcutEditor: View {
         NavigationStack {
             ScrollView {
                 VStack(spacing: 18) {
-                    Text(choice?.label ?? "请选择不同的主键")
-                        .font(.title3.monospaced().bold())
-                        .foregroundStyle(choice == nil ? Color.orange : Color.primary)
-                    HStack {
-                        ForEach(AppleShortcut.modifierKeys, id: \.1) { modifier, _, name in
-                            Button {
-                                if flags.contains(modifier) { flags.remove(modifier) }
-                                else { flags.insert(modifier) }
-                            } label: {
-                                Text(name).frame(maxWidth: .infinity, minHeight: 44)
-                                    .background(flags.contains(modifier) ? Color.accentColor : Color.secondary.opacity(0.14),
-                                                in: RoundedRectangle(cornerRadius: 10))
-                                    .foregroundStyle(flags.contains(modifier) ? Color.white : Color.primary)
+                    if let source {
+                        ShortcutRecorder(source: source, capture: capture) { result in
+                            if let result {
+                                vk = result.vk
+                                flags = result.modifiers
                             }
+                            stopRecording()
                         }
-                    }
-                    Toggle("固定在串流画面上", isOn: $pin)
-                        .disabled(shortcuts.pinnedCount >= AppleShortcut.maximumPinned)
-                    if duplicate { Text("此组合键已保存。").font(.footnote).foregroundStyle(.secondary) }
-                    LazyVGrid(columns: [GridItem(.adaptive(minimum: 54), spacing: 6)], spacing: 6) {
-                        ForEach(Self.keys, id: \.self) { code in
-                            Button {
-                                vk = code
-                            } label: {
-                                Text(AppleDesktopKey.label(for: code) ?? "")
-                                    .font(.subheadline.weight(.medium)).minimumScaleFactor(0.65).lineLimit(1)
-                                    .frame(maxWidth: .infinity, minHeight: 44)
-                                    .background(vk == code ? Color.accentColor : Color.secondary.opacity(0.12),
-                                                in: RoundedRectangle(cornerRadius: 9))
-                                    .foregroundStyle(vk == code ? Color.white : Color.primary)
-                            }
-                        }
+                    } else {
+                        Text(choice?.label ?? "请选择不同的主键")
+                            .font(.title3.monospaced().bold())
+                            .foregroundStyle(choice == nil ? Color.orange : Color.primary)
+                        recordButtons
+                        manualControls
                     }
                 }
                 .padding(18)
@@ -173,10 +159,73 @@ private struct ShortcutEditor: View {
                 ToolbarItem(placement: .cancellationAction) { Button("取消") { dismiss() } }
                 ToolbarItem(placement: .confirmationAction) {
                     Button("保存") {
-                        guard let choice, !duplicate else { return }
+                        guard source == nil, let choice, !duplicate else { return }
                         shortcuts.entries.append(choice)
                         dismiss()
-                    }.disabled(choice == nil || duplicate)
+                    }.disabled(source != nil || choice == nil || duplicate)
+                }
+            }
+        }
+        .onDisappear(perform: stopRecording)
+        .onChange(of: scenePhase) { if $0 != .active { stopRecording() } }
+    }
+
+    private func stopRecording() {
+        source = nil
+        capture.stop()
+    }
+
+    private var recordButtons: some View {
+        VStack(spacing: 8) {
+            Text("录制快捷键").font(.subheadline).foregroundStyle(.secondary)
+            HStack(spacing: 10) {
+                Button { source = .local } label: {
+                    Label("本机键盘", systemImage: "keyboard")
+                        .frame(maxWidth: .infinity, minHeight: 40)
+                }
+                .accessibilityIdentifier("shortcut.local")
+                Button {
+                    source = .computer
+                    capture.start()
+                } label: {
+                    Label("电脑键盘", systemImage: "desktopcomputer")
+                        .frame(maxWidth: .infinity, minHeight: 40)
+                }
+                .accessibilityIdentifier("shortcut.computer")
+            }
+            .buttonStyle(.bordered)
+            Divider()
+        }
+    }
+
+    @ViewBuilder private var manualControls: some View {
+        HStack {
+            ForEach(AppleShortcut.modifierKeys, id: \.1) { modifier, _, name in
+                Button {
+                    if flags.contains(modifier) { flags.remove(modifier) }
+                    else { flags.insert(modifier) }
+                } label: {
+                    Text(name).frame(maxWidth: .infinity, minHeight: 44)
+                        .background(flags.contains(modifier) ? Color.accentColor : Color.secondary.opacity(0.14),
+                                    in: RoundedRectangle(cornerRadius: 10))
+                        .foregroundStyle(flags.contains(modifier) ? Color.white : Color.primary)
+                }
+            }
+        }
+        Toggle("固定在串流画面上", isOn: $pin)
+            .disabled(shortcuts.pinnedCount >= AppleShortcut.maximumPinned)
+        if duplicate { Text("此组合键已保存。").font(.footnote).foregroundStyle(.secondary) }
+        LazyVGrid(columns: [GridItem(.adaptive(minimum: 54), spacing: 6)], spacing: 6) {
+            ForEach(Self.keys, id: \.self) { code in
+                Button {
+                    vk = code
+                } label: {
+                    Text(AppleDesktopKey.label(for: code) ?? "")
+                        .font(.subheadline.weight(.medium)).minimumScaleFactor(0.65).lineLimit(1)
+                        .frame(maxWidth: .infinity, minHeight: 44)
+                        .background(vk == code ? Color.accentColor : Color.secondary.opacity(0.12),
+                                    in: RoundedRectangle(cornerRadius: 9))
+                        .foregroundStyle(vk == code ? Color.white : Color.primary)
                 }
             }
         }

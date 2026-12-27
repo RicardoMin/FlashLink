@@ -29,6 +29,7 @@ struct StreamView: View {
         self.playback = playback
         self.presenter = presenter
         desktop = playback.desktopControls
+        sound = playback.desktopControls.audio
         video = playback.desktopControls.video
         cursor = playback.desktopControls.video.cursor
         _pad = State(initialValue: AppleGamepad(input: playback.player.inputController))
@@ -58,9 +59,8 @@ struct StreamView: View {
     @State private var keyboardVisible = false
     @State private var keyboardHeight: CGFloat = 0
     @State private var resetTrigger = 0
-    @State private var muted = false
+    @ObservedObject private var sound: AppleStreamAudio
     @AppStorage("flashlink.mobile.playbackVolume") private var volume = 1.0
-    @AppStorage("flashlink.mobile.lan.computerAudio") private var computerAudio = true
 
     private var allowsInput: Bool {
         playback.desktopReady && scenePhase == .active && !controlsOpen && !arranging && !arrangingPad && !desktop.isLeaving
@@ -338,7 +338,7 @@ struct StreamView: View {
                         closeControls()
                     })
                 } else if page == .shortcuts {
-                    ShortcutPanel(shortcuts: shortcuts, arrange: {
+                    ShortcutPanel(shortcuts: shortcuts, capture: desktop.shortcutCapture, arrange: {
                         closeControls()
                         pcKeyboard = false
                         arranging = true
@@ -346,7 +346,7 @@ struct StreamView: View {
                 } else if page == .options {
                     inputOptions
                 } else if page == .sound {
-                    soundOptions
+                    StreamSoundPanel(audio: sound, volume: $volume)
                 } else if page == .diagnostics {
                     TimelineView(.periodic(from: .now, by: 1)) { _ in diagnostics }.padding(.vertical, 12)
                 } else {
@@ -375,7 +375,7 @@ struct StreamView: View {
 
     private var panelHeight: CGFloat {
         if page == .desktop { return 445 }
-        if page == .sound { return 346 }
+        if page == .sound { return 510 }
         if page == .quality { return desktop.canRestoreOnExit ? 615 : 382 }
         if page == .input { return windowSize.width < 520 ? 430 : 350 }
         return 525
@@ -400,7 +400,11 @@ struct StreamView: View {
         }
     }
 
-    private var path: String { playback.isWAN ? (playback.isRelay ? "个人中继" : "跨网直连") : "局域网" }
+    private var path: String {
+        if playback.isRelay { return "个人中继" }
+        if playback.isFixed { return "指定 QUIC 直连" }
+        return playback.isWAN ? "跨网直连" : "局域网"
+    }
 
     private func tile(_ name: String, _ symbol: String, active: Bool = false,
                       action: @escaping () -> Void) -> some View {
@@ -444,30 +448,13 @@ struct StreamView: View {
                 resetTrigger &+= 1
                 closeControls()
             }
-            tile("声音", muted || volume == 0 ? "speaker.slash.fill" : "speaker.wave.2", active: muted) { page = .sound }
+            tile("声音", sound.silentHere || volume == 0 ? "speaker.slash.fill" : "speaker.wave.2", active: sound.silentHere) { page = .sound }
             tile("虚拟操控", "gamecontroller", active: padMode != .off) { page = .gamepad }
             tile("串流状态", "speedometer", active: showHUD) { showHUD.toggle() }
             tile("操作设置", "gearshape") { page = .options }
             tile("串流诊断", "waveform.path.ecg") { page = .diagnostics }
         }
         .padding(.vertical, 8)
-    }
-
-    private var soundOptions: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            Toggle("本机静音", isOn: Binding(get: { muted }, set: { value in
-                muted = value
-                playback.player.setAudioMuted(value)
-            }))
-            LabeledContent("本机串流音量", value: volume.formatted(.percent.precision(.fractionLength(0))))
-            Slider(value: $volume, in: 0...1, step: 0.01)
-                .accessibilityLabel("本机串流音量")
-                .disabled(muted)
-            Divider()
-            Toggle("电脑同时播放声音", isOn: $computerAudio)
-            Text("下次建立新串流时生效。已有其他串流时，电脑可能保留原设置。")
-                .font(.footnote).foregroundStyle(.secondary)
-        }.padding(.vertical, 8)
     }
 
     private var inputOptions: some View {
@@ -547,8 +534,7 @@ struct StreamView: View {
             .disabled(sent || video.resizing || desktop.switchingDisplay != nil || desktop.changingPrivacy)
             .accessibilityHint("画面卡住时，向电脑请求新的完整画面")
             LabeledContent("本次自动重连", value: "\(playback.recoveredConnections) 次")
-            LabeledContent("连接方式", value: playback.isWAN
-                           ? (playback.isRelay ? "个人中继 · QUIC" : "跨网直连 · QUIC") : "局域网")
+            LabeledContent("连接方式", value: playback.isWAN && !playback.isFixed ? path + " · QUIC" : path)
             if let window = video.window {
                 LabeledContent("接收 / 上屏", value: "\(window.receivedFPS) / \(window.renderedFPS) FPS")
                 LabeledContent("视频流量", value: AppleVideoPreferences.mbps(window.videoKbps) + " Mbps")
@@ -574,7 +560,6 @@ struct StreamView: View {
     private func openControls(showDesktop: Bool = false) {
         keyboardVisible = false
         playback.player.handleFocusLost()
-        muted = playback.player.isAudioMuted
         page = showDesktop ? .desktop : .input
         controlsOpen = true
     }
@@ -609,7 +594,7 @@ struct CopyStreamReport: View {
                 .frame(minHeight: 34)
         }
         .buttonStyle(.bordered)
-        .accessibilityHint("仅将连接类型和性能统计复制到本机")
+        .accessibilityHint("仅将连接阶段、耗时和性能统计复制到本机")
     }
 }
 
