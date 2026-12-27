@@ -1139,6 +1139,89 @@ final class AppleClientCoreSessionTests: XCTestCase {
     }
 
     @MainActor
+    func testSmartConnectionAcceptsOneMovedHintOnlyAfterTheVerifiedLANFrame() async throws {
+        let f = LANFixture()
+        let current = recoveryHost
+        let old = AppleDiscoveredHost(id: current.id, name: current.name, address: "192.168.1.7", port: 47989)
+        let candidate = AppleDiscoveredHost(id: current.id, name: "Unverified", address: current.address, port: 47989)
+        var hosts: [AppleDiscoveredHost] = []
+        var saved: AppleDiscoveredHost?
+        let playback = AppleLANPlayback(player: f.player, clock: f.clock, locate: { _ in candidate }) {
+            target, _, _, _, _ in
+            XCTAssertFalse(target.wan)
+            XCTAssertTrue(target.smart)
+            hosts.append(target.host)
+            if hosts.count == 1 { throw LANFailure.lanUnreachable }
+            return try f.launch()
+        }
+        try await playback.connect(to: old, pairing: false, smart: true) { saved = playback.verifiedLANHost }
+        await awaitPhase(.waitingForFrame, on: playback)
+        XCTAssertEqual(hosts, [old, current])
+        XCTAssertNil(saved)
+        XCTAssertNil(playback.verifiedLANHost)
+        try f.submit(1)
+        f.presenter.triggerPresent()
+        await awaitPhase(.playing, on: playback)
+        XCTAssertEqual(saved, current)
+        XCTAssertTrue(playback.diagnosticReport.contains("lanAddressRetry"))
+        XCTAssertFalse(playback.diagnosticReport.contains(current.address))
+        playback.stop()
+        await awaitPhase(.idle, on: playback)
+        XCTAssertNil(playback.verifiedLANHost)
+    }
+
+    @MainActor
+    func testSmartDiscoverySkipsForeignHintsAndStopsIfTheMovedHostRejectsAuthorization() async throws {
+        let f = LANFixture()
+        let original = recoveryHost
+        for matched in [false, true] {
+            var visited: [String] = []
+            let playback = AppleLANPlayback(player: f.player, clock: f.clock, locate: { _ in
+                AppleDiscoveredHost(id: matched ? original.id : String(repeating: "c", count: 64),
+                                    name: "Unexpected", address: "10.0.0.5", port: 47989)
+            }) { target, _, _, _, _ in
+                visited.append(target.wan ? "wan" : target.host.address)
+                if target.wan { throw LANFailure.wanOffline }
+                if target.host.address == original.address { throw LANFailure.lanUnreachable }
+                throw LANFailure.revoked
+            }
+            do {
+                try await playback.connect(to: original, pairing: false, smart: true)
+                XCTFail("No route should have launched")
+            } catch { XCTAssertEqual(error as? LANFailure, matched ? .revoked : .wanOffline) }
+            XCTAssertEqual(visited, [original.address, matched ? "10.0.0.5" : "wan"])
+            XCTAssertEqual(AppleClientSession.currentSeatPhase, .idle)
+        }
+    }
+
+    @MainActor
+    func testBackgroundDuringSmartDiscoveryCannotStartALateConnection() async throws {
+        let f = LANFixture()
+        let searching = expectation(description: "looking for moved computer")
+        var attempts = 0
+        let playback = AppleLANPlayback(player: f.player, clock: f.clock, locate: { host in
+            searching.fulfill()
+            try? await Task.sleep(nanoseconds: 2_000_000_000)
+            return host
+        }) { _, _, _, _, _ in
+            attempts += 1
+            throw LANFailure.lanUnreachable
+        }
+        let operation = Task { try await playback.connect(to: recoveryHost, pairing: false, smart: true) }
+        await fulfillment(of: [searching], timeout: 1)
+        do {
+            try await playback.connect(to: recoveryHost, pairing: false)
+            XCTFail("Discovery still owns the user request")
+        } catch { XCTAssertEqual(error as? AppleClientBeginError, .busy) }
+        playback.enterBackground()
+        playback.enterForeground()
+        do { try await operation.value; XCTFail("Unexpected launch") }
+        catch { XCTAssertTrue(error is CancellationError) }
+        XCTAssertEqual(attempts, 1)
+        XCTAssertEqual(AppleClientSession.currentSeatPhase, .idle)
+    }
+
+    @MainActor
     func testCancelledSmartProbeCannotOpenAnotherRoom() async throws {
         let f = LANFixture()
         let entered = expectation(description: "probing")

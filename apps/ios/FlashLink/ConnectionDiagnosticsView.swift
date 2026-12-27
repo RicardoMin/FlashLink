@@ -18,6 +18,7 @@ struct ConnectionDiagnosticsView: View {
                         Text(report.result).font(.body.weight(.medium))
                         LabeledContent("开始时间", value: report.started.formatted(date: .abbreviated, time: .standard))
                         if let route = report.route { LabeledContent("连接方式", value: route) }
+                        if report.triedNewLANAddress { Label("曾尝试同一电脑的新局域网地址", systemImage: "wifi") }
                         if report.usedFallback { Label("局域网不可达，已尝试跨网", systemImage: "globe") }
                         if let elapsed = report.firstFrameMs {
                             LabeledContent("点击连接至首帧", value: "\(elapsed) ms")

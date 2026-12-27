@@ -10,10 +10,31 @@ extension AppleLANDiscovery {
     /// One foreground search. DNS-SD supplies candidate endpoints only.
     /// Only FlashLink discovery replies can contribute names, ports or host IDs.
     public static func nearby() async throws -> [AppleDiscoveredHost] {
+        try await nearby(window: .seconds(2))
+    }
+
+    /// A smart connection can spend at most one short discovery round looking
+    /// for a moved PC. Start only after the saved LAN address was unreachable.
+    static func relocated(_ host: AppleDiscoveredHost) async -> AppleDiscoveredHost? {
+        await withTaskGroup(of: AppleDiscoveredHost?.self) { group in
+            group.addTask {
+                let devices = try? await nearby(window: .milliseconds(500))
+                return devices?.first { $0.id == host.id && $0.endpoint != host.endpoint }
+            }
+            group.addTask {
+                try? await Task.sleep(nanoseconds: 1_600_000_000)
+                return nil
+            }
+            defer { group.cancelAll() }
+            return await group.next() ?? nil
+        }
+    }
+
+    private static func nearby(window: DispatchTimeInterval) async throws -> [AppleDiscoveredHost] {
         let parameters = NWParameters()
         parameters.prohibitedInterfaceTypes = [.cellular, .loopback, .other]
         let browser = NWBrowser(for: .bonjour(type: bonjourType, domain: "local."), using: parameters)
-        let results = try await LANBonjourRound(browser: browser).run()
+        let results = try await LANBonjourRound(browser: browser, window: window).run()
         return try await confirmNearby(results) { endpoint in
             guard case .service(_, _, _, let interface?) = endpoint,
                   interface.type == .wifi || interface.type == .wiredEthernet else {
@@ -164,7 +185,7 @@ final class LANBonjourRound: @unchecked Sendable {
     func run() async throws -> [NWEndpoint] {
         try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { continuation in
-                queue.async {
+                queue.async { [self] in
                     self.continuation = continuation
                     if self.cancelled {
                         self.finish(.failure(CancellationError()))

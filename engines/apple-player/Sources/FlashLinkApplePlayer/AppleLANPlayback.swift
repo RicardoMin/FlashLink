@@ -22,7 +22,7 @@ public final class AppleLANPlayback: ObservableObject {
     @Published public private(set) var lastHostID: String?
 
     public func clearDiagnostics(for id: String) {
-        guard phase == .idle, preparingRequest == nil else { return }
+        guard phase == .idle, preparingRequest == nil, lookup == nil else { return }
         if let diagnosticsDefaults { AppleConnectionDiagnostics.clear(id, defaults: diagnosticsDefaults) }
         if lastHostID == id {
             lastHostID = nil
@@ -44,6 +44,12 @@ public final class AppleLANPlayback: ObservableObject {
     /// The core may already be connected during startup. The LAN view must
     /// keep all controls gated until the new desktop has been presented.
     public var desktopReady: Bool { phase == .playing && recovery == nil }
+
+    /// The first-frame callback can use this hint to persist a verified move.
+    /// Discovery replies and WAN endpoints alone are never sufficient.
+    public var verifiedLANHost: AppleDiscoveredHost? {
+        desktopReady && !isWAN ? target?.host : nil
+    }
 
     public var diagnosticReport: String {
         guard let connectionLog else { return streamReport.text }
@@ -69,6 +75,8 @@ public final class AppleLANPlayback: ObservableObject {
     private let clock: MonotonicClock
     private var session: AppleClientSession?
     private var preparingRequest: Int64?
+    private var lookup: Task<AppleDiscoveredHost?, Never>?
+    private let locate: @Sendable (AppleDiscoveredHost) async -> AppleDiscoveredHost?
     private var preparation: Task<AppleLANLaunch, Error>?
     private var waitTask: Task<Void, Never>?
     private var connectionLog: AppleConnectionLog?
@@ -101,7 +109,8 @@ public final class AppleLANPlayback: ObservableObject {
         let controls = AppleLANDesktopControls { action, target in
             try await AppleLANControlTransport.send(action, to: target)
         }
-        self.init(player: player, clock: clock, controls: controls) { target, request, generation, pairing, onCode in
+        self.init(player: player, clock: clock, controls: controls,
+                  locate: { await AppleLANDiscovery.relocated($0) }) { target, request, generation, pairing, onCode in
             try await AppleLANConnector.prepare(
                 host: target.host, requestID: request, attempt: generation, pairing: pairing,
                 settings: target.settings, wan: target.wan, justPaired: target.justPaired,
@@ -117,8 +126,10 @@ public final class AppleLANPlayback: ObservableObject {
     init(player: AppleStreamPlayer, clock: MonotonicClock,
          controls: AppleLANDesktopControls? = nil,
          diagnosticsDefaults: UserDefaults? = nil,
+         locate: @escaping @Sendable (AppleDiscoveredHost) async -> AppleDiscoveredHost? = { _ in nil },
          pathState: @escaping @MainActor (Int64, Int64) -> AppleWANPlaybackState = AppleWANPlaybackState.read,
          prepare: @escaping LANPrepare) {
+        self.locate = locate
         self.pathState = pathState
         self.diagnosticsDefaults = diagnosticsDefaults
         // A stand-in prepare function must never opt in to real paired host I/O.
@@ -130,7 +141,7 @@ public final class AppleLANPlayback: ObservableObject {
     }
 
     private func begin(host: String) throws -> (AppleClientSession, Int64) {
-        guard session == nil, preparingRequest == nil, phase == .idle else {
+        guard session == nil, preparingRequest == nil, lookup == nil, phase == .idle else {
             throw AppleClientBeginError.busy
         }
         let next = try AppleClientSession(host: host)
@@ -157,7 +168,9 @@ public final class AppleLANPlayback: ObservableObject {
     ) async throws {
         try Task.checkCancellation()
         guard !smart || (!pairing && !wan && !justPaired) else { throw LANFailure.invalid }
-        guard phase == .idle, preparingRequest == nil, session == nil else { throw AppleClientBeginError.busy }
+        guard phase == .idle, preparingRequest == nil, lookup == nil, session == nil else {
+            throw AppleClientBeginError.busy
+        }
         let remote = wan || (smart && host.isWANOnly)
         try AppleLANConnector.validate(host, pairing: pairing, wan: remote, justPaired: justPaired)
         if compatibilityAudio && (remote || smart || pairing || AppleManagedAudio.known(host.id, defaults: diagnosticsDefaults)) {
@@ -168,17 +181,18 @@ public final class AppleLANPlayback: ObservableObject {
         if smart { log.mark(.smart, at: nowMs) }
         var settings = settings
         if let audio { settings.playLocalAudio = audio.playLocalAudio }
-        func open(wan: Bool) async throws {
+        func open(_ candidate: AppleDiscoveredHost, wan: Bool) async throws {
             connectingOverWAN = wan
             log.mark(wan ? .wan : (pairing ? .pairing : .lan), at: nowMs)
             let target = LANPlaybackTarget(
-                host: host, settings: settings, automaticBitrate: automaticBitrate, fitDisplay: fitDisplay,
+                host: candidate, settings: settings, automaticBitrate: automaticBitrate, fitDisplay: fitDisplay,
                 wan: wan, justPaired: justPaired, smart: smart && !wan, audio: audio,
                 compatibilityAudio: compatibilityAudio
             )
             do {
                 try await connectOnce(target, pairing: pairing, onFirstFrame: onFirstFrame)
-            } catch LANFailure.audioUnavailable where wan || AppleManagedAudio.known(host.id, defaults: diagnosticsDefaults) {
+            } catch LANFailure.audioUnavailable where wan || candidate != host
+                || AppleManagedAudio.known(host.id, defaults: diagnosticsDefaults) {
                 throw LANFailure.audioUnconfirmed
             } catch let failure as LANFailure where failure == .audioInUse || failure == .audioUnconfirmed {
                 AppleManagedAudio.remember(host.id, defaults: diagnosticsDefaults)
@@ -188,19 +202,47 @@ public final class AppleLANPlayback: ObservableObject {
         defer { connectingOverWAN = false }
         do {
             do {
-                try await open(wan: remote)
+                try await open(host, wan: remote)
             } catch LANFailure.lanUnreachable where smart && !remote {
                 try Task.checkCancellation()
                 guard !isInBackground, !isInactive else { throw CancellationError() }
                 log.mark(.lanUnavailable, at: nowMs)
+                if let moved = try await movedHost(host) {
+                    log.mark(.lanAddressRetry, at: nowMs)
+                    do {
+                        try await open(moved, wan: false)
+                        return
+                    } catch LANFailure.lanUnreachable {
+                        log.mark(.lanUnavailable, at: nowMs)
+                    }
+                }
+                try Task.checkCancellation()
+                guard !isInBackground, !isInactive else { throw CancellationError() }
                 log.mark(.fallback, at: nowMs)
-                try await open(wan: true)
+                try await open(host, wan: true)
             }
         } catch {
             log.mark(.classify(error), at: nowMs)
             connectionLog = nil
             throw error
         }
+    }
+
+    private func movedHost(_ host: AppleDiscoveredHost) async throws -> AppleDiscoveredHost? {
+        let operation = Task { [locate] in await locate(host) }
+        lookup = operation
+        defer { lookup = nil }
+        let reply = await withTaskCancellationHandler {
+            await operation.value
+        } onCancel: {
+            operation.cancel()
+        }
+        try Task.checkCancellation()
+        guard !operation.isCancelled, !isInactive, !isInBackground else { throw CancellationError() }
+        guard let reply, reply.id == host.id, reply.endpoint != host.endpoint,
+              LANKeychain.validHint(reply) else { return nil }
+        // Never take a name or pairing identity from an unverified UDP reply.
+        return AppleDiscoveredHost(id: host.id, name: host.name, address: reply.address, port: reply.port)
     }
 
     private func connectOnce(
@@ -438,6 +480,7 @@ public final class AppleLANPlayback: ObservableObject {
     }
 
     public func stop() {
+        lookup?.cancel()
         preparation?.cancel()
         guard let session else { return }
         userStopped = true
@@ -475,6 +518,7 @@ public final class AppleLANPlayback: ObservableObject {
 
     public func enterBackground() {
         enterInactive()
+        lookup?.cancel()
         preparation?.cancel()
         guard !isInBackground else { return }
         isInBackground = true

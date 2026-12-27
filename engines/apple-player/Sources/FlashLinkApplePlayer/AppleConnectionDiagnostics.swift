@@ -7,7 +7,7 @@ import Foundation
 public struct AppleConnectionDiagnostics: Codable, Sendable {
     enum Event: String, Codable, Sendable {
         case smart, lan, pairing, wan, fallback, retry, bridgeRetry, relayRetry, connected, frame, recovered, background, foreground
-        case lanUnavailable, network, signal, offline, direct, relay, configuration, identity, revoked, authorization
+        case lanUnavailable, lanAddressRetry, network, signal, offline, direct, relay, configuration, identity, revoked, authorization
         case audioInUse, audioUnavailable, storage, busy, desktop, invalid, cancelled, player, decode, noVideo
         case interrupted, degraded, expired, ended, timeout, stopped
 
@@ -111,6 +111,7 @@ public struct AppleConnectionDiagnostics: Codable, Sendable {
     public var route: String? { steps.compactMap(\.route).last?.title }
     public var firstFrameMs: Int64? { steps.first { $0.event == .frame }?.ms }
     public var usedFallback: Bool { steps.contains { $0.event == .fallback } }
+    public var triedNewLANAddress: Bool { steps.contains { $0.event == .lanAddressRetry } }
 
     public var result: String {
         switch steps.last?.event {

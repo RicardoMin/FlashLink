@@ -323,7 +323,7 @@ private struct ConnectionView: View {
                     fitDisplay: choice.fitDisplay, smart: next.smart, audio: preference,
                     compatibilityAudio: next.compatibilityAudio
                 ) {
-                    if !next.wan { recordAddress(selected) }
+                    if let verified = playback.verifiedLANHost { recordAddress(verified) }
                 }
             } catch is CancellationError {
                 return

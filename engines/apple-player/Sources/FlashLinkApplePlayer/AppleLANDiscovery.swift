@@ -119,7 +119,7 @@ final class LANLookup: @unchecked Sendable {
     func run() async throws -> AppleDiscoveredHost {
         try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { continuation in
-                queue.async {
+                queue.async { [self] in
                     self.continuation = continuation
                     guard !self.cancelled else {
                         self.finish(.failure(CancellationError()))
