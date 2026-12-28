@@ -193,6 +193,7 @@ pub(super) struct PrivacySession<'a> {
     pub(super) confirmed: bool,
     pub(super) last_error: Option<(String, Instant)>,
     last_support: Option<SessionSupport>,
+    last_streams: Option<usize>,
 }
 
 impl<'a> PrivacySession<'a> {
@@ -216,6 +217,7 @@ impl<'a> PrivacySession<'a> {
             confirmed: false,
             last_error: None,
             last_support: None,
+            last_streams: None,
         }
     }
 
@@ -224,10 +226,16 @@ impl<'a> PrivacySession<'a> {
     }
 
     pub(super) fn sync_availability(&mut self, setup: &PrivacySetup) {
-        if self.guard.is_some()
-            || self.requested_owner.is_some()
-            || !matches!(setup, PrivacySetup::Checked(Ok(Readiness::Ready) | Err(_)))
-        {
+        if self.guard.is_some() || self.requested_owner.is_some() {
+            // heartbeat() already read the active sessions for this poll.
+            self.last_support = None;
+            return;
+        }
+        if !matches!(setup, PrivacySetup::Checked(Ok(Readiness::Ready) | Err(_))) {
+            // Stream status must also work while the privacy driver is unavailable.
+            if !self.shortcut.active() {
+                let _ = self.media_sessions();
+            }
             self.last_support = None;
             return;
         }
@@ -252,8 +260,20 @@ impl<'a> PrivacySession<'a> {
         self.snapshot().map(|(online, _)| online)
     }
 
+    fn media_sessions(&mut self) -> Result<Vec<MediaSession>, String> {
+        let sessions = self.api.media_sessions();
+        // Count live media transports, including a departing viewer until RTSP
+        // closes. The privacy controls below use a stricter eligibility check.
+        let streams = sessions.as_ref().ok().map(Vec::len);
+        if streams != self.last_streams {
+            let _ = self.ui.send(Event::ActiveStreams(streams));
+            self.last_streams = streams;
+        }
+        sessions
+    }
+
     fn snapshot(&mut self) -> Result<(Vec<MediaSession>, bool), String> {
-        let running = self.api.media_sessions()?;
+        let running = self.media_sessions()?;
         // A departing or just-revoked viewer can still see the desktop until RTSP closes.
         let single_stream = running.len() == 1;
         let enabled = self

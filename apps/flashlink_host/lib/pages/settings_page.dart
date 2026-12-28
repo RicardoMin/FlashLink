@@ -88,60 +88,67 @@ class _SettingsPageState extends State<SettingsPage> {
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
-              Row(
+              Wrap(
+                alignment: WrapAlignment.spaceBetween,
+                crossAxisAlignment: WrapCrossAlignment.center,
+                runSpacing: 6,
                 children: [
-                  SegmentedButton<HostSettingsTab>(
-                    showSelectedIcon: false,
-                    segments: const [
-                      ButtonSegment<HostSettingsTab>(
-                        value: HostSettingsTab.general,
-                        icon: Icon(Icons.tune_rounded, size: 17),
-                        label: Text('常规设置'),
-                      ),
-                      ButtonSegment<HostSettingsTab>(
-                        value: HostSettingsTab.remote,
-                        icon: Icon(Icons.desktop_windows_rounded, size: 17),
-                        label: Text('远控设置'),
-                      ),
-                      ButtonSegment<HostSettingsTab>(
-                        value: HostSettingsTab.logs,
-                        icon: Icon(Icons.article_outlined, size: 17),
-                        label: Text('运行日志'),
-                      ),
-                      ButtonSegment<HostSettingsTab>(
-                        value: HostSettingsTab.licenses,
-                        icon: Icon(Icons.gavel_rounded, size: 17),
-                        label: Text('开源许可'),
-                      ),
-                    ],
-                    selected: <HostSettingsTab>{widget.tab},
-                    onSelectionChanged: (selection) =>
-                        widget.onTabChanged(selection.first),
-                  ),
-                  const Spacer(),
-                  if (showingLogs && controller.logsTruncated) ...[
-                    const FlChip(
-                      label: '仅显示最近 256 KiB',
-                      icon: Icons.content_cut_rounded,
-                      pink: true,
-                    ),
-                    const SizedBox(width: 8),
-                  ],
-                  if (showingLogs || showingLicenses) ...[
-                    Tooltip(
-                      message: showingLogs ? '刷新运行日志' : '刷新开源许可',
-                      child: IconButton(
-                        key: const ValueKey<String>('refresh-logs'),
-                        onPressed: _refreshActiveDocument,
-                        icon: const Icon(Icons.refresh_rounded),
-                      ),
-                    ),
-                    if (docText != null)
-                      HostCopyButton(
-                        text: docText,
-                        tooltip: showingLogs ? '复制全部日志' : '复制开源许可',
-                      ),
-                  ],
+                  SingleChildScrollView(
+                      scrollDirection: Axis.horizontal,
+                      child: SegmentedButton<HostSettingsTab>(
+                        showSelectedIcon: false,
+                        segments: const [
+                          ButtonSegment<HostSettingsTab>(
+                            value: HostSettingsTab.general,
+                            icon: Icon(Icons.tune_rounded, size: 17),
+                            label: Text('常规设置'),
+                          ),
+                          ButtonSegment<HostSettingsTab>(
+                            value: HostSettingsTab.remote,
+                            icon: Icon(Icons.desktop_windows_rounded, size: 17),
+                            label: Text('远控设置'),
+                          ),
+                          ButtonSegment<HostSettingsTab>(
+                            value: HostSettingsTab.logs,
+                            icon: Icon(Icons.article_outlined, size: 17),
+                            label: Text('运行日志'),
+                          ),
+                          ButtonSegment<HostSettingsTab>(
+                            value: HostSettingsTab.licenses,
+                            icon: Icon(Icons.gavel_rounded, size: 17),
+                            label: Text('开源许可'),
+                          ),
+                        ],
+                        selected: <HostSettingsTab>{widget.tab},
+                        onSelectionChanged: (selection) =>
+                            widget.onTabChanged(selection.first),
+                      )),
+                  if (showingLogs || showingLicenses)
+                    Wrap(
+                        crossAxisAlignment: WrapCrossAlignment.center,
+                        children: [
+                          if (showingLogs && controller.logsTruncated) ...[
+                            const FlChip(
+                              label: '仅显示最近 256 KiB',
+                              icon: Icons.content_cut_rounded,
+                              pink: true,
+                            ),
+                            const SizedBox(width: 8),
+                          ],
+                          Tooltip(
+                            message: showingLogs ? '刷新运行日志' : '刷新开源许可',
+                            child: IconButton(
+                              key: const ValueKey<String>('refresh-logs'),
+                              onPressed: _refreshActiveDocument,
+                              icon: const Icon(Icons.refresh_rounded),
+                            ),
+                          ),
+                          if (docText != null)
+                            HostCopyButton(
+                              text: docText,
+                              tooltip: showingLogs ? '复制全部日志' : '复制开源许可',
+                            ),
+                        ]),
                 ],
               ),
               const SizedBox(height: 16),
@@ -201,6 +208,8 @@ class _GeneralSettingsTab extends StatelessWidget {
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
+          Text('外观', style: Theme.of(context).textTheme.titleMedium),
+          const SizedBox(height: 12),
           FlEntrance(
             index: 0,
             child: _ThemeAccentCard(accent: accent),
@@ -261,7 +270,8 @@ class _GeneralSettingsTab extends StatelessWidget {
                 gamepad: snapshot.gamepad,
               ),
             ),
-            if (Platform.isWindows && Platform.environment.containsKey('FLASHLINK_DATA_ROOT'))
+            if (Platform.isWindows &&
+                Platform.environment.containsKey('FLASHLINK_DATA_ROOT'))
               _InstallationCard(controller: controller),
           ],
         ],
@@ -331,14 +341,14 @@ class _InstallationCard extends StatelessWidget {
               const SizedBox(height: 14),
               Wrap(spacing: 12, runSpacing: 8, children: [
                 OutlinedButton.icon(
-                  onPressed: () => controller.send(
-                      HostCommand.maintenance(uninstall: false)),
+                  onPressed: () => controller
+                      .send(HostCommand.maintenance(uninstall: false)),
                   icon: const Icon(Icons.build_outlined, size: 18),
                   label: const Text('修复或更改安装'),
                 ),
                 TextButton(
-                  onPressed: () => controller.send(
-                      HostCommand.maintenance(uninstall: true)),
+                  onPressed: () =>
+                      controller.send(HostCommand.maintenance(uninstall: true)),
                   child: const Text('卸载 FlashLink'),
                 ),
               ]),
@@ -383,9 +393,7 @@ class _GamepadCard extends StatelessWidget {
                     ),
                     const SizedBox(height: 4),
                     Text(
-                      gamepad.message.isEmpty
-                          ? '正在检查虚拟手柄驱动…'
-                          : gamepad.message,
+                      gamepad.message.isEmpty ? '正在检查虚拟手柄驱动…' : gamepad.message,
                       style: TextStyle(color: palette.muted, height: 1.45),
                     ),
                   ],
@@ -463,7 +471,9 @@ class _WanSettingsCard extends StatelessWidget {
             if (direct > 0) '直连 $direct 个会话',
             if (info.relayed > 0) '个人中继 ${info.relayed} 个会话',
           ].join(' · ')
-        : info.connecting > 0 ? '正在建立跨网连接…' : registration;
+        : info.connecting > 0
+            ? '正在建立跨网连接…'
+            : registration;
     final mapping = switch (info.mapping) {
       'mapped' => '路由器已建立临时 UDP 映射',
       'unneeded' => '主机已有公网 IPv4 地址，无需映射',
@@ -497,32 +507,47 @@ class _ThemeAccentCard extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final palette = FlPalette.of(context);
+    Widget row(String name, String detail, Widget trailing) => Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 18, vertical: 14),
+          child: LayoutBuilder(builder: (context, constraints) {
+            final description =
+                Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+              Text(name, style: Theme.of(context).textTheme.titleSmall),
+              const SizedBox(height: 4),
+              Text(detail,
+                  style: TextStyle(fontSize: 12.5, color: palette.muted)),
+            ]);
+            if (constraints.maxWidth < 510) {
+              return Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [description, const SizedBox(height: 8), trailing]);
+            }
+            return Row(children: [
+              Expanded(child: description),
+              const SizedBox(width: 16),
+              trailing
+            ]);
+          }),
+        );
     return FlCard(
-      padding: const EdgeInsets.all(20),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          Row(
-            children: [
-              const FlIconBadge(Icons.palette_outlined, pink: true),
-              const SizedBox(width: 12),
-              Text(
-                '主题色',
-                style: Theme.of(context).textTheme.titleMedium,
-              ),
-            ],
-          ),
-          const SizedBox(height: 14),
+        child:
+            Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+      row(
+          '主题色',
+          '用于导航、按钮和开关',
           ValueListenableBuilder<FlAccent>(
             valueListenable: accent,
             builder: (context, selected, _) => FlAccentPicker(
               selected: selected,
               onSelected: accent.select,
             ),
-          ),
-        ],
-      ),
-    );
+          )),
+      Divider(height: 1, color: palette.outline),
+      row('明暗模式', '与 Windows 外观保持一致', const Text('跟随系统')),
+      Divider(height: 1, color: palette.outline),
+      row('本机被控背景', '自动使用主屏壁纸，无法读取时显示主题渐变', const Text('跟随桌面')),
+    ]));
   }
 }
 
@@ -538,12 +563,17 @@ class _UpdateStatusCard extends StatelessWidget {
     final (label, icon, color) = switch (update.state) {
       UpdateState.idle => ('软件更新', Icons.verified_rounded, palette.pink),
       UpdateState.checking => ('正在检查更新', Icons.radar_rounded, palette.pink),
-      UpdateState.available =>
-        ('发现新版本', Icons.new_releases_rounded, palette.pink),
-      UpdateState.downloading =>
-        ('正在下载更新', Icons.downloading_rounded, palette.pink),
-      UpdateState.ready =>
-        ('更新已就绪', Icons.rocket_launch_rounded, palette.pink),
+      UpdateState.available => (
+          '发现新版本',
+          Icons.new_releases_rounded,
+          palette.pink
+        ),
+      UpdateState.downloading => (
+          '正在下载更新',
+          Icons.downloading_rounded,
+          palette.pink
+        ),
+      UpdateState.ready => ('更新已就绪', Icons.rocket_launch_rounded, palette.pink),
     };
     final progress = update.progress;
     final busy = update.state == UpdateState.checking ||
@@ -580,9 +610,8 @@ class _UpdateStatusCard extends StatelessWidget {
                 message: busy ? '更新器正在工作' : '立即检查新版本',
                 child: OutlinedButton.icon(
                   key: const ValueKey<String>('check-update'),
-                  onPressed: busy
-                      ? null
-                      : () => unawaited(controller.checkUpdate()),
+                  onPressed:
+                      busy ? null : () => unawaited(controller.checkUpdate()),
                   icon: const Icon(Icons.refresh_rounded, size: 18),
                   label: const Text('检查更新'),
                 ),
@@ -773,9 +802,10 @@ class _MaintenanceCard extends StatelessWidget {
                           : '主机就绪后可配置',
                       busy: snapshot.firewallBusy,
                       pink: true,
-                      onTap: snapshot.firewallAvailable && !snapshot.firewallBusy
-                          ? () => unawaited(controller.configureFirewall())
-                          : null,
+                      onTap:
+                          snapshot.firewallAvailable && !snapshot.firewallBusy
+                              ? () => unawaited(controller.configureFirewall())
+                              : null,
                     ),
                   ),
                   SizedBox(
@@ -783,8 +813,7 @@ class _MaintenanceCard extends StatelessWidget {
                     child: HostToolTile(
                       icon: Icons.description_outlined,
                       title: '导出诊断报告',
-                      subtitle:
-                          snapshot.reportBusy ? '正在收集信息' : '收集日志与系统信息',
+                      subtitle: snapshot.reportBusy ? '正在收集信息' : '收集日志与系统信息',
                       busy: snapshot.reportBusy,
                       pink: true,
                       onTap: snapshot.reportBusy

@@ -124,6 +124,44 @@ class _LineChannel {
 }
 
 void main() {
+  test('a dropped socket can reconnect without replaying partial messages', () async {
+    final server = await ServerSocket.bind(InternetAddress.loopbackIPv4, 0);
+    final sockets = <Socket>[];
+    final sub = server.listen(sockets.add);
+    final bridge = TcpHostBridge(port: server.port, token: _token);
+    addTearDown(() async {
+      await bridge.close();
+      for (final socket in sockets) {
+        socket.destroy();
+      }
+      await sub.cancel();
+      await server.close();
+    });
+    await bridge.connect();
+    await _waitFor(() => sockets.length == 1);
+    final old = _LineChannel(sockets.first);
+    expect(jsonDecode(await old.next())['type'], 'hello');
+    sockets.first.writeln(jsonEncode(
+        {'type': 'logs', 'text': 'stale', 'first': true, 'more': true}));
+    final lost = bridge.errors.first;
+    await sockets.first.close();
+    expect((await lost as HostBridgeException).fatal, isTrue);
+    await old.cancel();
+    await bridge.connect();
+    await _waitFor(() => sockets.length == 2);
+    final fresh = _LineChannel(sockets.last);
+    expect(jsonDecode(await fresh.next())['type'], 'hello');
+    final error = bridge.errors.first;
+    sockets.last.writeln(jsonEncode(
+        {'type': 'logs', 'text': 'tail', 'first': false, 'more': false}));
+    await sockets.last.flush();
+    expect(await error, isA<HostProtocolException>());
+    final message = bridge.messages.first;
+    sockets.last.writeln(jsonEncode({'type': 'snapshot', 'snapshot': _snapshotJson()}));
+    await sockets.last.flush();
+    expect(await message, isA<SnapshotMessage>());
+    await fresh.cancel();
+  });
   test('tcp bridge handshakes, decodes frames and sends commands', () async {
     final harness = await _Harness.start();
     final bridge = TcpHostBridge(

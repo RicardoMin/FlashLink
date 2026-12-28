@@ -7,6 +7,8 @@ on:
     paths:
       - 'tools/wan-probe/server/**'
       - 'crates/wan-signaling/**'
+      # Build and smoke-test a matching download for each client release PR.
+      - 'release/versions.json'
       - '.github/workflows/self-hosted-server.yml'
 
 permissions:

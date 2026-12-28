@@ -88,13 +88,23 @@ struct Offer {
     single: bool,
 }
 
+fn update_label(version: &str, build: u32, installed_build: u32) -> Option<String> {
+    (build > installed_build).then(|| {
+        if version == WINDOWS_VERSION {
+            format!("{version}（构建 {build}）")
+        } else {
+            version.to_owned()
+        }
+    })
+}
+
 fn check() -> Result<Option<Offer>, String> {
     let mut bytes = Vec::new();
     fetch(FEED_URL, MAX_FEED_BYTES as u64, &mut bytes).map_err(|e| e.to_string())?;
     let release = windows_release(&bytes)?;
-    if release.build <= WINDOWS_BUILD {
+    let Some(version) = update_label(&release.version, release.build, WINDOWS_BUILD) else {
         return Ok(None);
-    }
+    };
     let single = crate::bundle::single_file().map_err(|e| e.to_string())?;
     if !single
         && !env::current_exe()
@@ -105,7 +115,7 @@ fn check() -> Result<Option<Offer>, String> {
         return Err("当前程序来自开发目录，请从官方发行页下载 Windows 正式包。".into());
     }
     Ok(Some(Offer {
-        version: release.version,
+        version,
         notes: release.notes,
         asset: if single { release.exe } else { release.zip },
         single,
@@ -397,7 +407,7 @@ impl Client {
             if let Some(offer) = self.offer.take() {
                 self.manual = false;
                 let notice = Notice::Offer {
-                    from: WINDOWS_VERSION.into(),
+                    from: format!("{WINDOWS_VERSION}（构建 {WINDOWS_BUILD}）"),
                     version: offer.version.clone(),
                     notes: offer.notes.clone(),
                 };
@@ -567,6 +577,13 @@ mod tests {
     use std::io::{BufRead, BufReader};
     use std::net::TcpListener;
     use std::time::Instant;
+
+    #[test]
+    fn same_version_offers_only_a_newer_build_and_identifies_it() {
+        assert_eq!(update_label(WINDOWS_VERSION, 329, 328), Some(format!("{WINDOWS_VERSION}（构建 329）")));
+        assert_eq!(update_label(WINDOWS_VERSION, 329, 329), None);
+        assert_eq!(update_label(WINDOWS_VERSION, 328, 329), None);
+    }
 
     #[test]
     fn checks_install_directory_and_reserves_it_before_requesting_shutdown() {

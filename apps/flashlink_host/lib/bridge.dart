@@ -100,6 +100,10 @@ class TcpHostBridge implements HostBridgeClient {
     } catch (error) {
       throw HostBridgeException('无法连接主机界面端口 $port：$error');
     }
+    if (_closed) {
+      socket.destroy();
+      return;
+    }
     _socket = socket;
     socket.setOption(SocketOption.tcpNoDelay, true);
     _lines = socket
@@ -108,14 +112,15 @@ class TcpHostBridge implements HostBridgeClient {
         .transform(const LineSplitter())
         .listen(
           _receive,
-          onError: _receiveError,
-          onDone: _receiveDone,
+          onError: (Object error, StackTrace stack) =>
+              _drop(socket, '界面连接出错：$error'),
+          onDone: () => _drop(socket, '与主机的界面连接已断开。'),
         );
     try {
       // The host rejects anything before `hello`.
       await send(HostCommand.hello(token));
     } catch (_) {
-      await close();
+      _drop(socket, '无法连接本机服务。');
       rethrow;
     }
   }
@@ -130,6 +135,8 @@ class TcpHostBridge implements HostBridgeClient {
       socket.add(utf8.encode(command.encode()));
       await socket.flush();
     } catch (error) {
+      if (!identical(socket, _socket)) return;
+      _drop(socket, '无法向主机发送指令：$error');
       throw HostBridgeException('无法向主机发送指令：$error', fatal: true);
     }
   }
@@ -193,15 +200,14 @@ class TcpHostBridge implements HostBridgeClient {
     }
   }
 
-  void _receiveError(Object error, StackTrace stackTrace) {
-    _errors.add(HostBridgeException('界面连接出错：$error', fatal: true));
-  }
-
-  void _receiveDone() {
+  void _drop(Socket socket, String message) {
+    if (!identical(_socket, socket) || _closed) return;
     _socket = null;
-    if (!_closed) {
-      _errors
-          .add(const HostBridgeException('与主机的界面连接已断开。', fatal: true));
-    }
+    _document = null;
+    _documentType = null;
+    unawaited(_lines?.cancel());
+    _lines = null;
+    socket.destroy();
+    _errors.add(HostBridgeException(message, fatal: true));
   }
 }

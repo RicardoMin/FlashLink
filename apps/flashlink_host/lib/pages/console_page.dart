@@ -33,12 +33,12 @@ class ConsolePage extends StatelessWidget {
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
               if (snapshot == null)
-                FlEntrance(index: 0, child: _ConnectionCard(controller: controller))
+                FlEntrance(
+                    index: 0, child: _ConnectionCard(controller: controller))
               else
                 _Dashboard(
                   controller: controller,
                   snapshot: snapshot,
-                  layout: layout,
                 ),
             ],
           ),
@@ -49,67 +49,47 @@ class ConsolePage extends StatelessWidget {
 }
 
 class _Dashboard extends StatelessWidget {
-  const _Dashboard({
-    required this.controller,
-    required this.snapshot,
-    required this.layout,
-  });
+  const _Dashboard({required this.controller, required this.snapshot});
 
   final HostUiController controller;
   final Snapshot snapshot;
-  final FlLayout layout;
 
   @override
   Widget build(BuildContext context) {
-    final engine = FlEntrance(
-      index: 0,
-      child: _EngineCard(controller: controller, snapshot: snapshot),
-    );
-    final wanPair = FlEntrance(
-      index: 1,
-      child: _WanPairCard(controller: controller, snapshot: snapshot),
-    );
-    final privacy = FlEntrance(
-      index: 2,
-      child: _PrivacyCard(controller: controller, snapshot: snapshot),
-    );
-    final address = FlEntrance(
-      index: 3,
-      child: _AddressCard(snapshot: snapshot),
-    );
-
-    if (layout == FlLayout.compact) {
-      return Column(
-        crossAxisAlignment: CrossAxisAlignment.stretch,
-        children: [
-          engine,
-          const SizedBox(height: FlSpace.lg),
-          wanPair,
-          const SizedBox(height: FlSpace.lg),
-          privacy,
-          const SizedBox(height: FlSpace.lg),
-          address,
-        ],
-      );
-    }
-
+    final lan = _AddressCard(snapshot: snapshot);
+    final pair = _WanPairCard(controller: controller, snapshot: snapshot);
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
-        engine,
-        const SizedBox(height: FlSpace.lg),
-        wanPair,
-        const SizedBox(height: FlSpace.lg),
-        IntrinsicHeight(
-          child: Row(
-            crossAxisAlignment: CrossAxisAlignment.stretch,
-            children: [
-              Expanded(child: privacy),
-              const SizedBox(width: FlSpace.lg),
-              Expanded(child: address),
-            ],
-          ),
-        ),
+        FlEntrance(
+            index: 0,
+            child: _EngineCard(controller: controller, snapshot: snapshot)),
+        const SizedBox(height: 22),
+        Text('连接方式', style: Theme.of(context).textTheme.titleMedium),
+        const SizedBox(height: 12),
+        FlEntrance(
+            index: 1,
+            child: LayoutBuilder(builder: (context, constraints) {
+              if (constraints.maxWidth < 610 ||
+                  MediaQuery.textScalerOf(context).scale(14) > 18) {
+                return Column(
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    children: [lan, const SizedBox(height: 14), pair]);
+              }
+              return IntrinsicHeight(
+                  child: Row(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  Expanded(child: lan),
+                  const SizedBox(width: 16),
+                  Expanded(child: pair),
+                ],
+              ));
+            })),
+        const SizedBox(height: 16),
+        FlEntrance(
+            index: 2,
+            child: _PrivacyCard(controller: controller, snapshot: snapshot)),
       ],
     );
   }
@@ -122,9 +102,9 @@ class _ConnectionCard extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final connecting = controller.link == HostLinkState.connecting;
-    final canRetry = controller.link == HostLinkState.offline &&
-        controller.canConnect;
+    final connecting = controller.link != HostLinkState.offline;
+    final canRetry =
+        controller.link == HostLinkState.offline && controller.canConnect;
     return FlEmptyState(
       icon: connecting ? Icons.radar_rounded : Icons.link_off_rounded,
       title: connecting ? '正在连接本机服务' : '未连接到本机服务',
@@ -142,273 +122,347 @@ class _ConnectionCard extends StatelessWidget {
   }
 }
 
-class _EngineLamp extends StatelessWidget {
-  const _EngineLamp({
-    required this.state,
-    required this.color,
-    required this.reduced,
-  });
-
-  final EngineState state;
-  final Color color;
-  final bool reduced;
-
-  @override
-  Widget build(BuildContext context) {
-    if (state == EngineState.starting && !reduced) {
-      return Semantics(
-        label: '引擎状态：正在启动',
-        child: SizedBox(
-          width: 46,
-          height: 46,
-          child: Padding(
-            padding: const EdgeInsets.all(7),
-            child: CircularProgressIndicator(strokeWidth: 3, color: color),
-          ),
-        ),
-      );
-    }
-    return Semantics(
-      label: '引擎状态：${engineLabel(state)}',
-      child: AnimatedContainer(
-        duration: FlMotion.of(context, FlMotion.medium),
-        width: 46,
-        height: 46,
-        decoration: BoxDecoration(
-          shape: BoxShape.circle,
-          color: color.withValues(alpha: .12),
-          border: Border.all(color: color.withValues(alpha: .3)),
-        ),
-        child: Icon(engineIcon(state), color: color, size: 24),
-      ),
-    );
-  }
-}
-
-class _EngineCard extends StatelessWidget {
+class _EngineCard extends StatefulWidget {
   const _EngineCard({required this.controller, required this.snapshot});
 
   final HostUiController controller;
   final Snapshot snapshot;
 
   @override
+  State<_EngineCard> createState() => _EngineCardState();
+}
+
+enum _EngineAction { restart, stop }
+
+class _EngineCardState extends State<_EngineCard> {
+  @override
+  void dispose() {
+    widget.controller.wallpaper.resize(0);
+    super.dispose();
+  }
+
+  @override
   Widget build(BuildContext context) {
     final palette = FlPalette.of(context);
+    final controller = widget.controller;
+    final snapshot = widget.snapshot;
     final state = snapshot.engine.state;
-    final color = engineColor(state, palette);
+    final color = state == EngineState.online
+        ? palette.online
+        : engineColor(state, palette);
     final starting = state == EngineState.starting;
     final halted = state == EngineState.stopped || state == EngineState.failed;
+    final enabled = snapshot.hostEnabled;
+    final title = snapshot.engine.title;
+    final background =
+        Color.alphaBlend(palette.pink.withValues(alpha: 0.08), palette.surface);
+    final showWallpaper = !snapshot.privacy.active && !snapshot.privacy.busy;
     return FlCard(
-      padding: const EdgeInsets.all(22),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          Row(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              _EngineLamp(
-                state: state,
-                color: color,
-                reduced: FlMotion.reduced(context),
-              ),
-              const SizedBox(width: 14),
-              Expanded(
-                child: Column(
+        child: Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        LayoutBuilder(builder: (context, constraints) {
+          final compact = constraints.maxWidth < 540;
+          final width = constraints.maxWidth;
+          controller.wallpaper.resize(showWallpaper
+              ? width * .72 * MediaQuery.devicePixelRatioOf(context)
+              : 0);
+          return Stack(children: [
+            Positioned.fill(
+                child: DecoratedBox(
+              decoration: BoxDecoration(
+                  gradient: LinearGradient(colors: [
+                background,
+                palette.pinkSoft,
+                palette.blueSoft,
+              ])),
+            )),
+            if (showWallpaper)
+              Positioned.fill(
+                  child: ValueListenableBuilder(
+                valueListenable: controller.wallpaper,
+                builder: (context, image, _) => image == null
+                    ? const SizedBox.shrink()
+                    : Stack(fit: StackFit.expand, children: [
+                        Padding(
+                            padding: EdgeInsets.only(left: width * .28),
+                            child: RawImage(
+                                image: image,
+                                fit: BoxFit.cover,
+                                key: const ValueKey('primary-wallpaper'))),
+                        DecoratedBox(
+                            decoration: BoxDecoration(
+                                gradient: LinearGradient(
+                          colors: [
+                            background,
+                            background,
+                            background.withValues(alpha: .92),
+                            background.withValues(alpha: compact ? .7 : .06)
+                          ],
+                          stops: [
+                            0,
+                            .30,
+                            compact ? .76 : .49,
+                            compact ? 1 : .73
+                          ],
+                        ))),
+                      ]),
+              )),
+            Padding(
+              padding:
+                  EdgeInsets.fromLTRB(24, 25, compact ? 24 : width * .49, 20),
+              child: Column(
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
-                    Text(
-                      snapshot.engine.title.isEmpty
-                          ? engineLabel(state)
-                          : snapshot.engine.title,
-                      style: Theme.of(context).textTheme.titleLarge,
-                    ),
-                    const SizedBox(height: 5),
-                    Text(
-                      snapshot.engine.details,
-                      style: TextStyle(color: palette.muted, height: 1.5),
-                    ),
-                  ],
-                ),
-              ),
-              const SizedBox(width: 12),
-              HostEnginePill(state: state),
-            ],
-          ),
-          const SizedBox(height: 16),
-          Container(
-            padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
-            decoration: BoxDecoration(
-              color: palette.paper,
-              borderRadius: BorderRadius.circular(12),
-              border: Border.all(color: palette.outline),
-            ),
-            child: Row(
-              children: [
-                Expanded(
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      Text(
-                        '允许其他设备连接本机',
-                        style: Theme.of(context).textTheme.titleSmall,
+                    Row(children: [
+                      Container(
+                        width: 16,
+                        height: 16,
+                        padding: const EdgeInsets.all(3.5),
+                        decoration: BoxDecoration(
+                            color: color.withValues(alpha: .15),
+                            shape: BoxShape.circle),
+                        child: DecoratedBox(
+                            decoration: BoxDecoration(
+                                color: color, shape: BoxShape.circle)),
                       ),
-                      const SizedBox(height: 2),
-                      Text(
-                        snapshot.hostEnabled
-                            ? '已开启被控服务，允许其他设备连接并串流本机'
-                            : '已关闭，本机仅作为控制端连接其他电脑',
-                        style: TextStyle(fontSize: 12.5, color: palette.muted),
-                      ),
+                      const SizedBox(width: 9),
+                      Expanded(
+                          child: Text(
+                              title.isEmpty ? engineLabel(state) : title,
+                              style: Theme.of(context).textTheme.titleLarge)),
+                    ]),
+                    if (snapshot.engine.details.isNotEmpty) ...[
+                      const SizedBox(height: 7),
+                      Text(snapshot.engine.details,
+                          style: TextStyle(
+                              fontSize: 13, height: 1.5, color: palette.ink)),
                     ],
-                  ),
-                ),
-                Switch(
-                  value: snapshot.hostEnabled,
+                    const SizedBox(height: 16),
+                    Wrap(
+                        spacing: 8,
+                        runSpacing: 8,
+                        crossAxisAlignment: WrapCrossAlignment.center,
+                        children: [
+                          if (halted && enabled)
+                            FilledButton.icon(
+                                onPressed: () =>
+                                    unawaited(controller.restartEngine()),
+                                icon: const Icon(Icons.play_arrow_rounded,
+                                    size: 17),
+                                label: const Text('启动引擎')),
+                          OutlinedButton.icon(
+                            style: OutlinedButton.styleFrom(
+                                backgroundColor: palette.surface,
+                                padding:
+                                    const EdgeInsets.symmetric(horizontal: 12)),
+                            onPressed: () =>
+                                unawaited(controller.requestSnapshot()),
+                            icon: const Icon(Icons.refresh_rounded, size: 17),
+                            label: const Text('刷新状态'),
+                          ),
+                          if (enabled && !halted)
+                            PopupMenuButton<_EngineAction>(
+                              tooltip: '更多引擎操作',
+                              enabled: !starting,
+                              onSelected: (action) {
+                                if (action == _EngineAction.restart) {
+                                  unawaited(controller.restartEngine());
+                                } else {
+                                  unawaited(controller.stopEngine());
+                                }
+                              },
+                              itemBuilder: (context) => const [
+                                PopupMenuItem(
+                                    value: _EngineAction.restart,
+                                    child: Text('重新启动')),
+                                PopupMenuItem(
+                                    value: _EngineAction.stop,
+                                    child: Text('停止引擎')),
+                              ],
+                              child: Container(
+                                width: 38,
+                                height: 38,
+                                decoration: BoxDecoration(
+                                    color: palette.surface,
+                                    border: Border.all(color: palette.outline),
+                                    borderRadius: BorderRadius.circular(10)),
+                                child: Icon(Icons.more_horiz_rounded,
+                                    size: 19,
+                                    color:
+                                        starting ? palette.muted : palette.ink),
+                              ),
+                            ),
+                        ]),
+                  ]),
+            ),
+          ]);
+        }),
+        Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 22, vertical: 11),
+            child: Row(children: [
+              Expanded(
+                  child: Text('允许其他设备连接本机',
+                      style: Theme.of(context).textTheme.titleSmall)),
+              Switch(
+                  activeThumbColor: palette.buttonFg,
+                  activeTrackColor: palette.buttonBg,
+                  value: enabled,
                   onChanged: starting
                       ? null
-                      : (value) => unawaited(controller.setHostEnabled(value)),
-                ),
-              ],
-            ),
-          ),
-          if (controller.lan?.warning case final warning?
-              when snapshot.hostEnabled && state == EngineState.online) ...[
-            const SizedBox(height: 10),
-            Row(children: [
-              Icon(Icons.warning_amber_rounded, size: 20, color: palette.danger),
-              const SizedBox(width: 8),
-              Expanded(
-                child: Text(warning, style: TextStyle(color: palette.danger)),
-              ),
-            ]),
-          ],
-          const SizedBox(height: 16),
-          Wrap(
-            spacing: 10,
-            runSpacing: 10,
-            children: [
-              Tooltip(
-                message: starting
-                    ? '引擎正在启动，请稍候'
-                    : halted
-                        ? '启动串流引擎'
-                        : '重新启动串流引擎',
-                child: FilledButton.icon(
-                  onPressed: starting || !snapshot.hostEnabled
-                      ? null
-                      : () => unawaited(controller.restartEngine()),
-                  icon: Icon(
-                    halted
-                        ? Icons.play_arrow_rounded
-                        : Icons.restart_alt_rounded,
-                    size: 19,
-                  ),
-                  label: Text(halted ? '启动引擎' : '重新启动'),
-                ),
-              ),
-              Tooltip(
-                message: '停止串流引擎并断开已连接的设备',
-                child: OutlinedButton.icon(
-                  onPressed: state == EngineState.stopped || starting
-                      ? null
-                      : () => unawaited(controller.stopEngine()),
-                  icon: const Icon(Icons.stop_rounded, size: 18),
-                  label: const Text('停止引擎'),
-                ),
-              ),
-              Tooltip(
-                message: '向主机请求最新状态',
-                child: TextButton.icon(
-                  onPressed: () => unawaited(controller.requestSnapshot()),
-                  icon: const Icon(Icons.refresh_rounded, size: 18),
-                  label: const Text('刷新状态'),
-                ),
-              ),
-            ],
-          ),
+                      : (value) => unawaited(controller.setHostEnabled(value))),
+            ])),
+        if (controller.lan?.warning case final warning?
+            when enabled && state == EngineState.online)
+          Padding(
+              padding: const EdgeInsets.fromLTRB(22, 0, 22, 16),
+              child: Row(children: [
+                Icon(Icons.warning_amber_rounded,
+                    size: 20, color: palette.danger),
+                const SizedBox(width: 8),
+                Expanded(
+                    child:
+                        Text(warning, style: TextStyle(color: palette.danger))),
+              ])),
+      ],
+    ));
+  }
+}
+
+class _MethodTitle extends StatelessWidget {
+  const _MethodTitle(this.icon, this.title, this.hint);
+  final IconData icon;
+  final String title;
+  final String hint;
+
+  @override
+  Widget build(BuildContext context) => Row(children: [
+        HostIcon(icon),
+        const SizedBox(width: 12),
+        Expanded(
+            child:
+                Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+          Text(title, style: Theme.of(context).textTheme.titleMedium),
+          const SizedBox(height: 4),
+          Text(hint,
+              style: TextStyle(
+                  fontSize: 12.5,
+                  height: 1.45,
+                  color: FlPalette.of(context).muted)),
+        ])),
+      ]);
+}
+
+class _ConnectionValue extends StatelessWidget {
+  const _ConnectionValue(this.value, this.tooltip);
+  final String value;
+  final String tooltip;
+
+  @override
+  Widget build(BuildContext context) => Row(children: [
+        Expanded(
+            child: SelectableText(value,
+                style: TextStyle(
+                  fontFamily: FlTheme.monoFontFamily,
+                  fontFamilyFallback: FlTheme.monoFontFamilyFallback,
+                  fontSize: 17,
+                  fontWeight: FontWeight.w700,
+                  color: FlPalette.of(context).ink,
+                ))),
+        HostCopyButton(text: value, tooltip: tooltip),
+      ]);
+}
+
+class _AddressCard extends StatelessWidget {
+  const _AddressCard({required this.snapshot});
+  final Snapshot snapshot;
+
+  @override
+  Widget build(BuildContext context) {
+    final online =
+        snapshot.hostEnabled && snapshot.engine.state == EngineState.online;
+    final endpoint = online && snapshot.port != null ? snapshot.endpoint : null;
+    return FlCard(
+      padding: const EdgeInsets.fromLTRB(20, 20, 16, 16),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        mainAxisAlignment: MainAxisAlignment.spaceBetween,
+        children: [
+          const _MethodTitle(Icons.lan_outlined, '局域网直连', '同一局域网内可输入此地址连接'),
+          const SizedBox(height: 14),
+          if (endpoint != null)
+            _ConnectionValue(endpoint, '复制地址与端口')
+          else
+            Text(online ? '暂未获取到局域网地址' : '主机就绪后显示地址和端口',
+                style: TextStyle(color: FlPalette.of(context).muted)),
         ],
       ),
     );
   }
 }
 
-class _AddressCard extends StatelessWidget {
-  const _AddressCard({required this.snapshot});
-
+class _WanPairCard extends StatelessWidget {
+  const _WanPairCard({required this.controller, required this.snapshot});
+  final HostUiController controller;
   final Snapshot snapshot;
 
   @override
   Widget build(BuildContext context) {
     final palette = FlPalette.of(context);
-    final endpoint = snapshot.endpoint;
+    final online =
+        snapshot.hostEnabled && snapshot.engine.state == EngineState.online;
+    final pair = online ? snapshot.wanPair : null;
     return FlCard(
-      padding: const EdgeInsets.all(20),
+      padding: const EdgeInsets.fromLTRB(20, 20, 16, 16),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         mainAxisAlignment: MainAxisAlignment.spaceBetween,
         children: [
-          Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              Row(
-                children: [
-                  const FlIconBadge(Icons.lan_rounded, pink: true),
-                  const SizedBox(width: 12),
-                  Expanded(
-                    child: Text(
-                      '局域网地址',
-                      style: Theme.of(context).textTheme.titleMedium,
-                    ),
-                  ),
-                  if (endpoint != null)
-                    HostCopyButton(
-                      text: endpoint,
-                      tooltip: '复制地址与端口',
-                    ),
-                ],
-              ),
-              const SizedBox(height: 16),
-              if (endpoint == null)
-                Text(
-                  '主机上线后显示连接地址。',
-                  style: TextStyle(color: palette.muted, height: 1.5),
-                )
-              else
-                SelectableText(
-                  endpoint,
-                  style: TextStyle(
-                    fontFamily: FlTheme.monoFontFamily,
-                    fontFamilyFallback: FlTheme.monoFontFamilyFallback,
-                    fontSize: 24,
-                    fontWeight: FontWeight.w700,
-                    letterSpacing: .4,
-                    color: palette.ink,
-                  ),
-                ),
-            ],
-          ),
-          Padding(
-            padding: const EdgeInsets.only(top: 14),
-            child: Text(
-              '在同一局域网内，可在控制端选择这台电脑或输入上方地址。',
-              style: TextStyle(
-                fontSize: 12.5,
-                color: palette.muted,
-                height: 1.5,
-              ),
-            ),
-          ),
+          const _MethodTitle(
+              Icons.public_rounded, '跨网配对', 'Windows / Android · 2 分钟内限用一次'),
+          const SizedBox(height: 14),
+          if (pair == null)
+            FilledButton.icon(
+              onPressed: online
+                  ? () => unawaited(controller.generateWanPairCode())
+                  : null,
+              icon: const Icon(Icons.key_rounded, size: 18),
+              label: const Text('生成配对码'),
+            )
+          else ...[
+            if (pair.code.isNotEmpty) _ConnectionValue(pair.code, '复制跨网配对码'),
+            Row(children: [
+              Expanded(
+                  child: Text(
+                      pair.code.isEmpty
+                          ? pair.status
+                          : '${pair.status} · 剩余 ${pair.expiresInSecs} 秒',
+                      style: TextStyle(fontSize: 12.5, color: palette.muted))),
+              TextButton(
+                  onPressed: () => unawaited(controller.cancelWanPairCode()),
+                  child: const Text('取消配对')),
+            ]),
+          ],
         ],
       ),
     );
   }
 }
 
-class _PrivacyCard extends StatelessWidget {
+class _PrivacyCard extends StatefulWidget {
   const _PrivacyCard({required this.controller, required this.snapshot});
 
   final HostUiController controller;
   final Snapshot snapshot;
+
+  @override
+  State<_PrivacyCard> createState() => _PrivacyCardState();
+}
+
+class _PrivacyCardState extends State<_PrivacyCard> {
+  bool _expanded = false;
+  HostUiController get controller => widget.controller;
+  Snapshot get snapshot => widget.snapshot;
 
   Future<void> _confirmRestore(BuildContext context) async {
     final confirmed = await showDialog<bool>(
@@ -440,264 +494,82 @@ class _PrivacyCard extends StatelessWidget {
     final needsSetup = privacy.control == PrivacyControl.install;
     final canToggle =
         engineReady && !privacy.busy && (privacy.active || privacy.canEnable);
-    final statusSubtitle = privacy.active
+    final status = privacy.active
         ? '已开启 · 桌面仅推送到远程设备'
         : !engineReady
-            ? '未开启 · 引擎未运行'
+            ? '引擎未运行'
             : privacy.busy
                 ? '正在处理…'
                 : needsSetup
-                    ? '未开启 · 需要准备防窥组件'
+                    ? '需要准备防窥组件'
                     : privacy.canEnable
-                        ? '未开启 · 当前会话可开启'
-                        : '未开启 · 暂不满足开启条件';
-    final switchTooltip = canToggle
-        ? '开启或关闭防窥虚拟屏'
-        : (!engineReady || privacy.busy)
-            ? '串流引擎就绪后才能切换防窥模式'
-            : (privacy.condition ??
-                (privacy.message.isNotEmpty
-                    ? privacy.message
-                    : '需要支持防窥心跳的已授权设备连接后才能开启'));
-    final conditionText = !privacy.active ? privacy.condition : null;
-    final showMessage = privacy.message.isNotEmpty &&
-        privacy.message != conditionText;
-
+                        ? '当前会话可开启'
+                        : '连接支持防窥的设备后可开启';
+    final details = <String>{
+      if (!privacy.active && privacy.condition != null) privacy.condition!,
+      if (privacy.message.isNotEmpty) privacy.message,
+    };
+    final canRestore = snapshot.engine.state != EngineState.online;
     return FlCard(
-      padding: const EdgeInsets.all(20),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        mainAxisAlignment: MainAxisAlignment.spaceBetween,
-        children: [
-          Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              Row(
-                children: [
-                  FlIconBadge(
-                    Icons.visibility_off_rounded,
-                    pink: privacy.active,
-                  ),
-                  const SizedBox(width: 12),
-                  Expanded(
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        Text(
-                          '防窥虚拟屏',
-                          style: Theme.of(context).textTheme.titleMedium,
-                        ),
-                        const SizedBox(height: 3),
-                        Text(
-                          statusSubtitle,
-                          style: TextStyle(fontSize: 12.5, color: palette.muted),
-                        ),
-                      ],
-                    ),
-                  ),
-                  if (needsSetup)
-                    TextButton(
-                      onPressed: engineReady
-                          ? () => unawaited(controller.togglePrivacy())
-                          : null,
-                      child: const Text('准备防窥组件'),
-                    )
-                  else
-                    Tooltip(
-                      message: switchTooltip,
-                      child: Semantics(
-                        label: '防窥虚拟屏开关',
-                        child: Switch(
-                          key: const ValueKey<String>('privacy-toggle'),
-                          value: privacy.active,
-                          onChanged: canToggle
-                              ? (value) {
-                                  if (value != privacy.active) {
-                                    unawaited(controller.togglePrivacy());
-                                  }
-                                }
-                              : null,
-                        ),
-                      ),
-                    ),
-                ],
-              ),
-              if (conditionText != null) ...[
-                const SizedBox(height: 12),
-                Container(
-                  width: double.infinity,
-                  padding:
-                      const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
-                  decoration: BoxDecoration(
-                    color: privacy.canEnable
-                        ? palette.online.withValues(alpha: .10)
-                        : palette.paper,
-                    borderRadius: BorderRadius.circular(10),
-                    border: Border.all(
-                      color: privacy.canEnable
-                          ? palette.online.withValues(alpha: .35)
-                          : palette.outline,
-                    ),
-                  ),
-                  child: Row(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      Icon(
-                        privacy.canEnable
-                            ? Icons.check_circle_outline_rounded
-                            : Icons.info_outline_rounded,
-                        size: 16,
-                        color:
-                            privacy.canEnable ? palette.online : palette.muted,
-                      ),
-                      const SizedBox(width: 8),
-                      Expanded(
-                        child: Text(
-                          conditionText,
-                          style: TextStyle(
-                            fontSize: 12.5,
-                            color: palette.ink,
-                            height: 1.45,
-                          ),
-                        ),
-                      ),
-                    ],
-                  ),
-                ),
-              ],
-              if (showMessage || conditionText == null) ...[
-                const SizedBox(height: 10),
-                Text(
-                  privacy.message.isEmpty
-                      ? '开启后，桌面只显示在已连接的远程设备上。'
-                      : privacy.message,
-                  style: TextStyle(color: palette.muted, height: 1.5),
-                ),
-              ],
-            ],
+      padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 16),
+      child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+        Row(children: [
+          Expanded(child: _MethodTitle(Icons.shield_outlined, '防窥虚拟屏', status)),
+          IconButton(
+            tooltip: _expanded ? '收起防窥说明' : '查看防窥说明',
+            isSelected: _expanded,
+            onPressed: () => setState(() => _expanded = !_expanded),
+            icon: const Icon(Icons.info_outline_rounded, size: 18),
           ),
+          if (needsSetup)
+            TextButton(
+                onPressed: engineReady
+                    ? () => unawaited(controller.togglePrivacy())
+                    : null,
+                child: const Text('准备防窥组件'))
+          else
+            Tooltip(
+              message: canToggle ? '开启或关闭防窥虚拟屏' : (privacy.condition ?? status),
+              child: Semantics(
+                label: '防窥虚拟屏开关',
+                child: Switch(
+                  activeThumbColor: palette.buttonFg,
+                  activeTrackColor: palette.buttonBg,
+                  key: const ValueKey<String>('privacy-toggle'),
+                  value: privacy.active,
+                  onChanged: canToggle
+                      ? (value) {
+                          if (value != privacy.active) {
+                            unawaited(controller.togglePrivacy());
+                          }
+                        }
+                      : null,
+                ),
+              ),
+            ),
+        ]),
+        if (_expanded ||
+            canRestore ||
+            privacy.active ||
+            privacy.busy ||
+            privacy.message.isNotEmpty && privacy.message != privacy.condition)
           Padding(
             padding: const EdgeInsets.only(top: 10),
-            child: Align(
-              alignment: Alignment.centerLeft,
-              child: Tooltip(
-                message: '先在主机上恢复物理显示；引擎在线时会被拒绝',
-                child: TextButton.icon(
-                  onPressed: snapshot.engine.state == EngineState.online
-                      ? null
-                      : () => _confirmRestore(context),
-                  icon: const Icon(Icons.monitor_rounded, size: 18),
-                  label: const Text('恢复实体屏'),
-                ),
-              ),
+            child: Text(
+                details.isEmpty ? '开启后，桌面只显示在已连接的远程设备上。' : details.join('\n'),
+                style: TextStyle(
+                    color: palette.muted, fontSize: 12.5, height: 1.5)),
+          ),
+        if (canRestore || _expanded)
+          Tooltip(
+            message: '引擎停止后可在本机恢复实体屏',
+            child: TextButton.icon(
+              onPressed: canRestore ? () => _confirmRestore(context) : null,
+              icon: const Icon(Icons.monitor_rounded, size: 18),
+              label: const Text('恢复实体屏'),
             ),
           ),
-        ],
-      ),
-    );
-  }
-}
-
-class _WanPairCard extends StatelessWidget {
-  const _WanPairCard({required this.controller, required this.snapshot});
-
-  final HostUiController controller;
-  final Snapshot snapshot;
-
-  @override
-  Widget build(BuildContext context) {
-    final palette = FlPalette.of(context);
-    final pair = snapshot.wanPair;
-    final online = snapshot.engine.state == EngineState.online;
-
-    return FlCard(
-      padding: const EdgeInsets.all(20),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          Row(
-            children: [
-              FlIconBadge(Icons.public_rounded, pink: pair != null),
-              const SizedBox(width: 12),
-              Expanded(
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Text(
-                      '跨网配对码',
-                      style: Theme.of(context).textTheme.titleMedium,
-                    ),
-                    const SizedBox(height: 3),
-                    Text(
-                      '在另一台 Windows 电脑的「远程桌面」输入配对码，再核对两端的确认码。配对码仅可使用一次，2 分钟有效。',
-                      style: TextStyle(fontSize: 12.5, color: palette.muted),
-                    ),
-                  ],
-                ),
-              ),
-              if (pair == null)
-                FilledButton.tonalIcon(
-                  onPressed: online
-                      ? () => unawaited(controller.generateWanPairCode())
-                      : null,
-                  icon: const Icon(Icons.key_rounded, size: 18),
-                  label: const Text('生成配对码'),
-                )
-              else
-                OutlinedButton.icon(
-                  onPressed: () => unawaited(controller.cancelWanPairCode()),
-                  icon: const Icon(Icons.close_rounded, size: 18),
-                  label: const Text('取消配对码'),
-                ),
-            ],
-          ),
-          if (pair != null && pair.code.isEmpty) ...[
-            const SizedBox(height: 12),
-            Text(pair.status, style: TextStyle(color: palette.muted)),
-          ] else if (pair != null) ...[
-            const SizedBox(height: 16),
-            Container(
-              padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
-              decoration: BoxDecoration(
-                color: palette.paper,
-                borderRadius: BorderRadius.circular(12),
-                border: Border.all(color: palette.pink.withValues(alpha: .35)),
-              ),
-              child: Row(
-                children: [
-                  Expanded(
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        SelectableText(
-                          pair.code,
-                          style: TextStyle(
-                            fontFamily: FlTheme.monoFontFamily,
-                            fontFamilyFallback: FlTheme.monoFontFamilyFallback,
-                            fontSize: 26,
-                            fontWeight: FontWeight.w700,
-                            letterSpacing: 1.5,
-                            color: palette.ink,
-                          ),
-                        ),
-                        const SizedBox(height: 4),
-                        Text(
-                          '${pair.status}（剩余 ${pair.expiresInSecs} 秒）',
-                          style: TextStyle(fontSize: 12.5, color: palette.muted),
-                        ),
-                      ],
-                    ),
-                  ),
-                  HostCopyButton(
-                    text: pair.code,
-                    tooltip: '复制跨网配对码',
-                  ),
-                ],
-              ),
-            ),
-          ],
-        ],
-      ),
+      ]),
     );
   }
 }

@@ -21,7 +21,9 @@ final class ConnectionController extends ChangeNotifier {
   int _preferenceRead = 0;
 
   void _snapshot(Map<Object?, Object?> data) {
-    if (_disposed || _launchId == null || data['attemptId'] != _launchId) return;
+    if (_disposed || _launchId == null || data['attemptId'] != _launchId) {
+      return;
+    }
     final next = session.applyMobile(data);
     if (identical(next, session)) return;
     session = next;
@@ -32,7 +34,8 @@ final class ConnectionController extends ChangeNotifier {
   void _start(int id, String? deviceId, SessionCore core) {
     _launchId = id;
     activeDevice = deviceId;
-    session = RemoteSession(hostId: deviceId, phase: ClientSessionPhase.connecting);
+    session =
+        RemoteSession(hostId: deviceId, phase: ClientSessionPhase.connecting);
     phase = core.phase;
     _coverRead++;
     _refresh();
@@ -73,15 +76,18 @@ final class ConnectionController extends ChangeNotifier {
   SessionPhase phase = SessionPhase.idle;
   String? activeDevice;
   String? discoveryError;
-  bool get scanning => _discovery != null;
+  bool _silent = false;
+  bool get scanning => _discovery != null && !_silent;
   bool scanned = false;
   bool _disposed = false;
   int _coverRead = 0;
   bool _devicesPageActive = true;
   bool _locating = false;
+  int _lookup = 0;
   bool get locating => _locating;
+  bool get busy => _locating || phase != SessionPhase.idle;
 
-  bool get canPlayCover => _devicesPageActive && phase == SessionPhase.idle;
+  bool get canPlayCover => _devicesPageActive && !busy;
   PairedDeviceCover? coverFor(String id) => _paired[id];
   bool isPaired(String id) => _paired.containsKey(id);
   bool isOnlineOnLan(String id) => _visible.contains(id);
@@ -98,6 +104,11 @@ final class ConnectionController extends ChangeNotifier {
   void setDevicesPageActive(bool active) {
     if (_devicesPageActive == active) return;
     _devicesPageActive = active;
+    if (!active) {
+      _coverRead++;
+      _lookup++;
+      _locating = false;
+    }
     _refresh();
   }
 
@@ -109,15 +120,31 @@ final class ConnectionController extends ChangeNotifier {
           if (!_known.containsKey(entry.key)) entry.value.device
       ];
 
-  Future<void> discover() {
-    if (_disposed) return Future.value();
+  Future<void> discover({bool background = false}) {
+    if (_disposed || !canPlayCover) return Future.value();
     final pending = _discovery;
     if (pending != null) return pending;
+    _silent = background && scanned;
     final request = _discovery = _scan();
     unawaited(_syncCovers(request));
-    _refresh();
+    if (!_silent) _refresh();
     return request;
   }
+
+  // The native bridge recreates objects on each scan. Compare their visible
+  // contents, including authenticated metadata and content-addressed paths.
+  static bool _sameDevice(NearbyDevice? a, NearbyDevice b) =>
+      a != null && a.id == b.id && a.name == b.name && a.host == b.host;
+
+  static bool _sameCover(PairedDeviceCover? a, PairedDeviceCover b) =>
+      a != null &&
+      _sameDevice(a.device, b.device) &&
+      a.motionPath == b.motionPath &&
+      a.posterPath == b.posterPath &&
+      a.info.platform == b.info.platform &&
+      setEquals(a.info.roles, b.info.roles) &&
+      a.info.privacy == b.info.privacy &&
+      a.info.reason == b.info.reason;
 
   // Restore paired records immediately, even while discovery is still waiting
   // for a LAN response. A cover request never holds up the list or a launch.
@@ -127,10 +154,13 @@ final class ConnectionController extends ChangeNotifier {
     try {
       final records = await _player.loadPairedCovers();
       if (_disposed || read != _coverRead) return;
-      _paired
-        ..clear()
-        ..addEntries(records.map((r) => MapEntry(r.device.id, r)));
-      _refresh();
+      if (_paired.length != records.length ||
+          records.any((r) => !_sameCover(_paired[r.device.id], r))) {
+        _paired
+          ..clear()
+          ..addEntries(records.map((r) => MapEntry(r.device.id, r)));
+        _refresh();
+      }
       await discovery;
       if (_disposed || !canPlayCover || read != _coverRead) return;
       await Future.wait(nearby
@@ -146,8 +176,12 @@ final class ConnectionController extends ChangeNotifier {
       final result = await _player.refreshDeviceCover(device);
       if (_disposed || read != _coverRead) return;
       if (result == null) {
-        _paired.remove(device.id);
-      } else if (result.device.id == device.id) {
+        if (_paired.remove(device.id) == null) return;
+      } else {
+        if (result.device.id != device.id ||
+            _sameCover(_paired[device.id], result)) {
+          return;
+        }
         _paired[device.id] = result;
       }
       _refresh();
@@ -157,21 +191,26 @@ final class ConnectionController extends ChangeNotifier {
   }
 
   Future<void> _scan() async {
+    var changed = false;
     try {
       final devices = await Future.sync(_player.discover);
       if (_disposed) return;
-      _visible = {for (final device in devices) device.id};
+      final visible = {for (final device in devices) device.id};
+      changed = discoveryError != null || !setEquals(_visible, visible);
+      _visible = visible;
       for (final device in devices) {
+        if (!_sameDevice(_known[device.id], device)) changed = true;
         _known[device.id] = device;
       }
       discoveryError = null;
     } catch (_) {
+      changed = _visible.isNotEmpty || discoveryError == null;
       _visible = {};
       discoveryError = '设备发现暂时不可用，请检查 Wi-Fi 后重新查找。';
     } finally {
       _discovery = null;
       scanned = true;
-      _refresh();
+      if (!_silent || changed) _refresh();
     }
   }
 
@@ -186,7 +225,9 @@ final class ConnectionController extends ChangeNotifier {
   }
 
   Future<String?> openWanSettings(String deviceId) async {
-    if (_disposed || phase != SessionPhase.idle || !_paired.containsKey(deviceId)) return null;
+    if (_disposed || busy || !_paired.containsKey(deviceId)) {
+      return null;
+    }
     try {
       await _player.openWanSettings(deviceId);
       return null;
@@ -198,6 +239,11 @@ final class ConnectionController extends ChangeNotifier {
   static const _pairCodeAlphabet = '23456789ABCDEFGHJKLMNPQRSTUVWXYZ';
 
   static String? normalizePairCode(String input) {
+    final normalized = pairCodePrefix(input);
+    return normalized?.length == 8 ? normalized : null;
+  }
+
+  static String? pairCodePrefix(String input) {
     final buffer = StringBuffer();
     for (final unit in input.toUpperCase().codeUnits) {
       final ch = String.fromCharCode(unit);
@@ -207,8 +253,7 @@ final class ConnectionController extends ChangeNotifier {
       if (!_pairCodeAlphabet.contains(ch)) return null;
       buffer.write(ch);
     }
-    final normalized = buffer.toString();
-    return normalized.length == 8 ? normalized : null;
+    return buffer.length <= 8 ? buffer.toString() : null;
   }
 
   Future<String?> inspectPairSignal(String profile) async {
@@ -220,7 +265,8 @@ final class ConnectionController extends ChangeNotifier {
     }
   }
 
-  Future<String?> connectPairCode(String rawCode, {String? signalProfile}) async {
+  Future<String?> connectPairCode(String rawCode,
+      {String? signalProfile}) async {
     if (_disposed || _locating || phase != SessionPhase.idle) return null;
     final code = normalizePairCode(rawCode);
     if (code == null) {
@@ -269,23 +315,35 @@ final class ConnectionController extends ChangeNotifier {
     return target == null ? null : _launch(target);
   }
 
+  void cancelLookup() {
+    if (!_locating) return;
+    _lookup++;
+    _locating = false;
+    _refresh();
+  }
+
   Future<String?> connectAddress(String address) async {
-    if (_disposed || _locating || phase != SessionPhase.idle) return null;
+    if (_disposed || busy) return null;
+    final lookup = ++_lookup;
     _locating = true;
     _refresh();
     try {
       final matches = await _player.discover(address: address);
-      if (_disposed || !_devicesPageActive) return null;
+      if (_disposed || lookup != _lookup || !_devicesPageActive) return null;
       if (matches.isEmpty) return '这台电脑没有应答，请检查 IP 并确认主机已就绪。';
       if (matches.length != 1) return '这个地址返回了多个设备，请确认电脑 IP 后重试。';
       return _launch(matches.single);
     } on PlatformException catch (e) {
+      if (lookup != _lookup) return null;
       return e.message ?? '无法连接这台电脑，请检查局域网。';
     } on FormatException {
+      if (lookup != _lookup) return null;
       return '电脑返回的设备信息无效，请检查 IP 后重试。';
     } finally {
-      _locating = false;
-      _refresh();
+      if (lookup == _lookup) {
+        _locating = false;
+        _refresh();
+      }
     }
   }
 

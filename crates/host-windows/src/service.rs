@@ -44,6 +44,8 @@ pub enum Event {
     Gamepad(GamepadControl, String),
     Devices(Result<Vec<super::management::PairedDevice>, String>),
     Status(String),
+    /// Count from the engine's live media sessions. None means the read failed.
+    ActiveStreams(Option<usize>),
     Online {
         base: u16,
         exe: PathBuf,

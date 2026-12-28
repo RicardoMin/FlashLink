@@ -859,11 +859,11 @@ public final class FlashLinkSessionActivity extends Activity {
             if (usingPairCode) {
                 String oneTimeCode = FlashLinkSession.redeemPairCode(requestId, id);
                 if (oneTimeCode == null) {
-                    throw new UserVisibleError("此配对码已使用或已失效，请返回设备列表重新输入新的跨网配对码。");
+                    throw new UserVisibleError("此配对码已使用或已失效，请重新输入新的跨网配对码。");
                 }
                 FlashLinkSignalStore.Pairing selection = FlashLinkSignalStore.takePairing(requestId);
                 if (selection == null) {
-                    throw new UserVisibleError("本次信令选择已失效，请返回设备列表重新选择服务器并输入配对码。");
+                    throw new UserVisibleError("本次信令选择已失效，请重新选择服务器并输入配对码。");
                 }
                 stage = "使用配对码查找电脑";
                 setStage(id, stage);
@@ -1669,6 +1669,17 @@ public final class FlashLinkSessionActivity extends Activity {
 
     private void fail(String title, String reason) {
         if (stopped || isFinishing()) return;
+        // An unredeemed or rejected code must be replaced in Flutter. Once
+        // paired, keep normal native stream retries for the authenticated PC.
+        if (getIntent().getBooleanExtra(FlashLinkActivity.PAIR_CODE_MODE, false)) {
+            String committed = FlashLinkSession.committedHostId(requestId);
+            if (committed == null || committed.isEmpty()) {
+                setResult(FlashLinkActivity.PAIRING_FAILED,
+                        new Intent().putExtra(FlashLinkActivity.PAIRING_ERROR, title));
+                finish();
+                return;
+            }
+        }
         abandonSetup();
         hidePin();
         setStatus(title);

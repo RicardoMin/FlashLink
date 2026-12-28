@@ -43,45 +43,34 @@ class HostLinkChip extends StatelessWidget {
   Widget build(BuildContext context) {
     final palette = FlPalette.of(context);
     final (label, color) = switch (state) {
-      HostLinkState.online => ('已连接', palette.online),
-      HostLinkState.connecting => ('正在连接', palette.pink),
-      HostLinkState.offline => ('未连接', palette.offline),
+      HostLinkState.online => ('本机服务已连接', palette.online),
+      HostLinkState.connecting => ('正在连接本机服务', palette.pink),
+      HostLinkState.offline => ('本机服务未连接', palette.offline),
     };
-    return Semantics(
-      label: '主机连接状态：$label',
-      child: DecoratedBox(
-        decoration: BoxDecoration(
-          color: palette.surface,
-          borderRadius: BorderRadius.circular(FlRadius.pill),
-          border: Border.all(color: palette.outline),
-        ),
-        child: Padding(
-          padding: const EdgeInsets.symmetric(horizontal: 11, vertical: 6),
-          child: Row(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              AnimatedContainer(
-                duration: FlMotion.of(context, FlMotion.medium),
-                width: 8,
-                height: 8,
-                decoration: BoxDecoration(
-                  shape: BoxShape.circle,
-                  color: color,
-                ),
-              ),
-              const SizedBox(width: 6),
-              Text(
-                label,
-                style: TextStyle(
-                  fontSize: 12.5,
-                  fontWeight: FontWeight.w600,
-                  color: palette.ink,
-                ),
-              ),
-            ],
-          ),
-        ),
-      ),
+    return Row(mainAxisSize: MainAxisSize.min, children: [
+      DecoratedBox(
+          decoration: BoxDecoration(shape: BoxShape.circle, color: color),
+          child: const SizedBox.square(dimension: 8)),
+      const SizedBox(width: 7),
+      Text(label, style: TextStyle(fontSize: 12.5, color: palette.muted)),
+    ]);
+  }
+}
+
+/// Consistent leading icon for Windows settings and connection methods.
+class HostIcon extends StatelessWidget {
+  const HostIcon(this.icon, {super.key});
+  final IconData icon;
+
+  @override
+  Widget build(BuildContext context) {
+    final palette = FlPalette.of(context);
+    return Container(
+      width: 38,
+      height: 38,
+      decoration: BoxDecoration(
+          color: palette.pinkSoft, borderRadius: BorderRadius.circular(11)),
+      child: Icon(icon, size: 20, color: palette.actionText),
     );
   }
 }
@@ -189,62 +178,62 @@ class HostToolTile extends StatelessWidget {
         enabled: enabled,
         child: FlCard(
           child: InkWell(
-          onTap: enabled ? onTap : null,
-          child: Semantics(
-            button: true,
-            enabled: enabled,
-            label: '$title，$subtitle',
-            child: Padding(
-              padding: const EdgeInsets.all(13),
-              child: Row(
-                children: [
-                  FlIconBadge(icon, size: 38, pink: pink),
-                  const SizedBox(width: 11),
-                  Expanded(
-                    child: Column(
-                      mainAxisSize: MainAxisSize.min,
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        Text(
-                          title,
-                          style: TextStyle(
-                            fontSize: 14.5,
-                            fontWeight: FontWeight.w600,
-                            color: enabled ? palette.ink : palette.muted,
+            onTap: enabled ? onTap : null,
+            child: Semantics(
+              button: true,
+              enabled: enabled,
+              label: '$title，$subtitle',
+              child: Padding(
+                padding: const EdgeInsets.all(13),
+                child: Row(
+                  children: [
+                    FlIconBadge(icon, size: 38, pink: pink),
+                    const SizedBox(width: 11),
+                    Expanded(
+                      child: Column(
+                        mainAxisSize: MainAxisSize.min,
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text(
+                            title,
+                            style: TextStyle(
+                              fontSize: 14.5,
+                              fontWeight: FontWeight.w600,
+                              color: enabled ? palette.ink : palette.muted,
+                            ),
                           ),
-                        ),
-                        const SizedBox(height: 3),
-                        Text(
-                          busy ? '正在处理…' : subtitle,
-                          maxLines: 2,
-                          overflow: TextOverflow.ellipsis,
-                          style: TextStyle(
-                            fontSize: 12.5,
-                            color: palette.muted,
-                            height: 1.35,
+                          const SizedBox(height: 3),
+                          Text(
+                            busy ? '正在处理…' : subtitle,
+                            maxLines: 2,
+                            overflow: TextOverflow.ellipsis,
+                            style: TextStyle(
+                              fontSize: 12.5,
+                              color: palette.muted,
+                              height: 1.35,
+                            ),
                           ),
-                        ),
-                      ],
-                    ),
-                  ),
-                  const SizedBox(width: 8),
-                  if (busy)
-                    SizedBox(
-                      width: 16,
-                      height: 16,
-                      child: CircularProgressIndicator(
-                        strokeWidth: 2,
-                        color: palette.pink,
+                        ],
                       ),
-                    )
-                  else
-                    Icon(Icons.chevron_right_rounded, color: palette.offline),
-                ],
+                    ),
+                    const SizedBox(width: 8),
+                    if (busy)
+                      SizedBox(
+                        width: 16,
+                        height: 16,
+                        child: CircularProgressIndicator(
+                          strokeWidth: 2,
+                          color: palette.pink,
+                        ),
+                      )
+                    else
+                      Icon(Icons.chevron_right_rounded, color: palette.offline),
+                  ],
+                ),
               ),
             ),
           ),
         ),
-      ),
       ),
     );
   }

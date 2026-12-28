@@ -9,6 +9,7 @@
 #include <algorithm>
 #include <cwchar>
 #include <vector>
+#include "wallpaper/primary_monitor.h"
 
 using Microsoft::WRL::ComPtr;
 
@@ -17,38 +18,9 @@ struct Apartment {
     ~Apartment() { if (SUCCEEDED(status)) CoUninitialize(); }
 };
 
-// Return the primary monitor's image (1) or its COLORREF (2). A failed lookup
-// is distinct from a successfully queried monitor with a solid background.
 extern "C" int fl_primary_wallpaper(wchar_t* path, DWORD capacity, DWORD* color) {
     Apartment apartment;
-    ComPtr<IDesktopWallpaper> desktop;
-    if (FAILED(apartment.status) || FAILED(CoCreateInstance(CLSID_DesktopWallpaper, nullptr,
-            CLSCTX_ALL, IID_PPV_ARGS(&desktop)))) return 0;
-    UINT count = 0;
-    if (FAILED(desktop->GetMonitorDevicePathCount(&count))) return 0;
-    for (UINT i = 0; i < count; ++i) {
-        PWSTR id = nullptr;
-        if (FAILED(desktop->GetMonitorDevicePathAt(i, &id))) continue;
-        RECT bounds{};
-        // The primary monitor starts at the desktop origin regardless of DPI
-        // virtualization. Reject empty rectangles for detached monitors.
-        bool primary = desktop->GetMonitorRECT(id, &bounds) == S_OK &&
-            bounds.left == 0 && bounds.top == 0 && bounds.right > 0 && bounds.bottom > 0;
-        PWSTR image = nullptr;
-        HRESULT result = primary ? desktop->GetWallpaper(id, &image) : E_FAIL;
-        CoTaskMemFree(id);
-        if (result != S_OK) { CoTaskMemFree(image); continue; }
-        int kind = 0;
-        if (!image || !*image) {
-            if (SUCCEEDED(desktop->GetBackgroundColor(color))) kind = 2;
-        } else if (wcslen(image) < capacity) {
-            wcscpy_s(path, capacity, image);
-            kind = 1;
-        }
-        CoTaskMemFree(image);
-        return kind;
-    }
-    return 0;
+    return FAILED(apartment.status) ? 0 : ReadPrimaryWallpaper(path, capacity, color);
 }
 
 // Use an already running provider in this login session. Never launch a

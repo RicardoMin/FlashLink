@@ -59,7 +59,7 @@ class FlPalette extends ThemeExtension<FlPalette> {
   final bool buttonBordered;
 
   /// Accent lettering on the neutral card or page background.
-  Color get actionText => Color.lerp(blue, ink, .5)!;
+  Color get actionText => buttonBg;
 
   /// Two-stop gradient used by the brand mark and modal banners.
   final List<Color> brandGradient;
@@ -84,10 +84,10 @@ class FlPalette extends ThemeExtension<FlPalette> {
   }
 
   static const _lightInk = Color(0xff232429);
-  static const _lightMuted = Color(0xff72757f);
-  static const _lightPaper = Color(0xfffafafb);
+  static const _lightMuted = Color(0xff666b79);
+  static const _lightPaper = Color(0xfff7f8fb);
   static const _lightSurface = Color(0xffffffff);
-  static const _lightOutline = Color(0x141f2329);
+  static const _lightOutline = Color(0x1a34415b);
   static const _lightOnline = Color(0xff72c6a1);
   static const _lightOffline = Color(0xffbec2ca);
   static const _lightDanger = Color(0xffd95b73);
@@ -114,8 +114,8 @@ class FlPalette extends ThemeExtension<FlPalette> {
     pink: Color(0xffe885ad),
     onPink: _lightInk,
     pinkSoft: Color(0xfffef2f7),
-    buttonBg: Color(0xffe885ad),
-    buttonFg: _lightInk,
+    buttonBg: Color(0xffc43268),
+    buttonFg: _lightSurface,
     brandGradient: [Color(0xfff9bdd6), Color(0xffe885ad)],
     online: _lightOnline,
     offline: _lightOffline,
@@ -158,8 +158,8 @@ class FlPalette extends ThemeExtension<FlPalette> {
     pink: Color(0xff6fa6e8),
     onPink: _lightInk,
     pinkSoft: Color(0xfff1f6fe),
-    buttonBg: Color(0xff6fa6e8),
-    buttonFg: _lightInk,
+    buttonBg: Color(0xff245fb9),
+    buttonFg: _lightSurface,
     brandGradient: [Color(0xffb5d4f8), Color(0xff6fa6e8)],
     online: _lightOnline,
     offline: _lightOffline,
@@ -202,8 +202,8 @@ class FlPalette extends ThemeExtension<FlPalette> {
     pink: Color(0xffd9a648),
     onPink: _lightInk,
     pinkSoft: Color(0xfffef7e8),
-    buttonBg: Color(0xffe0ae52),
-    buttonFg: _lightInk,
+    buttonBg: Color(0xff976100),
+    buttonFg: _lightSurface,
     brandGradient: [Color(0xfff5d993), Color(0xffdba646)],
     online: _lightOnline,
     offline: _lightOffline,
@@ -246,8 +246,8 @@ class FlPalette extends ThemeExtension<FlPalette> {
     pink: Color(0xff66bc95),
     onPink: _lightInk,
     pinkSoft: Color(0xffeff9f4),
-    buttonBg: Color(0xff66bc95),
-    buttonFg: _lightInk,
+    buttonBg: Color(0xff06715e),
+    buttonFg: _lightSurface,
     brandGradient: [Color(0xffaee4ca), Color(0xff66bc95)],
     online: Color(0xff66bc95),
     offline: _lightOffline,

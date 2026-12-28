@@ -237,6 +237,8 @@ class _ConnectPageState extends State<ConnectPage> {
             ),
           ),
           const SizedBox(height: FlSpace.lg),
+          Text('已配对的电脑', style: Theme.of(context).textTheme.titleMedium),
+          const SizedBox(height: 12),
           FlEntrance(
             index: 2,
             child: _PairedHostsSection(
@@ -274,6 +276,7 @@ class _ConnectPageState extends State<ConnectPage> {
               StreamResolutions.forView(View.of(context)),
             )),
             onScanLan: () => unawaited(widget.controller.clientScanLan()),
+            onOpenCode: groups.paired.isEmpty ? null : () => unawaited(_showConnectNewDialog()),
             onOpenManualIp: () => unawaited(
               _showConnectNewDialog(initial: _ConnectMethod.manualIp),
             ),
@@ -414,7 +417,7 @@ class _ActionToolbar extends StatelessWidget {
               icon: Icon(
                 Icons.swap_horiz_rounded,
                 size: 18,
-                color: turn.enabled ? palette.pink : null,
+                color: turn.enabled ? palette.actionText : null,
               ),
               label: Text(_relayLabel(turn)),
             ),
@@ -579,28 +582,21 @@ class _PairedHostCard extends StatelessWidget {
 
   Widget _buildStatusBadge(FlPalette palette) {
     return _CoverBadge(
-      label: remoteStatusLabel(
-        online: host.onlineLan, paired: true, streaming: isStreamingThis,
-      )!,
-      dotColor: isStreamingThis || host.onlineLan ? palette.online : null,
-      icon: !isStreamingThis && !host.onlineLan ? Icons.link_rounded : null,
+      label: isStreamingThis ? '正在控制' : host.onlineLan ? '局域网在线' : '离线',
+      dotColor: isStreamingThis || host.onlineLan ? palette.online : palette.offline,
     );
   }
 
-  Widget _buildActionButton(FlPalette palette) {
-    return FilledButton.icon(
-      style: isStreamingThis
-          ? null
-          : FilledButton.styleFrom(
-              backgroundColor: palette.pinkSoft,
-              foregroundColor: palette.ink,
-            ),
+  Widget _buildActionButton() {
+    if (!isStreamingThis && !host.onlineLan) {
+      return Tooltip(
+        message: '局域网未发现这台电脑，仍可尝试跨网连接',
+        child: OutlinedButton(onPressed: busy ? null : onConnect, child: const Text('尝试连接')),
+      );
+    }
+    return FilledButton(
       onPressed: isStreamingThis ? onFocusActive : (busy ? null : onConnect),
-      icon: Icon(
-        isStreamingThis ? Icons.open_in_new_rounded : Icons.play_arrow_rounded,
-        size: 19,
-      ),
-      label: Text(isStreamingThis ? '回到串流窗口' : '进入桌面'),
+      child: Text(isStreamingThis ? '回到串流窗口' : '进入桌面'),
     );
   }
 
@@ -608,17 +604,7 @@ class _PairedHostCard extends StatelessWidget {
   Widget build(BuildContext context) {
     final palette = FlPalette.of(context);
     final dark = Theme.of(context).brightness == Brightness.dark;
-    final connection = isStreamingThis
-        ? '当前连接 · ${route ?? "正在串流"}'
-        : host.onlineLan && host.address.isNotEmpty
-            ? '${host.address}:${host.port}'
-            : host.lastRoute == null
-                ? '尚无连接记录'
-                : '上次连接 · ${host.lastRoute}';
-
-    final subtitle = host.device.roles.isEmpty
-        ? connection
-        : '${host.device.platform.label} · $connection';
+    final subtitle = isStreamingThis ? (route ?? '正在串流') : host.device.platform.label;
 
     if (compact) {
       return FlPressable(
@@ -634,10 +620,10 @@ class _PairedHostCard extends StatelessWidget {
                 children: [
                   ClipRRect(
                     borderRadius: BorderRadius.circular(10),
-                    child: const SizedBox(
+                    child: SizedBox(
                       width: 88,
                       height: 54,
-                      child: DeviceCover(),
+                      child: DeviceCover(available: host.onlineLan || isStreamingThis),
                     ),
                   ),
                   const SizedBox(width: 12),
@@ -672,7 +658,7 @@ class _PairedHostCard extends StatelessWidget {
                 ],
               ),
               const SizedBox(height: 12),
-              _buildActionButton(palette),
+              _buildActionButton(),
             ],
           ),
         ),
@@ -687,26 +673,16 @@ class _PairedHostCard extends StatelessWidget {
           mainAxisSize: MainAxisSize.min,
           children: [
             AspectRatio(
-              aspectRatio: 16 / 9,
+              aspectRatio: 2.20,
               child: Stack(
                 fit: StackFit.expand,
                 children: [
-                  const DeviceCover(),
-                  Positioned.fill(
-                    child: DecoratedBox(
-                      decoration: BoxDecoration(
-                        gradient: LinearGradient(
-                          begin: Alignment.topCenter,
-                          end: Alignment.bottomCenter,
-                          stops: const [0.45, 1.0],
-                          colors: [
-                            Colors.transparent,
-                            Colors.black.withValues(alpha: dark ? .45 : .18),
-                          ],
-                        ),
-                      ),
-                    ),
-                  ),
+                  if (host.onlineLan || isStreamingThis)
+                    const DeviceCover()
+                  else
+                    ColoredBox(color: Color.lerp(palette.paper, palette.outline, .68)!,
+                      child: Center(child: Icon(Icons.desktop_windows_outlined, size: 42,
+                        color: palette.muted.withValues(alpha: .65)))),
                   Positioned(
                     left: 10,
                     top: 10,
@@ -721,25 +697,17 @@ class _PairedHostCard extends StatelessWidget {
               ),
             ),
             Padding(
-              padding: const EdgeInsets.fromLTRB(16, 14, 16, 16),
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.stretch,
-                children: [
-                  RemoteDeviceTitle(host.name, host.device,
-                      color: host.onlineLan || isStreamingThis
-                          ? palette.pink
-                          : palette.muted),
+              padding: const EdgeInsets.all(15),
+              child: Row(children: [
+                Expanded(child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+                  RemoteDeviceTitle(host.name, host.device, color: palette.muted),
                   const SizedBox(height: 4),
-                  Text(
-                    subtitle,
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: TextStyle(fontSize: 12, color: palette.muted),
-                  ),
-                  const SizedBox(height: 14),
-                  _buildActionButton(palette),
-                ],
-              ),
+                  Text(subtitle, maxLines: 1, overflow: TextOverflow.ellipsis,
+                    style: TextStyle(fontSize: 12.5, color: palette.muted)),
+                ])),
+                const SizedBox(width: 8),
+                _buildActionButton(),
+              ]),
             ),
           ],
         ),
@@ -749,58 +717,27 @@ class _PairedHostCard extends StatelessWidget {
 }
 
 class _CoverBadge extends StatelessWidget {
-  const _CoverBadge({
-    required this.label,
-    this.dotColor,
-    this.icon,
-  });
+  const _CoverBadge({required this.label, required this.dotColor});
 
   final String label;
-  final Color? dotColor;
-  final IconData? icon;
+  final Color dotColor;
 
   @override
-  Widget build(BuildContext context) {
-    final palette = FlPalette.of(context);
-    final dark = Theme.of(context).brightness == Brightness.dark;
-    return DecoratedBox(
-      decoration: BoxDecoration(
-        color: palette.surface.withValues(alpha: dark ? .86 : .92),
-        borderRadius: BorderRadius.circular(FlRadius.pill),
-        border: Border.all(color: palette.outline),
-      ),
-      child: Padding(
-        padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
-        child: Row(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            if (dotColor != null) ...[
-              Container(
-                width: 7,
-                height: 7,
-                decoration: BoxDecoration(
-                  shape: BoxShape.circle,
-                  color: dotColor,
-                ),
-              ),
-              const SizedBox(width: 5),
-            ] else if (icon != null) ...[
-              Icon(icon, size: 12, color: palette.pink),
-              const SizedBox(width: 4),
-            ],
-            Text(
-              label,
-              style: TextStyle(
-                fontSize: 11,
-                fontWeight: FontWeight.w600,
-                color: palette.ink,
-              ),
-            ),
-          ],
-        ),
-      ),
-    );
-  }
+  Widget build(BuildContext context) => DecoratedBox(
+    decoration: BoxDecoration(
+      color: const Color(0xcc283141),
+      borderRadius: BorderRadius.circular(FlRadius.pill),
+    ),
+    child: Padding(
+      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
+      child: Row(mainAxisSize: MainAxisSize.min, children: [
+        Container(width: 7, height: 7, decoration: BoxDecoration(
+          shape: BoxShape.circle, color: dotColor)),
+        const SizedBox(width: 6),
+        Text(label, style: const TextStyle(fontSize: 11.5, fontWeight: FontWeight.w600, color: Colors.white)),
+      ]),
+    ),
+  );
 }
 
 class _NearbyLanSection extends StatelessWidget {
@@ -810,6 +747,7 @@ class _NearbyLanSection extends StatelessWidget {
     required this.busy,
     required this.onConnectLan,
     required this.onScanLan,
+    required this.onOpenCode,
     required this.onOpenManualIp,
   });
 
@@ -818,6 +756,7 @@ class _NearbyLanSection extends StatelessWidget {
   final bool busy;
   final ValueChanged<DiscoveredHostInfo> onConnectLan;
   final VoidCallback onScanLan;
+  final VoidCallback? onOpenCode;
   final VoidCallback onOpenManualIp;
 
   @override
@@ -837,19 +776,22 @@ class _NearbyLanSection extends StatelessWidget {
                 crossAxisAlignment: WrapCrossAlignment.center,
                 children: [
                   Row(mainAxisSize: MainAxisSize.min, children: [
-                    const FlIconBadge(Icons.radar_rounded, size: 40),
-                    const SizedBox(width: 12),
-                    Text('附近的电脑',
+                    Text('附近的新电脑',
                         style: Theme.of(context).textTheme.titleMedium),
                   ]),
                   Wrap(spacing: 8, runSpacing: 8, children: [
+                    if (onOpenCode != null) TextButton.icon(
+                      onPressed: busy ? null : onOpenCode,
+                      icon: const Icon(Icons.key_rounded, size: 17),
+                      label: const Text('输入跨网配对码'),
+                    ),
                     TextButton.icon(
                       onPressed: busy ? null : onOpenManualIp,
                       icon: const Icon(Icons.lan_outlined, size: 17),
                       label: const Text('手动输入 IP'),
                     ),
                     OutlinedButton.icon(
-                      onPressed: scanning ? null : onScanLan,
+                      onPressed: scanning || busy ? null : onScanLan,
                       icon: scanning
                           ? const SizedBox.square(
                               dimension: 18,
@@ -877,14 +819,7 @@ class _NearbyLanSection extends StatelessWidget {
                   if (i > 0) Divider(height: 18, color: palette.outline),
                   Row(
                     children: [
-                      ClipRRect(
-                        borderRadius: BorderRadius.circular(8),
-                        child: const SizedBox(
-                          width: 72,
-                          height: 44,
-                          child: DeviceCover(available: true),
-                        ),
-                      ),
+                      const HostIcon(Icons.desktop_windows_outlined),
                       const SizedBox(width: 14),
                       Expanded(
                         child: Column(
@@ -941,25 +876,53 @@ class _SessionStatusCard extends StatelessWidget {
   // session, never a transport preference or a previous attempt in the trace.
   String? _liveDiagnostic() {
     final trace = session.diagnostic;
-    if (session.transport != 'quic-v2' || trace == null || trace.isEmpty) {
+    if (trace == null || trace.isEmpty) {
       return null;
     }
     final fields = trace.split(RegExp(r'\s+'));
     final metrics = <String, int>{};
     final numeric = RegExp(
-      r'^(rtt_us|lost|mtu|control_wait_us|control_drop|audio_drop|video_drop)=([0-9]{1,18})$',
+      r'^(first_frame_ms|recovery_first_frame_ms|rtt_us|lost|mtu|control_wait_us|control_drop|audio_drop|video_drop)=([0-9]{1,18})$',
     );
     for (final field in fields) {
       final match = numeric.firstMatch(field);
       if (match != null) metrics[match[1]!] = int.parse(match[2]!);
     }
+    // Select labels from the active link, never from free-form trace text.
+    final path = switch (session.actualPath) {
+      'lan' => '局域网直连',
+      'ip' => '指定地址直连',
+      'public' => '公网直连',
+      'direct_udp' => 'UDP 直连',
+      'ice_direct' => 'ICE 直连',
+      'personal_turn' => '个人中继',
+      'ipv4' => 'IPv4 直连',
+      'ipv6' => 'IPv6 直连',
+      _ => null,
+    };
+    final timing = [
+      if (metrics['first_frame_ms'] case final n? when n <= 86400000)
+        '首次连接首帧 $n ms',
+      if (metrics['recovery_first_frame_ms'] case final n? when n <= 86400000)
+        '重连首帧 $n ms',
+    ];
+    final manual = fields.contains('source=manual');
+    if (session.transport == 'native') {
+      if (path == null || timing.isEmpty) return null;
+      return [
+        if (manual) '手动输入 IP',
+        path,
+        ...timing,
+      ].join(' · ');
+    }
+    if (session.transport != 'quic-v2') return null;
     String ms(int us) => us > 0 && us < 100
         ? '<0.1 ms'
         : '${(us / 1000).toStringAsFixed(1)} ms';
     final link = [
       'QUIC v2',
-      if (session.actualPath == 'ice_direct') 'ICE 直连',
-      if (session.actualPath == 'personal_turn') '个人中继',
+      if (path != null) path,
+      if (manual) '手动输入 IP',
       if (fields.contains('family=ipv4')) 'IPv4',
       if (fields.contains('family=ipv6')) 'IPv6',
       if (metrics['mtu'] case final mtu?) 'MTU $mtu',
@@ -975,6 +938,7 @@ class _SessionStatusCard extends StatelessWidget {
     ];
     return [
       link.join(' · '),
+      if (timing.isNotEmpty) timing.join(' · '),
       if (quality.isNotEmpty) quality.join(' · '),
       if (metrics['control_wait_us'] case final wait?) '控制包最长排队 ${ms(wait)}',
       if (drops.isNotEmpty) '本地丢弃（包）${drops.join(' · ')}',

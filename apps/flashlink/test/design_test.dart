@@ -136,7 +136,7 @@ void main() {
     addTearDown(controller.dispose);
     await tester.pumpWidget(FlashLinkApp(controller: controller));
     await tester.pumpAndSettle();
-    expect(Theme.of(tester.element(find.text('可控设备'))).brightness,
+    expect(Theme.of(tester.element(find.text('我的设备').first)).brightness,
         Brightness.dark);
     expect(find.text('书房电脑'), findsWidgets);
     expect(tester.takeException(), isNull);
@@ -174,12 +174,12 @@ void main() {
 
     await tester.tap(find.text('设置'));
     await tester.pumpAndSettle();
-    expect(find.text('主题色'), findsOneWidget);
+    expect(find.text('外观 · 主题色'), findsOneWidget);
 
     await tester.tap(find.byKey(const ValueKey<String>('accent-green')));
     await tester.pumpAndSettle();
     expect(accent.value, FlAccent.green);
-    final palette = FlPalette.of(tester.element(find.text('主题色')));
+    final palette = FlPalette.of(tester.element(find.text('外观 · 主题色')));
     expect(palette.accent, FlAccent.green);
 
     await tester.pumpWidget(const SizedBox());

@@ -49,7 +49,7 @@
 > [!NOTE]
 > Windows 端内置基于 Sunshine 二次开发的串流引擎和防窥驱动，Android 端内置基于 Moonlight Android 的 FlashLink 播放器。电脑已有 Sunshine 时可共存。
 
-1. **在电脑上**双击 `FlashLink-Windows-x64.exe`。看到[安装向导](docs/usage.md#安装-windows-主机)后，选择目录、快捷方式和开机自启选项，确认 Windows 管理员授权，完成后打开主机。便携版请完整解压 ZIP，运行 `FlashLink.exe`。等主机显示「已就绪」。
+1. **在电脑上**双击 `FlashLink-Windows-x64.exe`。看到[安装向导](docs/usage.md#安装-windows-主机)后，选择目录、快捷方式和开机自启选项，确认 Windows 管理员授权，完成后打开主机。便携版请完整解压 ZIP，运行 `FlashLink.exe`。等「本机被控」显示「等待设备连接」。
 2. 在被控电脑的「本机被控」开启「允许其他设备连接本机」。首次配对任选一种方式。
    - **同一局域网**内，在 Android「我的设备」或 Windows「远程桌面」选择附近的电脑，也可手动输入电脑的 IPv4 地址。
    - **跨网配对**时，在被控电脑点「生成配对码」，在 Android「我的设备 → 使用跨网配对码」或 Windows「远程桌面 → 输入跨网配对码」输入 8 位一次性配对码，2 分钟内有效。两端默认使用官方信令。使用自建信令时请导入同一份 `client.json`，安卓可在配对时点「使用自建信令」。
@@ -132,6 +132,9 @@
 ## 🗺️ Roadmap
 
 ### V1.4 · 跨网配对与连接恢复
+
+* [x] Windows 本机被控页自动跟随主屏壁纸，连接诊断展示实际路径和首帧耗时
+* [x] Android 设备卡片简化，跨网配对按需唤起系统键盘
 
 * [x] Android 可通过一次性配对码首次跨网连接，配对前即可选择自建信令
 * [x] Windows 和 Android 的跨网隧道使用 QUIC，支持个人 TURN 中继与断线恢复
