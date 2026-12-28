@@ -629,8 +629,12 @@ void main() {
   });
 
   for (final (size, keyboard, scale) in [
-    (const Size(640, 360), 202.0, 1.0),
+    (const Size(320, 568), 256.0, 1.0),
+    (const Size(320, 568), 256.0, 1.5),
+    (const Size(360, 640), 288.0, 1.0),
     (const Size(360, 640), 288.0, 1.5),
+    (const Size(640, 360), 202.0, 1.0),
+    (const Size(640, 360), 202.0, 1.5),
   ]) {
     testWidgets('pair code and IP stay visible above keyboard at $size × $scale',
         (tester) async {
@@ -644,7 +648,10 @@ void main() {
       addTearDown(controller.dispose);
       await tester.pumpWidget(FlashLinkApp(controller: controller));
       await tester.pumpAndSettle();
-      for (final action in [find.text('使用跨网配对码'), find.byTooltip('输入电脑 IP')]) {
+      for (final (action, pairing) in [
+        (find.text('使用跨网配对码'), true),
+        (find.byTooltip('输入电脑 IP'), false),
+      ]) {
         await tester.ensureVisible(action);
         await tester.pumpAndSettle();
         await tester.tap(action);
@@ -655,12 +662,29 @@ void main() {
         final widget = tester.widget<TextField>(field);
         expect(widget.autocorrect, isFalse);
         expect(widget.enableSuggestions, isFalse);
-        await tester.enterText(field, '12345678');
+        expect(widget.enableIMEPersonalizedLearning, isFalse);
+        expect(widget.textCapitalization,
+            pairing ? TextCapitalization.characters : TextCapitalization.none);
+        await tester.tap(find.widgetWithText(TextButton, '连接'));
         await tester.pumpAndSettle();
-        for (final element in [field, find.widgetWithText(TextButton, '连接'),
-                               find.widgetWithText(TextButton, '取消')]) {
+        final error = find.text(pairing
+            ? '请输入电脑显示的 8 位配对码。'
+            : '请输入电脑的局域网 IPv4 地址。');
+        expect(error, findsOneWidget);
+        expect(tester.getTopLeft(error).dy, greaterThanOrEqualTo(0));
+        expect(tester.getBottomRight(error).dy,
+            lessThanOrEqualTo(size.height - keyboard));
+        await tester.enterText(field, pairing ? 'ABCD2345' : '192.0.2.10');
+        await tester.pumpAndSettle();
+        expect(error, findsNothing);
+        for (final element in [
+          field,
+          find.widgetWithText(TextButton, '连接'),
+          find.widgetWithText(TextButton, '取消'),
+        ]) {
           expect(tester.getTopLeft(element).dy, greaterThanOrEqualTo(0));
-          expect(tester.getBottomRight(element).dy, lessThanOrEqualTo(size.height - keyboard));
+          expect(tester.getBottomRight(element).dy,
+              lessThanOrEqualTo(size.height - keyboard));
           expect(element.hitTestable(), findsOneWidget);
         }
         await tester.tap(find.widgetWithText(TextButton, '取消'));
