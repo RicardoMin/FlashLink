@@ -1,3 +1,5 @@
+import 'dart:ui' as ui;
+
 import 'package:flashlink/design.dart';
 import 'package:flashlink/device_cover.dart';
 import 'package:flashlink_host/app.dart';
@@ -167,6 +169,56 @@ void main() {
     expect(find.byTooltip('复制信令配置'), findsNothing);
     await tester.pumpWidget(const SizedBox());
   });
+
+  for (final (name, viewport, pixels) in [
+    ('16:9 desktop', const Size(1166, 783), const Size(1920, 1080)),
+    ('ultrawide', const Size(1400, 760), const Size(2560, 1080)),
+    ('portrait', const Size(1400, 900), const Size(900, 1600)),
+    ('small window', const Size(640, 610), const Size(1280, 800)),
+  ]) {
+    testWidgets('console fits the entire wallpaper ($name)', (tester) async {
+      final (controller, bridge) =
+          await _pumpConnected(tester, sampleSnapshot());
+      tester.view.physicalSize = viewport;
+      await tester.pumpAndSettle();
+      final art = find.byKey(const ValueKey('primary-wallpaper'));
+      expect(art, findsNothing);
+      final recorder = ui.PictureRecorder();
+      ui.Canvas(recorder).drawColor(const Color(0xff336699), BlendMode.src);
+      final picture = recorder.endRecording();
+      controller.wallpaper.value =
+          picture.toImageSync(pixels.width.toInt(), pixels.height.toInt());
+      picture.dispose();
+      await tester.pumpAndSettle();
+
+      final image = tester.widget<RawImage>(art);
+      final bounds = tester.getRect(art);
+      expect(image.fit, BoxFit.contain);
+      expect(bounds.size.aspectRatio, closeTo(pixels.aspectRatio, .001));
+      expect(bounds.height, lessThanOrEqualTo(360));
+      expect(bounds.overlaps(tester.getRect(find.text('刷新状态'))), isFalse);
+      expect(bounds.overlaps(tester.getRect(find.text('等待设备连接'))), isFalse);
+      expect(tester.takeException(), isNull);
+      if (name == '16:9 desktop') {
+        // A text-height strip in the same window used to be only 158 px tall.
+        expect(bounds.height, greaterThan(240));
+        expect(tester.getRect(find.text('生成配对码')).bottom,
+            lessThan(viewport.height));
+      }
+
+      for (final privacy in const [
+        PrivacyInfo(
+            control: PrivacyControl.busy, active: false, message: '正在准备防窥'),
+        PrivacyInfo(
+            control: PrivacyControl.disable, active: true, message: '防窥已开启'),
+      ]) {
+        bridge.emit(SnapshotMessage(snapshot: sampleSnapshot(privacy: privacy)));
+        await tester.pumpAndSettle();
+        expect(art, findsNothing);
+      }
+      await tester.pumpWidget(const SizedBox());
+    });
+  }
 
   testWidgets('console shows host, endpoint and privacy card without quick tools',
       (tester) async {

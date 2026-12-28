@@ -186,10 +186,15 @@ def asset(path, version, kind):
     return {"url": f"{RELEASES}/download/v{version}/{path.name}", "size": size, "sha256": digest}
 
 
-def assemble(tag, versions, previous, notes, source, staging):
+def assemble(tag, versions, previous, notes, source, staging, *, reissue_windows=False):
     release = tag[1:] if tag.startswith("v") else None
     number = version_parts(release)
-    if previous and any(number <= version_parts(previous[key]["version"]) for key in NAMES):
+    if reissue_windows:
+        if not previous or notes["windows"] is None or notes["android"] is not None:
+            raise ValueError("Reissuing requires a previous release and Windows notes only")
+        if previous["windows"]["version"] != release or number < version_parts(previous["android"]["version"]):
+            raise ValueError("Windows must already be on the latest stable tag to reissue it")
+    elif previous and any(number <= version_parts(previous[key]["version"]) for key in NAMES):
         raise ValueError("Release tag must be newer than the previous stable release")
     manifest = {"schema": 1}
     for platform, names in NAMES.items():
@@ -218,15 +223,19 @@ def assemble(tag, versions, previous, notes, source, staging):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--tag", required=True, help="New stable tag, e.g. v0.4.0")
+    parser.add_argument("--tag", required=True, help="Stable tag, e.g. v0.4.0")
     parser.add_argument("--windows-notes", type=Path, help="UTF-8 notes; include to release both Windows packages")
     parser.add_argument("--android-notes", type=Path, help="UTF-8 notes; include to release Android")
     parser.add_argument("--first", action="store_true", help="Bootstrap the first published release, supplying both platforms")
+    parser.add_argument("--reissue-windows", action="store_true",
+                        help="Prepare a higher Windows build of the same version on the latest stable tag")
     parser.add_argument("--output", type=Path, help="New staging directory (default dist/releases/<tag>)")
     args = parser.parse_args()
     if not args.tag.startswith("v"):
         parser.error("Expected a vX.Y.Z release tag")
     version_parts(args.tag[1:])
+    if args.reissue_windows and (args.first or not args.windows_notes or args.android_notes):
+        parser.error("--reissue-windows requires --windows-notes and excludes --first and --android-notes")
     if not args.windows_notes and not args.android_notes:
         parser.error("Supply release notes for at least one platform")
     private_key = os.environ.get("FLASHLINK_UPDATE_SIGNING_KEY")
@@ -240,6 +249,11 @@ def main():
     if not args.first:
         with urlopen(f"{RELEASES}/latest/download/{MANIFEST}", timeout=20) as response:
             previous = verify(response.read(MAX_MANIFEST + 1), public_key)
+    if args.reissue_windows:
+        # A platform entry can be inherited from an older tag. Check the release itself too.
+        with urlopen(f"{RELEASES}/latest", timeout=20) as response:
+            if response.geturl() != f"{RELEASES}/tag/{args.tag}":
+                raise ValueError("Can only reissue Windows on the latest stable GitHub tag")
     versions = json.loads((HERE / "versions.json").read_text(encoding="utf-8"))
     output = args.output or ROOT / "dist/releases" / args.tag
     output = output.resolve()
@@ -250,7 +264,8 @@ def main():
         staging = Path(temporary) / "assets"
         staging.mkdir()
         notes = {"windows": args.windows_notes, "android": args.android_notes}
-        payload = assemble(args.tag, versions, previous, notes, ROOT / "install", staging)
+        payload = assemble(args.tag, versions, previous, notes, ROOT / "install", staging,
+                           reissue_windows=args.reissue_windows)
         (staging / MANIFEST).write_bytes(sign(payload, private_key, public_key))
         staging.rename(output)
     print(f"Verified assets for {args.tag}: {output}")

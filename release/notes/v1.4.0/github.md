@@ -39,6 +39,6 @@
 | Android 7.0 及以上 arm64 | [FlashLink-Android-arm64.apk](https://github.com/RicardoMin/FlashLink/releases/download/v1.4.0/FlashLink-Android-arm64.apk) |
 | Linux x64 自建服务端（可选） | [FlashLink-Server-linux-x64.tar.gz](https://github.com/RicardoMin/FlashLink/releases/download/v1.4.0/FlashLink-Server-linux-x64.tar.gz) |
 
-Windows 和 Android 均为构建 329。`flashlink-update.json` 供应用内检查更新使用，无需手动下载。
+Windows 构建 330 修复了「本机被控」页壁纸上下被裁切的问题。已安装 Windows 构建 329 的用户可以在应用内检查更新。Android 保持构建 329。`flashlink-update.json` 供应用内检查更新使用，无需手动下载。
 
 [使用说明](https://github.com/RicardoMin/FlashLink/blob/v1.4.0/docs/usage.md) · [自建服务器](https://github.com/RicardoMin/FlashLink/blob/v1.4.0/tools/wan-probe/README.md) · [与 v1.3.0 比较](https://github.com/RicardoMin/FlashLink/compare/v1.3.0...v1.4.0)

@@ -62,6 +62,75 @@ class ReleaseTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "build number must increase"):
             prepare.assemble("v0.4.1", self.versions, self.first, notes, self.source, self.staging)
 
+    def test_windows_reissue_requires_opt_in_and_preserves_android(self):
+        self.versions["windows"]["build"] = 321
+        notes = {"windows": self.notes, "android": None}
+        staging = self.root / "reissue"
+        staging.mkdir()
+        args = ("v0.4.0", self.versions, self.first, notes, self.source, staging)
+        with self.assertRaisesRegex(ValueError, "tag must be newer"):
+            prepare.assemble(*args)
+        self.notes.write_text("Windows 修复", encoding="utf-8")
+        updated = prepare.assemble(*args, reissue_windows=True)
+        self.assertEqual(updated["android"], self.first["android"])
+        self.assertEqual(updated["windows"]["build"], 321)
+        self.assertEqual(updated["windows"]["notes"], "Windows 修复")
+        self.assertEqual({p.name for p in staging.iterdir()}, set(prepare.NAMES["windows"].values()))
+
+    def test_windows_reissue_cannot_change_tag_or_other_platform_or_reuse_build(self):
+        def reissue(tag="v0.4.0", previous=self.first, windows=self.notes, android=None):
+            return prepare.assemble(tag, self.versions, previous, {"windows": windows, "android": android},
+                                    self.source, self.staging, reissue_windows=True)
+
+        for build in (319, 320):
+            self.versions["windows"]["build"] = build
+            with self.assertRaisesRegex(ValueError, "build number must increase"):
+                reissue()
+        self.versions["windows"]["build"] = 321
+        for options in ({"previous": None}, {"windows": None}, {"android": self.notes}):
+            with self.subTest(options=options), self.assertRaisesRegex(ValueError, "Windows notes only"):
+                reissue(**options)
+        for tag in ("v0.3.9", "v0.4.1"):
+            with self.assertRaisesRegex(ValueError, "latest stable tag"):
+                reissue(tag)
+        with patch.dict(self.first["android"], version="0.4.1"), self.assertRaisesRegex(ValueError, "latest stable tag"):
+            reissue()
+        for change in ({"build": 321}, {"version": "0.4.1"}):
+            with patch.dict(self.versions["android"], change), self.assertRaisesRegex(ValueError, "--android-notes"):
+                reissue()
+
+    def test_reissue_rejects_bootstrap_and_android_flags_before_fetching(self):
+        args = ["prepare.py", "--tag", "v0.4.0", "--reissue-windows"]
+        windows = ["--windows-notes", str(self.notes)]
+        for extra in ([], windows + ["--first"], windows + ["--android-notes", str(self.notes)]):
+            with self.subTest(extra=extra), patch("sys.argv", args + extra), patch("sys.stderr"), \
+                    patch("subprocess.run") as check, patch.object(prepare, "urlopen") as fetch:
+                with self.assertRaises(SystemExit) as error:
+                    prepare.main()
+                self.assertEqual(error.exception.code, 2)
+                check.assert_not_called()
+                fetch.assert_not_called()
+
+    def test_reissue_requires_verified_manifest_and_actual_latest_tag(self):
+        args = ["prepare.py", "--tag", "v0.4.0", "--reissue-windows", "--windows-notes", str(self.notes)]
+        with patch("sys.argv", args), patch.dict("os.environ", FLASHLINK_UPDATE_SIGNING_KEY="unused"), \
+                patch("subprocess.run"), patch.object(prepare, "verify") as verify, \
+                patch.object(prepare, "sign") as sign, patch.object(prepare, "urlopen") as fetch:
+            response = fetch.return_value.__enter__.return_value
+            response.read.return_value = b"unverified"
+            verify.side_effect = ValueError("invalid signature")
+            with self.assertRaisesRegex(ValueError, "invalid signature"):
+                prepare.main()
+            fetch.assert_called_once_with(f"{prepare.RELEASES}/latest/download/{prepare.MANIFEST}", timeout=20)
+            verify.assert_called_once_with(b"unverified", prepare.HERE / "update-key.der")
+            verify.side_effect = None
+            verify.return_value = self.first
+            response.geturl.return_value = f"{prepare.RELEASES}/tag/v0.4.1"
+            with self.assertRaisesRegex(ValueError, "latest stable GitHub tag"):
+                prepare.main()
+            fetch.assert_called_with(f"{prepare.RELEASES}/latest", timeout=20)
+            sign.assert_not_called()
+
     def test_cannot_relabel_an_unchanged_or_missing_platform(self):
         self.versions["windows"]["version"] = "0.4.1"
         with self.assertRaisesRegex(ValueError, "--windows-notes"):
