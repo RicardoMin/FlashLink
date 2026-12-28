@@ -49,28 +49,52 @@ struct AppleRelayHealth {
 /// after a resume, or when packets arrive without presentation progress.
 /// A stall alone never ends playback or changes the route.
 struct AppleVideoRecovery {
+    enum Repair { case keyframe, rebuildAtKeyframe }
+
     private var baseline: (presented: UInt64, received: UInt64, at: Int64)?
+    private var lastSample: (received: UInt64, at: Int64)?
+    private var trafficSince: Int64?
     private var probes = 0
     private var lastProbe: Int64?
+    private var lastRebuild: Int64?
 
-    mutating func needsKeyframe(
+    mutating func repair(
         at now: Int64, presented: UInt64, received: UInt64, waitingForFrame: Bool
-    ) -> Bool {
+    ) -> Repair? {
+        defer { lastSample = (received, now) }
         guard let start = baseline, start.presented == presented, now >= start.at else {
             baseline = (presented, received, now)
             probes = 0
-            return false
+            trafficSince = nil
+            return nil
+        }
+        // A stalled decoder must see *new* traffic at consecutive health
+        // checks. Never infer it from a silent PC or a suspended main queue.
+        if !waitingForFrame, presented > 0, let lastSample,
+           (1...1_500).contains(now - lastSample.at), received > lastSample.received {
+            if trafficSince == nil { trafficSince = lastSample.at }
+        } else {
+            trafficSince = nil
         }
         // Silence before the next desktop update is not part of a stall.
         if !waitingForFrame && received == start.received {
             baseline = (presented, received, now)
-            return false
+            return nil
+        }
+        guard lastProbe.map({ now - $0 >= 2_000 }) ?? true else { return nil }
+        // After both IDR requests, allow one in-place rebuild per stall,
+        // at most once a minute. The stream and transport stay connected.
+        if probes == 2, let trafficSince, now - trafficSince >= 8_000,
+           lastRebuild.map({ now - $0 >= 60_000 }) ?? true {
+            probes += 1
+            lastProbe = now
+            lastRebuild = now
+            return .rebuildAtKeyframe
         }
         guard probes < 2,
-              now - start.at >= (probes == 0 ? 2_000 : 5_000),
-              lastProbe.map({ now - $0 >= 2_000 }) ?? true else { return false }
+              now - start.at >= (probes == 0 ? 2_000 : 5_000) else { return nil }
         probes += 1
         lastProbe = now
-        return true
+        return .keyframe
     }
 }

@@ -68,6 +68,7 @@ public final class AppleLANPlayback: ObservableObject {
             timeline: player.currentTimeline ?? lastTimeline, audio: player.audioDiagnostics,
             window: video.lastWindow, cuts: video.automaticCuts, rises: video.automaticRises,
             reversals: video.probeReversals, keyframeRequests: keyframeRequests,
+            rebuildRequests: rebuildRequests,
             degradedHandoffs: degradedHandoffs, lastRecoveryMs: lastRecoveryMs,
             display: displayCapabilities, timing: displayTiming
         )
@@ -108,6 +109,7 @@ public final class AppleLANPlayback: ObservableObject {
     private var videoRecovery = AppleVideoRecovery()
     private var networkUnavailable = false
     private var keyframeRequests = 0
+    private var rebuildRequests = 0
     private var degradedHandoffs = 0
     private var lastRecoveryMs: Int64?
     private var recoveryStartedMs: Int64?
@@ -436,6 +438,7 @@ public final class AppleLANPlayback: ObservableObject {
             recoveryError = nil
             recoveredConnections = 0
             keyframeRequests = 0
+            rebuildRequests = 0
             degradedHandoffs = 0
             lastRecoveryMs = nil
             recoveryStartedMs = nil
@@ -951,9 +954,9 @@ extension AppleLANPlayback {
             videoRecovery = AppleVideoRecovery()
             return
         }
-        if videoRecovery.needsKeyframe(at: nowMs, presented: timeline.presentedFrames,
-                                       received: timeline.receivedVideoUnits, waitingForFrame: !desktopReady) {
-            requestRefresh(timeline)
+        if let repair = videoRecovery.repair(at: nowMs, presented: timeline.presentedFrames,
+                                             received: timeline.receivedVideoUnits, waitingForFrame: !desktopReady) {
+            requestRefresh(timeline, rebuild: repair == .rebuildAtKeyframe)
         }
     }
 
@@ -969,14 +972,16 @@ extension AppleLANPlayback {
     }
 
     @discardableResult
-    private func requestRefresh(_ timeline: PlayerTimelineSnapshot) -> Bool {
+    private func requestRefresh(_ timeline: PlayerTimelineSnapshot, rebuild: Bool = false) -> Bool {
         let now = nowMs
         guard lastRefreshMs.map({ now - $0 >= 2_000 }) ?? true,
-              player.requestVideoRefresh(attempt: timeline.attemptId, presented: timeline.presentedFrames) else {
+              player.requestVideoRefresh(attempt: timeline.attemptId, presented: timeline.presentedFrames,
+                                         rebuild: rebuild) else {
             return false
         }
         lastRefreshMs = now
         keyframeRequests += 1
+        if rebuild { rebuildRequests += 1 }
         return true
     }
 

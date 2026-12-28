@@ -86,6 +86,7 @@ private final class PlayerSessionCoordinator: @unchecked Sendable {
         var metrics = AppleStreamMetrics()
         var videoRequests: [AppleVideoSetting: UInt32] = [:]
         var videoEpoch: UInt64 = 0
+        var rebuildRequestedAtNs: UInt64?
         var canChangeVideo: Bool {
             phase == .established && !stopRequested && !isBackgroundSuspended &&
                 !awaitingResumeFirstFrame && timeline.firstFramePresentedAtNs != nil
@@ -93,6 +94,7 @@ private final class PlayerSessionCoordinator: @unchecked Sendable {
 
         func cancelVideoSettings() {
             videoEpoch &+= 1
+            rebuildRequestedAtNs = nil
             metrics = AppleStreamMetrics()
             videoRequests.removeAll()
             lastPresentedSize = nil
@@ -173,7 +175,7 @@ private final class PlayerSessionCoordinator: @unchecked Sendable {
 
     /// The decoder may have caught up, or the app may have left and returned
     /// while this was queued behind startup. Never refresh a replacement stream.
-    func requestVideoRefresh(attempt: UInt64, presented: UInt64) -> Bool {
+    func requestVideoRefresh(attempt: UInt64, presented: UInt64, rebuild: Bool) -> Bool {
         guard let (session, epoch) = stateLock.withLock({
             activeSession.flatMap { current in
                 current.params.attemptId == attempt && current.phase == .established &&
@@ -184,9 +186,13 @@ private final class PlayerSessionCoordinator: @unchecked Sendable {
         startQueue.async { [self] in
             mediaControlLock.withLock {
                 guard stateLock.withLock({
-                    activeSession === session && session.phase == .established &&
-                        !session.stopRequested && !session.isBackgroundSuspended &&
-                        session.videoEpoch == epoch && session.timeline.presentedFrames == presented
+                    guard activeSession === session, session.phase == .established,
+                          !session.stopRequested, !session.isBackgroundSuspended,
+                          session.videoEpoch == epoch, session.timeline.presentedFrames == presented else { return false }
+                    if rebuild && session.canChangeVideo {
+                        session.rebuildRequestedAtNs = clock.nowNanoseconds()
+                    }
+                    return true
                 }) else { return }
                 backend.requestIdrFrame()
             }
@@ -921,6 +927,7 @@ private final class PlayerSessionCoordinator: @unchecked Sendable {
             },
             onSubmitDecodeUnit: { [weak self] cbToken, unit in
                 guard let self else { return .ok }
+                var unit = unit
                 self.stateLock.lock()
                 guard let current = self.activeSession, current.token == cbToken, !current.stopRequested else {
                     self.stateLock.unlock()
@@ -928,6 +935,11 @@ private final class PlayerSessionCoordinator: @unchecked Sendable {
                 }
                 current.timeline.recordVideoUnitReceived()
                 current.metrics.receive(number: unit.frameNumber, bytes: unit.annexBData.count)
+                if unit.isKeyFrame, let requested = current.rebuildRequestedAtNs {
+                    current.rebuildRequestedAtNs = nil
+                    unit.rebuildDecoder = current.canChangeVideo &&
+                        self.clock.nowNanoseconds() &- requested <= 5_000_000_000
+                }
                 self.stateLock.unlock()
 
                 return self.decoder.submit(unit)
@@ -1041,6 +1053,7 @@ private final class PlayerSessionCoordinator: @unchecked Sendable {
                    active.token == token, active.backgroundEpoch == backgroundEpoch,
                    !active.stopRequested,
                    !active.isBackgroundSuspended {
+                    active.rebuildRequestedAtNs = nil
                     firstPresentElapsedMs = active.timeline.recordFramePresented(at: presentNow)
                     active.metrics.present(frameTiming, at: DispatchTime.now().uptimeNanoseconds)
                     if self.videoFeedbackHandler != nil, active.lastPresentedSize != size {
@@ -1238,8 +1251,8 @@ public final class AppleStreamPlayer: @unchecked Sendable {
         coordinator.interruptPlayback(attempt: attempt, failure: failure)
     }
 
-    func requestVideoRefresh(attempt: UInt64, presented: UInt64) -> Bool {
-        coordinator.requestVideoRefresh(attempt: attempt, presented: presented)
+    func requestVideoRefresh(attempt: UInt64, presented: UInt64, rebuild: Bool = false) -> Bool {
+        coordinator.requestVideoRefresh(attempt: attempt, presented: presented, rebuild: rebuild)
     }
 
     func sampleVideo() async -> AppleVideoWindow? {

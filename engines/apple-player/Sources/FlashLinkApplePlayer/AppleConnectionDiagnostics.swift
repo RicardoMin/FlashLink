@@ -97,6 +97,7 @@ public struct AppleConnectionDiagnostics: Codable, Sendable {
         let rtt: Int?
         let kbps: Int?
         let refreshes: Int
+        let rebuildRequests: Int?
         let audioErrors: Int
         // Optional so previous on-device diagnostics remain readable.
         let codec: AppleVideoCodec?
@@ -112,6 +113,7 @@ public struct AppleConnectionDiagnostics: Codable, Sendable {
         var text: String {
             var line = "last_playback path=\(route.rawValue) recoveries=\(recoveries) presented=\(presented)"
             line += " dropped=\(dropped) keyframe_requests=\(refreshes) audio_errors=\(audioErrors)"
+            if let rebuildRequests { line += " rebuild_requests=\(rebuildRequests)" }
             if let missing { line += " last_window_missing=\(missing)" }
             if let rtt { line += " rtt_ms=\(rtt)" }
             if let kbps { line += " video_kbps=\(kbps)" }
@@ -227,7 +229,8 @@ final class AppleConnectionLog {
             started: record.started, route: route, recoveries: sample.recoveries,
             presented: Int(clamping: timeline.presentedFrames), dropped: Int(clamping: timeline.droppedFrames),
             missing: sample.window?.missing, rtt: sample.window?.rttMs, kbps: sample.window?.videoKbps,
-            refreshes: sample.keyframeRequests, audioErrors: Int(clamping: sample.audio.decodeErrors),
+            refreshes: sample.keyframeRequests, rebuildRequests: sample.rebuildRequests,
+            audioErrors: Int(clamping: sample.audio.decodeErrors),
             codec: timeline.negotiatedCodec, hardware: timeline.usingHardwareDecoder,
             launchFPS: timeline.launchFPS, preferredHz: sample.timing?.preferredFPS,
             callbackFPS: sample.timing?.callbackFPS, receivedFPS: sample.window?.receivedFPS,
