@@ -9,6 +9,7 @@ import pathlib
 import shutil
 import subprocess
 import struct
+import sys
 import tempfile
 import uuid
 import zipfile
@@ -21,6 +22,9 @@ else:
     import service_runtime
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / "release"))
+from rust_paths import remap_rust_paths
+
 ASSETS = pathlib.Path(__file__).resolve().parent / "assets"
 DEFAULT_UI_DIR = ROOT / "apps/flashlink_host/build/windows/x64/runner/Release"
 UI_MAGIC = b"FLASHLINK-UI-001"
@@ -132,14 +136,9 @@ def runtime_archive(files):
 
 def host_rust_env(target, wan_build):
     env = {**os.environ, "FLASHLINK_ICE_NATIVE_DIR": str(wan_build.resolve(strict=True))}
-    if target.endswith("-msvc"):
-        # Match the /MT runtime of the static ICE adapter and its dependencies.
-        flag = "-Ctarget-feature=+crt-static"
-        if "CARGO_ENCODED_RUSTFLAGS" in env:
-            key = "CARGO_ENCODED_RUSTFLAGS"
-            env[key] = "\x1f".join(filter(None, (env[key], flag)))
-        else:
-            env["RUSTFLAGS"] = (env.get("RUSTFLAGS", "") + " " + flag).strip()
+    # Match the /MT runtime of the static ICE adapter and its dependencies.
+    flags = ["-Ctarget-feature=+crt-static"] if target.endswith("-msvc") else []
+    remap_rust_paths(env, ROOT, *flags)
     return env
 
 

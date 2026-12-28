@@ -66,6 +66,10 @@ if(WIN32 OR APPLE)
         PATCH_COMMAND "${CMAKE_COMMAND}" "-DGIT_EXECUTABLE=${GIT_EXECUTABLE}"
                       -P "${CMAKE_CURRENT_SOURCE_DIR}/patch-libplum.cmake")
     FetchContent_MakeAvailable(libplum)
+    if(CMAKE_C_COMPILER_ID STREQUAL "MSVC" AND MSVC_VERSION GREATER_EQUAL 1944)
+        target_compile_options(plum-static PRIVATE
+            "$<$<CONFIG:Release>:/experimental:deterministic;/pathmap:${libplum_SOURCE_DIR}=libplum>")
+    endif()
     # libjuice and libplum use the same names for private C helpers. Both are
     # statically linked into one executable; keep their implementations distinct.
     foreach(symbol IN ITEMS

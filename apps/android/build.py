@@ -18,6 +18,9 @@ import zipfile
 
 ANDROID = Path(__file__).resolve().parent
 ROOT = ANDROID.parents[1]
+sys.path.insert(0, str(ROOT / "release"))
+from rust_paths import remap_rust_paths
+
 PLAYER = ROOT / "engines/android-player"
 CLIENT_CORE = ROOT / "engines/client-core"
 CORE_NOTICES = {
@@ -303,6 +306,7 @@ def build(output, signing_config=None, official=False, abi="arm64-v8a", wan_conf
     rust_target, flutter_target, suffix_arch = ANDROID_TARGETS[abi]
     compiler, version = android_ndk(rust_target)
     rust_env = os.environ.copy()
+    remap_rust_paths(rust_env, ROOT)
     rust_env[f"CARGO_TARGET_{rust_target.upper().replace('-', '_')}_LINKER"] = str(compiler)
     # ring compiles native code for the same ABI and minimum API as the JNI library.
     cc_target = rust_target.replace("-", "_")

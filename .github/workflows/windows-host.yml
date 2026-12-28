@@ -7,6 +7,8 @@ on:
     paths:
       - '.github/workflows/windows-host.yml'
       - 'release/versions.json'
+      - 'release/rust_paths.py'
+      - 'tools/win-player/CMakeLists.txt'
       - 'release/wan-service.json'
       - 'tools/wan-probe/native/**'
       - 'crates/host-windows/build-engine.sh'

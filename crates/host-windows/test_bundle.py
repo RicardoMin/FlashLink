@@ -57,13 +57,21 @@ class RuntimeAssets(unittest.TestCase):
                 bundle.build_wan_native(build)
 
     def test_host_links_the_packaged_ice_runtime_without_losing_existing_flags(self):
-        for key, separator in [("RUSTFLAGS", " "), ("CARGO_ENCODED_RUSTFLAGS", "\x1f")]:
-            for flags in ["", "-Cdebuginfo=1"]:
-                with self.subTest(key=key, flags=flags), mock.patch.dict(os.environ, {key: flags}, clear=True):
-                    env = bundle.host_rust_env("x86_64-pc-windows-msvc", bundle.ROOT)
-                    self.assertEqual(env["FLASHLINK_ICE_NATIVE_DIR"], str(bundle.ROOT.resolve()))
-                    self.assertEqual(env[key], (flags + separator if flags else "") + "-Ctarget-feature=+crt-static")
-                    self.assertEqual(os.environ[key], flags)
+        home = bundle.ROOT / "test builder"
+        for existing, expected in [
+                ({"RUSTFLAGS": ""}, []),
+                ({"RUSTFLAGS": "-Cdebuginfo=1 -Copt-level=3"}, ["-Cdebuginfo=1", "-Copt-level=3"]),
+                ({"RUSTFLAGS": "ignored", "CARGO_ENCODED_RUSTFLAGS": ""}, []),
+                ({"CARGO_ENCODED_RUSTFLAGS": "-Cdebuginfo=1\x1f-Llib path"}, ["-Cdebuginfo=1", "-Llib path"])]:
+            with self.subTest(env=existing), mock.patch.dict(os.environ, existing, clear=True), \
+                    mock.patch.object(Path, "home", return_value=home):
+                env = bundle.host_rust_env("x86_64-pc-windows-msvc", bundle.ROOT)
+                self.assertEqual(env["FLASHLINK_ICE_NATIVE_DIR"], str(bundle.ROOT.resolve()))
+                actual = env["CARGO_ENCODED_RUSTFLAGS"].split("\x1f")
+                self.assertEqual(actual[:len(expected) + 1], [*expected, "-Ctarget-feature=+crt-static"])
+                self.assertIn(f"--remap-path-prefix={home}=builder", actual)
+                self.assertIn(f"--remap-path-prefix={bundle.ROOT}=flashlink", actual)
+                self.assertEqual(dict(os.environ), existing)
 
     def setUp(self):
         binaries = {"sunshine.exe": b"engine", "sunshinesvc.exe": b"runner"}

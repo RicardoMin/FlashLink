@@ -19,6 +19,7 @@ on:
       - 'tools/wan-probe/native/**'
       - 'release/update-key.der'
       - 'release/versions.json'
+      - 'release/rust_paths.py'
       - 'release/wan-service.json'
       - 'LICENSE'
       - 'LICENSES/**'
