@@ -16,7 +16,7 @@ Windows 和 Android 都从 GitHub 最新稳定 Release 的 `flashlink-update.jso
 
 ## 准备安装包
 
-两端的产品版本都来自 `release/versions.json`。v1.4.0 的 Windows EXE 文件版本为 `1.4.0.329`，Android APK 的 `versionName` 为 `1.4.0`，`versionCode` 为 `329`。Rust crate 和 Flutter AAR 的版本供构建工具使用。
+两端的产品版本都来自 `release/versions.json`。v1.4.0 的 Windows EXE 文件版本为 `1.4.0.330`，Android APK 的 `versionName` 为 `1.4.0`，`versionCode` 为 `329`。Rust crate 和 Flutter AAR 的版本供构建工具使用。
 
 ## 核对官方信令
 
@@ -48,6 +48,16 @@ python release/prepare.py --tag v1.4.0 --windows-notes release/notes/v1.4.0/wind
 工具会下载并验签上一份清单，继承本次未发布的平台条目。若查询或验证失败，先检查网络和上一份 Release 的附件后重试。发布 Windows 时会核对 PE 版本、ZIP 内主程序及 EXE 内嵌引擎摘要。发布 Android 时会核对包名、正式签名、版本号及 arm64 架构，并通过 SDK Build Tools 36.0.0 的 `dexdump` 检查优化后 APK 的 JNI 方法。签名后的清单还会用客户端内置的公钥回验。所有检查通过后，本次应上传的文件会放进新的 `dist/releases/<标签>/` 目录。
 
 Android 验收请安装优化构建，实际进入一次局域网和跨网会话，验证主机发现、确认授权和桌面选择。调试包未开启 R8，无法覆盖优化后才出现的 JNI 错误。
+
+## 为最新稳定版单独更新 Windows
+
+首次发布稳定版用上面的常规流程。若原标签必须保留且 GitHub 允许修改附件，仅递增 Windows 构建号，重建两个 Windows 包并更新弹窗说明。下面是 v1.4.0 从 Windows 329 更新到 330 时的命令，沿用上文的签名环境变量。
+
+```powershell
+python release/prepare.py --tag v1.4.0 --reissue-windows --windows-notes release/notes/v1.4.0/windows.txt --output dist/releases/v1.4.0-win330
+```
+
+工具会核对最新稳定标签、旧清单签名、Windows 版本和构建号，并原样继承 Android 条目。保留旧附件以备回退。先替换 EXE 与 ZIP，最后替换签名清单。如旧清单仍在缓存中，客户端下载会因哈希不匹配而失败，可稍后重新检查更新。发布后从公开链接重新下载，核对签名和文件摘要。保留原标签时，修复源码见对应的补丁提交。
 
 ## 发布草稿
 

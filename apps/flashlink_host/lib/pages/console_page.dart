@@ -161,57 +161,33 @@ class _EngineCardState extends State<_EngineCard> {
         child: Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
-        LayoutBuilder(builder: (context, constraints) {
-          final compact = constraints.maxWidth < 540;
-          final width = constraints.maxWidth;
-          controller.wallpaper.resize(showWallpaper
-              ? width * .72 * MediaQuery.devicePixelRatioOf(context)
-              : 0);
-          return Stack(children: [
-            Positioned.fill(
-                child: DecoratedBox(
-              decoration: BoxDecoration(
-                  gradient: LinearGradient(colors: [
-                background,
-                palette.pinkSoft,
-                palette.blueSoft,
-              ])),
-            )),
-            if (showWallpaper)
-              Positioned.fill(
-                  child: ValueListenableBuilder(
-                valueListenable: controller.wallpaper,
-                builder: (context, image, _) => image == null
-                    ? const SizedBox.shrink()
-                    : Stack(fit: StackFit.expand, children: [
-                        Padding(
-                            padding: EdgeInsets.only(left: width * .28),
-                            child: RawImage(
-                                image: image,
-                                fit: BoxFit.cover,
-                                key: const ValueKey('primary-wallpaper'))),
-                        DecoratedBox(
-                            decoration: BoxDecoration(
-                                gradient: LinearGradient(
-                          colors: [
-                            background,
-                            background,
-                            background.withValues(alpha: .92),
-                            background.withValues(alpha: compact ? .7 : .06)
-                          ],
-                          stops: [
-                            0,
-                            .30,
-                            compact ? .76 : .49,
-                            compact ? 1 : .73
-                          ],
-                        ))),
-                      ]),
-              )),
-            Padding(
-              padding:
-                  EdgeInsets.fromLTRB(24, 25, compact ? 24 : width * .49, 20),
+        DecoratedBox(
+          decoration: BoxDecoration(
+            gradient: LinearGradient(stops: const [
+              0,
+              .43,
+              1
+            ], colors: [
+              background,
+              palette.pinkSoft,
+              palette.blueSoft,
+            ]),
+          ),
+          child: LayoutBuilder(builder: (context, constraints) {
+            final width = constraints.maxWidth;
+            final stacked =
+                width < 560 || MediaQuery.textScalerOf(context).scale(14) > 19;
+            final artWidth =
+                stacked ? (width - 32).clamp(0.0, width) : width * .57;
+            final maxHeight = (MediaQuery.sizeOf(context).height * .37)
+                .clamp(172.0, stacked ? 210.0 : 360.0);
+            controller.wallpaper.resize(showWallpaper
+                ? artWidth * MediaQuery.devicePixelRatioOf(context)
+                : 0);
+            final controls = Padding(
+              padding: const EdgeInsets.fromLTRB(24, 25, 16, 20),
               child: Column(
+                  mainAxisSize: MainAxisSize.min,
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
                     Row(children: [
@@ -295,9 +271,78 @@ class _EngineCardState extends State<_EngineCard> {
                             ),
                         ]),
                   ]),
-            ),
-          ]);
-        }),
+            );
+            if (!showWallpaper) return controls;
+            return ValueListenableBuilder(
+              valueListenable: controller.wallpaper,
+              child: controls,
+              builder: (context, image, child) {
+                if (image == null) return child!;
+                // Let the wallpaper determine the header height instead of
+                // cropping it to the height of the text and buttons.
+                final size = applyBoxFit(
+                  BoxFit.contain,
+                  Size(image.width.toDouble(), image.height.toDouble()),
+                  Size(artWidth, maxHeight),
+                ).destination;
+                final art = RawImage(
+                  key: const ValueKey('primary-wallpaper'),
+                  image: image,
+                  width: size.width,
+                  height: size.height,
+                  fit: BoxFit.contain,
+                );
+                if (stacked) {
+                  return Column(
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    children: [
+                      Padding(
+                        padding: const EdgeInsets.fromLTRB(16, 16, 16, 0),
+                        child: Center(
+                            child: ClipRRect(
+                                borderRadius: BorderRadius.circular(10),
+                                child: art)),
+                      ),
+                      child!,
+                    ],
+                  );
+                }
+                // Blend only the leading edge. Keep the image centre and
+                // both vertical extremes free of text and the theme tint.
+                final fillWidth = size.width >= artWidth - 1;
+                return Row(children: [
+                  Expanded(child: child!),
+                  SizedBox(
+                    width: artWidth,
+                    child: Center(
+                      heightFactor: 1,
+                      child: fillWidth
+                          ? DecoratedBox(
+                              position: DecorationPosition.foreground,
+                              decoration: BoxDecoration(
+                                gradient: LinearGradient(colors: [
+                                  palette.pinkSoft,
+                                  palette.pinkSoft.withValues(alpha: 0),
+                                ], stops: const [
+                                  0,
+                                  .18
+                                ]),
+                              ),
+                              child: art,
+                            )
+                          : Padding(
+                              padding: const EdgeInsets.symmetric(vertical: 10),
+                              child: ClipRRect(
+                                  borderRadius: BorderRadius.circular(10),
+                                  child: art),
+                            ),
+                    ),
+                  ),
+                ]);
+              },
+            );
+          }),
+        ),
         Padding(
             padding: const EdgeInsets.symmetric(horizontal: 22, vertical: 11),
             child: Row(children: [
