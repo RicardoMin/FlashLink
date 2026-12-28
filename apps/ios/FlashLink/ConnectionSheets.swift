@@ -44,6 +44,17 @@ struct AddComputerView: View {
     }
 
     var body: some View {
+        ScrollViewReader { proxy in
+            content.onChange(of: errorMessage) { message in
+                guard message != nil else { return }
+                DispatchQueue.main.async {
+                    if errorMessage == message { proxy.scrollTo("connection.feedback", anchor: .top) }
+                }
+            }
+        }
+    }
+
+    private var content: some View {
         NavigationStack {
             Form {
                 Picker("查找方式", selection: $method) {
@@ -53,12 +64,32 @@ struct AddComputerView: View {
                 .listRowInsets(EdgeInsets())
                 .listRowBackground(Color.clear)
 
+                if let errorMessage {
+                    Section {
+                        VStack(alignment: .leading, spacing: 6) {
+                            Label(method == .pairCode ? "未能跨网配对" : "未能查找电脑",
+                                  systemImage: "exclamationmark.triangle")
+                                .font(.headline)
+                            Text(errorMessage).font(.subheadline)
+                        }
+                        .id("connection.feedback")
+                        if offerManualLAN {
+                            Button("在同一局域网内输入 IP 连接") { method = .manual }
+                        }
+                        if denied, let url = URL(string: UIApplication.openSettingsURLString) {
+                            Button("打开系统设置") { openURL(url) }
+                        }
+                    }
+                }
                 if method == .manual { manualSearch }
                 if method == .pairCode {
                     WANPairCodeSection(
                         code: $pairCode, network: $network, active: scenePhase == .active, submit: startPairing
                     )
                     .onChange(of: network) { _ in errorMessage = nil; offerManualLAN = false }
+                    .onChange(of: pairCode) { code in
+                        if !code.isEmpty { errorMessage = nil; offerManualLAN = false }
+                    }
                 }
                 if let result {
                     confirmation(result)
@@ -67,17 +98,6 @@ struct AddComputerView: View {
                         hosts: nearby, saved: saved, searching: lookup != nil,
                         retry: searchNearby, cancel: reset, manual: { method = .manual }, select: select
                     )
-                }
-                if let errorMessage {
-                    Section {
-                        Text(errorMessage).foregroundStyle(.secondary)
-                        if offerManualLAN {
-                            Button("在同一局域网内输入 IP 连接") { method = .manual }
-                        }
-                        if denied, let url = URL(string: UIApplication.openSettingsURLString) {
-                            Button("打开系统设置") { openURL(url) }
-                        }
-                    }
                 }
             }
             .disabled(pairTask != nil)
@@ -280,7 +300,8 @@ struct AddComputerView: View {
     private func report(_ error: Error) {
         guard !Task.isCancelled else { return }
         if case AppleLANDiscoveryError.denied = error { denied = true }
-        offerManualLAN = method == .pairCode && AppleLANConnector.suggestsManualLAN(after: error)
+        offerManualLAN = (method == .pairCode && AppleLANConnector.suggestsManualLAN(after: error))
+            || (method == .nearby && !denied && (error as? AppleLANDiscoveryError) == .unavailable)
         errorMessage = error.localizedDescription
     }
 }
@@ -341,7 +362,7 @@ struct WANPairCodeSection: View {
         } header: {
             Text("8 位一次性配对码")
         } footer: {
-            Text("可以直接粘贴，字母不分大小写。配对时请核对两端的确认码。若配对失败，请在电脑上生成新码。跨网连接可能消耗蜂窝数据。")
+            Text("可以直接粘贴，字母不分大小写。配对时请核对两端的确认码。跨网连接可能消耗蜂窝数据。")
         }
     }
 }
@@ -361,7 +382,7 @@ struct NearbyComputers: View {
                 if hosts.isEmpty {
                     Label("暂未找到电脑", systemImage: "desktopcomputer")
                         .foregroundStyle(.secondary)
-                    Text("Windows 1.3.0 不支持自动发现，可在同一局域网内手动输入电脑的 IPv4 地址。")
+                    Text("Windows 1.3.0 不会出现在此列表中。同一局域网内，请手动输入电脑的 IPv4 地址。")
                         .font(.subheadline).foregroundStyle(.secondary)
                     Button(action: manual) {
                         Label("输入电脑 IP 地址", systemImage: "network")

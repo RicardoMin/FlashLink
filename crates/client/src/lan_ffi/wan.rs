@@ -79,6 +79,10 @@ pub(super) fn open_pair(
         // A pair-offer consumes the code even if its answer is lost. Auto
         // always pairs directly; only an explicit relay choice uses TURN.
         let turn = signal.turn.as_ref().filter(|_| settings.is_relay());
+        // A legacy coordinator accepts v1 pair codes but cannot relay the
+        // QUIC offer. Do not disclose the code or blame the PC in that case.
+        let caps = signal.capabilities()?;
+        require_service(caps.pair && if turn.is_some() { caps.relay } else { caps.ice })?;
         Handshake::new(client, cancel)?.pair(&signal.service, &code, turn, available, |msg| {
             signal.send(msg, Exchange::Pair)
         })
@@ -108,6 +112,16 @@ pub(super) fn open(
     }
     let room = |relay, mode| {
         cancel.check()?;
+        // Check the pinned service first. An old coordinator can return
+        // either a legacy-only registration or 404 even for an upgraded PC.
+        let caps = signal.capabilities()?;
+        require_service(if fixed.is_some() {
+            caps.direct
+        } else if relay {
+            caps.relay
+        } else {
+            caps.ice
+        })?;
         let attempt = Handshake::new(client, cancel)?;
         let locate = attempt.sign("locate", host_id, "")?;
         let location = signal
@@ -120,12 +134,6 @@ pub(super) fn open(
                     "unsupported_fixed_quic",
                 ));
             }
-            if !signal.capabilities()?.direct {
-                return Err(channel(
-                    ChannelErrorKind::SignalingUnavailable,
-                    "unsupported_coordinator",
-                ));
-            }
             return attempt.fixed(
                 host_id,
                 host_cert,
@@ -134,9 +142,7 @@ pub(super) fn open(
                 |msg| signal.send(msg, Exchange::Normal),
             );
         }
-        let plan = paired_plan(&location, signal.turn.as_ref(), relay, || {
-            signal.capabilities()
-        })?;
+        let plan = paired_plan(&location, signal.turn.as_ref(), relay, caps.relay)?;
         attempt.connect(&signal.service, host_id, host_cert, plan, |msg| {
             signal.send(msg, Exchange::Normal)
         })
@@ -426,11 +432,22 @@ fn pair_base(location: &Value) -> Result<u16, Failure> {
     remote_base(location)
 }
 
+fn require_service(supported: bool) -> Result<(), Failure> {
+    if supported {
+        Ok(())
+    } else {
+        Err(channel(
+            ChannelErrorKind::SignalingUnavailable,
+            "unsupported_coordinator",
+        ))
+    }
+}
+
 fn paired_plan<'a>(
     location: &Value,
     turn: Option<&'a Turn<'a>>,
     forced: bool,
-    capabilities: impl FnOnce() -> Result<PairedCapabilities, Failure>,
+    service_relay: bool,
 ) -> Result<Plan<'a>, Failure> {
     let flag = |name: &str| capability(location, name);
     let ice = flag("pairedQuicIceV1")?;
@@ -449,31 +466,18 @@ fn paired_plan<'a>(
             "unsupported_host",
         ));
     }
-    if forced && (turn.is_none() || !can_relay) {
+    if forced && (turn.is_none() || !can_relay || !service_relay) {
         return Err(channel(
             ChannelErrorKind::RelayFailed,
             "unsupported_relay_host",
         ));
     }
     let remote_base = remote_base(location)?;
-    let caps = capabilities()?;
-    if forced && !caps.relay {
-        return Err(channel(
-            ChannelErrorKind::RelayFailed,
-            "unsupported_relay_coordinator",
-        ));
-    }
-    if !forced && !caps.ice {
-        return Err(channel(
-            ChannelErrorKind::SignalingUnavailable,
-            "unsupported_coordinator",
-        ));
-    }
     Ok(Plan {
         remote_base,
         code: None,
         turn: turn.filter(|_| forced),
-        backup: !forced && turn.is_some() && can_relay && caps.relay,
+        backup: !forced && turn.is_some() && can_relay && service_relay,
     })
 }
 
@@ -683,13 +687,7 @@ mod tests {
     #[test]
     fn location_requires_direct_ice_and_a_valid_port_block() {
         let direct_base = |location: &Value| {
-            paired_plan(location, None, false, || {
-                Ok(PairedCapabilities {
-                    ice: true,
-                    ..Default::default()
-                })
-            })
-            .map(|plan| plan.remote_base)
+            paired_plan(location, None, false, false).map(|plan| plan.remote_base)
         };
         let mut location = json!({"pairedQuicIceV1":true, "base":47989});
         assert_eq!(direct_base(&location), Ok(47989));
@@ -744,26 +742,15 @@ mod tests {
             username: "user",
             password: "secret",
         };
-        let service = |relay| {
-            Ok(PairedCapabilities {
-                ice: true,
-                relay,
-                ..Default::default()
-            })
-        };
-        let auto = |location: &Value, enabled| {
-            paired_plan(location, Some(&turn), false, || service(enabled))
-        };
-        let direct = paired_plan(&host, None, false, || service(true)).unwrap();
+        let auto = |location: &Value, enabled| paired_plan(location, Some(&turn), false, enabled);
+        let direct = paired_plan(&host, None, false, true).unwrap();
         assert!(direct.turn.is_none() && !direct.backup);
-        assert!(paired_plan(&host, None, true, || panic!("unexpected GET")).is_err());
+        assert!(paired_plan(&host, None, true, true).is_err());
         let preferred = auto(&host, true).unwrap();
         assert!(preferred.turn.is_none() && preferred.backup);
         assert!(!auto(&host, false).unwrap().backup);
-        assert!(
-            matches!(paired_plan(&host, Some(&turn), true, || service(false)),
-            Err(Failure::Channel(e)) if e.kind == ChannelErrorKind::RelayFailed && !e.transient())
-        );
+        assert!(matches!(paired_plan(&host, Some(&turn), true, false),
+            Err(Failure::Channel(e)) if e.kind == ChannelErrorKind::RelayFailed && !e.transient()));
         for flag in [
             "pairedQuicIceTurnV1",
             "clientTurnSupported",
@@ -772,20 +759,12 @@ mod tests {
             let mut old = host.clone();
             old[flag] = false.into();
             assert!(!auto(&old, true).unwrap().backup);
-            assert!(
-                matches!(paired_plan(&old, Some(&turn), true, || panic!("unexpected GET")),
-                Err(Failure::Channel(e)) if e.kind == ChannelErrorKind::RelayFailed && !e.transient())
-            );
+            assert!(matches!(paired_plan(&old, Some(&turn), true, true),
+                Err(Failure::Channel(e)) if e.kind == ChannelErrorKind::RelayFailed && !e.transient()));
         }
         let mut only_relay = host;
         only_relay["pairedQuicIceV1"] = false.into();
-        let forced = paired_plan(&only_relay, Some(&turn), true, || {
-            Ok(PairedCapabilities {
-                relay: true,
-                ..Default::default()
-            })
-        })
-        .unwrap();
+        let forced = paired_plan(&only_relay, Some(&turn), true, true).unwrap();
         assert!(forced.turn.is_some() && !forced.backup);
     }
 

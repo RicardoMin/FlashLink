@@ -452,7 +452,8 @@ final class AppleLANConnectorTests: XCTestCase {
             let failure = LANFailure.from(status, wan: true)
             XCTAssertEqual(failure as? LANFailure, expected)
             XCTAssertEqual(expected.recoveryKind, .setup)
-            XCTAssertEqual(AppleLANConnector.suggestsManualLAN(after: failure), expected == .wanNoQUIC)
+            XCTAssertEqual(AppleLANConnector.suggestsManualLAN(after: failure),
+                           expected == .wanNoQUIC || expected == .wanSignalCapabilities)
             let log = AppleConnectionLog(first, pairing: false, now: 10, defaults: nil)
             log.mark(.classify(failure), at: 20)
             XCTAssertEqual(log.record.steps.last?.event, event)

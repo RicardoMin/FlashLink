@@ -65,6 +65,18 @@ Windows 1.3.0 用户可在「添加电脑」选择「手动输入」，填入电
 
 两端可以使用不同时区。[信令校验](../../crates/wan-signaling/src/lib.rs)使用 Unix 时间，消息时间与校验方相差超过 90 秒会被拒绝。遇到 401 时打开自动设置日期与时间，同时检查自建服务的时钟和配置。401 也可能由其他验证问题引起。429 表示请求频繁，请稍后重试。
 
+### 发布前检查跨网服务
+
+在仓库根目录运行以下只读检查。检查复用客户端的 TLS 证书验证、证书指纹和协议解析，只向配置指定的服务请求 `GET /v2/capabilities`，不注册设备或发送配对码。自建服务可用自己的配置文件替换最后的路径。
+
+```sh
+cargo run --locked -p flashlink-host-core --example check_wan_service -- release/wan-service.json
+```
+
+- 常规跨网配对和自动直连分别需要 `pair-quic-v1` 与 `paired-quic-ice-v1`。缺任一项或服务无法验证，检查会以非零状态退出。即使服务返回 HTTP 200 并声明 `pair-code-v1`，仍可能缺少 QUIC 支持。此时 Apple 客户端会在发送配对码前提示服务版本问题。
+- 个人中继还需 `paired-quic-ice-turn-v1`，指定 QUIC 地址需要 `paired-transport-v2`。检查同时列出这些可选能力。若缺少目标能力，先更新[信令协调端](../../tools/wan-probe/server)，保留与已安装客户端匹配的证书和配置，再次运行检查。
+- 检查通过后仍需使用支持 QUIC 的 Windows 端，在不同网络上验证一次性配对、已配对重连和实际视频。该检查不测试 STUN、NAT 穿透、TURN 凭据或媒体传输。
+
 ### 在同一局域网内连接
 
 1. 在 Windows 电脑上启动 FlashLink 被控端。两端接入彼此可访问的局域网。首次使用时允许 FlashLink 访问本地网络。

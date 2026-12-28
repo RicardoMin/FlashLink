@@ -447,9 +447,7 @@ fn rejects_bad_pins_and_disabled_relay_before_sending() {
 
 #[test]
 fn windows_1_3_registration_is_not_a_clock_or_network_error() {
-    use crate::lan_ffi::{
-        status, WAN_NO_QUIC, WAN_RATE_LIMIT, WAN_SETUP, WAN_SIGNAL_AUTH, WAN_SIGNAL_CAPABILITIES,
-    };
+    use crate::lan_ffi::{status, WAN_NO_QUIC, WAN_RATE_LIMIT, WAN_SETUP, WAN_SIGNAL_AUTH};
     let (client, host) = devices();
     let cancel = Request::default();
     let server = PinnedServer::new();
@@ -465,11 +463,15 @@ fn windows_1_3_registration_is_not_a_clock_or_network_error() {
     }
     std::thread::scope(|scope| {
         scope.spawn(|| {
+            let caps = json!({"protocol":2,"capabilities":[ice::PAIR_CAPABILITY, ice::CAPABILITY]});
+            assert!(server.reply(200, Some(caps.clone())).is_none());
             let pair = server.reply(200, Some(legacy)).unwrap();
             assert_eq!(pair.op, "pair-locate");
             let paired = json!({"base":BASE, "clientTurnSupported":true, "relaySupported":true});
+            assert!(server.reply(200, Some(caps.clone())).is_none());
             assert_eq!(server.reply(200, Some(paired)).unwrap().op, "locate");
             for code in [401, 429, 503] {
+                assert!(server.reply(200, Some(caps.clone())).is_none());
                 assert_eq!(server.reply(code, None).unwrap().op, "pair-locate");
             }
         });
@@ -498,9 +500,53 @@ fn windows_1_3_registration_is_not_a_clock_or_network_error() {
         assert_eq!(pair(), WAN_RATE_LIMIT);
         assert_eq!(pair(), WAN_SETUP);
     });
-    let modern = json!({"base":BASE, "pairedQuicIceV1":true});
-    let result = paired_plan(&modern, None, false, || Ok(PairedCapabilities::default()));
-    assert_eq!(status(result.err().unwrap()), WAN_SIGNAL_CAPABILITIES);
+}
+
+#[test]
+fn legacy_service_stops_before_any_code_or_identity_is_sent() {
+    use crate::lan_ffi::{status, WAN_SIGNAL_CAPABILITIES};
+    let (client, host) = devices();
+    let cancel = Request::default();
+    let server = PinnedServer::new();
+    let settings: Settings = serde_json::from_value(json!({
+        "mode":"direct", "profile":server.profile
+    }))
+    .unwrap();
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            let legacy = json!(["paired-v2", "client-turn", "pair-code-v1"]);
+            for flags in [
+                legacy.clone(),
+                json!([ice::CAPABILITY]),
+                json!([ice::PAIR_CAPABILITY]),
+                legacy,
+            ] {
+                let caps = json!({"protocol":2, "capabilities":flags});
+                assert!(server.reply(200, Some(caps)).is_none());
+            }
+        });
+        for _ in 0..3 {
+            let result = open_pair(
+                client,
+                pairing::OneTimeCode::new(CODE.into()),
+                &cancel,
+                &|_| panic!("a GET cannot claim a device"),
+                &settings,
+            );
+            assert_eq!(status(result.err().unwrap()), WAN_SIGNAL_CAPABILITIES);
+        }
+        let result = open(
+            client,
+            host.fingerprint(),
+            host.cert_der(),
+            &cancel,
+            false,
+            &settings,
+            false,
+        );
+        assert_eq!(status(result.err().unwrap()), WAN_SIGNAL_CAPABILITIES);
+    });
+    assert!(matches!(server.listener.accept(), Err(e) if e.kind() == io::ErrorKind::WouldBlock));
 }
 
 #[test]
@@ -634,6 +680,9 @@ async fn exercise_handoff(ip: Ipv4Addr, server: PinnedServer, settings: Settings
         let mut previous = String::new();
         let mut host_task = None;
         for relay in [false, true] {
+            let caps = json!({"protocol":flashlink_wan_signaling::PROTOCOL_VERSION,
+                "capabilities":[ice::CAPABILITY, ice::TURN_CAPABILITY]});
+            assert!(server.reply(200, Some(caps)).is_none());
             let locate = server
                 .reply(
                     200,
@@ -646,9 +695,6 @@ async fn exercise_handoff(ip: Ipv4Addr, server: PinnedServer, settings: Settings
             assert_eq!(locate.op, "locate");
             assert_ne!(locate.session, previous);
             previous = locate.session;
-            let caps = json!({"protocol":flashlink_wan_signaling::PROTOCOL_VERSION,
-                "capabilities":[ice::CAPABILITY, ice::TURN_CAPABILITY]});
-            assert!(server.reply(200, Some(caps)).is_none());
             let offer = server.reply(204, None).unwrap();
             let mut agent = None;
             let data = if relay {
