@@ -11,6 +11,7 @@ struct StreamView: View {
     @ObservedObject var playback: AppleLANPlayback
     let presenter: AVSampleBufferDisplayLayerPresenter
 
+    @ObservedObject private var external = ExternalDisplay.shared
     @ObservedObject private var desktop: AppleLANDesktopControls
     private enum Page: String {
         case input = "控制中心", desktop = "显示器与防窥", quality = "画面设置"
@@ -42,6 +43,10 @@ struct StreamView: View {
     @AppStorage("flashlink.mobile.trackpadSensitivityTenths") private var speed = 10
     @AppStorage("flashlink.mobile.hardwareKeyboard") private var forwardHardwareKeyboard = true
     @AppStorage("flashlink.mobile.swapCommandControl") private var swapCommandAndControl = false
+    @AppStorage("flashlink.mobile.controlsShortcut") private var controlsShortcut = true
+    @AppStorage("flashlink.mobile.mouse.relative") private var relativeMouse = false
+    @AppStorage("flashlink.mobile.mouse.speed") private var mouseSpeed = 1.0
+    @AppStorage("flashlink.mobile.mouse.reverseScroll") private var reverseScroll = false
     @State private var controlsOpen = false
     @State private var refreshRequested: Date?
     @AppStorage("flashlink.mobile.streamHUD") private var showHUD = false
@@ -67,6 +72,10 @@ struct StreamView: View {
             && desktop.switchingDisplay == nil && !desktop.changingPrivacy && !video.resizing
     }
 
+    private var mouseSettings: ApplePointerSettings {
+        ApplePointerSettings(relative: relativeMouse, sensitivity: CGFloat(mouseSpeed), reverseScroll: reverseScroll)
+    }
+
     private var speedTenths: Int { max(3, min(60, speed)) }
 
     var body: some View {
@@ -78,15 +87,18 @@ struct StreamView: View {
                 presenter: presenter,
                 inputController: playback.player.inputController,
                 configuration: AppleStreamHostingConfiguration(
-                    prefersLandscapeOnPhone: true, respectSafeAreaForVideo: true,
+                    prefersLandscapeOnPhone: true,
+                    keepScreenAwake: scenePhase == .active && playback.phase != .stopping && playback.phase != .idle,
+                    respectSafeAreaForVideo: true,
                     gestureConfiguration: MobileGestureConfiguration(trackpadSensitivity: CGFloat(speedTenths) / 10),
                     forwardHardwareKeyboard: forwardHardwareKeyboard,
-                    swapCommandAndControl: swapCommandAndControl
+                    swapCommandAndControl: swapCommandAndControl, pointerSettings: mouseSettings
                 ),
                 interactionMode: $mode,
                 isKeyboardPresented: $keyboardVisible,
                 zoomResetTrigger: resetTrigger,
                 onKeyboardHeightChanged: { keyboardHeight = $0 },
+                onOpenControls: controlsShortcut ? { openControls() } : nil,
                 allowsRemoteInput: allowsInput
             )
             .background {
@@ -123,33 +135,15 @@ struct StreamView: View {
                 controls
             } else {
                 streamOverlays
-                if let warning = desktop.warning {
-                    Button { openControls(showDesktop: true) } label: {
-                        Label(warning, systemImage: "exclamationmark.triangle.fill")
-                            .font(.footnote.bold())
-                            .foregroundStyle(.white)
-                            .padding(.horizontal, 16)
-                            .frame(minHeight: 44)
-                            .background(.black.opacity(0.85), in: RoundedRectangle(cornerRadius: 14))
-                    }
-                    .padding(.horizontal, 12)
-                    .padding(.top, keyboardVisible && keyboardHeight < 100 ? 56 : 6)
-                    .frame(maxHeight: .infinity, alignment: .top)
-                }
-                // iPad can keep the IME active without a visible software keyboard or dismiss key.
-                if keyboardVisible && keyboardHeight < 100 {
-                    Button { keyboardVisible = false } label: {
-                        Label("结束文字输入", systemImage: "keyboard.chevron.compact.down")
-                            .font(.subheadline)
-                            .padding(.horizontal, 14)
-                            .frame(minHeight: 44)
-                            .background(.regularMaterial, in: Capsule())
-                    }
-                    .buttonStyle(.plain)
-                    .padding(.top, 6)
-                    .frame(maxHeight: .infinity, alignment: .top)
-                }
+                streamStatus
             }
+        }
+        .background {
+            #if compiler(>=6.4) && !targetEnvironment(macCatalyst)
+            if #available(iOS 27.0, *) {
+                ExternalDisplayAccessory().allowsHitTesting(false)
+            }
+            #endif
         }
         .ignoresSafeArea(.keyboard)
         .statusBarHidden()
@@ -165,7 +159,11 @@ struct StreamView: View {
         .onChange(of: volume) { playback.player.setAudioVolume(Float($0)) }
         .onChange(of: mode) { _ in updateCursor() }
         .onChange(of: directCursor) { _ in updateCursor() }
-        .onDisappear { pad.disconnect() }
+        .onChange(of: relativeMouse) { _ in updateCursor() }
+        .onDisappear {
+            external.stop(ifSource: presenter)
+            pad.disconnect()
+        }
         .task(id: playback.isWAN) {
             guard playback.isWAN else { return }
             let monitor = NWPathMonitor()
@@ -192,15 +190,24 @@ struct StreamView: View {
         .onChange(of: video.viewportRevision) { _ in resetTrigger &+= 1 }
         .onChange(of: desktop.viewportRevision) { _ in resetTrigger &+= 1 }
         .onChange(of: scenePhase) { phase in
-            if phase != .active { suspendInput() }
+            if phase != .active {
+                external.stop(ifSource: presenter)
+                suspendInput()
+            }
         }
         .onChange(of: playback.desktopReady) { ready in
-            if !ready { suspendInput() }
+            if !ready {
+                external.stop(ifSource: presenter)
+                suspendInput()
+            }
+        }
+        .onChange(of: desktop.isLeaving) { leaving in
+            if leaving { external.stop(ifSource: presenter) }
         }
     }
 
     private func updateCursor() {
-        cursor.update(directVisible: directCursor, trackpad: mode == .trackpad)
+        cursor.update(directVisible: directCursor, trackpad: mode == .trackpad || relativeMouse)
     }
 
     private var padInset: CGFloat {
@@ -235,13 +242,55 @@ struct StreamView: View {
                     }
                 }
             }
-            if showHUD, desktop.warning == nil, !keyboardVisible, let window = video.window {
-                StreamStatusHUD(window: window)
-            }
             StreamControlButton { openControls() }
                 .padding(.horizontal, padInset)
                 .padding(.bottom, pcKeyboard ? min(400, windowSize.height * 0.68 + 8) : 0)
         }
+    }
+
+    private var streamStatus: some View {
+        VStack(spacing: 4) {
+            if desktop.warning == nil, !keyboardVisible, !arranging, !arrangingPad,
+               showHUD, let window = video.window {
+                StreamStatusHUD(window: window)
+            }
+            if external.sharing { stopExternalOutput }
+            if let warning = desktop.warning {
+                Button { openControls(showDesktop: true) } label: {
+                    Label(warning, systemImage: "exclamationmark.triangle.fill")
+                        .font(.footnote.bold())
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 16)
+                        .frame(minHeight: 44)
+                        .background(.black.opacity(0.85), in: RoundedRectangle(cornerRadius: 14))
+                }
+                .padding(.horizontal, 12)
+            }
+            // iPad can keep the IME active without a visible software keyboard or dismiss key.
+            if keyboardVisible && keyboardHeight < 100 {
+                Button { keyboardVisible = false } label: {
+                    Label("结束文字输入", systemImage: "keyboard.chevron.compact.down")
+                        .font(.subheadline)
+                        .padding(.horizontal, 14)
+                        .frame(minHeight: 44)
+                        .background(.regularMaterial, in: Capsule())
+                }
+                .buttonStyle(.plain)
+            }
+        }
+        .padding(.top, 6)
+        .frame(maxHeight: .infinity, alignment: .top)
+    }
+
+    private var stopExternalOutput: some View {
+        Button { external.stop(ifSource: presenter) } label: {
+            Label("停止外接输出", systemImage: "stop.circle.fill")
+                .font(.caption.bold()).padding(.horizontal, 12).padding(.vertical, 8)
+                .foregroundStyle(.white).background(.black.opacity(0.72), in: Capsule())
+                .frame(minHeight: 44).contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityIdentifier("output.stop")
     }
 
     private var padOverlay: some View {
@@ -284,7 +333,7 @@ struct StreamView: View {
                         Image(systemName: "chevron.left").frame(width: 44, height: 44)
                     }
                     .accessibilityLabel("返回串流控制")
-                    Text(page.rawValue).font(.headline)
+                    Text(page.rawValue).font(.headline).minimumScaleFactor(0.75).lineLimit(1)
                     Spacer()
                     if page == .desktop || page == .quality {
                         Button {
@@ -304,6 +353,13 @@ struct StreamView: View {
                     Label(path, systemImage: playback.isWAN ? "globe" : "wifi")
                         .font(.caption.weight(.medium)).foregroundStyle(.secondary)
                 }
+                if external.sharing {
+                    Button { external.stop(ifSource: presenter) } label: {
+                        Image(systemName: "stop.circle.fill").font(.title2).frame(width: 44, height: 44)
+                    }
+                    .accessibilityLabel("停止外接输出")
+                    .accessibilityIdentifier("output.stopInPanel")
+                }
                 Button(action: closeControls) {
                     Image(systemName: "xmark.circle.fill")
                         .font(.title2)
@@ -311,6 +367,8 @@ struct StreamView: View {
                         .frame(width: 44, height: 44)
                 }
                 .accessibilityLabel("关闭控制面板")
+                .keyboardShortcut(controlsShortcut && forwardHardwareKeyboard
+                                  ? KeyboardShortcut(".", modifiers: [.control, .shift]) : nil)
             }
 
             ScrollView {
@@ -326,6 +384,8 @@ struct StreamView: View {
                 if page == .quality {
                     qualityPanel
                 } else if page == .desktop {
+                    ExternalDisplayPanel(presenter: presenter, playback: playback, closeControls: closeControls)
+                    Divider()
                     DesktopControlsPanel(
                         privacy: desktop.privacy, connected: desktop.hasHeartbeat,
                         canToggle: desktop.canTogglePrivacy, warning: desktop.warning,
@@ -374,15 +434,16 @@ struct StreamView: View {
     private var qualityPanel: some View {
         LiveQualityPanel(
             video: video, playback: playback, privateScreen: desktop.canRestoreOnExit,
+            external: external.sharing ? external.size : nil,
             window: AppleVideoSize(width: Int(windowSize.width * displayScale),
                                    height: Int(windowSize.height * displayScale))
         )
     }
 
     private var panelHeight: CGFloat {
-        if page == .desktop { return 445 }
+        if page == .desktop { return 580 }
         if page == .sound { return 510 }
-        if page == .quality { return desktop.canRestoreOnExit ? 615 : 382 }
+        if page == .quality { return desktop.canRestoreOnExit || external.sharing ? 645 : 535 }
         if page == .input { return windowSize.width < 520 ? 430 : 350 }
         return 525
     }
@@ -446,7 +507,7 @@ struct StreamView: View {
                 keyboardVisible = true
             }
             tile("组合键", "command") { page = .shortcuts }
-            tile("显示与防窥", "display.2", active: desktop.canRestoreOnExit) { page = .desktop }
+            tile("显示与防窥", "display.2", active: desktop.canRestoreOnExit || external.sharing) { page = .desktop }
                 .disabled(video.isBusy)
             tile(mode == .trackpad ? "触控板" : "直接触控", mode == .trackpad ? "rectangle.and.hand.point.up.left" : "hand.tap") {
                 mode = mode == .trackpad ? .directTouch : .trackpad
@@ -473,6 +534,9 @@ struct StreamView: View {
             .pickerStyle(.segmented)
             if mode == .trackpad {
                 trackpadSpeed
+            } else if relativeMouse {
+                Text("相对移动会请求显示电脑光标，关闭后恢复直接触控偏好。")
+                    .font(.footnote).foregroundStyle(.secondary)
             } else {
                 Toggle("直接触控时显示电脑光标", isOn: $directCursor)
                     .disabled(cursor.unsupported || cursor.checking || cursor.visible == nil)
@@ -490,9 +554,18 @@ struct StreamView: View {
                     Text("⌘C、⌘V 对应电脑的复制和粘贴。Control 对应 Win 键。系统保留的快捷键仍由本机处理。")
                         .font(.footnote).foregroundStyle(.secondary)
                 }
+                Toggle("⌃ ⇧ . 打开控制中心", isOn: $controlsShortcut)
+                    .accessibilityIdentifier("input.panelShortcut")
+                if controlsShortcut {
+                    Text("按 Control + Shift + 句点打开或关闭面板。关闭此选项可将组合键发送到电脑。")
+                        .font(.footnote).foregroundStyle(.secondary)
+                }
             }
+            Divider()
+            mouseOptions
+            Divider()
             Toggle("虚拟按键触感", isOn: $overlayHaptics)
-            Toggle("顶部显示帧率和网络延迟", isOn: $showHUD)
+            Toggle("顶部显示帧率和延迟", isOn: $showHUD)
             Divider()
             LabeledContent("悬浮球闲置不透明度", value: "\(Int(idleOpacity * 100))%")
             Slider(value: $idleOpacity, in: 0.25...1, step: 0.05)
@@ -501,6 +574,32 @@ struct StreamView: View {
                 .font(.footnote).foregroundStyle(.secondary)
         }
         .padding(.vertical, 10)
+    }
+
+    private var mouseOptions: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Label("外接鼠标与触控板", systemImage: "computermouse").font(.headline)
+            Toggle("相对移动", isOn: $relativeMouse)
+                .accessibilityIdentifier("input.relative")
+            if relativeMouse {
+                Text("按移动距离控制电脑光标。系统指针仍可离开窗口，移回画面后从当前位置继续。")
+                    .font(.footnote).foregroundStyle(.secondary)
+                HStack {
+                    Text("鼠标速度")
+                    Spacer()
+                    Text(String(format: "%.2f×", Double(mouseSettings.sensitivity))).monospacedDigit()
+                    Button { mouseSpeed = 1 } label: {
+                        Image(systemName: "arrow.counterclockwise").frame(width: 44, height: 44)
+                    }
+                    .accessibilityLabel("恢复默认鼠标速度").disabled(mouseSettings.sensitivity == 1)
+                }
+                Slider(value: Binding(get: { Double(mouseSettings.sensitivity) }, set: { mouseSpeed = $0 }),
+                       in: 0.25...4, step: 0.25)
+                    .accessibilityLabel("外接鼠标速度")
+            }
+            Toggle("反转滚动方向", isOn: $reverseScroll)
+                .accessibilityIdentifier("input.reverseScroll")
+        }
     }
 
     private var trackpadSpeed: some View {
@@ -557,9 +656,13 @@ struct StreamView: View {
             if let window = video.window {
                 LabeledContent("接收 / 上屏", value: "\(window.receivedFPS) / \(window.renderedFPS) FPS")
                 LabeledContent("视频流量", value: AppleVideoPreferences.mbps(window.videoKbps) + " Mbps")
-                LabeledContent("控制通道延迟", value: window.rttMs.map { "\($0) ms" } ?? "—")
+                LabeledContent("控制通道往返", value: window.rttMs.map { "\($0) ms" } ?? "—")
                 LabeledContent("当前窗口缺帧", value: "\(window.missing)")
-                if let decode = window.averageDecodeMs {
+                if let latency = window.latency {
+                    Divider()
+                    StreamLatencyRows(latency: latency)
+                    Divider()
+                } else if let decode = window.averageDecodeMs {
                     LabeledContent("平均解码", value: String(format: "%.1f ms", decode))
                 }
                 LabeledContent("自动降档 / 回升 / 回退",
@@ -614,24 +717,6 @@ struct CopyStreamReport: View {
         }
         .buttonStyle(.bordered)
         .accessibilityHint("仅将连接阶段、耗时和性能统计复制到本机")
-    }
-}
-
-private struct StreamStatusHUD: View {
-    let window: AppleVideoWindow
-
-    var body: some View {
-        HStack(spacing: 12) {
-            Label("\(window.renderedFPS) FPS", systemImage: "play.rectangle")
-            Label(window.rttMs.map { "\($0) ms" } ?? "— ms", systemImage: "waveform.path.ecg")
-        }
-        .font(.caption.monospacedDigit().weight(.semibold))
-        .padding(.horizontal, 12).padding(.vertical, 6)
-        .foregroundStyle(.white)
-        .background(.black.opacity(0.66), in: Capsule())
-        .padding(.top, 5)
-        .frame(maxHeight: .infinity, alignment: .top)
-        .allowsHitTesting(false)
     }
 }
 

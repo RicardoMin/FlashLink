@@ -1001,6 +1001,9 @@ private final class PlayerSessionCoordinator: @unchecked Sendable {
             ))
         }
 
+        // Keep numeric timing only. Capturing frame here would retain its
+        // pixel buffer through the display-link and transaction callbacks.
+        let frameTiming = frame.frameTiming
         let enqueued = presenter.enqueue(
             frame,
             onEnqueued: { [weak self] enqueuedWidth, enqueuedHeight in
@@ -1039,7 +1042,7 @@ private final class PlayerSessionCoordinator: @unchecked Sendable {
                    !active.stopRequested,
                    !active.isBackgroundSuspended {
                     firstPresentElapsedMs = active.timeline.recordFramePresented(at: presentNow)
-                    active.metrics.present()
+                    active.metrics.present(frameTiming, at: DispatchTime.now().uptimeNanoseconds)
                     if self.videoFeedbackHandler != nil, active.lastPresentedSize != size {
                         active.lastPresentedSize = size
                         sizeEpoch = active.videoEpoch

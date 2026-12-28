@@ -38,50 +38,54 @@ public enum AnnexBParser {
     /// Splits an Annex B elementary bitstream (`0x000001` or `0x00000001` start codes)
     /// into raw NALU payloads (start codes stripped).
     public static func splitNALUs(_ data: Data) -> [Data] {
+        slices(in: data, shareStorage: false)
+    }
+
+    private static func slices(in data: Data, shareStorage: Bool) -> [Data] {
         guard data.count >= 4 else { return [] }
-        return data.withUnsafeBytes { rawBuffer -> [Data] in
-            guard let base = rawBuffer.bindMemory(to: UInt8.self).baseAddress else {
-                return []
-            }
-            let count = rawBuffer.count
-            var startCodeRanges: [(start: Int, payloadStart: Int)] = []
-
-            var i = 0
-            while i + 2 < count {
-                if base[i] == 0x00 && base[i + 1] == 0x00 {
-                    if base[i + 2] == 0x01 {
-                        startCodeRanges.append((i, i + 3))
-                        i += 3
-                        continue
-                    } else if i + 3 < count && base[i + 2] == 0x00 && base[i + 3] == 0x01 {
-                        startCodeRanges.append((i, i + 4))
-                        i += 4
-                        continue
-                    }
-                }
-                i += 1
-            }
-
-            guard !startCodeRanges.isEmpty else { return [] }
-
-            var nalus: [Data] = []
-            nalus.reserveCapacity(startCodeRanges.count)
-
-            for idx in 0..<startCodeRanges.count {
-                let payloadStart = startCodeRanges[idx].payloadStart
-                let payloadEnd = (idx + 1 < startCodeRanges.count)
-                    ? startCodeRanges[idx + 1].start
-                    : count
-                if payloadEnd > payloadStart {
-                    nalus.append(Data(bytes: base.advanced(by: payloadStart), count: payloadEnd - payloadStart))
+        return data.withUnsafeBytes { raw -> [Data] in
+            guard let base = raw.bindMemory(to: UInt8.self).baseAddress else { return [] }
+            var result: [Data] = []
+            var payload: Int?
+            func append(until end: Int) {
+                guard let payload, end > payload else { return }
+                if shareStorage {
+                    result.append(data[(data.startIndex + payload)..<(data.startIndex + end)])
+                } else {
+                    result.append(Data(bytes: base + payload, count: end - payload))
                 }
             }
-            return nalus
+
+            // Search for the terminator of a three- or four-byte start code.
+            // Never consume a zero from the preceding code or an emulation-
+            // prevention sequence (00 00 03 01).
+            var offset = 2
+            while offset < raw.count,
+                  let one = memchr(base + offset, 1, raw.count - offset) {
+                let i = base.distance(to: one.assumingMemoryBound(to: UInt8.self))
+                offset = i + 1
+                guard base[i - 1] == 0, base[i - 2] == 0 else { continue }
+                let long = i - 3 >= (payload ?? 0) && base[i - 3] == 0
+                append(until: i - (long ? 3 : 2))
+                payload = offset
+                offset += 2
+            }
+            append(until: raw.count)
+            return result
         }
     }
 
     public static func parse(annexB data: Data, codec: AppleVideoCodec) -> ParsedAccessUnit {
-        let nalus = splitNALUs(data)
+        parse(annexB: data, codec: codec, forDecoder: false)
+    }
+
+    // Decoder slices only live until the owned CMBlockBuffer has been
+    // populated. Parameter sets outlive this frame, so detach those below.
+    static func parse(annexB data: Data, codec: AppleVideoCodec, forDecoder: Bool) -> ParsedAccessUnit {
+        let nalus = slices(in: data, shareStorage: forDecoder)
+        func parameter(_ data: Data) -> Data {
+            forDecoder ? data.subdata(in: data.startIndex..<data.endIndex) : data
+        }
         var vps: [Data] = []
         var sps: [Data] = []
         var pps: [Data] = []
@@ -95,9 +99,9 @@ public enum AnnexBParser {
                 let nalType = first & 0x1F
                 switch nalType {
                 case 7: // SPS
-                    sps.append(nalu)
+                    sps.append(parameter(nalu))
                 case 8: // PPS
-                    pps.append(nalu)
+                    pps.append(parameter(nalu))
                 case 9: // Access Unit Delimiter — skip
                     continue
                 case 5: // IDR slice
@@ -113,11 +117,11 @@ public enum AnnexBParser {
                 let nalType = (first >> 1) & 0x3F
                 switch nalType {
                 case 32: // VPS
-                    vps.append(nalu)
+                    vps.append(parameter(nalu))
                 case 33: // SPS
-                    sps.append(nalu)
+                    sps.append(parameter(nalu))
                 case 34: // PPS
-                    pps.append(nalu)
+                    pps.append(parameter(nalu))
                 case 35: // AUD
                     continue
                 case 19, 20, 21: // IDR_W_RADL, IDR_N_LP, CRA_NUT

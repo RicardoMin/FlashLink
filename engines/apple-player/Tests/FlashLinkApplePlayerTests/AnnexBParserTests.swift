@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
-import FlashLinkApplePlayer
+import CoreMedia
+@testable import FlashLinkApplePlayer
 import Foundation
 import XCTest
 
@@ -51,6 +52,47 @@ final class AnnexBParserTests: XCTestCase {
         XCTAssertEqual(parsed.sps, [Data(sps)])
         XCTAssertEqual(parsed.pps, [Data(pps)])
         XCTAssertEqual(parsed.sliceNALUs, [Data(idr)])
+    }
+
+    func testOwnedDecodeBlockMatchesPublicParserAndOutlivesItsInput() throws {
+        for codec in AppleVideoCodec.allCases {
+            let sets: [[UInt8]] = codec == .hevc ? [[64, 1], [66, 1], [68, 1]] : [[0x67], [0x68]]
+            let key: UInt8 = codec == .hevc ? 38 : 0x65
+            let picture: [[UInt8]] = [[key, 1, 42], [2, 0, 0, 3, 1, 0xAB], [2] + [UInt8](repeating: 0xAB, count: 65537)]
+            var input = Data([0x99, 0x99, 0x01])
+            for (index, bytes) in (sets + picture).enumerated() {
+                input.append(contentsOf: index.isMultiple(of: 2) ? [0, 0, 0, 1] : [0, 0, 1])
+                input.append(contentsOf: bytes)
+            }
+            input.removeFirst(2)
+            let parsed = AnnexBParser.parse(annexB: input, codec: codec, forDecoder: true)
+            XCTAssertEqual(parsed, AnnexBParser.parse(annexB: input, codec: codec))
+            XCTAssertEqual(parsed.sliceNALUs, picture.map { Data($0) })
+            XCTAssertTrue(parsed.hasParameterSets)
+            XCTAssertTrue(parsed.containsKeyFrameSlice)
+            let block = try XCTUnwrap(VideoToolboxDecoder.makeOwnedBlock(slices: parsed.sliceNALUs))
+            input.removeAll()
+            var bytes = Data(count: CMBlockBufferGetDataLength(block))
+            let count = bytes.count
+            let status = bytes.withUnsafeMutableBytes { data in
+                CMBlockBufferCopyDataBytes(block, atOffset: 0, dataLength: count, destination: data.baseAddress!)
+            }
+            XCTAssertEqual(status, noErr)
+            XCTAssertEqual(bytes, parsed.makeLengthPrefixedPayload())
+        }
+        XCTAssertNil(VideoToolboxDecoder.makeOwnedBlock(slices: []))
+        XCTAssertNil(VideoToolboxDecoder.makeOwnedBlock(slices: [Data()]))
+    }
+
+    func testStartCodesAtBoundariesAndEscapedPayload() {
+        let nalu = Data([0x45, 0, 0, 3, 1, 0, 1, 5])
+        for prefix in [Data([0, 0, 1]), Data([0, 0, 0, 1])] {
+            for next in [Data([0, 0, 1]), Data([0, 0, 0, 1])] {
+                let bytes = prefix + next + nalu + prefix + nalu + next
+                XCTAssertEqual(AnnexBParser.splitNALUs(bytes), [nalu, nalu])
+                XCTAssertEqual(AnnexBParser.splitNALUs(prefix + Data([42])), [Data([42])])
+            }
+        }
     }
 
     func testEmptyOrGarbageDataReturnsEmptyAccessUnit() {

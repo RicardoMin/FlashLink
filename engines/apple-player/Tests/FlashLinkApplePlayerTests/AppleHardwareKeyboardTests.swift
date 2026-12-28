@@ -55,6 +55,14 @@ final class AppleHardwareKeyboardTests: XCTestCase {
         return (AppleHardwareKeyboard(inputController: input), input, sink)
     }
 
+    func testLocalPanelShortcutRequiresExactPhysicalModifiers() {
+        XCTAssertTrue(AppleHardwareKeyboard.opensControls(usage: 0x37, modifiers: [.ctrl, .shift]))
+        for flags: RemoteKeyModifiers in [[], .ctrl, .shift, [.meta, .shift], [.alt, .ctrl, .shift]] {
+            XCTAssertFalse(AppleHardwareKeyboard.opensControls(usage: 0x37, modifiers: flags))
+        }
+        XCTAssertFalse(AppleHardwareKeyboard.opensControls(usage: 0x28, modifiers: [.ctrl, .shift]))
+    }
+
     @MainActor
     func testPhysicalPositionsAndUnsupportedUsages() async {
         let pairs: [Int: UInt16] = [

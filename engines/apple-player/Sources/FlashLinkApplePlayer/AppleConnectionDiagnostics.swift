@@ -102,6 +102,7 @@ public struct AppleConnectionDiagnostics: Codable, Sendable {
         let receivedFPS: Int?
         let presentedFPS: Int?
         let averageDecodeMs: Double?
+        let latency: AppleVideoLatency?
 
         var text: String {
             var line = "last_playback path=\(route.rawValue) recoveries=\(recoveries) presented=\(presented)"
@@ -118,6 +119,7 @@ public struct AppleConnectionDiagnostics: Codable, Sendable {
             if let receivedFPS { line += " received_fps=\(receivedFPS)" }
             if let presentedFPS { line += " presented_fps=\(presentedFPS)" }
             if let averageDecodeMs { line += String(format: " avg_decode_ms=%.2f", averageDecodeMs) }
+            if let latency { line += "\n" + latency.text }
             return line
         }
     }
@@ -126,6 +128,8 @@ public struct AppleConnectionDiagnostics: Codable, Sendable {
     var steps: [Step] = []
     var playback: Playback?
 
+    public var lastVideoLatency: AppleVideoLatency? { playback?.latency }
+    public var lastPlaybackStarted: Date? { playback?.started }
     public var route: String? { steps.compactMap(\.route).last?.title }
     public var firstFrameMs: Int64? { steps.first { $0.event == .frame }?.ms }
     public var usedFallback: Bool { steps.contains { $0.event == .fallback } }
@@ -218,7 +222,8 @@ final class AppleConnectionLog {
             codec: timeline.negotiatedCodec, hardware: timeline.usingHardwareDecoder,
             launchFPS: timeline.launchFPS, preferredHz: sample.timing?.preferredFPS,
             callbackFPS: sample.timing?.callbackFPS, receivedFPS: sample.window?.receivedFPS,
-            presentedFPS: sample.window?.renderedFPS, averageDecodeMs: sample.window?.averageDecodeMs
+            presentedFPS: sample.window?.renderedFPS, averageDecodeMs: sample.window?.averageDecodeMs,
+            latency: sample.window?.latency
         )
         save()
     }

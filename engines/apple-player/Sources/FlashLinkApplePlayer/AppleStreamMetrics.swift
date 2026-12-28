@@ -13,6 +13,7 @@ public struct AppleVideoWindow: Equatable, Sendable {
     let decodeMs: Int
     let decoded: Int
     var displayLimitFPS: Int?
+    public internal(set) var latency: AppleVideoLatency?
 
     /// A 120 FPS stream on a 60 Hz screen intentionally confirms at most
     /// 60 presentations per second. Discount only *decoded* frames over
@@ -40,6 +41,7 @@ struct AppleStreamMetrics {
     private var missing = 0
     private var decodeNs: UInt64 = 0
     private var decoded = 0
+    private var latency = AppleLatencyAccumulator()
     var poor = false
 
     mutating func receive(number: Int32, bytes: Int) {
@@ -67,8 +69,10 @@ struct AppleStreamMetrics {
         decoded += 1
     }
 
-    mutating func present() {
-        if started != nil { rendered += 1 }
+    mutating func present(_ timing: AppleFrameTiming? = nil, at nowNs: UInt64 = 0) {
+        guard started != nil else { return }
+        rendered += 1
+        if let timing { latency.present(timing, at: nowNs) }
     }
 
     mutating func take(nowMs: UInt64, rttMs: Int?) -> AppleVideoWindow? {
@@ -82,6 +86,7 @@ struct AppleStreamMetrics {
             missing = 0
             decodeNs = 0
             decoded = 0
+            latency = AppleLatencyAccumulator()
         }
         guard let duration, duration <= 2_500 else {
             previous = nil
@@ -90,7 +95,8 @@ struct AppleStreamMetrics {
         return AppleVideoWindow(
             durationMs: Int(duration), received: received, rendered: rendered,
             missing: missing, videoKbps: bytes * 8 / Int(duration), rttMs: rttMs,
-            poor: poor, decodeMs: Int(decodeNs / 1_000_000), decoded: decoded
+            poor: poor, decodeMs: Int(decodeNs / 1_000_000), decoded: decoded,
+            latency: latency.summary(rttMs: rttMs)
         )
     }
 }

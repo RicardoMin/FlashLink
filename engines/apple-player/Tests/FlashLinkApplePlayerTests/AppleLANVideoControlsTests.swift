@@ -628,6 +628,33 @@ final class AppleLANVideoControlsTests: XCTestCase {
     }
 
     @MainActor
+    func testTemporaryDisplayFitWaitsForConfirmationAndPreservesPreferences() throws {
+        let peer = Peer()
+        defer { peer.finish() }
+        let video = peer.controls
+        try peer.open()
+        let original = video.preferred
+        let later = AppleVideoPreferences(profile: original.profile.changing(fps: 120)!, fitDisplay: true)
+        video.saveForNextConnection(later)
+        video.fitStream(to: peer.wide)
+        video.fitStream(to: Size(width: 0, height: 640))
+        XCTAssertFalse(video.isBusy)
+        video.fitStream(to: Size(width: 1200, height: 1600))
+        let command = try peer.last(.resolution)
+        XCTAssertEqual(command.value, peer.tablet.packed)
+        peer.reply(command)
+        XCTAssertTrue(video.isBusy)
+        video.fitStream(to: peer.wide)
+        XCTAssertEqual(peer.commands.filter { $0.value != 0 }.count, 1)
+        video.receive(.presented(peer.tablet))
+        XCTAssertEqual(video.resolution, peer.tablet)
+        XCTAssertFalse(video.isBusy)
+        XCTAssertEqual(video.preferred, original)
+        XCTAssertEqual(video.deferred, later)
+        XCTAssertTrue(peer.actions.isEmpty)
+    }
+
+    @MainActor
     func testResolutionRequiresBothReplyAndPresentationInEitherOrder() async throws {
         for replyFirst in [true, false] {
             let peer = Peer()

@@ -27,6 +27,11 @@ final class AppleHardwareKeyboard {
         input = inputController
     }
 
+    // Match physical positions before optional Command/Control remapping.
+    nonisolated static func opensControls(usage: Int, modifiers: RemoteKeyModifiers) -> Bool {
+        usage == 0x37 && modifiers == [.ctrl, .shift] // Control + Shift + period
+    }
+
     nonisolated static func isModifier(usage: Int) -> Bool {
         (0xE0...0xE7).contains(usage)
     }

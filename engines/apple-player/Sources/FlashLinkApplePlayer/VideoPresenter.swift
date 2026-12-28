@@ -66,21 +66,74 @@ public final class AVSampleBufferDisplayLayerPresenter: AppleVideoPresenting, @u
 
     private let canPresent: @MainActor @Sendable (AVSampleBufferDisplayLayer) -> Bool
 
-    // AVFoundation always receives the image immediately. For high-rate
-    // streams, only confirm the newest submission per display-link callback.
-    // Never retain a pixel buffer here or queue a second frame of latency.
-    @MainActor private var paced = false
-    @MainActor private var pendingCommit: (@MainActor () -> Void)?
+    // AVFoundation receives images immediately. Coalesce *before* crossing
+    // to the main queue so a busy window cannot build up one UI task per
+    // decoded frame. No pixel buffers are retained by these confirmations.
+    private struct Submission: Sendable {
+        let sequence: UInt64
+        let epoch: UInt64
+        let width: Int
+        let height: Int
+        let confirm: @Sendable (Int, Int) -> Void
+    }
+
+    // All mutable fields below belong to presentQueue.
+    private var sequence: UInt64 = 0
+    private var paced = false
+    private var scheduled = false
+    private var pending: Submission?
+    private var displayFormat: CMVideoFormatDescription?
+    private var latestPTS = CMTime.invalid
+    private var external: ExternalVideoOutput?
+
+    /// Only the current, foreground stream can opt into a second surface.
+    /// Never mirror UI, send input to a second session or change primary metrics.
+    @MainActor @discardableResult
+    public func setExternalDisplay(_ layer: AVSampleBufferDisplayLayer?) -> Bool {
+        guard layer !== displayLayer else { return false }
+        return setExternalOutput(layer.map { ExternalVideoOutput(layer: $0) })
+    }
+
+    @discardableResult
+    func setExternalOutput(_ output: ExternalVideoOutput?) -> Bool {
+        presentQueue.sync {
+            external?.clear()
+            external = nil
+            guard let output else { return true }
+            guard activeSessionToken != 0, !isBackgroundSuspended else { return false }
+            external = output
+            return true
+        }
+    }
 
     @MainActor func setDisplayLinkActive(_ enabled: Bool) {
-        paced = enabled
+        presentQueue.sync { paced = enabled }
         if !enabled { displayTick() }
     }
 
     @MainActor func displayTick() {
-        let commit = pendingCommit
-        pendingCommit = nil
-        commit?()
+        confirmLatest(fromMainQueue: false)
+    }
+
+    @MainActor private func confirmLatest(fromMainQueue: Bool) {
+        let next = presentQueue.sync { () -> Submission? in
+            if fromMainQueue {
+                scheduled = false
+                if paced { return nil }
+            }
+            defer { pending = nil }
+            return pending
+        }
+        guard let next, isDisplayLayerMountedAndVisibleOnMain(),
+              isSnapshotValid(next) else { return }
+        CATransaction.begin()
+        CATransaction.setCompletionBlock { [weak self] in
+            guard let self, self.isDisplayLayerMountedAndVisibleOnMain(),
+                  self.isSnapshotValid(next) else { return }
+            next.confirm(next.width, next.height)
+        }
+        displayLayer.setNeedsDisplay()
+        CATransaction.commit()
     }
 
     public convenience init(displayLayer: AVSampleBufferDisplayLayer = AVSampleBufferDisplayLayer()) {
@@ -97,6 +150,8 @@ public final class AVSampleBufferDisplayLayerPresenter: AppleVideoPresenting, @u
 
     public func beginSession(token: UInt64) {
         presentQueue.sync {
+            external?.clear()
+            external = nil
             activeSessionToken = token
             activeGeneration = 0
             clearEpoch &+= 1
@@ -109,6 +164,8 @@ public final class AVSampleBufferDisplayLayerPresenter: AppleVideoPresenting, @u
     public func suspendForBackground(sessionToken: UInt64) {
         presentQueue.sync {
             guard sessionToken == activeSessionToken else { return }
+            external?.clear()
+            external = nil
             isBackgroundSuspended = true
             clearEpoch &+= 1
             lastPresentedSize = (0, 0)
@@ -142,6 +199,8 @@ public final class AVSampleBufferDisplayLayerPresenter: AppleVideoPresenting, @u
             if let sessionToken, sessionToken != activeSessionToken {
                 return
             }
+            external?.clear()
+            external = nil
             if sessionToken == nil {
                 activeSessionToken = 0
                 activeGeneration = 0
@@ -160,79 +219,56 @@ public final class AVSampleBufferDisplayLayerPresenter: AppleVideoPresenting, @u
         onEnqueued: @escaping @Sendable (_ width: Int, _ height: Int) -> Void,
         onPresented: @escaping @Sendable (_ width: Int, _ height: Int) -> Void
     ) -> Bool {
-        var enqueuedSnapshot: (token: UInt64, generation: UInt64, epoch: UInt64)?
+        var submission: Submission?
 
         presentQueue.sync {
-            guard !isBackgroundSuspended,
+            guard activeSessionToken != 0, !isBackgroundSuspended,
                   frame.sessionToken == activeSessionToken,
                   frame.formatGeneration >= activeGeneration else {
                 return
             }
-            if frame.formatGeneration > activeGeneration {
-                activeGeneration = frame.formatGeneration
-                lastPresentedSize = (0, 0)
-            }
-
+            // A late VT callback from the same generation must not clear
+            // a newer image, even if the old image has different dimensions.
+            let pts = frame.presentationTimeStamp
+            if frame.formatGeneration == activeGeneration, latestPTS.isNumeric,
+               pts.isNumeric, pts < latestPTS { return }
             let dimensionsChanged = lastPresentedSize.width != 0 &&
                 (lastPresentedSize.width != frame.width || lastPresentedSize.height != frame.height)
-            lastPresentedSize = (frame.width, frame.height)
-
-            guard let sampleBuffer = Self.makeDisplaySampleBuffer(for: frame) else {
-                return
-            }
-
-            if isLayerFailedOnQueue() || dimensionsChanged {
-                // Pending CA completions can still refer to a flushed frame
-                // even if the decoder did not change its format generation.
+            if frame.formatGeneration > activeGeneration || isLayerFailedOnQueue() || dimensionsChanged {
+                activeGeneration = frame.formatGeneration
                 clearEpoch &+= 1
                 flushLayerAndRemoveImageOnQueue()
             }
-            if !isLayerFailedOnQueue() {
-                enqueueSampleBufferOnQueue(sampleBuffer)
-                enqueuedSnapshot = (activeSessionToken, activeGeneration, clearEpoch)
-            }
+            guard let sampleBuffer = Self.makeDisplaySampleBuffer(for: frame, displayFormat: &displayFormat),
+                  !isLayerFailedOnQueue() else { return }
+            if pts.isNumeric { latestPTS = pts }
+            lastPresentedSize = (frame.width, frame.height)
+            displayLayer.submitFrame(sampleBuffer)
+            external?.offer(frame)
+            sequence &+= 1
+            submission = Submission(sequence: sequence, epoch: clearEpoch, width: frame.width,
+                                    height: frame.height, confirm: onPresented)
         }
 
-        guard let snapshot = enqueuedSnapshot else {
-            return false
+        guard let next = submission else { return false }
+        // Client callbacks may re-enter the presenter. Publish only after
+        // enqueue notification and never overwrite a newer submission.
+        onEnqueued(next.width, next.height)
+        let schedule = presentQueue.sync { () -> Bool in
+            guard sequence == next.sequence, clearEpoch == next.epoch else { return false }
+            pending = next
+            guard !paced, !scheduled else { return false }
+            scheduled = true
+            return true
         }
-
-        onEnqueued(frame.width, frame.height)
-
-        // Confirm on-screen presentation asynchronously on the main thread after a CoreAnimation
-        // commit cycle. An unmounted display layer (superlayer == nil) or one flushed immediately
-        // after enqueue will NOT report `onPresented`.
-        let width = frame.width
-        let height = frame.height
-        DispatchQueue.main.async { [weak self] in
-            guard let self else { return }
-            let commit = { @MainActor [weak self] in
-                guard let self, self.isDisplayLayerMountedAndVisibleOnMain(),
-                      self.isSnapshotValid(snapshot) else { return }
-
-                CATransaction.begin()
-                CATransaction.setCompletionBlock { [weak self] in
-                    guard let self, self.isDisplayLayerMountedAndVisibleOnMain(),
-                          self.isSnapshotValid(snapshot) else { return }
-                    onPresented(width, height)
-                }
-                self.displayLayer.setNeedsDisplay()
-                CATransaction.commit()
-            }
-            if self.paced { self.pendingCommit = commit }
-            else { commit() }
+        if schedule {
+            DispatchQueue.main.async { [weak self] in self?.confirmLatest(fromMainQueue: true) }
         }
-
         return true
     }
 
-    private func isSnapshotValid(_ snapshot: (token: UInt64, generation: UInt64, epoch: UInt64)) -> Bool {
-        presentQueue.sync {
-            activeSessionToken == snapshot.token &&
-            activeGeneration == snapshot.generation &&
-            clearEpoch == snapshot.epoch &&
-            !isLayerFailedOnQueue()
-        }
+    private func isSnapshotValid(_ submission: Submission) -> Bool {
+        presentQueue.sync { clearEpoch == submission.epoch && !isLayerFailedOnQueue() }
     }
 
     @MainActor private func isDisplayLayerMountedAndVisibleOnMain() -> Bool {
@@ -273,28 +309,14 @@ public final class AVSampleBufferDisplayLayerPresenter: AppleVideoPresenting, @u
         return false
     }
 
-    private func isLayerFailedOnQueue() -> Bool {
-        if #available(iOS 17.0, macOS 14.0, *) {
-            return displayLayer.sampleBufferRenderer.status == .failed
-        } else {
-            return displayLayer.status == .failed
-        }
-    }
+    private func isLayerFailedOnQueue() -> Bool { displayLayer.needsReset }
 
     private func flushLayerAndRemoveImageOnQueue() {
-        if #available(iOS 17.0, macOS 14.0, *) {
-            displayLayer.sampleBufferRenderer.flush(removingDisplayedImage: true, completionHandler: nil)
-        } else {
-            displayLayer.flushAndRemoveImage()
-        }
-    }
-
-    private func enqueueSampleBufferOnQueue(_ sampleBuffer: CMSampleBuffer) {
-        if #available(iOS 17.0, macOS 14.0, *) {
-            displayLayer.sampleBufferRenderer.enqueue(sampleBuffer)
-        } else {
-            displayLayer.enqueue(sampleBuffer)
-        }
+        pending = nil
+        latestPTS = .invalid
+        displayFormat = nil
+        displayLayer.clearFrames()
+        external?.clear()
     }
 
     /// Computes the actual aspect-fit video rectangle inside a container view (deducting letterbox
@@ -321,16 +343,17 @@ public final class AVSampleBufferDisplayLayerPresenter: AppleVideoPresenting, @u
         }
     }
 
-    private static func makeDisplaySampleBuffer(for frame: DecodedVideoFrame) -> CMSampleBuffer? {
-        var formatDesc: CMVideoFormatDescription?
-        let fmtStatus = CMVideoFormatDescriptionCreateForImageBuffer(
-            allocator: kCFAllocatorDefault,
-            imageBuffer: frame.pixelBuffer,
-            formatDescriptionOut: &formatDesc
-        )
-        guard fmtStatus == noErr, let formatDescription = formatDesc else {
-            return nil
+    static func makeDisplaySampleBuffer(
+        for frame: DecodedVideoFrame, displayFormat: inout CMVideoFormatDescription?
+    ) -> CMSampleBuffer? {
+        if displayFormat.map({ CMVideoFormatDescriptionMatchesImageBuffer($0, imageBuffer: frame.pixelBuffer) }) != true {
+            var description: CMVideoFormatDescription?
+            guard CMVideoFormatDescriptionCreateForImageBuffer(
+                allocator: kCFAllocatorDefault, imageBuffer: frame.pixelBuffer, formatDescriptionOut: &description
+            ) == noErr else { return nil }
+            displayFormat = description
         }
+        guard let formatDescription = displayFormat else { return nil }
 
         var timing = CMSampleTimingInfo(
             duration: .invalid,

@@ -306,6 +306,7 @@ public final class ClientCoreStreamingBackend: StreamingCoreBackend, @unchecked 
         cCallbacks.video_submit_decode_unit = { ctx, tok, unitPtr in
             guard let ctx, let unitPtr else { return FL_DR_OK }
             let box = Unmanaged<CallbackBox>.fromOpaque(ctx).takeUnretainedValue()
+            let callbackNs = DispatchTime.now().uptimeNanoseconds
             let raw = unitPtr.pointee
             // Explicit ownership transfer: copy Annex B bytes into an owned Data buffer
             // before returning control to engines/client-core or scheduling async decode.
@@ -315,7 +316,7 @@ public final class ClientCoreStreamingBackend: StreamingCoreBackend, @unchecked 
             } else {
                 ownedData = Data()
             }
-            let unit = EncodedVideoUnit(
+            var unit = EncodedVideoUnit(
                 frameNumber: raw.frame_number,
                 isKeyFrame: raw.frame_type == FL_FRAME_TYPE_IDR,
                 presentationTimeMs: raw.presentation_time_ms,
@@ -325,6 +326,11 @@ public final class ClientCoreStreamingBackend: StreamingCoreBackend, @unchecked 
                 hdrActive: raw.hdr_active,
                 colorspace: raw.colorspace,
                 annexBData: ownedData
+            )
+            unit.arrival = AppleFrameArrival(
+                receiveMs: raw.receive_time_ms, enqueueMs: raw.enqueue_time_ms,
+                callbackMs: raw.callback_time_ms, callbackNs: callbackNs,
+                hostTenthsMs: raw.host_processing_latency_tenths_ms
             )
             return box.callbacks.onSubmitDecodeUnit(tok, unit).rawValue
         }
