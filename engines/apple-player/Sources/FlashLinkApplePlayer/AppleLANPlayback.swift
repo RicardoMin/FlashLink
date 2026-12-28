@@ -108,8 +108,8 @@ public final class AppleLANPlayback: ObservableObject {
     private var healthTask: Task<Void, Never>?
     private var videoRecovery = AppleVideoRecovery()
     private var networkUnavailable = false
-    private var keyframeRequests = 0
-    private var rebuildRequests = 0
+    public private(set) var keyframeRequests = 0
+    public private(set) var rebuildRequests = 0
     private var degradedHandoffs = 0
     private var lastRecoveryMs: Int64?
     private var recoveryStartedMs: Int64?
@@ -968,7 +968,9 @@ extension AppleLANPlayback {
               timeline.attemptId == id, !desktopControls.videoBlocked, !desktopControls.video.resizing else {
             return false
         }
-        return requestRefresh(timeline)
+        guard requestRefresh(timeline) else { return false }
+        videoRecovery.didRefreshManually(at: nowMs)
+        return true
     }
 
     @discardableResult

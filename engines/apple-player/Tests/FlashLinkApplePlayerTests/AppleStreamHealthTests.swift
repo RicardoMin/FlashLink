@@ -102,6 +102,20 @@ final class AppleStreamHealthTests: XCTestCase {
         }
     }
 
+    func testManualRefreshDefersButDoesNotConsumeAnAutomaticRepair() {
+        var health = AppleVideoRecovery()
+        var rebuilds: [Int] = []
+        for tick in 0...40 {
+            let now = tick * 500
+            if now == 7_500 { health.didRefreshManually(at: Int64(now)) }
+            if health.repair(at: Int64(now), presented: 10, received: UInt64(10 + tick),
+                             waitingForFrame: false) == .rebuildAtKeyframe {
+                rebuilds.append(now)
+            }
+        }
+        XCTAssertEqual(rebuilds, [9_500])
+    }
+
     func testRepeatedFreezesRequireProgressAndCoolDownBetweenRebuilds() {
         var health = AppleVideoRecovery()
         var rebuilds: [Int] = []

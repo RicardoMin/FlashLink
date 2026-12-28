@@ -58,6 +58,12 @@ struct AppleVideoRecovery {
     private var lastProbe: Int64?
     private var lastRebuild: Int64?
 
+    mutating func didRefreshManually(at now: Int64) {
+        // Consume the shared IDR cooldown without spending an automatic
+        // recovery attempt that would be rejected by the player.
+        lastProbe = now
+    }
+
     mutating func repair(
         at now: Int64, presented: UInt64, received: UInt64, waitingForFrame: Bool
     ) -> Repair? {
