@@ -553,7 +553,15 @@ mod tests {
         // Use this machine's own non-loopback address. No public discovery
         // service or relay is contacted by this test.
         let client = Agent::start(None, None)?;
-        let addr = client.hosts[0];
+        // A single-candidate fixture cannot race interfaces the way a real
+        // offer does. Prefer IPv4 on dual-stack machines where the first
+        // IPv6 address may not support sending UDP back to this machine.
+        let addr = client
+            .hosts
+            .iter()
+            .copied()
+            .min_by_key(SocketAddr::is_ipv6)
+            .unwrap();
         let other = UdpSocket::bind(SocketAddr::new(addr.ip(), 0))?;
         // Simulate a NAT reporting a different external UDP port to the
         // discovery server. The authenticated client checks from its real port.

@@ -122,7 +122,16 @@ fn quic_live_reports_reuse_only_an_authorized_room() {
         socket
             .set_read_timeout(Some(Duration::from_secs(5)))
             .unwrap();
-        room.accept();
+        // On macOS connect() can return before the nonblocking listener
+        // reports the connection. Poll like the host's control loop.
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !room.accept_pending() {
+            assert!(
+                Instant::now() < deadline,
+                "listener never accepted the client"
+            );
+            thread::sleep(Duration::from_millis(1));
+        }
         let client =
             ClientConnection::new(Arc::new(config), "localhost".try_into().unwrap()).unwrap();
         BufReader::new(StreamOwned::new(client, socket))
