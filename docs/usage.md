@@ -430,7 +430,7 @@ rustup target add aarch64-linux-android
 python3 apps/android/build.py
 ```
 
-上述命令生成 `build/android/flashlink-arm64-debug.apk`，供本机开发测试。加上 `--lint` 可以同时检查完整的 nonRootRelease 变体。正式构建自动执行该检查。维护者可在 PowerShell 中执行以下命令来更新 `install/FlashLink-Android-arm64.apk`。
+上述命令生成 `build/android/flashlink-arm64-debug.apk`，供本机开发测试。加上 `--check-release` 可以同时构建未签名的优化包、运行完整 Lint，并从 APK 检查 JNI 需要的会话、设备发现、桌面选择和 QUIC 签名方法。正式构建自动执行这些检查。维护者可在 PowerShell 中执行以下命令来更新 `install/FlashLink-Android-arm64.apk`。
 
 ```powershell
 $env:FLASHLINK_ANDROID_SIGNING_CONFIG = "$env:LOCALAPPDATA\FlashLink-Signing\key.json"

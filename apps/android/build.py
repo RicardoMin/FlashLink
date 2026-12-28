@@ -114,6 +114,36 @@ def check_native_libraries(apk, abi):
         raise ValueError(f"Unexpected ABI in {abi} APK: {other}")
 
 
+# JNI constructs these values in android_session.rs and calls sign in quic.rs.
+# R8 can strip a constructor even if its class remains in the DEX type table.
+JNI_BINDINGS = {
+    ("FlashLinkSession$Snapshot", "<init>", "(" + "Ljava/lang/String;" * 4 + "JIJZZZ)V"),
+    ("FlashLinkSession$DiscoveredHost", "<init>", "(" + "Ljava/lang/String;" * 3 + "I)V"),
+    ("FlashLinkSession$DesktopChoice", "<init>", "(II)V"),
+    ("FlashLinkQuicSigner", "sign", "([B)[B"),
+}
+
+
+def check_jni_bindings(apk, sdk):
+    dexdump = sdk / "build-tools/36.0.0" / ("dexdump.exe" if os.name == "nt" else "dexdump")
+    missing = JNI_BINDINGS.copy()
+    with zipfile.ZipFile(apk) as package, tempfile.TemporaryDirectory() as temp:
+        for name in package.namelist():
+            if not re.fullmatch(r"classes[0-9]*\.dex", name):
+                continue
+            # Extract individual DEX files. Windows dexdump cannot map an APK directly.
+            package.extract(name, temp)
+            dump = subprocess.check_output([dexdump.resolve(), "-n", name], cwd=temp)
+            methods = re.findall(
+                r"\(in Lcom/limelight/([\w$]+);\)\s+name\s*:\s*'([^']+)'\s+type\s*:\s*'(\([^']+)'",
+                dump.decode("utf-8", errors="replace"))
+            missing.difference_update(methods)
+    if missing:
+        detail = ", ".join(f"{owner}.{method}{signature}" for owner, method, signature in sorted(missing))
+        raise ValueError(f"Optimized APK missing JNI bindings: {detail}")
+    print("Verified optimized APK session constructors and QUIC signer.")
+
+
 def check_flutter_payload(compiler, aar, apk, abi):
     # Android may strip ELF symbols when packaging. The GNU build ID survives this step.
     readelf = compiler.parent / ("llvm-readelf.exe" if os.name == "nt" else "llvm-readelf")
@@ -267,7 +297,7 @@ def sign_release(apk, config, destination, official):
 
 
 def build(output, signing_config=None, official=False, abi="arm64-v8a", wan_config=DEFAULT_WAN_CONFIG,
-          lint=False):
+          check_release=False):
     variant = "release" if signing_config else "debug"
     work = prepare(output, abi, variant, wan_config)
     rust_target, flutter_target, suffix_arch = ANDROID_TARGETS[abi]
@@ -312,13 +342,17 @@ def build(output, signing_config=None, official=False, abi="arm64-v8a", wan_conf
     gradle = PLAYER / ("gradlew.bat" if os.name == "nt" else "gradlew")
     product = json.loads((ROOT / "release/versions.json").read_text(encoding="utf-8"))["android"]
     tasks = [f":app:assembleNonRoot{variant.title()}"]
-    if lint or signing_config:
+    if check_release and not signing_config:
+        tasks.append(":app:assembleNonRootRelease")
+    if check_release or signing_config:
         tasks.append(":app:lintNonRootRelease")
     run([gradle, "--project-cache-dir", work / "gradle-cache", f"-PflashlinkWork={work.as_posix()}",
          *tasks, f"-PflashlinkNdkVersion={version}",
          f"-PflashlinkVersionName={product['version']}", f"-PflashlinkVersionCode={product['build']}", f"-PflashlinkAbi={abi}",
          f"-PflashlinkJavaSrc={ANDROID / 'src/main/java'}", f"-PflashlinkClientCore={CLIENT_CORE.as_posix()}",
          f"-PflashlinkFlutterArtifact={artifact}", f"-PflashlinkFlutterRepo={repo}"], PLAYER)
+    if check_release or signing_config:
+        check_jni_bindings(work / "app/outputs/apk/nonRoot/release/app-nonRoot-release-unsigned.apk", sdk)
     suffix = "-unsigned" if signing_config else ""
     apk = work / f"app/outputs/apk/nonRoot/{variant}/app-nonRoot-{variant}{suffix}.apk"
     with zipfile.ZipFile(apk) as package:
@@ -356,8 +390,8 @@ def main():
                          help="Sign a verification APK supplied by a developer portal with the official release key.")
     parser.add_argument("--prepare-only", action="store_true",
                         help="Verify player dependencies and stage assets without compiling.")
-    parser.add_argument("--lint", action="store_true",
-                        help="Run full release lint alongside a debug build (always on for release APKs).")
+    parser.add_argument("--check-release", action="store_true",
+                        help="Also run full lint and check an unsigned R8 APK. Always checked for release APKs.")
     parser.add_argument("--abi", choices=tuple(ANDROID_TARGETS), default="arm64-v8a",
                         help="Build for a phone (default) or an x86_64 development emulator.")
     parser.add_argument("--output", type=Path,
@@ -371,8 +405,8 @@ def main():
     if args.release and args.abi != "arm64-v8a":
         parser.error("Distributed APKs use arm64-v8a.")
     signing_config = None
-    if args.lint and (args.prepare_only or args.sign_verification_apk):
-        parser.error("--lint requires an APK build.")
+    if args.check_release and (args.prepare_only or args.sign_verification_apk):
+        parser.error("--check-release requires an APK build.")
     if args.sign_verification_apk and (args.prepare_only or args.output):
         parser.error("--sign-verification-apk writes a signed copy alongside the template; use it on its own.")
     if args.sign_verification_apk or (args.release and not args.prepare_only):
@@ -397,7 +431,7 @@ def main():
         print(f"Prepared Android player inputs in {work}")
     else:
         official = args.release and args.output is None
-        apk = build(output, signing_config, official, args.abi, wan_config, lint=args.lint)
+        apk = build(output, signing_config, official, args.abi, wan_config, check_release=args.check_release)
         if official:
             copy_apk(apk, ROOT / "install/FlashLink-Android-arm64.apk")
 
