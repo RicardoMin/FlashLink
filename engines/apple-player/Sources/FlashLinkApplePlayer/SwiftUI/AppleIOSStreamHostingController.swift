@@ -21,6 +21,8 @@ public struct AppleStreamHostingConfiguration: Sendable, Equatable {
     public var gestureConfiguration: MobileGestureConfiguration
     /// Opt in to forwarding physical key positions while the video has focus.
     public var forwardHardwareKeyboard: Bool
+    /// Let the focused stream handle common editing and navigation chords before UIKit.
+    public var prioritizeShortcuts: Bool
     /// Only affects hardware input. The on-screen PC keyboard keeps Windows positions.
     public var swapCommandAndControl: Bool
     public var pointerSettings: ApplePointerSettings
@@ -34,6 +36,7 @@ public struct AppleStreamHostingConfiguration: Sendable, Equatable {
         initialInteractionMode: ApplePointerInteractionMode = .directTouch,
         gestureConfiguration: MobileGestureConfiguration = MobileGestureConfiguration(),
         forwardHardwareKeyboard: Bool = false,
+        prioritizeShortcuts: Bool = false,
         swapCommandAndControl: Bool = false,
         pointerSettings: ApplePointerSettings = ApplePointerSettings()
     ) {
@@ -45,6 +48,7 @@ public struct AppleStreamHostingConfiguration: Sendable, Equatable {
         self.initialInteractionMode = initialInteractionMode
         self.gestureConfiguration = gestureConfiguration
         self.forwardHardwareKeyboard = forwardHardwareKeyboard
+        self.prioritizeShortcuts = prioritizeShortcuts
         self.swapCommandAndControl = swapCommandAndControl
         self.pointerSettings = pointerSettings
     }
@@ -306,6 +310,7 @@ public final class AppleStreamPlayerViewController: UIViewController {
             if configuration.forwardHardwareKeyboard != oldValue.forwardHardwareKeyboard {
                 displayHostView.forwardHardwareKeyboard = streamVisible && configuration.forwardHardwareKeyboard
             }
+            displayHostView.prioritizeShortcuts = configuration.prioritizeShortcuts
             if configuration.gestureConfiguration != oldValue.gestureConfiguration {
                 displayHostView.gestureConfiguration = configuration.gestureConfiguration
             }
@@ -407,6 +412,7 @@ public final class AppleStreamPlayerViewController: UIViewController {
         displayHostView.swapCommandAndControl = configuration.swapCommandAndControl
         displayHostView.pointerSettings = configuration.pointerSettings
         displayHostView.forwardHardwareKeyboard = configuration.forwardHardwareKeyboard
+        displayHostView.prioritizeShortcuts = configuration.prioritizeShortcuts
         updateIdleTimer()
         setNeedsUpdateOfHomeIndicatorAutoHidden()
         setNeedsUpdateOfScreenEdgesDeferringSystemGestures()

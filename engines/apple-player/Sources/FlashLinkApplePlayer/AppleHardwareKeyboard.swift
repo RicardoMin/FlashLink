@@ -27,6 +27,25 @@ final class AppleHardwareKeyboard {
         input = inputController
     }
 
+    // A UIKeyCommand has no matching pressesEnded. Turn it into one
+    // balanced tap using the same ownership and modifier mapping as HID.
+    // UIKit may already have sent a physical down for the main key.
+    private final class CommandPress {}
+
+    func sendCommand(usage: Int, modifiers: RemoteKeyModifiers) {
+        guard !Self.isModifier(usage: usage), let vk = Self.virtualKey(usage: usage),
+              let epoch = input.inputEpoch else { return }
+        input.performIfCurrent(epoch) {
+            guard !input.isKeyPressed(RemoteVirtualKey.moonlightKeyCode(windowsVirtualKey: vk)) else { return }
+            reconcileModifiers(modifiers)
+            let press = CommandPress()
+            withExtendedLifetime(press) {
+                let id = ObjectIdentifier(press)
+                if self.press(id: id, usage: usage, modifiers: modifiers) { release(id: id) }
+            }
+        }
+    }
+
     // Match physical positions before optional Command/Control remapping.
     nonisolated static func opensControls(usage: Int, modifiers: RemoteKeyModifiers) -> Bool {
         usage == 0x37 && modifiers == [.ctrl, .shift] // Control + Shift + period

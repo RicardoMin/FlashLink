@@ -42,6 +42,7 @@ struct StreamView: View {
     @AppStorage("flashlink.mobile.directCursor") private var directCursor = true
     @AppStorage("flashlink.mobile.trackpadSensitivityTenths") private var speed = 10
     @AppStorage("flashlink.mobile.hardwareKeyboard") private var forwardHardwareKeyboard = true
+    @AppStorage("flashlink.mobile.priorityShortcuts") private var prioritizeShortcuts = true
     @AppStorage("flashlink.mobile.swapCommandControl") private var swapCommandAndControl = false
     @AppStorage("flashlink.mobile.controlsShortcut") private var controlsShortcut = true
     @AppStorage("flashlink.mobile.mouse.relative") private var relativeMouse = false
@@ -92,6 +93,7 @@ struct StreamView: View {
                     respectSafeAreaForVideo: true,
                     gestureConfiguration: MobileGestureConfiguration(trackpadSensitivity: CGFloat(speedTenths) / 10),
                     forwardHardwareKeyboard: forwardHardwareKeyboard,
+                    prioritizeShortcuts: prioritizeShortcuts,
                     swapCommandAndControl: swapCommandAndControl, pointerSettings: mouseSettings
                 ),
                 interactionMode: $mode,
@@ -548,6 +550,10 @@ struct StreamView: View {
             }
             Toggle("外接键盘控制电脑", isOn: $forwardHardwareKeyboard)
             if forwardHardwareKeyboard {
+                Toggle("优先透传组合键", isOn: $prioritizeShortcuts)
+                    .accessibilityIdentifier("input.priorityShortcuts")
+                Text("让电脑优先处理复制、粘贴、修饰键加方向键及 ⌥Tab 等操作。系统保留的 ⌘Tab 等仍由本机处理。")
+                    .font(.footnote).foregroundStyle(.secondary)
                 Toggle("交换 ⌘ 和 Control", isOn: $swapCommandAndControl)
                     .accessibilityHint("将外接键盘的 Command 发送为 Ctrl，Control 发送为 Windows 键")
                 if swapCommandAndControl {

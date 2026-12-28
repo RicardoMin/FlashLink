@@ -37,6 +37,13 @@ public final class DisplayLayerHostUIView: UIView {
     var swapCommandAndControl = false {
         didSet { hardwareKeyboard?.swapCommandAndControl = swapCommandAndControl }
     }
+    var prioritizeShortcuts = false {
+        didSet {
+            guard oldValue != prioritizeShortcuts else { return }
+            hardwareKeyboard?.reset()
+            if isFirstResponder { UIMenuSystem.main.setNeedsRebuild() }
+        }
+    }
     // Only the mounted full-screen controller opts into first-responder status.
     var forwardHardwareKeyboard = false {
         didSet {
@@ -164,13 +171,65 @@ public final class DisplayLayerHostUIView: UIView {
     }
 
     private func keyModifiers(_ key: UIKey) -> RemoteKeyModifiers {
-        let flags = key.modifierFlags
-        var modifiers = AppleHardwareKeyboard.modifier(usage: Int(key.keyCode.rawValue))
+        let keyModifier = AppleHardwareKeyboard.modifier(usage: Int(key.keyCode.rawValue))
+        return keyModifier.union(keyModifiers(key.modifierFlags))
+    }
+
+    private func keyModifiers(_ flags: UIKeyModifierFlags) -> RemoteKeyModifiers {
+        var modifiers = RemoteKeyModifiers()
         if flags.contains(.shift) { modifiers.insert(.shift) }
         if flags.contains(.control) { modifiers.insert(.ctrl) }
         if flags.contains(.alternate) { modifiers.insert(.alt) }
         if flags.contains(.command) { modifiers.insert(.meta) }
         return modifiers
+    }
+
+    public override var keyCommands: [UIKeyCommand]? {
+        guard prioritizeShortcuts, canBecomeFirstResponder, isFirstResponder else { return super.keyCommands }
+        return priorityCommands
+    }
+
+    // Keep normal keys, holds and repeats on the physical presses path. Do
+    // not register shortcuts for system app switching or the local panel.
+    private lazy var priorityCommands = Self.makePriorityCommands()
+
+    static func makePriorityCommands() -> [UIKeyCommand] {
+        var commands: [UIKeyCommand] = []
+        func add(_ input: String, _ usage: Int, _ flags: UIKeyModifierFlags) {
+            let command = UIKeyCommand(
+                title: "", action: #selector(forwardCommand(_:)), input: input,
+                modifierFlags: flags, propertyList: usage
+            )
+            command.wantsPriorityOverSystemBehavior = true
+            command.allowsAutomaticMirroring = false
+            command.allowsAutomaticLocalization = false
+            commands.append(command)
+        }
+        for mod in [UIKeyModifierFlags.command, .control] {
+            for key in "acvxyzfsnwtrpol".utf8 {
+                add(String(UnicodeScalar(key)), Int(key - 97) + 4, mod)
+            }
+            add("z", 0x1D, [mod, .shift])
+        }
+        for mod in [UIKeyModifierFlags.control, .alternate] {
+            add("\t", 0x2B, mod)
+            add("\t", 0x2B, [mod, .shift])
+        }
+        for (arrow, usage) in [(UIKeyCommand.inputLeftArrow, 0x50), (UIKeyCommand.inputRightArrow, 0x4F),
+                               (UIKeyCommand.inputDownArrow, 0x51), (UIKeyCommand.inputUpArrow, 0x52)] {
+            add(arrow, usage, .shift)
+            for mod in [UIKeyModifierFlags.command, .control, .alternate] {
+                add(arrow, usage, mod)
+                add(arrow, usage, [mod, .shift])
+            }
+        }
+        return commands
+    }
+
+    @objc private func forwardCommand(_ command: UIKeyCommand) {
+        guard prioritizeShortcuts, canBecomeFirstResponder, isFirstResponder,
+              let usage = command.propertyList as? Int else { return }
+        hardwareKeyboard?.sendCommand(usage: usage, modifiers: keyModifiers(command.modifierFlags))
     }
 
     public override func pressesBegan(_ presses: Set<UIPress>, with event: UIPressesEvent?) {
