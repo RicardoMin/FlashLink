@@ -10,6 +10,12 @@ import UIKit
 /// Each computer has an independent client identity and verified pairing in one Keychain item.
 /// The discovery response alone never creates or changes a trusted record.
 public enum AppleLANConnector {
+    /// A missing QUIC capability allows offering a separate, user-initiated LAN
+    /// lookup. Never retry a pairing code or trust a WAN address as a LAN hint.
+    public static func suggestsManualLAN(after error: Error) -> Bool {
+        (error as? LANFailure) == .wanNoQUIC
+    }
+
     public static func isPaired(host: AppleDiscoveredHost) throws -> Bool {
         try LANKeychain().contains(id: checkedID(host))
     }
@@ -132,6 +138,7 @@ enum LANFailure: LocalizedError, Equatable {
     case missingRecord, alreadyPaired, desktop, busy, protocolError
     case wanUnavailable, wanDirect, wanOffline, invalidPairCode
     case wanRelay, wanRelaySetup, wanBackup, wanSignalNetwork
+    case wanNoQUIC, wanSignalAuth, wanSignalCapabilities, wanRateLimit
 
     var errorDescription: String? {
         switch self {
@@ -142,7 +149,11 @@ enum LANFailure: LocalizedError, Equatable {
         case .audioUnavailable: return "电脑未确认声音控制。请重试，或仅本次以兼容模式连接局域网。兼容模式不支持串流中切换播放位置和断开后的音量同步。"
         case .audioUnconfirmed: return "未能确认电脑声音状态，已停止连接。请检查电脑端的声音控制和网络后重试。"
         case .lanUnreachable, .network: return "无法连接电脑，请检查本地网络和 Windows 被控端。"
-        case .wanUnavailable: return "跨网服务不可用，请检查两端系统时间和信令服务器设置是否一致。"
+        case .wanUnavailable: return "未能建立跨网连接，请检查信令服务是否正常，并核对两端的信令设置。"
+        case .wanNoQUIC: return "未检测到所需的 QUIC 跨网支持。Windows 1.3.0 请升级到 1.4.0 或更新版本。使用自建信令时也请更新服务端。"
+        case .wanSignalAuth: return "信令服务拒绝了请求（401）。请开启自动设置日期与时间，并核对信令配置。两端可以使用不同时区。"
+        case .wanSignalCapabilities: return "信令服务不支持所需的跨网协议。请更新自建服务，或在两端选择相同的兼容服务。"
+        case .wanRateLimit: return "信令请求过于频繁（429），请稍后再试。"
         case .wanDirect, .wanBackup: return "跨网直连失败，请检查网络或在跨网设置中配置个人中继。"
         case .wanRelay: return "个人中继连接失败，请检查网络和 TURN 服务器后重试。"
         case .wanRelaySetup: return "无法使用个人中继，请检查中继设置及两端版本。"
@@ -188,6 +199,10 @@ enum LANFailure: LocalizedError, Equatable {
         case -25: return WANSettingsError.endpoint
         case -26: return WANSettingsError.native
         case -27: return LANFailure.audioUnconfirmed
+        case -28: return LANFailure.wanNoQUIC
+        case -29: return LANFailure.wanSignalAuth
+        case -30: return LANFailure.wanSignalCapabilities
+        case -31: return LANFailure.wanRateLimit
         default: return LANFailure.protocolError
         }
     }

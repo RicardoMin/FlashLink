@@ -10,6 +10,7 @@ public struct AppleConnectionDiagnostics: Codable, Sendable {
         case lanUnavailable, lanAddressRetry, network, signal, offline, direct, relay, configuration, identity, revoked, authorization
         case audioInUse, audioUnavailable, storage, busy, desktop, invalid, cancelled, player, decode, noVideo
         case interrupted, degraded, expired, ended, timeout, stopped
+        case noQUIC, signalAuth, signalCapabilities, rateLimit
 
         static func classify(_ error: Error) -> Event {
             if error is CancellationError { return .cancelled }
@@ -30,6 +31,10 @@ public struct AppleConnectionDiagnostics: Codable, Sendable {
             case .wanDirect, .wanBackup: return .direct
             case .wanRelay, .wanRelaySetup: return .relay
             case .wanUnavailable: return .configuration
+            case .wanNoQUIC: return .noQUIC
+            case .wanSignalAuth: return .signalAuth
+            case .wanSignalCapabilities: return .signalCapabilities
+            case .wanRateLimit: return .rateLimit
             case .audioInUse: return .audioInUse
             case .audioUnavailable, .audioUnconfirmed: return .audioUnavailable
             case .invalid, .protocolError: return .invalid
@@ -141,6 +146,10 @@ public struct AppleConnectionDiagnostics: Codable, Sendable {
         case .revoked, .authorization, .storage: return "请检查授权和本机配对记录。"
         case .offline: return "电脑不在线，请检查 Windows 被控端。"
         case .signal: return "信令连接失败，请检查网络和信令设置。"
+        case .noQUIC: return LANFailure.wanNoQUIC.localizedDescription
+        case .signalAuth: return LANFailure.wanSignalAuth.localizedDescription
+        case .signalCapabilities: return LANFailure.wanSignalCapabilities.localizedDescription
+        case .rateLimit: return LANFailure.wanRateLimit.localizedDescription
         case .lanUnavailable, .network: return "无法连接局域网，请检查地址和本地网络权限。"
         case .direct, .relay, .configuration: return "跨网连接失败，请核对直连地址、信令与中继设置。"
         case .audioUnavailable, .audioInUse: return "声音控制未确认，请检查电脑的声音设置和其他观看者。"

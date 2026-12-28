@@ -114,10 +114,16 @@ pub(super) fn open(
             .send(&locate, mode)?
             .ok_or_else(|| channel(ChannelErrorKind::HostOffline, "locate_empty"))?;
         if let Some(address) = fixed {
-            if !capability(&location, "pairedTransportV2")? || !signal.capabilities()?.direct {
+            if !capability(&location, "pairedTransportV2")? {
                 return Err(channel(
                     ChannelErrorKind::ConnectionSetupFailed,
                     "unsupported_fixed_quic",
+                ));
+            }
+            if !signal.capabilities()?.direct {
+                return Err(channel(
+                    ChannelErrorKind::SignalingUnavailable,
+                    "unsupported_coordinator",
                 ));
             }
             return attempt.fixed(
@@ -437,16 +443,16 @@ fn paired_plan<'a>(
     if (only || audio) && !(ice && can_relay) {
         return Err(Failure::Protocol("incomplete_capabilities".into()));
     }
+    if !ice && (!forced || !can_relay) {
+        return Err(channel(
+            ChannelErrorKind::ConnectionSetupFailed,
+            "unsupported_host",
+        ));
+    }
     if forced && (turn.is_none() || !can_relay) {
         return Err(channel(
             ChannelErrorKind::RelayFailed,
             "unsupported_relay_host",
-        ));
-    }
-    if !forced && !ice {
-        return Err(channel(
-            ChannelErrorKind::ConnectionSetupFailed,
-            "unsupported_host",
         ));
     }
     let remote_base = remote_base(location)?;

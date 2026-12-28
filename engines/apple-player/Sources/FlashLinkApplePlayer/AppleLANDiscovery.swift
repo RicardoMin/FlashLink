@@ -10,7 +10,7 @@ public enum AppleLANDiscoveryError: LocalizedError, Equatable, Sendable {
         switch self {
         case .invalidAddress: return "请输入电脑的局域网 IPv4 地址，例如 192.168.1.8。"
         case .denied: return "无法访问本地网络。请在系统设置中允许 FlashLink 访问本地网络后重试。"
-        case .timedOut: return "未收到电脑的回复。请检查地址、同一局域网连接和 Windows 被控端。"
+        case .timedOut: return "未收到电脑的回复。请核对局域网 IP、被控开关和 Windows 防火墙的 FlashLink 专用网络权限。访客 Wi-Fi 可能隔离设备。"
         case .unavailable: return "无法连接此地址。请检查本地网络后重试。"
         }
     }

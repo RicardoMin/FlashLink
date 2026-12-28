@@ -440,6 +440,31 @@ final class AppleLANConnectorTests: XCTestCase {
         }
     }
 
+    @MainActor
+    func testQUICCompatibilityAndSignalFailuresStayDistinctThroughDiagnostics() {
+        let cases: [(Int32, LANFailure, AppleConnectionDiagnostics.Event, String)] = [
+            (-28, .wanNoQUIC, .noQUIC, "1.3.0"),
+            (-29, .wanSignalAuth, .signalAuth, "401"),
+            (-30, .wanSignalCapabilities, .signalCapabilities, "信令服务"),
+            (-31, .wanRateLimit, .rateLimit, "429")
+        ]
+        for (status, expected, event, hint) in cases {
+            let failure = LANFailure.from(status, wan: true)
+            XCTAssertEqual(failure as? LANFailure, expected)
+            XCTAssertEqual(expected.recoveryKind, .setup)
+            XCTAssertEqual(AppleLANConnector.suggestsManualLAN(after: failure), expected == .wanNoQUIC)
+            let log = AppleConnectionLog(first, pairing: false, now: 10, defaults: nil)
+            log.mark(.classify(failure), at: 20)
+            XCTAssertEqual(log.record.steps.last?.event, event)
+            XCTAssertEqual(log.record.result, failure.localizedDescription)
+            XCTAssertTrue(log.record.result.contains(hint))
+            XCTAssertFalse(log.record.text.contains(first.address))
+            XCTAssertEqual(log.record.result.contains("时区"), expected == .wanSignalAuth)
+        }
+        XCTAssertFalse(AppleLANConnector.suggestsManualLAN(after: LANFailure.identity))
+        XCTAssertFalse(LANFailure.wanUnavailable.localizedDescription.contains("系统时间"))
+    }
+
     func testRustErrorMapping() {
         let failures: [LANFailure] = [.invalid, .identity, .revoked, .network, .authorization, .keychain, .desktop, .busy]
         for (index, expected) in failures.enumerated() {

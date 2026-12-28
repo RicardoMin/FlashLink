@@ -31,6 +31,7 @@ struct AddComputerView: View {
     @State private var result: AppleDiscoveredHost?
     @State private var known = false
     @State private var denied = false
+    @State private var offerManualLAN = false
     @State private var errorMessage: String?
     @State private var lookup: Task<Void, Never>?
     @State private var resumeSearch = false
@@ -57,19 +58,22 @@ struct AddComputerView: View {
                     WANPairCodeSection(
                         code: $pairCode, network: $network, active: scenePhase == .active, submit: startPairing
                     )
-                    .onChange(of: network) { _ in errorMessage = nil }
+                    .onChange(of: network) { _ in errorMessage = nil; offerManualLAN = false }
                 }
                 if let result {
                     confirmation(result)
                 } else if method == .nearby {
                     NearbyComputers(
                         hosts: nearby, saved: saved, searching: lookup != nil,
-                        retry: searchNearby, cancel: reset, select: select
+                        retry: searchNearby, cancel: reset, manual: { method = .manual }, select: select
                     )
                 }
                 if let errorMessage {
                     Section {
                         Text(errorMessage).foregroundStyle(.secondary)
+                        if offerManualLAN {
+                            Button("在同一局域网内输入 IP 连接") { method = .manual }
+                        }
                         if denied, let url = URL(string: UIApplication.openSettingsURLString) {
                             Button("打开系统设置") { openURL(url) }
                         }
@@ -146,7 +150,7 @@ struct AddComputerView: View {
         } header: {
             Text("电脑的 IPv4 地址")
         } footer: {
-            Text("在 Windows 端打开 FlashLink，确认两台设备在同一局域网。查找和连接电脑需要本地网络权限。")
+            Text("在 Windows 端开启「允许其他设备连接本机」。运行 ipconfig，填写当前 Wi-Fi 或以太网的 IPv4 地址。请允许 FlashLink 访问本地网络。")
         }
     }
 
@@ -223,6 +227,7 @@ struct AddComputerView: View {
         result = nil
         nearby = nil
         denied = false
+        offerManualLAN = false
         errorMessage = nil
     }
 
@@ -275,6 +280,7 @@ struct AddComputerView: View {
     private func report(_ error: Error) {
         guard !Task.isCancelled else { return }
         if case AppleLANDiscoveryError.denied = error { denied = true }
+        offerManualLAN = method == .pairCode && AppleLANConnector.suggestsManualLAN(after: error)
         errorMessage = error.localizedDescription
     }
 }
@@ -294,7 +300,7 @@ struct WANPairCodeSection: View {
         Section {
             Label("在 Windows 上生成配对码", systemImage: "desktopcomputer")
                 .font(.headline)
-            Text("打开「本机被控」，允许其他设备连接本机，点「生成配对码」。两端需使用同一信令服务器。")
+            Text("请使用支持 QUIC 的 Windows 端（1.4.0 起）。打开「本机被控」，允许其他设备连接本机，点「生成配对码」。两端需使用同一信令服务。")
                 .font(.subheadline).foregroundStyle(.secondary)
             Button { editing = true } label: {
                 WANSettingsRow(detail: network.summary)
@@ -346,6 +352,7 @@ struct NearbyComputers: View {
     let searching: Bool
     let retry: () -> Void
     let cancel: () -> Void
+    let manual: () -> Void
     let select: (AppleDiscoveredHost) -> Void
 
     var body: some View {
@@ -354,6 +361,11 @@ struct NearbyComputers: View {
                 if hosts.isEmpty {
                     Label("暂未找到电脑", systemImage: "desktopcomputer")
                         .foregroundStyle(.secondary)
+                    Text("Windows 1.3.0 不支持自动发现，可在同一局域网内手动输入电脑的 IPv4 地址。")
+                        .font(.subheadline).foregroundStyle(.secondary)
+                    Button(action: manual) {
+                        Label("输入电脑 IP 地址", systemImage: "network")
+                    }
                 }
                 ForEach(hosts, id: \.id) { host in
                     Button { select(host) } label: {
@@ -394,7 +406,7 @@ struct NearbyComputers: View {
         } header: {
             Text(hosts.map { "找到 \($0.count) 台电脑" } ?? "局域网")
         } footer: {
-            Text("在同一局域网的 Windows 电脑上打开 FlashLink。若电脑未出现，可切换到「手动输入」填写 IP 地址。")
+            Text("请开启 Windows 端的「允许其他设备连接本机」，并在可信的专用网络中查找。")
         }
     }
 }
@@ -502,7 +514,7 @@ struct OperationGuide: View {
                     Text("屏幕手柄和一只外接扩展型手柄共用玩家 1。需要 Windows 端开启手柄转发并安装虚拟手柄驱动。")
                 }
                 Section("连接电脑") {
-                    Text("点加号自动查找附近电脑。Windows 端需要支持附近发现并使用专用网络。找不到时，选「手动输入」填写电脑的 IPv4 地址。")
+                    Text("点加号自动查找附近电脑。Windows 端需支持 Bonjour 并使用专用网络。Windows 1.3.0 请选「手动输入」填写电脑的局域网 IPv4 地址。")
                     Text("下拉刷新只检查已配对的电脑。未响应时仍可直接连接。地址变化后点加号，选择标有「地址已变化」的电脑。")
                     Label("「智能连接」先尝试局域网。旧地址不可达时会短暂查找同一台电脑，再尝试跨网，可能使用蜂窝数据。只想用局域网时，点「手动连接」→「仅局域网连接」。", systemImage: "network")
                     Label("不在同一网络时，点加号选择「跨网配对」，输入 Windows 端生成的 8 位配对码。已配对的电脑可选择「跨网连接」。", systemImage: "globe")
@@ -510,6 +522,7 @@ struct OperationGuide: View {
                     Text("电脑提供的封面会缓存在本机。低电量模式或开启「减弱动态效果」时只显示静态封面。忘记配对会同时清除封面和诊断记录。")
                 }
                 Section("跨网设置") {
+                    Text("Windows 端需支持 QUIC（1.4.0 起）。两端可使用不同时区。若提示信令拒绝请求（401），请检查自动日期与时间和信令配置。")
                     Text("电脑需允许其他设备连接本机。两端默认使用内置信令，如果电脑使用自建信令，请在配对前或设备卡下方打开「跨网设置」，粘贴相同的配置。")
                     Text("默认仅直连。已有个人 TURN 服务器时，可选「直连优先」或「仅中继」。首次配对无法直连时，请选择「仅中继」并重新生成配对码。")
                     Text("通常可以把两个直连地址留空。已配置 GameStream 直连时填写电脑地址。指定 QUIC 地址后，只会用该地址协商 QUIC，不再尝试打洞或中继。")

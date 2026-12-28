@@ -446,6 +446,64 @@ fn rejects_bad_pins_and_disabled_relay_before_sending() {
 }
 
 #[test]
+fn windows_1_3_registration_is_not_a_clock_or_network_error() {
+    use crate::lan_ffi::{
+        status, WAN_NO_QUIC, WAN_RATE_LIMIT, WAN_SETUP, WAN_SIGNAL_AUTH, WAN_SIGNAL_CAPABILITIES,
+    };
+    let (client, host) = devices();
+    let cancel = Request::default();
+    let server = PinnedServer::new();
+    let settings: Settings = serde_json::from_value(json!({
+        "mode":"direct", "profile":server.profile
+    }))
+    .unwrap();
+    // v1.3.0 registers pair-open with "turn" and polls with poll-turn.
+    // The current coordinator returns TURN flags, but no QUIC flags.
+    let mut legacy = location(host);
+    for flag in ["pairQuicV1", "pairQuicOnlyV1"] {
+        legacy.as_object_mut().unwrap().remove(flag);
+    }
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            let pair = server.reply(200, Some(legacy)).unwrap();
+            assert_eq!(pair.op, "pair-locate");
+            let paired = json!({"base":BASE, "clientTurnSupported":true, "relaySupported":true});
+            assert_eq!(server.reply(200, Some(paired)).unwrap().op, "locate");
+            for code in [401, 429, 503] {
+                assert_eq!(server.reply(code, None).unwrap().op, "pair-locate");
+            }
+        });
+        let pair = || {
+            let result = open_pair(
+                client,
+                pairing::OneTimeCode::new(CODE.into()),
+                &cancel,
+                &|_| panic!("no claim for an unsupported computer"),
+                &settings,
+            );
+            status(result.err().expect("pairing must stop before the offer"))
+        };
+        assert_eq!(pair(), WAN_NO_QUIC);
+        let result = open(
+            client,
+            host.fingerprint(),
+            host.cert_der(),
+            &cancel,
+            false,
+            &settings,
+            false,
+        );
+        assert_eq!(status(result.err().expect("no legacy bridge")), WAN_NO_QUIC);
+        assert_eq!(pair(), WAN_SIGNAL_AUTH);
+        assert_eq!(pair(), WAN_RATE_LIMIT);
+        assert_eq!(pair(), WAN_SETUP);
+    });
+    let modern = json!({"base":BASE, "pairedQuicIceV1":true});
+    let result = paired_plan(&modern, None, false, || Ok(PairedCapabilities::default()));
+    assert_eq!(status(result.err().unwrap()), WAN_SIGNAL_CAPABILITIES);
+}
+
+#[test]
 fn only_new_grants_retry_a_missing_registration_over_pinned_https() {
     let (client, host) = devices();
     let cancel = Request::default();

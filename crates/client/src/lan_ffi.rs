@@ -43,6 +43,10 @@ const WAN_SIGNAL_NETWORK: i32 = -21;
 const AUDIO_IN_USE: i32 = -22;
 const AUDIO_UNAVAILABLE: i32 = -23;
 const MUTE_UNCONFIRMED: i32 = -27;
+const WAN_NO_QUIC: i32 = -28;
+const WAN_SIGNAL_AUTH: i32 = -29;
+const WAN_SIGNAL_CAPABILITIES: i32 = -30;
+const WAN_RATE_LIMIT: i32 = -31;
 const LAN_UNREACHABLE: i32 = -24;
 #[cfg(feature = "apple-wan")]
 const BAD_ENDPOINT: i32 = -25;
@@ -60,7 +64,20 @@ fn status(err: Failure) -> i32 {
             Channel::Network => WAN_SIGNAL_NETWORK,
             Channel::DirectConnectFailed => WAN_DIRECT,
             Channel::ConnectionSetupFailed if error.transient() => WAN_DIRECT,
-            Channel::ConnectionSetupFailed | Channel::SignalingUnavailable => WAN_SETUP,
+            // Only closed categories produced by the local adapter cross the ABI.
+            // Old PCs can successfully register a code without offering QUIC.
+            Channel::ConnectionSetupFailed => match error.detail.as_str() {
+                "unsupported_pair_host" | "unsupported_host" | "unsupported_fixed_quic" => {
+                    WAN_NO_QUIC
+                }
+                _ => WAN_SETUP,
+            },
+            Channel::SignalingUnavailable => match error.detail.as_str() {
+                "http_401" => WAN_SIGNAL_AUTH,
+                "http_429" => WAN_RATE_LIMIT,
+                "unsupported_coordinator" => WAN_SIGNAL_CAPABILITIES,
+                _ => WAN_SETUP,
+            },
             Channel::RelayFailed if error.transient() => WAN_RELAY,
             Channel::RelayFailed => WAN_RELAY_SETUP,
             Channel::PairCodeInvalid => PAIR_CODE,
