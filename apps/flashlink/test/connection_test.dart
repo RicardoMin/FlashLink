@@ -5,6 +5,7 @@ import 'package:flashlink/device_cover.dart';
 import 'package:flashlink/main.dart';
 import 'package:flashlink/player.dart';
 import 'package:flashlink/session.dart';
+import 'package:flashlink/remote.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -45,6 +46,7 @@ class FakePlayer implements Player {
   final launched = <Object>[];
   final launchedPairCodes = <Object>[];
   String? launchedSignal;
+  PlatformException? pairingFailure;
   late VoidCallback opened;
   int scans = 0;
   String? lastAddress;
@@ -69,7 +71,8 @@ class FakePlayer implements Player {
   @override
   Future<void> openSettings() async => settingsCount++;
   @override
-  Future<void> openWanSettings(String deviceId) async => wanSettingsFor.add(deviceId);
+  Future<void> openWanSettings(String deviceId) async =>
+      wanSettingsFor.add(deviceId);
 
   @override
   Future<List<NearbyDevice>> discover({String? address}) async {
@@ -90,21 +93,151 @@ class FakePlayer implements Player {
 
   @override
   Future<String?> inspectPairSignal(String profile) async =>
-      profile == '{"url":"https://signal.example:8443"}' ? 'signal.example:8443' : null;
+      profile == '{"url":"https://signal.example:8443"}'
+          ? 'signal.example:8443'
+          : null;
 
   @override
-  Future<void> launchPairCode(String pairCode, int attemptId, VoidCallback onOpened,
+  Future<void> launchPairCode(
+      String pairCode, int attemptId, VoidCallback onOpened,
       {String? signalProfile}) {
     launchedPairCodes.addAll([pairCode, attemptId]);
     launchedSignal = signalProfile;
+    if (pairingFailure case final error?) return Future.error(error);
     opened = onOpened;
     return exit.future;
   }
 }
 
 void main() {
-  test('WAN settings belong to the specific paired device even when it is offline', () async {
-    final player = FakePlayer()..devices = []..paired = [const PairedDeviceCover(device)];
+  test(
+      'identical periodic discoveries stay quiet and streaming suspends polling',
+      () async {
+    final player = FakePlayer()..paired = [const PairedDeviceCover(device)];
+    final controller = ConnectionController(FakeCore.new, player);
+    addTearDown(controller.dispose);
+    await controller.discover();
+    await pumpEventQueue();
+    int updates = 0;
+    controller.addListener(() => updates++);
+    final copy =
+        NearbyDevice(id: device.id, host: device.host, name: device.name);
+    player
+      ..devices = [copy]
+      ..paired = [PairedDeviceCover(copy)];
+    await controller.discover(background: true);
+    await pumpEventQueue();
+    expect(updates, 0);
+    player.paired = [PairedDeviceCover(copy, posterPath: '/new.jpg')];
+    await controller.discover(background: true);
+    await pumpEventQueue();
+    expect(updates, 1);
+    final stream = controller.connect(device);
+    final scans = player.scans;
+    await controller.discover(background: true);
+    expect(player.scans, scans);
+    player.exit.complete();
+    await stream;
+    controller.setDevicesPageActive(false);
+    await controller.discover(background: true);
+    expect(player.scans, scans);
+  });
+
+  testWidgets(
+      'cancelled manual lookup cannot open a late result or a second launch',
+      (tester) async {
+    final player = FakePlayer()
+      ..paired = [
+        const PairedDeviceCover(device,
+            info: RemoteDeviceInfo(
+                platform: DevicePlatform.windows, roles: {'host'}))
+      ];
+    final controller = ConnectionController(FakeCore.new, player);
+    addTearDown(controller.dispose);
+    await tester.pumpWidget(FlashLinkApp(controller: controller));
+    await tester.pumpAndSettle();
+    expect(find.text('Windows'), findsOneWidget);
+    expect(find.textContaining('192.168.'), findsNothing);
+    final directed = Completer<List<NearbyDevice>>();
+    player.pendingScan = directed;
+    final lookup = controller.connectAddress('192.168.1.67');
+    await tester.pump();
+    expect(find.text('正在查找电脑…'), findsOneWidget);
+    expect(
+        tester
+            .widget<FilledButton>(find.widgetWithText(FilledButton, '进入桌面'))
+            .onPressed,
+        isNull);
+    await tester.tap(find.text(device.name));
+    await tester.tap(find.text('取消'));
+    await tester.pump();
+    expect(controller.locating, isFalse);
+    directed.complete([device]);
+    await lookup;
+    expect(player.launched, isEmpty);
+    await tester.tap(find.byTooltip('查看书房电脑详情'));
+    await tester.pumpAndSettle();
+    expect(find.textContaining(device.host), findsOneWidget);
+    await tester.pumpWidget(const SizedBox());
+  });
+
+  testWidgets(
+      'a rejected code returns to the system field, retains signal and requires fresh input',
+      (tester) async {
+    const profile = '{"url":"https://signal.example:8443"}';
+    final player = FakePlayer()
+      ..pairingFailure =
+          PlatformException(code: 'pairing_failed', message: '配对码已过期');
+    final controller = ConnectionController(FakeCore.new, player);
+    addTearDown(controller.dispose);
+    await tester.pumpWidget(FlashLinkApp(controller: controller));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('使用跨网配对码'));
+    await tester.pumpAndSettle();
+    await tester.ensureVisible(find.text('使用自建信令'));
+    await tester.tap(find.text('使用自建信令'));
+    await tester.pumpAndSettle();
+    await tester.enterText(find.byType(TextField).last, profile);
+    await tester.tap(find.text('导入'));
+    await tester.pumpAndSettle();
+    final messenger = tester.binding.defaultBinaryMessenger;
+    messenger.setMockMethodCallHandler(
+        SystemChannels.platform,
+        (call) async =>
+            call.method == 'Clipboard.getData' ? {'text': '7bhf-3xqk'} : null);
+    addTearDown(() =>
+        messenger.setMockMethodCallHandler(SystemChannels.platform, null));
+    await tester.tap(find.text('粘贴'));
+    await tester.pumpAndSettle();
+    expect(tester.widget<TextField>(find.byType(TextField)).controller!.text,
+        '7BHF3XQK');
+    await tester.tap(find.text('下一步'));
+    await tester.pumpAndSettle();
+    expect(find.text('配对码已过期'), findsOneWidget);
+    expect(find.text('自建信令 · signal.example:8443'), findsOneWidget);
+    expect(tester.widget<TextField>(find.byType(TextField)).controller!.text,
+        isEmpty);
+    expect(tester.widget<FilledButton>(find.byType(FilledButton)).onPressed,
+        isNull);
+    expect(controller.busy, isFalse);
+    expect(player.launchedPairCodes, ['7BHF3XQK', 7]);
+    player.pairingFailure = null;
+    await tester.enterText(find.byType(TextField), 'aBCd 2345');
+    await tester.pump();
+    await tester.tap(find.text('下一步'));
+    expect(player.launchedPairCodes, ['7BHF3XQK', 7, 'ABCD2345', 7]);
+    expect(player.launchedSignal, profile);
+    player.exit.complete();
+    await tester.pumpAndSettle();
+    expect(find.text('使用跨网配对码'), findsOneWidget);
+  });
+
+  test(
+      'WAN settings belong to the specific paired device even when it is offline',
+      () async {
+    final player = FakePlayer()
+      ..devices = []
+      ..paired = [const PairedDeviceCover(device)];
     final controller = ConnectionController(FakeCore.new, player);
     addTearDown(controller.dispose);
     await controller.discover();
@@ -133,7 +266,9 @@ void main() {
     expect(player.coverRequests, isEmpty);
   });
 
-  test('connects to a paired host by its saved address when broadcast is silent', () async {
+  test(
+      'connects to a paired host by its saved address when broadcast is silent',
+      () async {
     final core = FakeCore();
     final player = FakePlayer()
       ..devices = []
@@ -149,7 +284,9 @@ void main() {
     await launch;
   });
 
-  test('manual IP uses only the directed discovery response and its fingerprint', () async {
+  test(
+      'manual IP uses only the directed discovery response and its fingerprint',
+      () async {
     final player = FakePlayer()..devices = [];
     final controller = ConnectionController(FakeCore.new, player);
     addTearDown(controller.dispose);
@@ -358,7 +495,9 @@ void main() {
     expect(tester.takeException(), isNull);
   });
 
-  testWidgets('opens a remembered paired host directly from the list on cellular', (tester) async {
+  testWidgets(
+      'opens a remembered paired host directly from the list on cellular',
+      (tester) async {
     final player = FakePlayer()
       ..paired = [const PairedDeviceCover(device)]
       ..fail = PlatformException(code: 'no_wifi');
@@ -480,13 +619,13 @@ void main() {
     await tester.pumpWidget(FlashLinkApp(controller: controller));
     await tester.pumpAndSettle();
 
-    // Paired PC is listed first under "已配对电脑" and nearby unpaired PC under "附近的新设备".
-    expect(find.text('已配对电脑 1'), findsOneWidget);
+    // A single remembered computer leads the page without a redundant group header.
+    expect(find.text(device.name), findsOneWidget);
     expect(find.text('附近的新设备 1'), findsOneWidget);
     expect(find.text('在线设备 0'), findsNothing);
     expect(find.text('局域网在线'), findsNWidgets(2));
     expect(
-      tester.getTopLeft(find.text('已配对电脑 1')).dy,
+      tester.getTopLeft(find.text(device.name)).dy,
       lessThan(tester.getTopLeft(find.text('附近的新设备 1')).dy),
     );
 
@@ -497,12 +636,18 @@ void main() {
     await controller.discover();
     await tester.pumpAndSettle();
 
-    // Paired PC must NOT fall into "此前发现" or show "待确认" / "在线设备 0".
-    expect(find.text('已配对电脑 1'), findsOneWidget);
+    // A failed scan is different from a successful discovery with no response.
+    expect(find.text('待确认'), findsNWidgets(2));
+    expect(find.text('离线'), findsNothing);
+    player.fail = null;
+    await controller.discover();
+    await tester.pumpAndSettle();
+    expect(find.text(device.name), findsOneWidget);
     expect(find.text('此前发现 1'), findsOneWidget); // only the unpaired nearby PC
     expect(find.text('在线设备 0'), findsNothing);
-    expect(find.text('已配对'), findsOneWidget);
-    expect(find.text('尝试远程连接'), findsOneWidget);
+    expect(find.text('离线'), findsNWidgets(2));
+    expect(find.textContaining('上次'), findsNothing);
+    expect(find.textContaining('尝试远程连接'), findsNothing);
 
     // Filter clarifies LAN visibility only, and can reset to show all devices.
     await tester.tap(find.byTooltip('按局域网可见性筛选'));
@@ -513,7 +658,7 @@ void main() {
     expect(find.text('局域网内暂未发现已配对电脑'), findsOneWidget);
     await tester.tap(find.text('查看全部设备'));
     await tester.pumpAndSettle();
-    expect(find.text('已配对电脑 1'), findsOneWidget);
+    expect(find.text(device.name), findsOneWidget);
 
     // Default list lets the user connect to the paired PC with a single tap.
     await tester.tap(find.text(device.name).first);
@@ -560,8 +705,15 @@ void main() {
     await tester.pumpAndSettle();
     await tester.tap(find.text('使用跨网配对码'));
     await tester.pumpAndSettle();
-    await tester.enterText(find.byType(TextField), 'abcd-2345');
-    await tester.tap(find.widgetWithText(TextButton, '连接'));
+    expect(tester.testTextInput.isVisible, isFalse);
+    final field = find.byType(TextField);
+    expect(tester.widget<TextField>(field).keyboardType, TextInputType.text);
+    await tester.tap(field);
+    await tester.pump();
+    expect(tester.testTextInput.isVisible, isTrue);
+    await tester.enterText(field, 'abcd-2345');
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('下一步'));
     await tester.pump();
     expect(player.launchedPairCodes, ['ABCD2345', 7]);
     expect(player.launchedSignal, isNull);
@@ -580,7 +732,9 @@ void main() {
     await tester.pumpWidget(FlashLinkApp(controller: controller));
     await tester.pumpAndSettle();
     Future<void> tap(String text) async {
-      await tester.tap(find.text(text));
+      await tester.ensureVisible(find.text(text).last);
+      await tester.pumpAndSettle();
+      await tester.tap(find.text(text).last);
       await tester.pumpAndSettle();
     }
 
@@ -594,33 +748,37 @@ void main() {
       }
       return null;
     });
-    addTearDown(() => messenger.setMockMethodCallHandler(SystemChannels.platform, null));
+    addTearDown(() =>
+        messenger.setMockMethodCallHandler(SystemChannels.platform, null));
     await tap('粘贴');
     expect(find.textContaining('无法读取剪贴板'), findsOneWidget);
     expect(core.requested, isNull);
-    await tester.enterText(find.byType(TextField), '{}');
+    await tester.enterText(find.byType(TextField).last, '{}');
     await tap('导入');
     expect(find.textContaining('配置无效'), findsOneWidget);
     expect(core.requested, isNull);
-    await tester.enterText(find.byType(TextField), profile);
+    await tester.enterText(find.byType(TextField).last, profile);
     await tap('导入');
     expect(find.text('自建信令 · signal.example:8443'), findsOneWidget);
-    expect(find.text('abcd-2345'), findsOneWidget);
+    expect(tester.widget<TextField>(find.byType(TextField)).controller!.text,
+        'ABCD2345');
     expect(core.requested, isNull);
-    await tap('取消');
+    await tester.pageBack();
+    await tester.pumpAndSettle();
     await tap('使用跨网配对码');
     expect(find.text('官方信令'), findsOneWidget);
-    expect(find.text('abcd-2345'), findsNothing);
+    expect(tester.widget<TextField>(find.byType(TextField)).controller!.text,
+        isEmpty);
     await tap('使用自建信令');
-    await tester.enterText(find.byType(TextField), profile);
+    await tester.enterText(find.byType(TextField).last, profile);
     await tap('导入');
     await tap('恢复官方信令');
     expect(find.text('官方信令'), findsOneWidget);
     await tap('使用自建信令');
-    await tester.enterText(find.byType(TextField), profile);
+    await tester.enterText(find.byType(TextField).last, profile);
     await tap('导入');
     await tester.enterText(find.byType(TextField), 'abcd-2345');
-    await tap('连接');
+    await tap('下一步');
     expect(player.launchedPairCodes, ['ABCD2345', 7]);
     expect(player.launchedSignal, profile);
     expect(core.requested, 'wan-pair.invalid');
@@ -636,7 +794,8 @@ void main() {
     (const Size(640, 360), 202.0, 1.0),
     (const Size(640, 360), 202.0, 1.5),
   ]) {
-    testWidgets('pair code and IP stay visible above keyboard at $size × $scale',
+    testWidgets(
+        'pair code and IP stay visible above keyboard at $size × $scale',
         (tester) async {
       tester.view.devicePixelRatio = 1;
       tester.view.physicalSize = size;
@@ -656,6 +815,13 @@ void main() {
         await tester.pumpAndSettle();
         await tester.tap(action);
         await tester.pumpAndSettle();
+        if (pairing) {
+          expect(tester.testTextInput.isVisible, isFalse);
+          await tester.ensureVisible(find.byType(TextField));
+          await tester.tap(find.byType(TextField));
+          await tester.pumpAndSettle();
+          expect(tester.testTextInput.isVisible, isTrue);
+        }
         tester.view.viewInsets = FakeViewPadding(bottom: keyboard);
         await tester.pumpAndSettle();
         final field = find.byType(TextField);
@@ -665,11 +831,17 @@ void main() {
         expect(widget.enableIMEPersonalizedLearning, isFalse);
         expect(widget.textCapitalization,
             pairing ? TextCapitalization.characters : TextCapitalization.none);
-        await tester.tap(find.widgetWithText(TextButton, '连接'));
+        if (pairing) {
+          expect(
+              tester.widget<FilledButton>(find.byType(FilledButton)).onPressed,
+              isNull);
+          await tester.enterText(field, '0001-IOOO');
+        } else {
+          await tester.tap(find.widgetWithText(TextButton, '连接'));
+        }
         await tester.pumpAndSettle();
-        final error = find.text(pairing
-            ? '请输入电脑显示的 8 位配对码。'
-            : '请输入电脑的局域网 IPv4 地址。');
+        final error = find
+            .text(pairing ? '请输入 8 位字母或数字，不含 0、1、I、O。' : '请输入电脑的局域网 IPv4 地址。');
         expect(error, findsOneWidget);
         expect(tester.getTopLeft(error).dy, greaterThanOrEqualTo(0));
         expect(tester.getBottomRight(error).dy,
@@ -677,17 +849,18 @@ void main() {
         await tester.enterText(field, pairing ? 'ABCD2345' : '192.0.2.10');
         await tester.pumpAndSettle();
         expect(error, findsNothing);
-        for (final element in [
-          field,
-          find.widgetWithText(TextButton, '连接'),
-          find.widgetWithText(TextButton, '取消'),
-        ]) {
+        final cancel = pairing && size.height - keyboard >= 240
+            ? find.byType(BackButton)
+            : find.widgetWithText(TextButton, '取消');
+        final submit =
+            pairing ? find.text('下一步') : find.widgetWithText(TextButton, '连接');
+        for (final element in [field, submit, cancel]) {
           expect(tester.getTopLeft(element).dy, greaterThanOrEqualTo(0));
           expect(tester.getBottomRight(element).dy,
               lessThanOrEqualTo(size.height - keyboard));
           expect(element.hitTestable(), findsOneWidget);
         }
-        await tester.tap(find.widgetWithText(TextButton, '取消'));
+        await tester.tap(cancel);
         tester.view.resetViewInsets();
         await tester.pumpAndSettle();
         expect(tester.takeException(), isNull);

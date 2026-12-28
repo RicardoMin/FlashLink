@@ -29,6 +29,8 @@ public final class FlashLinkActivity extends FlutterActivity {
     static final String ID = "dev.flashlink.peerId";
     static final String NAME = "dev.flashlink.peerName";
     static final String PAIR_CODE_MODE = "dev.flashlink.pairCodeMode";
+    static final int PAIRING_FAILED = RESULT_FIRST_USER;
+    static final String PAIRING_ERROR = "dev.flashlink.pairingError";
     static final String ROUTE_INTERFACE = "dev.flashlink.routeInterface";
     static final String ROUTE_LOCAL = "dev.flashlink.routeLocal";
     static final String ROUTE_HOTSPOT = "dev.flashlink.routeHotspot";
@@ -336,7 +338,13 @@ public final class FlashLinkActivity extends FlutterActivity {
         attemptId = 0;
         pendingLaunch = null;
         if (result != null) {
-            result.success(null);
+            if (resultCode == PAIRING_FAILED) {
+                String message = data == null ? null : data.getStringExtra(PAIRING_ERROR);
+                result.error("pairing_failed", message == null || message.isEmpty()
+                        ? "跨网配对未完成，请重新获取配对码后再试。" : message, null);
+            } else {
+                result.success(null);
+            }
         } else {
             // A recreated Flutter engine no longer owns the original method call.
             System.loadLibrary("flashlink_client");

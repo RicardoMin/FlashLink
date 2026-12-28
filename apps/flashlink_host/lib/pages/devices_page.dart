@@ -94,37 +94,27 @@ class DevicesPage extends StatelessWidget {
                     ),
                   ),
                 )
-              else
-                for (var index = 0; index < devices.length; index++)
-                  Padding(
-                    padding: const EdgeInsets.only(bottom: 12),
-                    child: FlEntrance(
-                      index: index,
-                      child: _DeviceRow(
-                        device: devices[index],
-                        onRevoke: () => _revoke(context, devices[index]),
-                      ),
-                    ),
-                  ),
-              if (devices.isNotEmpty) ...[
-                const SizedBox(height: 4),
-                Row(
-                  children: [
-                    Icon(Icons.info_outline_rounded,
-                        size: 16, color: palette.muted),
-                    const SizedBox(width: 7),
-                    Expanded(
-                      child: Text(
-                        '撤销授权会断开该设备的连接。下次连接时需要重新配对。',
-                        style: TextStyle(
-                          fontSize: 12.5,
-                          color: palette.muted,
-                          height: 1.5,
-                        ),
-                      ),
+              else ...[
+                Text('这些设备已获准连接本机。撤销授权会断开连接，下次连接需要重新配对。',
+                    style: TextStyle(
+                        fontSize: 13, height: 1.5, color: palette.muted)),
+                const SizedBox(height: 24),
+                Text('已授权 · ${devices.length} 台设备',
+                    style: Theme.of(context).textTheme.titleMedium),
+                const SizedBox(height: 12),
+                FlEntrance(
+                    child: FlCard(
+                        child: Column(children: [
+                  for (var index = 0; index < devices.length; index++) ...[
+                    if (index != 0) Divider(color: palette.outline, height: 1),
+                    _DeviceRow(
+                      device: devices[index],
+                      onRevoke: controller.canListDevices
+                          ? () => _revoke(context, devices[index])
+                          : null,
                     ),
                   ],
-                ),
+                ]))),
               ],
             ],
           ),
@@ -138,56 +128,47 @@ class _DeviceRow extends StatelessWidget {
   const _DeviceRow({required this.device, required this.onRevoke});
 
   final DeviceInfo device;
-  final VoidCallback onRevoke;
+  final VoidCallback? onRevoke;
 
   @override
   Widget build(BuildContext context) {
     final palette = FlPalette.of(context);
     final name = device.name.isEmpty ? '未命名设备' : device.name;
-    return FlCard(
-      child: Padding(
-        padding: const EdgeInsets.all(16),
-        child: Row(
-          children: [
-            const FlIconBadge(Icons.devices_rounded),
-            const SizedBox(width: 14),
-            Expanded(
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  Text(name,
-                      style: Theme.of(context).textTheme.titleMedium),
-                  const SizedBox(height: 3),
-                  Text(
-                    '设备 ID：${device.id}',
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: TextStyle(
-                      fontFamily: FlTheme.monoFontFamily,
-                      fontFamilyFallback: FlTheme.monoFontFamilyFallback,
-                      fontSize: 11.5,
-                      color: palette.muted,
-                    ),
-                  ),
-                ],
-              ),
-            ),
-            const SizedBox(width: 12),
-            HostEnabledPill(enabled: device.enabled),
-            const SizedBox(width: 12),
-            Tooltip(
-              message: '撤销对 $name 的授权',
-              child: OutlinedButton.icon(
-                key: ValueKey<String>('revoke-${device.id}'),
-                onPressed: onRevoke,
-                icon: const Icon(Icons.link_off_rounded, size: 17),
-                label: const Text('撤销授权'),
-              ),
-            ),
-          ],
+    return Padding(
+      padding: const EdgeInsets.symmetric(horizontal: 18, vertical: 16),
+      child: Row(children: [
+        const HostIcon(Icons.devices_rounded),
+        const SizedBox(width: 13),
+        Expanded(
+            child:
+                Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+          Tooltip(
+              message: name,
+              child: Text(name,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: Theme.of(context).textTheme.titleMedium)),
+          const SizedBox(height: 4),
+          DefaultTextStyle.merge(
+            style: TextStyle(color: palette.muted, fontSize: 12.5),
+            child:
+                Wrap(crossAxisAlignment: WrapCrossAlignment.center, children: [
+              Text(device.enabled ? '已启用' : '已停用'),
+              const Text(' · '),
+              SelectableText('设备 ID：${device.id}'),
+            ]),
+          ),
+        ])),
+        const SizedBox(width: 12),
+        Tooltip(
+          message: '撤销对 $name 的授权',
+          child: OutlinedButton(
+            key: ValueKey<String>('revoke-${device.id}'),
+            onPressed: onRevoke,
+            child: const Text('撤销授权'),
+          ),
         ),
-      ),
+      ]),
     );
   }
 }

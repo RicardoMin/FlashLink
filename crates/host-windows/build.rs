@@ -54,6 +54,7 @@ fn main() {
         println!("cargo:rerun-if-changed=src/bonjour_windows.cpp");
         println!("cargo:rerun-if-changed=src/media_transport.cpp");
         println!("cargo:rerun-if-changed=src/wallpaper_windows.cpp");
+        println!("cargo:rerun-if-changed=src/wallpaper/primary_monitor.h");
         println!("cargo:rerun-if-changed=src/shortcut_badge.cpp");
         cc::Build::new()
             .cpp(true)

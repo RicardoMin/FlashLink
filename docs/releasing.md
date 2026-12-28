@@ -2,9 +2,21 @@
 
 Windows 和 Android 都从 GitHub 最新稳定 Release 的 `flashlink-update.json` 读取更新。清单分别记录两端的版本、构建号、给用户看的更新说明，以及对应安装包的下载地址、字节数和 SHA-256。安装包链接固定到各自的版本标签，因此只发布一端时，另一端仍能从原来的 Release 下载。[GitHub Releases 附件地址](https://docs.github.com/en/repositories/releasing-projects-on-github/linking-to-releases)
 
+## v1.4.0 发布速查
+
+标题用 `FlashLink v1.4.0`。合并发布 PR 后，在 GitHub 选择对应的合并提交作为 `v1.4.0` 标签目标。将 [GitHub 更新说明](../release/notes/v1.4.0/github.md) 的 Markdown 源文粘贴到发布正文中。
+
+| 文件 | 在哪里取 |
+| --- | --- |
+| `FlashLink-Windows-x64.exe`、`FlashLink-Windows-x64.zip`、`FlashLink-Android-arm64.apk` | 本次 PR 的 [install/](../install/) 中的正式包。下方准备工具会校验并复制这三个文件。 |
+| `flashlink-update.json` | 用下方准备工具生成，位于本地 `dist/releases/v1.4.0/`，与上述安装包一一对应。 |
+| `FlashLink-Server-linux-x64.tar.gz` | 打开该 PR 的 [Self-hosted server](https://github.com/RicardoMin/FlashLink/actions/workflows/self-hosted-server.yml) 运行记录，从 Artifacts 下载 `FlashLink-Server-linux-x64`，解开外层 ZIP 后取出。 |
+
+将自建服务包放入同一准备目录，上传该目录中的 **5 个文件**。不要重命名、重新压缩或混用其他构建的附件。如果更换了客户端包或更新弹窗说明，须重新生成并校验签名清单。GitHub 自动提供的源码归档无需手动上传。
+
 ## 准备安装包
 
-两端的产品版本都来自 `release/versions.json`。v1.4.0 的 Windows EXE 文件版本为 `1.4.0.328`，Android APK 的 `versionName` 为 `1.4.0`，`versionCode` 为 `328`。Rust crate 和 Flutter AAR 的版本供构建工具使用。
+两端的产品版本都来自 `release/versions.json`。v1.4.0 的 Windows EXE 文件版本为 `1.4.0.329`，Android APK 的 `versionName` 为 `1.4.0`，`versionCode` 为 `329`。Rust crate 和 Flutter AAR 的版本供构建工具使用。
 
 ## 核对官方信令
 
@@ -43,13 +55,13 @@ Android 验收请安装优化构建，实际进入一次局域网和跨网会话
 
 在仓库的 **Releases → Draft a new release** 中选择本次标签和正式包对应的源码提交，填写更新摘要，上传准备目录中的全部文件。确认草稿中包含 `flashlink-update.json` 和本次变更平台的安装包。将其设为最新稳定版，再点击 **Publish release**。保留旧标签和附件，已有清单可能仍在引用它们。
 
-也可以使用已登录的 GitHub CLI。下例从对应的源码提交创建草稿，`dist/notes/release.md` 是本次 Release 的介绍。
+也可以使用已登录的 GitHub CLI。下例从对应的源码提交创建草稿，本次 Release 的介绍已随源码准备好。
 
 ```powershell
 $tag = "v1.4.0"
 $commit = git rev-parse HEAD
 $assets = (Get-ChildItem -File "dist/releases/$tag").FullName
-gh release create $tag --repo RicardoMin/FlashLink --target $commit --draft --title "FlashLink $tag" --notes-file dist/notes/release.md @assets
+gh release create $tag --repo RicardoMin/FlashLink --target $commit --draft --title "FlashLink $tag" --notes-file "release/notes/$tag/github.md" @assets
 ```
 
 审核草稿时核对标签指向的提交、附件名称和大小。如果准备草稿期间已有其他正式版发布，先以新发布的清单为基础重新准备。确认后即可发布草稿。

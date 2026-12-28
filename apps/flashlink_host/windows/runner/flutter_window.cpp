@@ -5,12 +5,40 @@
 #include <shobjidl.h>
 #include <wrl/client.h>
 #include "utils.h"
+#include "../../../../crates/host-windows/src/wallpaper/primary_monitor.h"
 
 #include <optional>
 #include <string>
 #include <utility>
+#include <vector>
 
 #include "flutter/generated_plugin_registrant.h"
+
+namespace {
+// Resolve the signed-in user's static wallpaper only. Never capture the
+// desktop, follow a UNC path, or download an offline cloud placeholder.
+std::string LocalWallpaper() {
+  std::vector<wchar_t> path(32768);
+  DWORD color = 0;
+  if (ReadPrimaryWallpaper(path.data(), static_cast<DWORD>(path.size()),
+                           &color) != 1 ||
+      !((path[0] >= L'A' && path[0] <= L'Z') ||
+        (path[0] >= L'a' && path[0] <= L'z')) ||
+      path[1] != L':' || path[2] != L'\\') {
+    return {};
+  }
+  const wchar_t root[] = {path[0], L':', L'\\', 0};
+  WIN32_FILE_ATTRIBUTE_DATA info{};
+  if (GetDriveTypeW(root) != DRIVE_FIXED ||
+      !GetFileAttributesExW(path.data(), GetFileExInfoStandard, &info) ||
+      (info.dwFileAttributes & (FILE_ATTRIBUTE_OFFLINE | FILE_ATTRIBUTE_DIRECTORY |
+                                FILE_ATTRIBUTE_REPARSE_POINT)) ||
+      info.nFileSizeHigh || info.nFileSizeLow > 64 * 1024 * 1024) {
+    return {};
+  }
+  return Utf8FromUtf16(path.data());
+}
+}  // namespace
 
 FlutterWindow::FlutterWindow(const flutter::DartProject& project)
     : project_(project) {}
@@ -71,7 +99,10 @@ void FlutterWindow::RegisterWindowChannel() {
              std::unique_ptr<
                  flutter::MethodResult<flutter::EncodableValue>> result) {
         const std::string& method = call.method_name();
-        if (method == "chooseDirectory") {
+        if (method == "primaryWallpaper") {
+          result->Success(flutter::EncodableValue(LocalWallpaper()));
+          return;
+        } else if (method == "chooseDirectory") {
           Microsoft::WRL::ComPtr<IFileOpenDialog> dialog;
           Microsoft::WRL::ComPtr<IShellItem> item;
           PWSTR selected = nullptr;
@@ -149,6 +180,15 @@ LRESULT FlutterWindow::MessageHandler(HWND hwnd,
   }
 
   switch (message) {
+    case WM_SETTINGCHANGE:
+    case WM_DISPLAYCHANGE:
+    case WM_THEMECHANGED:
+      if (window_channel_ &&
+          (message != WM_SETTINGCHANGE || wparam == SPI_SETDESKWALLPAPER)) {
+        window_channel_->InvokeMethod("wallpaperChanged", nullptr);
+      }
+      break;
+
     case WM_FONTCHANGE:
       if (flutter_controller_) {
         flutter_controller_->engine()->ReloadSystemFonts();

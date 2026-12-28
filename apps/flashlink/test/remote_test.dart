@@ -159,7 +159,9 @@ void main() {
     addTearDown(controller.dispose);
     await tester.pumpWidget(FlashLinkApp(controller: controller));
     await tester.pumpAndSettle();
-    expect(find.text('macOS · 尝试远程连接'), findsOneWidget);
+    expect(find.text('离线'), findsOneWidget);
+    expect(find.textContaining('尝试远程连接'), findsNothing);
+    expect(controller.coverFor(device.id)?.info.platform, DevicePlatform.macos);
     expect(find.byIcon(Icons.desktop_mac_rounded), findsWidgets);
     await tester.tap(find.text('小明的 Mac Studio'));
     await tester.pump();

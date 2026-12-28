@@ -28,6 +28,7 @@ pub(super) fn clear_link(session: &mut ClientSessionInfo) {
     session.route = None;
     session.actual_path = None;
     session.transport = None;
+    session.diagnostic = None;
 }
 
 pub(super) fn report(session: &mut ClientSessionInfo, link: Link) {

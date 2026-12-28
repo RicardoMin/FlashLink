@@ -105,7 +105,7 @@ Snapshot sampleSnapshot({
       hostVersion: hostVersion,
       engine: EngineInfo(
         state: engine,
-        title: '已就绪，等待设备连接',
+        title: '等待设备连接',
         details: '首次连接时，请核对两端的确认码。',
       ),
       privacy: privacy,

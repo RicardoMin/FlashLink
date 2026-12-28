@@ -3,6 +3,7 @@ import 'dart:async';
 import 'package:flutter/foundation.dart';
 
 import 'bridge.dart';
+import 'local_wallpaper.dart';
 import 'protocol.dart';
 import 'stream_resolution.dart';
 import 'window_channel.dart';
@@ -51,6 +52,8 @@ class HostUiController extends ChangeNotifier {
 
   final HostBridgeClient? _bridge;
   final WindowChannel _window;
+  late final wallpaper = LocalWallpaper(
+      _window is WallpaperSource ? _window as WallpaperSource : null);
 
   StreamSubscription<ServerMessage>? _messageSub;
   StreamSubscription<Object>? _errorSub;
@@ -117,7 +120,7 @@ class HostUiController extends ChangeNotifier {
   /// Safe to call again after a failed or dropped connection.
   Future<void> start() async {
     final bridge = _bridge;
-    if (bridge == null) return;
+    if (_disposed || bridge == null) return;
     if (_link == HostLinkState.connecting) return;
     if (_started && _link == HostLinkState.online) return;
     _started = true;
@@ -126,31 +129,21 @@ class HostUiController extends ChangeNotifier {
     _linkError = null;
     _notify();
 
-    final messageSub = _messageSub;
-    _messageSub = null;
-    if (messageSub != null) await messageSub.cancel();
-    final errorSub = _errorSub;
-    _errorSub = null;
-    if (errorSub != null) await errorSub.cancel();
-    final visibilitySub = _visibilitySub;
-    _visibilitySub = null;
-    if (visibilitySub != null) await visibilitySub.cancel();
-    _messageSub = bridge.messages.listen(_onMessage, onError: _onStreamError);
-    _errorSub = bridge.errors.listen(_onStreamError);
-    _visibilitySub = _window.visibility.listen(_onVisibility);
+    // The bridge streams and window live across socket retries. Only the
+    // underlying socket changes, so keep a single subscription to each.
+    _messageSub ??= bridge.messages.listen(_onMessage, onError: _onStreamError);
+    _errorSub ??= bridge.errors.listen(_onStreamError);
+    _visibilitySub ??= _window.visibility.listen(_onVisibility);
 
     try {
       await bridge.connect();
-      if (_disposed) return;
+      if (_disposed || !_started) return;
       _link = HostLinkState.online;
       _notify();
       await send(HostCommand.requestSnapshot);
     } catch (error) {
       if (_disposed) return;
-      _started = false;
-      _link = HostLinkState.offline;
-      _linkError = _messageOf(error);
-      _announce(_linkError!, isError: true);
+      _disconnect(error);
     }
   }
 
@@ -161,7 +154,7 @@ class HostUiController extends ChangeNotifier {
     try {
       await bridge.send(command);
     } catch (error) {
-      _announce(_messageOf(error), isError: true);
+      _onStreamError(error);
     }
   }
 
@@ -302,6 +295,10 @@ class HostUiController extends ChangeNotifier {
   }
 
   void _onMessage(ServerMessage message) {
+    if (_disposed || !_started) return;
+    if (_snapshot == null && message is! WelcomeMessage && message is! QuitMessage) {
+      return;
+    }
     switch (message) {
       case final WelcomeMessage welcome:
         if (welcome.protocol != hostProtocolVersion) {
@@ -389,11 +386,13 @@ class HostUiController extends ChangeNotifier {
   }
 
   void _onVisibility(bool visible) {
+    wallpaper.setVisible(visible);
     if (_link != HostLinkState.online) return;
     unawaited(send(HostCommand.windowVisibility(visible)));
   }
 
   void _onStreamError(Object error) {
+    if (_disposed || !_started) return;
     // Only transport failures end the session; malformed frames are reported
     // and skipped.
     final fatal = error is HostBridgeException && error.fatal;
@@ -401,8 +400,24 @@ class HostUiController extends ChangeNotifier {
       _announce(_messageOf(error), isError: true);
       return;
     }
+    _disconnect(error);
+  }
+
+  void _disconnect(Object error) {
+    // No consent, one-time code or update action from this connection may
+    // survive into a new local service session.
     _started = false;
     _link = HostLinkState.offline;
+    _snapshot = null;
+    _devices = const [];
+    _devicesLoaded = false;
+    _answeredConsentId = null;
+    _consentAnswering = false;
+    _offer = null;
+    _decidedOfferVersion = null;
+    _logs = null;
+    _logsTruncated = false;
+    _licenses = null;
     _lan = null;
     _linkError = _messageOf(error);
     _announce(_linkError!, isError: true);
@@ -433,6 +448,7 @@ class HostUiController extends ChangeNotifier {
     unawaited(_messageSub?.cancel());
     unawaited(_errorSub?.cancel());
     unawaited(_visibilitySub?.cancel());
+    wallpaper.dispose();
     final bridge = _bridge;
     if (bridge != null) unawaited(bridge.close());
     unawaited(_window.close());

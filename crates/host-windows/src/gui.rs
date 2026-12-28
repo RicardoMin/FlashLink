@@ -1135,6 +1135,7 @@ pub fn window(options: Options) -> Result<(), String> {
                     set_text(gamepad_note, &text);
                 }
                 Event::Status(text) => set_text(phase, &text),
+                Event::ActiveStreams(_) => {}
                 Event::Ask {
                     id,
                     name,

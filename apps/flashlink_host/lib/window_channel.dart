@@ -24,16 +24,30 @@ abstract class WindowChannel {
   Future<void> close();
 }
 
+/// Only the local window can supply a desktop background. This path never
+/// crosses the host or remote-control transport.
+abstract interface class WallpaperSource {
+  Stream<void> get wallpaperChanges;
+  Future<String?> primaryWallpaper();
+}
+
 /// The real Windows runner channel.
-class MethodChannelWindow implements WindowChannel {
+class MethodChannelWindow implements WindowChannel, WallpaperSource {
   MethodChannelWindow([MethodChannel? channel])
       : _channel = channel ?? const MethodChannel('flashlink/window') {
     _channel.setMethodCallHandler(_handleCall);
   }
 
   final MethodChannel _channel;
-  final StreamController<bool> _visibility =
-      StreamController<bool>.broadcast();
+  final StreamController<bool> _visibility = StreamController<bool>.broadcast();
+  final _wallpaperChanges = StreamController<void>.broadcast();
+
+  @override
+  Stream<void> get wallpaperChanges => _wallpaperChanges.stream;
+
+  @override
+  Future<String?> primaryWallpaper() =>
+      _channel.invokeMethod<String>('primaryWallpaper');
 
   @override
   Stream<bool> get visibility => _visibility.stream;
@@ -42,6 +56,9 @@ class MethodChannelWindow implements WindowChannel {
     final arguments = call.arguments;
     if (call.method == 'visibilityChanged' && arguments is bool) {
       _visibility.add(arguments);
+      if (arguments) _wallpaperChanges.add(null);
+    } else if (call.method == 'wallpaperChanged') {
+      _wallpaperChanges.add(null);
     }
     return null;
   }
@@ -67,6 +84,7 @@ class MethodChannelWindow implements WindowChannel {
   Future<void> close() async {
     _channel.setMethodCallHandler(null);
     await _visibility.close();
+    await _wallpaperChanges.close();
   }
 }
 

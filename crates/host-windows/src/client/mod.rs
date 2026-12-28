@@ -441,6 +441,7 @@ impl ClientManager {
         task: impl FnOnce(SessionContext) + Send + 'static,
     ) {
         let request = Arc::new(Request::default());
+        let manual = matches!(retry, Retry::Connect(Target::Manual { .. }));
         {
             let mut guard = self.state.lock().unwrap();
             if let Some(old) = guard.request.replace(request.clone()) {
@@ -458,6 +459,7 @@ impl ClientManager {
         }
 
         let ctx = SessionContext {
+            manual,
             connection_started: std::cell::Cell::new(Instant::now()),
             interrupted: std::cell::Cell::new(None),
             stream_sizes,
@@ -489,7 +491,14 @@ impl ConnectionPlan {
     }
 }
 
+fn frame_metric(elapsed: Duration, recovery: bool, manual: bool) -> String {
+    let name = if recovery { "recovery_first_frame_ms" } else { "first_frame_ms" };
+    let source = if manual { " source=manual" } else { "" };
+    format!("{name}={}{source}", elapsed.as_millis())
+}
+
 struct SessionContext {
+    manual: bool,
     // Owned by the session thread. A retry does not restart the outage clock.
     connection_started: std::cell::Cell<Instant>,
     interrupted: std::cell::Cell<Option<(Instant, &'static str)>>,
@@ -710,7 +719,10 @@ impl SessionContext {
         after_pairing: Option<pairing::Next>,
         selected: Option<(&str, u16)>,
     ) -> bool {
-        self.connection_started.set(Instant::now());
+        // Include a manual lookup, but do not count time waiting for human consent.
+        if after_pairing.is_some() {
+            self.connection_started.set(Instant::now());
+        }
         self.interrupted.set(None);
         let turn_cfg = match self.turn_config() {
             Ok(config) => config,
@@ -963,19 +975,19 @@ impl SessionContext {
                 }
                 Some(Phase::Playing) => {
                     presented.set(true);
-                    let timing = if let Some((since, _)) = self.interrupted.take() {
-                        format!("recovery_first_frame_ms={}", since.elapsed().as_millis())
-                    } else {
-                        format!("first_frame_ms={}", self.connection_started.get().elapsed().as_millis())
+                    let timing = match self.interrupted.take() {
+                        Some((since, _)) => frame_metric(since.elapsed(), true, self.manual),
+                        None => frame_metric(self.connection_started.get().elapsed(), false, self.manual),
                     };
-                    if let Some(tunnel) = tunnel {
+                    let diagnostic = if let Some(tunnel) = tunnel {
                         tunnel.mark_first_frame(timing);
-                    }
+                        tunnel.diagnostic_summary()
+                    } else {
+                        timing
+                    };
                     self.remember_route(record, link);
                     self.update_session(|s| {
-                        if let Some(tunnel) = tunnel {
-                            s.diagnostic = Some(tunnel.diagnostic_summary());
-                        }
+                        s.diagnostic = Some(diagnostic);
                         s.phase = ClientSessionPhase::Streaming;
                         s.attempt_id = Some(attempt.generation());
                         paired::report(s, link);
@@ -1302,6 +1314,25 @@ mod routing_tests {
             evidence.observe(terminal, true, true);
             evidence.observe("direct_degraded", true, true);
             assert!(evidence.requested.is_none());
+        }
+    }
+
+    #[test]
+    fn direct_frame_timings_do_not_survive_a_route_change() {
+        assert_eq!(frame_metric(Duration::from_millis(97), false, false), "first_frame_ms=97");
+        assert_eq!(frame_metric(Duration::from_millis(501), true, true), "recovery_first_frame_ms=501 source=manual");
+        let mut session = ClientSessionInfo::default();
+        for (route, name, metric) in [
+            (session::Route::Lan, "lan", "first_frame_ms=97"),
+            (session::Route::Ip, "ip", "recovery_first_frame_ms=501"),
+        ] {
+            let link = Link { path: NetworkPath::Address(route), carrier: Carrier::Native };
+            paired::report(&mut session, link);
+            session.diagnostic = Some(metric.into());
+            assert_eq!(session.actual_path.as_deref(), Some(name));
+            assert_eq!(session.transport.as_deref(), Some("native"));
+            paired::clear_link(&mut session);
+            assert!(session.actual_path.is_none() && session.diagnostic.is_none());
         }
     }
 

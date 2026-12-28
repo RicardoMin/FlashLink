@@ -146,7 +146,7 @@ final class FlashLinkUpdates {
 
     private void offer(FlashLinkAndroidRelease release) {
         show(FlashLinkDesign.dialogBuilder(activity, false).setTitle("FlashLink 有新版本")
-                .setMessage(version() + " → " + release.version + "\n\n" + release.notes)
+                .setMessage(version() + " → " + release.version + "（" + release.build + "）\n\n" + release.notes)
                 .setNegativeButton("稍后", null)
                 .setPositiveButton("下载更新", (d, w) -> download(release, false)));
     }

@@ -7,6 +7,7 @@ import 'connection.dart';
 import 'connection_dialog.dart';
 import 'design.dart';
 import 'device_cover.dart';
+import 'pairing_page.dart';
 import 'player.dart';
 import 'remote.dart';
 import 'remote_widgets.dart';
@@ -61,6 +62,7 @@ class _HomeState extends State<_Home> with WidgetsBindingObserver {
   late final controller = widget.controller ??
       ConnectionController(NativeSessionCore.new, AndroidPlayer());
   Timer? _poll;
+  bool _pairing = false;
   var _tab = _Tab.devices;
   var _filter = _Filter.all;
   bool _showPaired = true, _showNearby = true, _showMissing = true;
@@ -76,7 +78,8 @@ class _HomeState extends State<_Home> with WidgetsBindingObserver {
   void _updateDiscovery() {
     _poll?.cancel();
     final state = WidgetsBinding.instance.lifecycleState;
-    final active = _tab == _Tab.devices &&
+    final active = !_pairing &&
+        _tab == _Tab.devices &&
         (state == null || state == AppLifecycleState.resumed);
     controller.setDevicesPageActive(active);
     if (_tab == _Tab.settings && state == AppLifecycleState.resumed) {
@@ -84,8 +87,8 @@ class _HomeState extends State<_Home> with WidgetsBindingObserver {
     }
     if (!active) return;
     unawaited(controller.discover());
-    _poll = Timer.periodic(
-        const Duration(seconds: 10), (_) => controller.discover());
+    _poll = Timer.periodic(const Duration(seconds: 10),
+        (_) => controller.discover(background: true));
   }
 
   @override
@@ -130,50 +133,49 @@ class _HomeState extends State<_Home> with WidgetsBindingObserver {
   }
 
   Future<void> _connectByPairCode() async {
-    final result = await showDialog<ConnectionInput>(
-      context: context,
-      builder: (_) => ConnectionDialog.pairing(
-        inspectSignal: controller.inspectPairSignal,
-      ),
-    );
-    if (result != null && mounted) {
-      await _showResult(controller.connectPairCode(result.value,
-          signalProfile: result.signalProfile));
+    if (controller.busy || _pairing) return;
+    _pairing = true;
+    _updateDiscovery();
+    try {
+      await Navigator.of(context).push(MaterialPageRoute<void>(
+          builder: (_) => PairingPage(controller: controller)));
+    } finally {
+      _pairing = false;
+      if (mounted) _updateDiscovery();
     }
   }
 
   Future<void> _connectByAddress() async {
-    final result = await showDialog<ConnectionInput>(
+    final result = await showDialog<String>(
       context: context,
       builder: (_) => const ConnectionDialog.address(),
     );
     if (result != null && mounted) {
-      await _showResult(controller.connectAddress(result.value));
+      await _showResult(controller.connectAddress(result));
     }
   }
 
-  Widget _detail(NearbyDevice device) {
+  Widget _detail(NearbyDevice device, {bool showAddress = true}) {
     final p = FlPalette.of(context);
     final online =
         controller.nearby.where((d) => d.id == device.id).firstOrNull;
     final saved = controller.coverFor(device.id);
     final available = online != null || saved != null;
     final opening = controller.activeDevice == device.id;
-    final busy = controller.phase != SessionPhase.idle || controller.locating;
+    final busy = controller.busy;
     final status = online != null
         ? FlStatus.online
         : saved != null || controller.discoveryError != null
             ? FlStatus.uncertain
             : FlStatus.offline;
-    final statusLabel = remoteStatusLabel(online: online != null, paired: saved != null);
+    final statusLabel =
+        remoteStatusLabel(online: online != null, paired: saved != null);
     final info = saved?.info ?? const RemoteDeviceInfo();
-    final statusIcon = online == null && saved != null
-        ? Icons.link_rounded
-        : null;
+    final statusIcon =
+        online == null && saved != null ? Icons.link_rounded : null;
     return FlEntrance(
       key: ValueKey(device.id),
-      child:
-          Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+      child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
         Row(children: [
           FlStatusPill(status, label: statusLabel, icon: statusIcon),
           const SizedBox(width: 8),
@@ -193,6 +195,12 @@ class _HomeState extends State<_Home> with WidgetsBindingObserver {
             ]),
           ),
         if (opening) RemoteSessionDetails(controller.session),
+        if (online != null && showAddress)
+          Padding(
+            padding: const EdgeInsets.only(top: 8),
+            child: SelectableText('局域网地址  ${online.host}',
+                style: TextStyle(color: p.muted, fontSize: 13)),
+          ),
         const SizedBox(height: 16),
         FlCard(
             child: Column(children: [
@@ -223,8 +231,11 @@ class _HomeState extends State<_Home> with WidgetsBindingObserver {
                             child: FlPageSwitcher(
                               offset: 4,
                               child: _ConnectLabel(
-                                  key: ValueKey((opening, online != null, saved != null)),
-                                  progress: opening ? controller.session.progress : null,
+                                  key: ValueKey(
+                                      (opening, online != null, saved != null)),
+                                  progress: opening
+                                      ? controller.session.progress
+                                      : null,
                                   online: online != null,
                                   saved: saved != null),
                             )))),
@@ -238,8 +249,7 @@ class _HomeState extends State<_Home> with WidgetsBindingObserver {
                     icon: const Icon(Icons.tune_rounded),
                     label: const Text('播放设置'))),
             SizedBox(
-                height: 18,
-                child: VerticalDivider(width: 1, color: p.outline)),
+                height: 18, child: VerticalDivider(width: 1, color: p.outline)),
             Expanded(
                 child: TextButton.icon(
                     onPressed: controller.scanning ? null : controller.discover,
@@ -251,7 +261,9 @@ class _HomeState extends State<_Home> with WidgetsBindingObserver {
           Align(
             alignment: Alignment.centerLeft,
             child: TextButton.icon(
-              onPressed: busy ? null : () => _showResult(controller.openWanSettings(device.id)),
+              onPressed: busy
+                  ? null
+                  : () => _showResult(controller.openWanSettings(device.id)),
               icon: const Icon(Icons.settings_ethernet_rounded),
               label: const Text('高级连接设置'),
             ),
@@ -318,8 +330,7 @@ class _HomeState extends State<_Home> with WidgetsBindingObserver {
                     right: false,
                     child: DecoratedBox(
                       decoration: BoxDecoration(
-                          border:
-                              Border(right: BorderSide(color: p.outline))),
+                          border: Border(right: BorderSide(color: p.outline))),
                       child: NavigationRail(
                         selectedIndex: _tab.index,
                         onDestinationSelected: (i) =>
@@ -368,7 +379,8 @@ class _HomeState extends State<_Home> with WidgetsBindingObserver {
                   child: ListTile(
                       leading: const FlIconBadge(Icons.tune_rounded),
                       title: const Text('播放设置'),
-                      subtitle: Text(controller.preferences?.summary ?? '画面、声音、触控与外设'),
+                      subtitle: Text(
+                          controller.preferences?.summary ?? '画面、声音、触控与外设'),
                       trailing: const Icon(Icons.chevron_right),
                       onTap: controller.phase == SessionPhase.idle
                           ? () => _showResult(controller.openSettings())
@@ -385,7 +397,7 @@ class _HomeState extends State<_Home> with WidgetsBindingObserver {
                     Row(children: [
                       const FlIconBadge(Icons.palette_outlined, pink: true),
                       const SizedBox(width: 12),
-                      Text('主题色',
+                      Text('外观 · 主题色',
                           style: Theme.of(context).textTheme.titleMedium),
                     ]),
                     const SizedBox(height: 14),
@@ -403,8 +415,8 @@ class _HomeState extends State<_Home> with WidgetsBindingObserver {
             const SizedBox(height: 12),
             FlEntrance(
                 index: 2,
-                child: _AppInfo(
-                    enabled: controller.phase == SessionPhase.idle)),
+                child:
+                    _AppInfo(enabled: controller.phase == SessionPhase.idle)),
           ]);
     } else {
       page = _devices(p, wide, padding);
@@ -413,6 +425,7 @@ class _HomeState extends State<_Home> with WidgetsBindingObserver {
   }
 
   Widget _devices(FlPalette p, bool wide, EdgeInsets padding) {
+    final busy = controller.busy;
     final groups = controller.groups;
     final pairedAll = groups.paired;
     final visiblePaired = _filter == _Filter.online ? groups.online : pairedAll;
@@ -426,55 +439,65 @@ class _HomeState extends State<_Home> with WidgetsBindingObserver {
     var index = 0;
     final list =
         Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
-      FlHeading('可控设备', trailing: [
-        IconButton(
-            onPressed: controller.phase == SessionPhase.idle && !controller.locating
-                ? _connectByAddress
-                : null,
-            tooltip: '输入电脑 IP',
-            icon: controller.locating
-                ? const SizedBox.square(dimension: 20, child: CircularProgressIndicator(strokeWidth: 2))
-                : const Icon(Icons.add_rounded)),
+      Row(children: [
+        Expanded(
+            child: Semantics(
+                header: true,
+                child: FittedBox(
+                    fit: BoxFit.scaleDown,
+                    alignment: Alignment.centerLeft,
+                    child: Text('我的设备',
+                        style: Theme.of(context).textTheme.headlineSmall)))),
         PopupMenuButton<_Filter>(
             tooltip: '按局域网可见性筛选',
             initialValue: _filter,
+            icon: Icon(
+                _filter == _Filter.all
+                    ? Icons.filter_list_rounded
+                    : Icons.filter_list_alt,
+                color: _filter == _Filter.all ? p.muted : p.actionText),
             onSelected: (v) => setState(() => _filter = v),
             itemBuilder: (_) => const [
                   PopupMenuItem(value: _Filter.all, child: Text('全部设备')),
                   PopupMenuItem(value: _Filter.online, child: Text('仅局域网可见'))
-                ],
-            child: Padding(
-                padding: const EdgeInsets.symmetric(vertical: 7),
-                child: FlChip(
-                    icon: Icons.filter_list_rounded,
-                    label: _filter == _Filter.all ? '全部设备' : '仅局域网可见'))),
+                ]),
         IconButton(
             tooltip: '刷新设备',
-            icon: const Icon(Icons.refresh_rounded, size: 21),
-            color: p.blue,
-            onPressed: controller.scanning ? null : controller.discover),
+            icon: const Icon(Icons.refresh_rounded, size: 22),
+            onPressed:
+                busy || controller.scanning ? null : controller.discover),
+        IconButton.filledTonal(
+            tooltip: '输入电脑 IP',
+            style: IconButton.styleFrom(
+                backgroundColor: p.pinkSoft, foregroundColor: p.actionText),
+            onPressed: busy ? null : _connectByAddress,
+            icon: const Icon(Icons.add_rounded)),
       ]),
-      Align(
-        alignment: Alignment.centerLeft,
-        child: TextButton.icon(
-          onPressed: controller.phase == SessionPhase.idle && !controller.locating
-              ? _connectByPairCode
-              : null,
-          style: TextButton.styleFrom(
-            padding: const EdgeInsets.symmetric(horizontal: 6),
-            visualDensity: VisualDensity.compact,
+      const SizedBox(height: 10),
+      if (controller.locating)
+        Row(children: [
+          const SizedBox.square(
+              dimension: 18, child: CircularProgressIndicator(strokeWidth: 2)),
+          const SizedBox(width: 10),
+          const Expanded(child: Text('正在查找电脑…')),
+          TextButton(
+              onPressed: controller.cancelLookup, child: const Text('取消')),
+        ]),
+      if (_filter == _Filter.online)
+        Align(
+          alignment: Alignment.centerLeft,
+          child: InputChip(
+            label: const Text('仅局域网可见'),
+            onDeleted: () => setState(() => _filter = _Filter.all),
           ),
-          icon: const Icon(Icons.vpn_key_outlined, size: 17),
-          label: const Text('使用跨网配对码'),
         ),
-      ),
-      const SizedBox(height: 2),
       if (pairedAll.isNotEmpty) ...[
-        _Group(
-            label: '已配对电脑',
-            count: visiblePaired.length,
-            expanded: _showPaired,
-            onTap: () => setState(() => _showPaired = !_showPaired)),
+        if (pairedAll.length > 2 || visiblePaired.isEmpty || !_showPaired)
+          _Group(
+              label: '已配对电脑',
+              count: visiblePaired.length,
+              expanded: _showPaired,
+              onTap: () => setState(() => _showPaired = !_showPaired)),
         if (_showPaired) ...[
           if (visiblePaired.isEmpty && _filter == _Filter.online)
             Padding(
@@ -491,12 +514,17 @@ class _HomeState extends State<_Home> with WidgetsBindingObserver {
                   device: device,
                   online: controller.isOnlineOnLan(device.id),
                   paired: true,
+                  featured: !wide && groups.online.firstOrNull?.id == device.id,
+                  uncertain:
+                      controller.discoveryError != null || !controller.scanned,
                   cover: controller.coverFor(device.id),
                   playMotion:
                       controller.canPlayCover && !wide && filtered.length == 1,
                   selected: wide && selected?.id == device.id,
-                  progress: controller.activeDevice == device.id ? controller.session.progress : null,
-                  onConnect: controller.phase == SessionPhase.idle
+                  progress: controller.activeDevice == device.id
+                      ? controller.session.progress
+                      : null,
+                  onConnect: !busy
                       ? () => _showResult(controller.connect(device))
                       : null,
                   onDetails: () => _openDetail(device, wide)),
@@ -512,14 +540,14 @@ class _HomeState extends State<_Home> with WidgetsBindingObserver {
       if (_showNearby) ...[
         if (nearbyNew.isEmpty && pairedAll.isEmpty)
           _Empty(
-              scanning: !controller.scanned || controller.scanning,
+              scanning: !controller.scanned,
               failure: controller.discoveryError,
               onHelp: () => _selectTab(_Tab.help))
         else if (nearbyNew.isEmpty)
           Padding(
             padding: const EdgeInsets.fromLTRB(4, 2, 4, 8),
             child: Text(
-              controller.scanning
+              !controller.scanned
                   ? '正在扫描局域网内的新电脑…'
                   : controller.discoveryError != null
                       ? '当前网络未开启局域网扫描，已配对电脑仍可直接尝试远程连接。'
@@ -539,13 +567,29 @@ class _HomeState extends State<_Home> with WidgetsBindingObserver {
                 playMotion:
                     controller.canPlayCover && !wide && filtered.length == 1,
                 selected: wide && selected?.id == device.id,
-                progress: controller.activeDevice == device.id ? controller.session.progress : null,
-                onConnect: controller.phase == SessionPhase.idle
+                progress: controller.activeDevice == device.id
+                    ? controller.session.progress
+                    : null,
+                onConnect: !busy
                     ? () => _showResult(controller.connect(device))
                     : null,
                 onDetails: () => _openDetail(device, wide)),
           ),
       ],
+      const SizedBox(height: 4),
+      FlCard(
+        color: p.pinkSoft,
+        child: ListTile(
+          enabled: !busy,
+          textColor: p.actionText,
+          iconColor: p.actionText,
+          leading: const Icon(Icons.key_rounded, size: 21),
+          title: const Text('使用跨网配对码',
+              style: TextStyle(fontSize: 14, fontWeight: FontWeight.w600)),
+          trailing: const Icon(Icons.chevron_right_rounded, size: 20),
+          onTap: busy ? null : _connectByPairCode,
+        ),
+      ),
       if (missingUnpaired.isNotEmpty) ...[
         const SizedBox(height: 12),
         _Group(
@@ -564,7 +608,9 @@ class _HomeState extends State<_Home> with WidgetsBindingObserver {
                   paired: false,
                   cover: null,
                   selected: wide && selected?.id == device.id,
-                  progress: controller.activeDevice == device.id ? controller.session.progress : null,
+                  progress: controller.activeDevice == device.id
+                      ? controller.session.progress
+                      : null,
                   onConnect: null,
                   uncertain: controller.discoveryError != null,
                   onDetails: () => _openDetail(device, wide)),
@@ -583,7 +629,10 @@ class _HomeState extends State<_Home> with WidgetsBindingObserver {
                 Row(crossAxisAlignment: CrossAxisAlignment.start, children: [
                   Expanded(flex: 5, child: list),
                   const SizedBox(width: 40),
-                  Expanded(flex: 6, child: _detail(selected))
+                  Expanded(
+                      flex: 6,
+                      child: _detail(selected,
+                          showAddress: _selected == selected.id))
                 ])
               else
                 list,
@@ -592,7 +641,11 @@ class _HomeState extends State<_Home> with WidgetsBindingObserver {
 }
 
 class _ConnectLabel extends StatelessWidget {
-  const _ConnectLabel({super.key, required this.progress, required this.online, required this.saved});
+  const _ConnectLabel(
+      {super.key,
+      required this.progress,
+      required this.online,
+      required this.saved});
   final String? progress;
   final bool online, saved;
 
@@ -621,12 +674,16 @@ class _ConnectLabel extends StatelessWidget {
       child: Padding(
         padding: const EdgeInsets.fromLTRB(18, 8, 12, 8),
         child: Row(mainAxisSize: MainAxisSize.min, children: [
-          Text(
-              progress ?? (online ? '进入桌面' : saved ? '尝试远程连接' : '设备不可用'),
-              style: TextStyle(
-                  color: fg,
-                  fontSize: 16,
-                  fontWeight: FontWeight.w600)),
+          Flexible(
+              child: Text(
+                  progress ??
+                      (online
+                          ? '进入桌面'
+                          : saved
+                              ? '尝试远程连接'
+                              : '设备不可用'),
+                  style: TextStyle(
+                      color: fg, fontSize: 16, fontWeight: FontWeight.w600))),
           if (enabled)
             Icon(Icons.chevron_right, color: fg)
           else
@@ -655,8 +712,8 @@ class _AppInfoState extends State<_AppInfo> {
       await _channel.invokeMethod<void>('openIcpFiling');
     } on PlatformException catch (e) {
       if (!mounted) return;
-      ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(content: Text(e.message ?? '无法打开工信部备案查询页面。')));
+      ScaffoldMessenger.of(context)
+          .showSnackBar(SnackBar(content: Text(e.message ?? '无法打开工信部备案查询页面。')));
     }
   }
 
@@ -689,9 +746,8 @@ class _AppInfoState extends State<_AppInfo> {
           title: const Text('检查更新'),
           subtitle: FutureBuilder<String?>(
               future: _version,
-              builder: (context, value) => Text(value.hasData
-                  ? 'FlashLink ${value.data}'
-                  : 'FlashLink')),
+              builder: (context, value) => Text(
+                  value.hasData ? 'FlashLink ${value.data}' : 'FlashLink')),
           trailing: const Icon(Icons.chevron_right),
           onTap: widget.enabled
               ? () async {
@@ -751,103 +807,121 @@ class _DeviceRow extends StatelessWidget {
       this.selected = false,
       this.progress,
       this.uncertain = false,
+      this.featured = false,
       this.onConnect});
+
   final NearbyDevice device;
   final PairedDeviceCover? cover;
   final bool playMotion;
   final String? progress;
-  final bool online, paired, uncertain, selected;
+  final bool online, paired, uncertain, selected, featured;
   final VoidCallback? onConnect;
   final VoidCallback onDetails;
+
   @override
   Widget build(BuildContext context) {
     final p = FlPalette.of(context);
-    final connectable = online || paired;
-    final status = online
-        ? FlStatus.online
-        : paired || uncertain
-            ? FlStatus.uncertain
-            : FlStatus.offline;
-    final statusLabel = remoteStatusLabel(online: online, paired: paired);
-    final statusIcon = !online && paired ? Icons.link_rounded : null;
     final info = cover?.info ?? const RemoteDeviceInfo();
-    final prefix = info.platform == DevicePlatform.unknown ? '' : '${info.platform.label} · ';
-    final action = online
-        ? (paired ? '局域网在线 · 点击进入桌面' : '局域网发现 · 点击首次配对')
-        : paired ? '尝试远程连接' : '设备不可用';
-    final actionText = progress ?? '$prefix$action';
-    return Padding(
-        padding: const EdgeInsets.only(bottom: 10),
-        child: FlPressable(
-          enabled: connectable ? onConnect != null : true,
-          child: AnimatedContainer(
-            duration: FlMotion.of(context, FlMotion.medium),
-            decoration: BoxDecoration(
-                borderRadius: FlRadius.card,
-                border: Border.all(
-                    width: 1.5,
-                    color: selected
-                        ? p.pink.withValues(alpha: .65)
-                        : Colors.transparent)),
-            child: FlCard(
-                child: Row(children: [
-              Expanded(
-                  child: Semantics(
-                      button: true,
-                      label:
-                          connectable ? '连接 ${device.name}' : '查看 ${device.name}',
-                      child: InkWell(
-                          onTap: connectable ? onConnect : onDetails,
-                          child: Row(children: [
-                            SizedBox(
-                                width: MediaQuery.sizeOf(context).width < 350
-                                    ? 86
-                                    : 116,
-                                height: 76,
-                                child: Stack(fit: StackFit.expand, children: [
-                                  DeviceCover(
-                                      available: online,
-                                      cover: cover,
-                                      playMotion: playMotion),
-                                  Positioned(
-                                      left: 5,
-                                      top: 5,
-                                      child: FlStatusPill(status,
-                                          label: statusLabel, icon: statusIcon))
-                                ])),
-                            const SizedBox(width: 14),
-                            Expanded(
-                                child: Column(
-                                    crossAxisAlignment:
-                                        CrossAxisAlignment.start,
-                                    children: [
-                                  RemoteDeviceTitle(device.name, info,
-                                      color: progress != null ? p.pink : p.blue,
-                                      style: TextStyle(
-                                          fontSize: 17,
-                                          fontWeight: FontWeight.w600,
-                                          color: connectable ? p.ink : p.muted)),
-                                  const SizedBox(height: 5),
-                                  Text(actionText,
-                                      maxLines: 1,
-                                      overflow: TextOverflow.ellipsis,
-                                      style: TextStyle(
-                                          fontSize: 12,
-                                          color: !online && paired
-                                              ? p.actionText
-                                              : p.muted,
-                                          fontWeight: !online && paired
-                                              ? FontWeight.w500
-                                              : FontWeight.normal)),
-                                ])),
-                          ])))),
-              IconButton(
-                  onPressed: onDetails,
-                  tooltip: '查看${device.name}详情',
-                  icon: Icon(Icons.chevron_right_rounded, color: p.muted)),
-            ])),
+    final canConnect = online || paired;
+    final subtitle = progress ??
+        (online
+            ? (!featured && info.platform == DevicePlatform.unknown
+                ? '局域网在线'
+                : info.platform.label)
+            : (uncertain ? '待确认' : '离线'));
+    final details = IconButton(
+        tooltip: '查看${device.name}详情',
+        onPressed: onDetails,
+        icon: Icon(Icons.chevron_right_rounded, color: p.muted, size: 21));
+
+    final caption = Padding(
+      padding:
+          EdgeInsets.fromLTRB(14, featured ? 12 : 10, 6, featured ? 12 : 10),
+      child: Row(children: [
+        if (!featured) ...[
+          Container(
+              width: 36,
+              height: 36,
+              decoration: BoxDecoration(
+                borderRadius: BorderRadius.circular(11),
+                color: selected ? p.pinkSoft : p.paper,
+              ),
+              alignment: Alignment.center,
+              child: RemoteDeviceIcon(info,
+                  color: selected ? p.actionText : p.muted, size: 20)),
+          const SizedBox(width: 11),
+        ],
+        Expanded(
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Text(device.name,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(
+                      fontSize: featured ? 18 : 15,
+                      color: p.ink,
+                      fontWeight: FontWeight.w600)),
+              const SizedBox(height: 3),
+              Text(subtitle,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(
+                      fontSize: 13,
+                      color: progress == null ? p.muted : p.actionText)),
+            ],
           ),
-        ));
+        ),
+        if (online && progress == null) ...[
+          const SizedBox(width: 6),
+          if (paired)
+            FilledButton(
+                style: FilledButton.styleFrom(
+                    minimumSize: const Size(0, 40),
+                    padding: const EdgeInsets.symmetric(horizontal: 12)),
+                onPressed: onConnect,
+                child: const Text('进入桌面'))
+          else
+            TextButton(onPressed: onConnect, child: const Text('配对')),
+        ],
+        details,
+      ]),
+    );
+    return Padding(
+      padding: const EdgeInsets.only(bottom: 12),
+      child: FlPressable(
+        enabled: !canConnect || onConnect != null,
+        child: Material(
+          color: selected ? p.pinkSoft : p.surface,
+          clipBehavior: Clip.antiAlias,
+          shape: RoundedRectangleBorder(
+              borderRadius: FlRadius.card,
+              side: BorderSide(color: selected ? p.actionText : p.outline)),
+          child: Semantics(
+            button: true,
+            label: canConnect ? '连接 ${device.name}' : '查看 ${device.name}',
+            hint: paired && !online ? '尝试远程连接' : null,
+            child: InkWell(
+              onTap: canConnect ? onConnect : onDetails,
+              child: Column(children: [
+                if (featured)
+                  AspectRatio(
+                    aspectRatio: 2.22,
+                    child: Stack(fit: StackFit.expand, children: [
+                      DeviceCover(cover: cover, playMotion: playMotion),
+                      const Positioned(
+                          top: 12,
+                          left: 12,
+                          child: FlStatusPill(FlStatus.online, label: '局域网在线')),
+                    ]),
+                  ),
+                caption,
+              ]),
+            ),
+          ),
+        ),
+      ),
+    );
   }
 }
 
@@ -875,11 +949,7 @@ class _Empty extends StatelessWidget {
 class _Help extends StatelessWidget {
   const _Help();
   static const _steps = [
-    (
-      Icons.desktop_windows_rounded,
-      '首次连接',
-      '在已解锁的电脑上打开 FlashLink，等待主机显示已就绪。'
-    ),
+    (Icons.desktop_windows_rounded, '首次连接', '在已解锁的电脑上打开 FlashLink，等待主机显示已就绪。'),
     (
       Icons.wifi_rounded,
       '在局域网中发现电脑',
@@ -907,8 +977,8 @@ class _Help extends StatelessWidget {
               index: i,
               child: FlCard(
                   child: ListTile(
-                      contentPadding:
-                          const EdgeInsets.symmetric(horizontal: 16, vertical: 6),
+                      contentPadding: const EdgeInsets.symmetric(
+                          horizontal: 16, vertical: 6),
                       leading: FlIconBadge(icon, pink: i.isOdd),
                       title: Text(title),
                       subtitle: Text(body)))),

@@ -1,6 +1,7 @@
 import 'package:flashlink/design.dart';
 import 'package:flashlink/device_cover.dart';
 import 'package:flashlink_host/app.dart';
+import 'package:flashlink_host/bridge.dart';
 import 'package:flashlink_host/controller.dart';
 import 'package:flashlink_host/protocol.dart';
 import 'package:flashlink_host/stream_resolution.dart';
@@ -178,7 +179,8 @@ void main() {
     expect(find.text('快捷工具'), findsNothing);
     expect(find.text('已授权设备'), findsOneWidget);
     expect(find.text('设置'), findsOneWidget);
-    expect(find.text('已就绪'), findsWidgets);
+    expect(find.text('本机服务已连接'), findsOneWidget);
+    expect(find.text('等待设备连接'), findsOneWidget);
 
     await tester.tap(find.byKey(const ValueKey<String>('nav-settings')));
     await tester.pumpAndSettle();
@@ -467,6 +469,72 @@ void main() {
     await tester.pumpWidget(const SizedBox());
   });
 
+  testWidgets('service loss removes codes and consent until fresh state arrives',
+      (tester) async {
+    final old = sampleSnapshot(
+      consent: const ConsentRequest(
+        id: 'old', name: 'Old device', address: '192.168.0.5', code: '123456',
+      ),
+      wanPair: const WanPairInfo(code: 'ABCD-EFGH', expiresInSecs: 70, status: '等待'),
+      devices: const [DeviceInfo(id: 'paired', name: 'Old phone', enabled: true)],
+    );
+    final (controller, bridge) = await _pumpConnected(tester, old);
+    expect(find.text('允许连接'), findsOneWidget);
+    expect(find.text('ABCD-EFGH'), findsOneWidget);
+    bridge.fail(const HostBridgeException('服务断开', fatal: true));
+    await tester.pumpAndSettle();
+    bridge.emit(SnapshotMessage(snapshot: old));
+    await tester.pumpAndSettle();
+    expect(controller.devices, isEmpty);
+    expect(controller.consent, isNull);
+    expect(controller.snapshot, isNull);
+    expect(find.text('允许连接'), findsNothing);
+    expect(find.text('ABCD-EFGH'), findsNothing);
+    expect(find.text('等待设备连接'), findsNothing);
+    expect(find.text('未连接到本机服务'), findsOneWidget);
+    expect(find.byTooltip('复制地址与端口'), findsNothing);
+    final previous = bridge.commands.length;
+    await controller.generateWanPairCode();
+    expect(bridge.commands, hasLength(previous));
+    await tester.tap(find.text('重新连接'));
+    await tester.pumpAndSettle();
+    expect(controller.link, HostLinkState.online);
+    expect(bridge.connects, 2);
+    bridge.emit(SnapshotMessage(snapshot: old));
+    await tester.pumpAndSettle();
+    expect(controller.snapshot, isNull);
+    expect(find.text('本机服务已连接'), findsNothing);
+    expect(find.text('生成配对码'), findsNothing);
+    bridge.emit(welcome(sampleSnapshot(hostName: 'New host')));
+    await tester.pumpAndSettle();
+    expect(find.text('New host'), findsOneWidget);
+    expect(find.text('本机服务已连接'), findsOneWidget);
+    expect(find.text('ABCD-EFGH'), findsNothing);
+    await tester.pumpWidget(const SizedBox());
+  });
+
+  testWidgets('engine actions are tucked away and a stopped engine offers recovery',
+      (tester) async {
+    final (_, bridge) = await _pumpConnected(tester, sampleSnapshot());
+    expect(find.text('停止引擎'), findsNothing);
+    expect(find.byType(FlAccentPicker), findsNothing);
+    await tester.tap(find.byTooltip('更多引擎操作'));
+    await tester.pumpAndSettle();
+    expect(find.text('重新启动'), findsOneWidget);
+    await tester.tap(find.text('停止引擎'));
+    await tester.pumpAndSettle();
+    expect(bridge.commands.last.type, 'stop_engine');
+    bridge.emit(SnapshotMessage(snapshot: sampleSnapshot(engine: EngineState.failed)));
+    await tester.pumpAndSettle();
+    expect(find.text('恢复实体屏'), findsOneWidget);
+    expect(find.byTooltip('复制地址与端口'), findsNothing);
+    expect(find.text('启动引擎'), findsOneWidget);
+    await tester.tap(find.text('启动引擎'));
+    await tester.pumpAndSettle();
+    expect(bridge.commands.last.type, 'restart_engine');
+    await tester.pumpWidget(const SizedBox());
+  });
+
   testWidgets('offline preview shows a friendly error', (tester) async {
     final controller =
         HostUiController.preview(message: '未检测到主机桥接环境变量。');
@@ -530,9 +598,9 @@ void main() {
       ),
     );
 
-    // Console shows host toggle & active WAN pairing code (also echoed in sidebar mini card).
+    // Console shows host toggle & active WAN pairing code only once.
     expect(find.text('允许其他设备连接本机'), findsOneWidget);
-    expect(find.text('AB34-CD56'), findsWidgets);
+    expect(find.text('AB34-CD56'), findsOneWidget);
 
     // Navigate to "远程桌面".
     await tester.tap(find.byKey(const ValueKey<String>('nav-connect')));
@@ -540,7 +608,9 @@ void main() {
 
     expect(find.text('Studio-PC'), findsOneWidget);
     expect(find.text('Home-Desktop'), findsOneWidget);
-    expect(find.text('进入桌面'), findsOneWidget);
+    expect(find.text('尝试连接'), findsOneWidget);
+    expect(find.text('离线'), findsOneWidget);
+    expect(find.textContaining('上次连接'), findsNothing);
     expect(find.text('无法建立直连'), findsOneWidget);
     expect(find.text('重试连接'), findsOneWidget);
     await tester.tap(find.text('重试连接'));
@@ -784,6 +854,25 @@ void main() {
     await tester.pump();
     expect(copied, summary);
 
+    for (final (transport, path, value, expected) in [
+      ('native', 'lan', 'first_frame_ms=138', '局域网直连 · 首次连接首帧 138 ms'),
+      ('native', 'ip', 'source=manual recovery_first_frame_ms=629',
+        '手动输入 IP · 指定地址直连 · 重连首帧 629 ms'),
+      ('quic-v2', 'ice_direct', 'first_frame_ms=900', 'QUIC v2 · ICE 直连\n首次连接首帧 900 ms'),
+    ]) {
+      bridge.emit(SnapshotMessage(snapshot: live(transport, path, value)));
+      await tester.pumpAndSettle();
+      expect(find.text(expected), findsOneWidget);
+      await tester.tap(find.byTooltip('复制诊断信息'));
+      await tester.pump();
+      expect(copied, expected);
+    }
+
+    bridge.emit(SnapshotMessage(snapshot: live('native', 'lan',
+        'first_frame_ms=22malformed recovery_first_frame_ms=999999999999')));
+    await tester.pumpAndSettle();
+    expect(find.text('连接诊断'), findsNothing);
+
     for (final transport in ['unknown', null]) {
       bridge.emit(SnapshotMessage(
         snapshot: live(transport, 'ice_direct', 'rtt_us=5 lost=1'),
@@ -995,7 +1084,7 @@ void main() {
   });
 
   for (final (label, size, pairedCount, scale) in [
-    ('desktop 1180x780 content area', const Size(1180, 780), 3, 1.0),
+    ('desktop 1180x780 content area', const Size(1180, 780), 8, 1.0),
     ('narrow 640x610 single column', const Size(640, 610), 2, 1.0),
     ('narrow with 125% text', const Size(640, 610), 2, 1.25),
   ]) {
@@ -1172,7 +1261,7 @@ void main() {
     );
 
     final toggleFinder = find.byKey(const ValueKey<String>('privacy-toggle'));
-    expect(find.text('未开启 · 暂不满足开启条件'), findsOneWidget);
+    expect(find.text('连接支持防窥的设备后可开启'), findsOneWidget);
     expect(find.textContaining('不支持防窥心跳的设备（如 Windows 控制端）'), findsOneWidget);
     expect(tester.widget<Switch>(toggleFinder).onChanged, isNull);
 
@@ -1189,7 +1278,7 @@ void main() {
       ),
     ));
     await tester.pumpAndSettle();
-    expect(find.text('未开启 · 当前会话可开启'), findsOneWidget);
+    expect(find.text('当前会话可开启'), findsOneWidget);
     expect(find.textContaining('当前多设备观看中'), findsOneWidget);
     expect(tester.widget<Switch>(toggleFinder).onChanged, isNotNull);
 
@@ -1213,7 +1302,7 @@ void main() {
       ),
     ));
     await tester.pumpAndSettle();
-    expect(find.text('未开启 · 暂不满足开启条件'), findsOneWidget);
+    expect(find.text('连接支持防窥的设备后可开启'), findsOneWidget);
     expect(tester.widget<Switch>(toggleFinder).onChanged, isNull);
 
     await tester.pumpWidget(const SizedBox());

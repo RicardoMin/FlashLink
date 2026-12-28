@@ -14,8 +14,9 @@ class DeviceCover extends StatelessWidget {
   final PairedDeviceCover? cover;
   final bool playMotion;
 
-  Widget _file(String path, Widget fallback) => Image.file(
-        File(path),
+  Widget _file(String path, Widget fallback, int width) => Image(
+        image: ResizeImage(FileImage(File(path)),
+            width: width, policy: ResizeImagePolicy.fit),
         key: ValueKey(path),
         fit: BoxFit.cover,
         frameBuilder: (context, child, frame, synchronous) =>
@@ -24,26 +25,35 @@ class DeviceCover extends StatelessWidget {
       );
 
   @override
-  Widget build(BuildContext context) {
-    final palette = FlPalette.of(context);
-    Widget art = CustomPaint(painter: _Landscape(palette), size: Size.infinite);
-    if (cover?.posterPath case final String path) art = _file(path, art);
-    if (available &&
-        playMotion &&
-        !FlMotion.reduced(context) &&
-        TickerMode.of(context) &&
-        (ModalRoute.isCurrentOf(context) ?? true)) {
-      if (cover?.motionPath case final String path) art = _file(path, art);
-    }
-    return ExcludeSemantics(
-        child: SizedBox.expand(
-            child: available
-                ? art
-                : Stack(fit: StackFit.expand, children: [
-                    art,
-                    ColoredBox(color: palette.paper.withValues(alpha: .62))
-                  ])));
-  }
+  Widget build(BuildContext context) => LayoutBuilder(builder: (context, box) {
+        // Bucket widths so small split-screen resizes reuse the decoded thumbnail.
+        final pixels = box.maxWidth * MediaQuery.devicePixelRatioOf(context);
+        final width =
+            pixels.isFinite ? (pixels / 64).ceil().clamp(1, 24) * 64 : 1536;
+        final palette = FlPalette.of(context);
+        Widget art =
+            CustomPaint(painter: _Landscape(palette), size: Size.infinite);
+        if (cover?.posterPath case final String path) {
+          art = _file(path, art, width);
+        }
+        if (available &&
+            playMotion &&
+            !FlMotion.reduced(context) &&
+            TickerMode.of(context) &&
+            (ModalRoute.isCurrentOf(context) ?? true)) {
+          if (cover?.motionPath case final String path) {
+            art = _file(path, art, width);
+          }
+        }
+        return ExcludeSemantics(
+            child: SizedBox.expand(
+                child: available
+                    ? art
+                    : Stack(fit: StackFit.expand, children: [
+                        art,
+                        ColoredBox(color: palette.paper.withValues(alpha: .62))
+                      ])));
+      });
 }
 
 class _Landscape extends CustomPainter {

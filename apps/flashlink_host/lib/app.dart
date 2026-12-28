@@ -193,11 +193,20 @@ class _HostHomeState extends State<HostHome> {
     _lastSyncedAppearance = current;
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (!mounted) return;
-      unawaited(widget.controller.clientSetAppearance(accent: accent, dark: dark));
+      unawaited(
+          widget.controller.clientSetAppearance(accent: accent, dark: dark));
     });
   }
 
   void _handleControllerChange() {
+    if (widget.controller.link == HostLinkState.offline) {
+      // Dismiss menus and confirmations that belonged to the old service.
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted && widget.controller.snapshot == null) {
+          Navigator.of(context).popUntil((route) => route.isFirst);
+        }
+      });
+    }
     final page = widget.controller.page;
     if (page != _lastPage) {
       _lastPage = page;
@@ -247,6 +256,9 @@ class _HostHomeState extends State<HostHome> {
   }
 
   Widget _page(HostUiController controller, FlLayout layout) {
+    if (controller.snapshot == null) {
+      return ConsolePage(controller: controller, layout: layout);
+    }
     final section = _sectionOf(controller.page);
     return FlPageSwitcher(
       child: KeyedSubtree(
@@ -287,7 +299,7 @@ class _HostHomeState extends State<HostHome> {
       body: LayoutBuilder(
         builder: (context, constraints) {
           final layout = FlLayout.forWidth(constraints.maxWidth);
-          final extended = constraints.maxWidth >= 1000;
+          final extended = constraints.maxWidth >= 880;
           return Stack(
             children: [
               Positioned.fill(
@@ -334,8 +346,7 @@ class _HostHomeState extends State<HostHome> {
   }
 }
 
-/// Fixed top header shared by all Windows host pages so the pink accent bar
-/// stays pixel-anchored at the exact same spot regardless of tab or scrollbars.
+/// Fixed heading shared by each section.
 class _HostHeaderBar extends StatelessWidget {
   const _HostHeaderBar({
     required this.controller,
@@ -359,77 +370,63 @@ class _HostHeaderBar extends StatelessWidget {
       case _HostSection.connect:
         title = '远程桌面';
         trailing = [
-          if (controller.link != HostLinkState.online)
-            HostLinkChip(state: controller.link)
-          else if (snapshot?.client?.session.phase == ClientSessionPhase.streaming)
-            const FlChip(label: '串流中', icon: Icons.cast_connected_rounded, pink: true),
+          if (snapshot?.client?.session.phase == ClientSessionPhase.streaming)
+            const FlChip(
+                label: '串流中', icon: Icons.cast_connected_rounded, pink: true),
         ];
       case _HostSection.console:
         title = '本机被控';
         trailing = [
           if (snapshot != null) ...[
-            FlChip(
-              label: snapshot.hostName.isEmpty ? '本机' : snapshot.hostName,
-              icon: Icons.computer_rounded,
-            ),
+            Icon(Icons.desktop_windows_outlined,
+                size: 16, color: palette.muted),
             const SizedBox(width: 8),
+            ConstrainedBox(
+              constraints: const BoxConstraints(maxWidth: 155),
+              child: Text(snapshot.hostName.isEmpty ? '本机' : snapshot.hostName,
+                  overflow: TextOverflow.ellipsis,
+                  style: Theme.of(context).textTheme.labelLarge),
+            ),
+            const SizedBox(width: 14),
+            SizedBox(
+                height: 16,
+                child: VerticalDivider(width: 1, color: palette.outline)),
+            const SizedBox(width: 14),
           ],
-          HostLinkChip(state: controller.link),
+          HostLinkChip(
+              state: controller.link == HostLinkState.online && snapshot == null
+                  ? HostLinkState.connecting
+                  : controller.link),
         ];
       case _HostSection.devices:
-        final devices = controller.devices;
         title = '已授权设备';
         trailing = [
-          FlChip(
-            label: '${devices.length} 台设备',
-            icon: Icons.devices_rounded,
-          ),
-          const SizedBox(width: 8),
           Tooltip(
             message: '刷新设备列表',
             child: IconButton(
               key: const ValueKey<String>('refresh-devices'),
-              onPressed: () => unawaited(controller.listDevices()),
+              onPressed: snapshot == null
+                  ? null
+                  : () => unawaited(controller.listDevices()),
               icon: const Icon(Icons.refresh_rounded),
             ),
           ),
         ];
       case _HostSection.settings:
         title = '设置';
-        trailing = [
-          if (snapshot != null)
-            FlChip(
-              label: '当前版本 ${snapshot.hostVersion}',
-              icon: Icons.info_outline_rounded,
-            ),
-        ];
+        trailing = [];
     }
 
     return Padding(
-      padding: EdgeInsets.fromLTRB(pad.left, pad.top, pad.right, 14),
+      padding: EdgeInsets.fromLTRB(pad.left, pad.top, pad.right, 8),
       child: Center(
         child: ConstrainedBox(
           constraints: const BoxConstraints(maxWidth: 1180),
           child: ConstrainedBox(
             constraints: const BoxConstraints(minHeight: 48),
             child: Row(
+              mainAxisAlignment: MainAxisAlignment.spaceBetween,
               children: [
-                Container(
-                  width: 5,
-                  height: 24,
-                  margin: const EdgeInsets.only(right: 10),
-                  decoration: BoxDecoration(
-                    borderRadius: BorderRadius.circular(3),
-                    gradient: LinearGradient(
-                      begin: Alignment.topCenter,
-                      end: Alignment.bottomCenter,
-                      colors: [
-                        palette.pink.withValues(alpha: 0.45),
-                        palette.pink,
-                      ],
-                    ),
-                  ),
-                ),
                 Expanded(
                   child: FlEntrance(
                     key: ValueKey<_HostSection>(section),
@@ -445,13 +442,12 @@ class _HostHeaderBar extends StatelessWidget {
                   ),
                 ),
                 if (trailing.isNotEmpty)
-                  FlEntrance(
-                    key: ValueKey<String>('trailing-${section.name}'),
-                    bouncy: false,
-                    offset: 6,
-                    child: Row(
-                      mainAxisSize: MainAxisSize.min,
-                      children: trailing,
+                  Flexible(
+                    flex: 2,
+                    child: FittedBox(
+                      fit: BoxFit.scaleDown,
+                      child: Row(
+                          mainAxisSize: MainAxisSize.min, children: trailing),
                     ),
                   ),
               ],
@@ -479,7 +475,7 @@ class _HostRail extends StatelessWidget {
     final palette = FlPalette.of(context);
     final activeSection = _sectionOf(controller.page);
     return Container(
-      width: extended ? 236 : 76,
+      width: extended ? 202 : 76,
       decoration: BoxDecoration(
         color: palette.surface,
         border: Border(right: BorderSide(color: palette.outline)),
@@ -488,88 +484,46 @@ class _HostRail extends StatelessWidget {
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
           Padding(
-            padding: EdgeInsets.fromLTRB(
-              extended ? 18 : 16,
-              22,
-              extended ? 16 : 16,
-              20,
-            ),
-            child: Row(
-              children: [
-                const FlBrandMark(size: 34),
-                if (extended) ...[
-                  const SizedBox(width: 10),
-                  Expanded(
-                    child: Column(
-                      mainAxisSize: MainAxisSize.min,
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        Text(
-                          'FlashLink',
-                          style: TextStyle(
-                            fontSize: 17,
-                            fontWeight: FontWeight.w700,
-                            color: palette.ink,
-                          ),
-                        ),
-                        const SizedBox(height: 2),
-                        Text(
-                          '桌面远控中心',
-                          style: TextStyle(
-                            fontSize: 11.5,
-                            color: palette.muted,
-                          ),
-                        ),
-                      ],
-                    ),
-                  ),
-                ],
-              ],
-            ),
+            padding: EdgeInsets.fromLTRB(extended ? 22 : 20, 26, 12, 34),
+            child: Row(children: [
+              const FlBrandMark(size: 34),
+              if (extended) ...[
+                const SizedBox(width: 9),
+                Flexible(
+                    child: FittedBox(
+                  fit: BoxFit.scaleDown,
+                  child: Text('FlashLink',
+                      style: TextStyle(
+                          fontSize: 20,
+                          fontWeight: FontWeight.w700,
+                          color: palette.ink)),
+                )),
+              ]
+            ]),
           ),
-          for (final item in _railItems)
-            Padding(
-              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 3),
-              child: _RailButton(
-                item: item,
-                selected: activeSection == item.section,
-                extended: extended,
-                onTap: () => onSelectSection(item.section),
+          Expanded(
+              child: SingleChildScrollView(
+                  child: Column(children: [
+            for (final item in _railItems)
+              Padding(
+                padding:
+                    const EdgeInsets.symmetric(horizontal: 14, vertical: 3),
+                child: _RailButton(
+                  item: item,
+                  selected: activeSection == item.section,
+                  extended: extended,
+                  onTap: () => onSelectSection(item.section),
+                ),
               ),
+          ]))),
+          if (extended && controller.snapshot != null)
+            Padding(
+              padding: const EdgeInsets.fromLTRB(30, 12, 12, 22),
+              child: Text('v${controller.snapshot!.hostVersion}',
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(fontSize: 12, color: palette.muted)),
             ),
-          const Spacer(),
-          _RailStatus(controller: controller, extended: extended),
-          Padding(
-            padding: EdgeInsets.fromLTRB(
-              extended ? 18 : 0,
-              14,
-              extended ? 18 : 0,
-              18,
-            ),
-            child: extended
-                ? Row(
-                    children: [
-                      Icon(
-                        Icons.lock_outline_rounded,
-                        size: 13,
-                        color: palette.muted,
-                      ),
-                      const SizedBox(width: 5),
-                      Expanded(
-                        child: Text(
-                          '版本 ${controller.snapshot?.hostVersion ?? '—'}',
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                          style: TextStyle(
-                            fontSize: 11.5,
-                            color: palette.muted,
-                          ),
-                        ),
-                      ),
-                    ],
-                  )
-                : const SizedBox(height: 4),
-          ),
         ],
       ),
     );
@@ -624,7 +578,7 @@ class _RailButton extends StatelessWidget {
                       child: Icon(
                         selected ? item.selectedIcon : item.icon,
                         size: 21,
-                        color: selected ? palette.pink : palette.muted,
+                        color: selected ? palette.actionText : palette.muted,
                       ),
                     ),
                     if (extended) ...[
@@ -638,7 +592,8 @@ class _RailButton extends StatelessWidget {
                             fontSize: 14,
                             fontWeight:
                                 selected ? FontWeight.w700 : FontWeight.w500,
-                            color: selected ? palette.ink : palette.muted,
+                            color:
+                                selected ? palette.actionText : palette.muted,
                           ),
                         ),
                       ),
@@ -649,166 +604,6 @@ class _RailButton extends StatelessWidget {
             ),
           ),
         ),
-      ),
-    );
-  }
-}
-
-class _RailStatus extends StatelessWidget {
-  const _RailStatus({required this.controller, required this.extended});
-
-  final HostUiController controller;
-  final bool extended;
-
-  @override
-  Widget build(BuildContext context) {
-    final palette = FlPalette.of(context);
-    final snapshot = controller.snapshot;
-    final (label, color) = snapshot == null
-        ? controller.link == HostLinkState.connecting
-            ? ('正在连接', palette.blue)
-            : ('未连接', palette.offline)
-        : !snapshot.hostEnabled
-            ? ('仅控制端', palette.offline)
-            : (
-                engineLabel(snapshot.engine.state),
-                snapshot.engine.state == EngineState.online
-                    ? palette.online
-                    : engineColor(snapshot.engine.state, palette),
-              );
-    final pair = snapshot?.wanPair;
-    final online = snapshot != null &&
-        snapshot.hostEnabled &&
-        snapshot.engine.state == EngineState.online;
-
-    return Tooltip(
-      message: '本机被控状态：$label',
-      child: Container(
-        margin: EdgeInsets.symmetric(horizontal: extended ? 14 : 12),
-        padding: EdgeInsets.symmetric(
-          horizontal: extended ? 12 : 0,
-          vertical: 10,
-        ),
-        decoration: BoxDecoration(
-          color: palette.paper,
-          borderRadius: BorderRadius.circular(FlRadius.sm),
-          border: Border.all(
-            color: pair != null
-                ? palette.pink.withValues(alpha: .45)
-                : palette.outline,
-          ),
-        ),
-        child: extended
-            ? Column(
-                mainAxisSize: MainAxisSize.min,
-                crossAxisAlignment: CrossAxisAlignment.stretch,
-                children: [
-                  Row(
-                    children: [
-                      AnimatedContainer(
-                        duration: FlMotion.of(context, FlMotion.medium),
-                        width: 8,
-                        height: 8,
-                        decoration:
-                            BoxDecoration(shape: BoxShape.circle, color: color),
-                      ),
-                      const SizedBox(width: 8),
-                      Expanded(
-                        child: Text(
-                          '本机 · $label',
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                          style: TextStyle(
-                            fontSize: 12,
-                            fontWeight: FontWeight.w600,
-                            color: palette.ink,
-                          ),
-                        ),
-                      ),
-                    ],
-                  ),
-                  if (pair != null && pair.code.isEmpty) ...[
-                    const SizedBox(height: 6),
-                    Text(pair.status, style: TextStyle(fontSize: 12, color: palette.muted)),
-                    TextButton(
-                      onPressed: () => unawaited(controller.cancelWanPairCode()),
-                      child: const Text('取消配对'),
-                    ),
-                  ] else if (pair != null) ...[
-                    const SizedBox(height: 8),
-                    InkWell(
-                      borderRadius: BorderRadius.circular(8),
-                      onTap: () async {
-                        await Clipboard.setData(ClipboardData(text: pair.code));
-                        if (!context.mounted) return;
-                        ScaffoldMessenger.of(context)
-                          ..hideCurrentSnackBar()
-                          ..showSnackBar(
-                            const SnackBar(content: Text('已复制跨网配对码')),
-                          );
-                      },
-                      child: Container(
-                        padding: const EdgeInsets.symmetric(
-                            horizontal: 8, vertical: 6),
-                        decoration: BoxDecoration(
-                          color: palette.pinkSoft,
-                          borderRadius: BorderRadius.circular(8),
-                        ),
-                        child: Row(
-                          children: [
-                            Expanded(
-                              child: Text(
-                                pair.code,
-                                style: TextStyle(
-                                  fontFamily: FlTheme.monoFontFamily,
-                                  fontFamilyFallback:
-                                      FlTheme.monoFontFamilyFallback,
-                                  fontSize: 12.5,
-                                  fontWeight: FontWeight.w700,
-                                  letterSpacing: 0.8,
-                                  color: palette.ink,
-                                ),
-                              ),
-                            ),
-                            Icon(Icons.copy_rounded,
-                                size: 14, color: palette.pink),
-                          ],
-                        ),
-                      ),
-                    ),
-                  ] else if (online) ...[
-                    const SizedBox(height: 8),
-                    SizedBox(
-                      height: 30,
-                      child: OutlinedButton.icon(
-                        style: OutlinedButton.styleFrom(
-                          padding: const EdgeInsets.symmetric(horizontal: 10),
-                          textStyle: Theme.of(context).textTheme.labelMedium?.copyWith(
-                            fontSize: 12,
-                            fontWeight: FontWeight.w600,
-                          ),
-                        ),
-                        onPressed: () =>
-                            unawaited(controller.generateWanPairCode()),
-                        icon: const Icon(Icons.key_rounded, size: 14),
-                        label: const Text('生成跨网配对码'),
-                      ),
-                    ),
-                  ],
-                ],
-              )
-            : Row(
-                mainAxisAlignment: MainAxisAlignment.center,
-                children: [
-                  AnimatedContainer(
-                    duration: FlMotion.of(context, FlMotion.medium),
-                    width: 8,
-                    height: 8,
-                    decoration:
-                        BoxDecoration(shape: BoxShape.circle, color: color),
-                  ),
-                ],
-              ),
       ),
     );
   }
@@ -948,7 +743,8 @@ class ConsentOverlay extends StatelessWidget {
                               subtitle: '来自新的远程控制设备',
                             ),
                             Padding(
-                              padding: const EdgeInsets.fromLTRB(22, 18, 22, 20),
+                              padding:
+                                  const EdgeInsets.fromLTRB(22, 18, 22, 20),
                               child: Column(
                                 crossAxisAlignment: CrossAxisAlignment.stretch,
                                 children: [
@@ -1183,8 +979,8 @@ class OfferOverlay extends StatelessWidget {
                                     padding: const EdgeInsets.all(14),
                                     decoration: BoxDecoration(
                                       color: palette.paper,
-                                      borderRadius: BorderRadius.circular(
-                                          FlRadius.sm),
+                                      borderRadius:
+                                          BorderRadius.circular(FlRadius.sm),
                                       border:
                                           Border.all(color: palette.outline),
                                     ),

@@ -230,6 +230,7 @@ impl State {
             "正在检查端口与本机身份。",
         );
         self.engine_process = None;
+        self.address = None;
         self.port = None;
         self.consent = None;
         self.privacy = busy_privacy("正在准备内置防窥功能。");
@@ -244,16 +245,17 @@ impl State {
             engine_info(
                 EngineState::Stopped,
                 "串流引擎已停止",
-                "点击“重新启动”后，其他设备即可再次发现并连接这台电脑。",
+                "点击“启动引擎”后，其他设备即可再次发现并连接这台电脑。",
             )
         } else {
             engine_info(
                 EngineState::Stopped,
                 "已关闭本机被控模式",
-                "当前仅作为控制端使用，未运行本机 Sunshine 引擎。开启「允许其他设备连接本机」后可恢复被控。",
+                "仍可通过「远程桌面」连接其他电脑。",
             )
         };
         self.engine_process = None;
+        self.address = None;
         self.port = None;
         self.consent = None;
         self.privacy = busy_privacy("串流引擎已停止，防窥模式不可用。");
@@ -273,7 +275,12 @@ impl State {
         let mut out = Vec::new();
         match event {
             Event::Wan(status) => self.wan = Some(*status),
-            Event::WanPair(pair) => self.wan_pair = pair.clone(),
+            Event::WanPair(pair) => {
+                if !self.is_online() {
+                    return out;
+                }
+                self.wan_pair = pair.clone();
+            }
             Event::UpdateIdle(_) | Event::StoppedForUpdate => return out,
             Event::Paused(desktop) => {
                 let (title, details, note) = match desktop {
@@ -296,6 +303,9 @@ impl State {
                 };
                 self.engine = engine_info(EngineState::Paused, title, details);
                 self.wan = None;
+                self.address = None;
+                self.port = None;
+                self.wan_pair = None;
                 self.engine_process = None;
                 self.consent = None;
                 self.privacy = busy_privacy(note);
@@ -356,7 +366,36 @@ impl State {
                 code: "devices".into(),
                 message: error.clone(),
             }),
-            Event::Status(text) => self.engine.title = text.clone(),
+            Event::Status(text) => {
+                if self.is_online() {
+                    // Pairing and audio messages must not replace the live status.
+                    self.engine.details.clone_from(text);
+                } else {
+                    self.engine.title.clone_from(text);
+                }
+            }
+            Event::ActiveStreams(count) => {
+                if !self.is_online() {
+                    return out;
+                }
+                self.engine = match count {
+                    Some(0) => engine_info(
+                        EngineState::Online,
+                        "等待设备连接",
+                        "首次连接时，请核对两端的确认码。",
+                    ),
+                    Some(n) => engine_info(
+                        EngineState::Online,
+                        &format!("正在串流 · {n} 个会话"),
+                        "已授权的设备正在查看本机桌面。",
+                    ),
+                    None => engine_info(
+                        EngineState::Online,
+                        "本机被控已开启",
+                        "暂时无法确认串流状态，正在重新检查。",
+                    ),
+                };
+            }
             Event::Online {
                 base,
                 exe,
@@ -366,10 +405,10 @@ impl State {
             } => {
                 self.engine = engine_info(
                     EngineState::Online,
-                    "已就绪，等待设备连接",
-                    "首次连接时，请核对两端的确认码，确认一致后再允许连接。",
+                    "本机被控已开启",
+                    "正在检查串流状态。",
                 );
-                self.address = Some(address.clone());
+                self.address = address.parse::<std::net::IpAddr>().is_ok().then(|| address.clone());
                 self.port = Some(*base);
                 self.engine_process = Some(EngineProcess {
                     exe: exe.clone(),
@@ -394,6 +433,8 @@ impl State {
             Event::Dismiss => self.consent = None,
             Event::Failed(text) => {
                 self.wan = None;
+                self.wan_pair = None;
+                self.address = None;
                 self.engine = engine_info(EngineState::Failed, "主机未就绪", text);
                 self.engine_process = None;
                 self.port = None;
@@ -2010,6 +2051,37 @@ mod tests {
         assert!(state.is_online());
         let target = state.engine_target();
         assert_eq!(target, Some((PathBuf::from("sunshine.exe"), 47989)));
+    }
+
+    #[test]
+    fn stream_state_tracks_live_media_and_forgets_ephemeral_data_on_loss() {
+        for loss in [Event::Paused(Desktop::Locked), Event::Failed("down".into())] {
+            let mut state = State::new("PC".into());
+            state.apply(&online());
+            state.apply(&Event::ActiveStreams(Some(0)));
+            assert_eq!(state.snapshot().engine.title, "等待设备连接");
+            state.apply(&Event::ActiveStreams(Some(2)));
+            state.apply(&Event::Status("设备已配对".into()));
+            assert_eq!(state.snapshot().engine.title, "正在串流 · 2 个会话");
+            assert_eq!(state.snapshot().engine.details, "设备已配对");
+            state.apply(&Event::ActiveStreams(None));
+            assert_eq!(state.snapshot().engine.title, "本机被控已开启");
+            let code = Event::WanPair(Some(crate::wan::WanPairInfo {
+                code: "ABCD-EFGH".into(),
+                status: "等待".into(),
+                expires_in_secs: 60,
+            }));
+            state.apply(&code);
+            assert!(state.snapshot().wan_pair.is_some());
+            state.apply(&loss);
+            state.apply(&code);
+            state.apply(&Event::ActiveStreams(Some(1)));
+            let snapshot = state.snapshot();
+            assert!(!state.is_online());
+            assert!(snapshot.wan_pair.is_none());
+            assert!(snapshot.address.is_none());
+            assert!(snapshot.port.is_none());
+        }
     }
 
     #[test]
