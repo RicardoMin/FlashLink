@@ -4,6 +4,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
 import 'connection.dart';
+import 'connection_dialog.dart';
 import 'design.dart';
 import 'device_cover.dart';
 import 'player.dart';
@@ -129,60 +130,26 @@ class _HomeState extends State<_Home> with WidgetsBindingObserver {
   }
 
   Future<void> _connectByPairCode() async {
-    var code = '';
-    final result = await showDialog<String>(
+    final result = await showDialog<ConnectionInput>(
       context: context,
-      builder: (context) => AlertDialog(
-        title: const Text('通过配对码跨网连接'),
-        content: Column(
-          mainAxisSize: MainAxisSize.min,
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            const Text('输入被控电脑显示的 8 位一次性跨网配对码（例如 ABCD-EFGH）。配对成功后手机将记住这台电脑。'),
-            const SizedBox(height: 12),
-            TextField(
-              autofocus: true,
-              textCapitalization: TextCapitalization.characters,
-              decoration: const InputDecoration(
-                labelText: '8 位跨网配对码',
-                hintText: 'ABCD-EFGH',
-              ),
-              onChanged: (value) => code = value.trim(),
-              onSubmitted: (value) => Navigator.pop(context, value.trim()),
-            ),
-          ],
-        ),
-        actions: [
-          TextButton(onPressed: () => Navigator.pop(context), child: const Text('取消')),
-          TextButton(onPressed: () => Navigator.pop(context, code), child: const Text('连接')),
-        ],
+      builder: (_) => ConnectionDialog.pairing(
+        inspectSignal: controller.inspectPairSignal,
       ),
     );
-    if (result != null && result.isNotEmpty && mounted) {
-      await _showResult(controller.connectPairCode(result));
+    if (result != null && mounted) {
+      await _showResult(controller.connectPairCode(result.value,
+          signalProfile: result.signalProfile));
     }
   }
 
   Future<void> _connectByAddress() async {
-    var address = '';
-    final result = await showDialog<String>(
+    final result = await showDialog<ConnectionInput>(
       context: context,
-      builder: (context) => AlertDialog(
-        title: const Text('输入电脑 IP'),
-        content: TextField(
-          autofocus: true,
-          keyboardType: const TextInputType.numberWithOptions(decimal: true),
-          decoration: const InputDecoration(labelText: '电脑的局域网 IPv4 地址'),
-          onChanged: (value) => address = value.trim(),
-          onSubmitted: (value) => Navigator.pop(context, value.trim()),
-        ),
-        actions: [
-          TextButton(onPressed: () => Navigator.pop(context), child: const Text('取消')),
-          TextButton(onPressed: () => Navigator.pop(context, address), child: const Text('连接')),
-        ],
-      ),
+      builder: (_) => const ConnectionDialog.address(),
     );
-    if (result != null && mounted) await _showResult(controller.connectAddress(result));
+    if (result != null && mounted) {
+      await _showResult(controller.connectAddress(result.value));
+    }
   }
 
   Widget _detail(NearbyDevice device) {
@@ -921,7 +888,7 @@ class _Help extends StatelessWidget {
     (
       Icons.vpn_key_outlined,
       '从外网首次连接',
-      '在电脑上点“生成配对码”。手机和电脑选择同一台信令服务器，在“我的设备”点“使用跨网配对码”，输入电脑显示的 8 位一次性配对码。过期后请重新生成，已授权的电脑可直接从设备卡片重试。'
+      '在电脑上点“生成配对码”。在“我的设备”点“使用跨网配对码”，2 分钟内输入电脑显示的 8 位一次性配对码。两端默认使用官方信令。若电脑使用自建信令，点“使用自建信令”导入同一份 client.json。过期后请重新生成，已授权的电脑可直接从设备卡片重试。'
     ),
     (
       Icons.verified_user_outlined,

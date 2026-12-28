@@ -63,8 +63,8 @@ if(WIN32 OR APPLE)
     FetchContent_Declare(libplum
         GIT_REPOSITORY https://github.com/paullouisageneau/libplum.git
         GIT_TAG e4be508aad4297b190498c7e26552e0f495a9aa1 # 0.6.0
-        PATCH_COMMAND ${GIT_EXECUTABLE} apply --ignore-space-change
-                      ${CMAKE_CURRENT_SOURCE_DIR}/libplum-session-leases.patch)
+        PATCH_COMMAND "${CMAKE_COMMAND}" "-DGIT_EXECUTABLE=${GIT_EXECUTABLE}"
+                      -P "${CMAKE_CURRENT_SOURCE_DIR}/patch-libplum.cmake")
     FetchContent_MakeAvailable(libplum)
     # libjuice and libplum use the same names for private C helpers. Both are
     # statically linked into one executable; keep their implementations distinct.

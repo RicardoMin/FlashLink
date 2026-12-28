@@ -36,6 +36,10 @@ final class FlashLinkSignalStore {
 
     static synchronized FlashLinkSignalProfile active(Context context, String id) throws IOException, GeneralSecurityException {
         if (custom(context, id)) return parse(saved(context, id));
+        return official(context);
+    }
+
+    private static FlashLinkSignalProfile official(Context context) throws IOException, GeneralSecurityException {
         try (InputStream in = context.getAssets().open("wan-service.json")) {
             ByteArrayOutputStream bytes = new ByteArrayOutputStream();
             byte[] buf = new byte[2048];
@@ -47,8 +51,48 @@ final class FlashLinkSignalStore {
         }
     }
 
+    // The Rust player seat admits a single request. Keep its server choice in
+    // memory until the matching Activity redeems the code, never under a
+    // placeholder device ID or in an Intent that Android might restore.
+    private static Pairing pending;
+
+    static final class Pairing {
+        private final long request;
+        private final String json;
+        final FlashLinkSignalProfile profile;
+
+        private Pairing(long request, String json, FlashLinkSignalProfile profile) {
+            this.request = request;
+            this.json = json;
+            this.profile = profile;
+        }
+
+        void saveFor(Context context, String hostId) {
+            if (!hostId.matches("[0-9a-f]{64}")) throw new IllegalArgumentException("Invalid host identity");
+            if (json != null) {
+                save(context, hostId, json, true);
+            } else if (custom(context, hostId)) {
+                // Selecting official for a restored device keeps its saved profile.
+                save(context, hostId, saved(context, hostId), false);
+            }
+        }
+    }
+
+    static synchronized void stagePairing(Context context, long request, String json)
+            throws IOException, GeneralSecurityException {
+        pending = null;
+        pending = new Pairing(request, json, json == null ? official(context) : parse(json));
+    }
+
+    static synchronized Pairing takePairing(long request) {
+        if (pending == null || pending.request != request) return null;
+        Pairing choice = pending;
+        pending = null;
+        return choice;
+    }
+
     static FlashLinkSignalProfile parse(String json) throws IOException, GeneralSecurityException {
-        if (json.isEmpty() || json.length() > MAX || json.getBytes(StandardCharsets.UTF_8).length > MAX)
+        if (json == null || json.isEmpty() || json.length() > MAX || json.getBytes(StandardCharsets.UTF_8).length > MAX)
             throw new IllegalArgumentException("请粘贴部署时生成的公开信令配置。");
         Map<String, String> values = new HashMap<>();
         try (JsonReader r = new JsonReader(new StringReader(json))) {

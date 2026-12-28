@@ -55,8 +55,8 @@ jobs:
             "platforms;android-36" "build-tools;35.0.0" "build-tools;36.0.0" \
             "ndk;28.2.13676358" "cmake;3.22.1"
           flutter config --jdk-dir "$JAVA_HOME"
-      - name: Build and verify the arm64 APK
-        run: python3 apps/android/build.py --output build/ci-android
+      - name: Build and verify the arm64 APK and run full release lint
+        run: python3 apps/android/build.py --output build/ci-android --lint
       - name: Check that packaging left the engine and Android sources clean
         run: |
           changes=$(git status --porcelain --untracked-files=all -- apps/android engines/android-player engines/client-core)

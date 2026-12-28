@@ -128,6 +128,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         |s| {
             if s.registration == wan::Registration::Registered {
                 println!("registered");
+            } else if s.registration == wan::Registration::CoordinatorUnsupported {
+                println!("coordinator_unsupported");
             } else if s.registration == wan::Registration::ComponentUnavailable {
                 println!("unavailable");
             } else {

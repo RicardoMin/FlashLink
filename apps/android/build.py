@@ -266,7 +266,8 @@ def sign_release(apk, config, destination, official):
         signed.replace(destination)
 
 
-def build(output, signing_config=None, official=False, abi="arm64-v8a", wan_config=DEFAULT_WAN_CONFIG):
+def build(output, signing_config=None, official=False, abi="arm64-v8a", wan_config=DEFAULT_WAN_CONFIG,
+          lint=False):
     variant = "release" if signing_config else "debug"
     work = prepare(output, abi, variant, wan_config)
     rust_target, flutter_target, suffix_arch = ANDROID_TARGETS[abi]
@@ -310,8 +311,11 @@ def build(output, signing_config=None, official=False, abi="arm64-v8a", wan_conf
     artifact, aar = flutter_artifact(repo)
     gradle = PLAYER / ("gradlew.bat" if os.name == "nt" else "gradlew")
     product = json.loads((ROOT / "release/versions.json").read_text(encoding="utf-8"))["android"]
+    tasks = [f":app:assembleNonRoot{variant.title()}"]
+    if lint or signing_config:
+        tasks.append(":app:lintNonRootRelease")
     run([gradle, "--project-cache-dir", work / "gradle-cache", f"-PflashlinkWork={work.as_posix()}",
-         f":app:assembleNonRoot{variant.title()}", f"-PflashlinkNdkVersion={version}",
+         *tasks, f"-PflashlinkNdkVersion={version}",
          f"-PflashlinkVersionName={product['version']}", f"-PflashlinkVersionCode={product['build']}", f"-PflashlinkAbi={abi}",
          f"-PflashlinkJavaSrc={ANDROID / 'src/main/java'}", f"-PflashlinkClientCore={CLIENT_CORE.as_posix()}",
          f"-PflashlinkFlutterArtifact={artifact}", f"-PflashlinkFlutterRepo={repo}"], PLAYER)
@@ -352,6 +356,8 @@ def main():
                          help="Sign a verification APK supplied by a developer portal with the official release key.")
     parser.add_argument("--prepare-only", action="store_true",
                         help="Verify player dependencies and stage assets without compiling.")
+    parser.add_argument("--lint", action="store_true",
+                        help="Run full release lint alongside a debug build (always on for release APKs).")
     parser.add_argument("--abi", choices=tuple(ANDROID_TARGETS), default="arm64-v8a",
                         help="Build for a phone (default) or an x86_64 development emulator.")
     parser.add_argument("--output", type=Path,
@@ -365,6 +371,8 @@ def main():
     if args.release and args.abi != "arm64-v8a":
         parser.error("Distributed APKs use arm64-v8a.")
     signing_config = None
+    if args.lint and (args.prepare_only or args.sign_verification_apk):
+        parser.error("--lint requires an APK build.")
     if args.sign_verification_apk and (args.prepare_only or args.output):
         parser.error("--sign-verification-apk writes a signed copy alongside the template; use it on its own.")
     if args.sign_verification_apk or (args.release and not args.prepare_only):
@@ -389,7 +397,7 @@ def main():
         print(f"Prepared Android player inputs in {work}")
     else:
         official = args.release and args.output is None
-        apk = build(output, signing_config, official, args.abi, wan_config)
+        apk = build(output, signing_config, official, args.abi, wan_config, lint=args.lint)
         if official:
             copy_apk(apk, ROOT / "install/FlashLink-Android-arm64.apk")
 

@@ -221,7 +221,11 @@ class _GeneralSettingsTab extends StatelessWidget {
               const SizedBox(height: FlSpace.lg),
             ],
             if (snapshot.wan case final wan?) ...[
-              _WanSettingsCard(info: wan, port: snapshot.port),
+              _WanSettingsCard(
+                info: wan,
+                port: snapshot.port,
+                signaling: snapshot.signaling,
+              ),
               const SizedBox(height: FlSpace.lg),
             ],
             FlEntrance(
@@ -426,17 +430,29 @@ class _GamepadCard extends StatelessWidget {
 }
 
 class _WanSettingsCard extends StatelessWidget {
-  const _WanSettingsCard({required this.info, required this.port});
+  const _WanSettingsCard({
+    required this.info,
+    required this.port,
+    required this.signaling,
+  });
   final WanInfo info;
   final int? port;
+  final SignalSettings? signaling;
 
   @override
   Widget build(BuildContext context) {
+    final server = switch (signaling?.source) {
+      'personal' => '自建信令服务器（${signaling!.url}）',
+      'default' => '官方信令服务器',
+      _ => '当前信令服务器',
+    };
     final registration = switch (info.registration) {
       'needs_pairing' => '尚未配对设备。可在「本机被控」生成跨网配对码，也可在局域网内配对。',
       'registering' => '正在向信令服务器登记…',
       'registered' => '已登记。已配对的设备可以尝试跨网连接本机。',
-      'coordinator_unavailable' => '暂时无法联系信令服务器，正在重试。仍可尝试局域网连接。',
+      'coordinator_unavailable' => '暂时无法联系$server，正在重试。仍可尝试局域网连接。',
+      'coordinator_unsupported' =>
+        '$server未提供所需的 QUIC 传输，正在自动重试。可在「信令服务器」中切换，两端需使用同一服务。同一局域网内仍可连接。',
       'pairing_data_unavailable' => '暂时无法读取授权设备，正在重试。',
       'component_unavailable' => '无法启动跨网组件。请检查运行日志，或重新安装完整的 Windows 版本。',
       _ => '正在获取登记状态…',

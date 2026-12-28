@@ -18,6 +18,8 @@ import sys
 import tempfile
 import time
 
+import check_signal
+
 
 HERE = Path(__file__).resolve().parent
 CONFIG = Path("/etc/flashlink-personal-signal")
@@ -130,22 +132,12 @@ def publish(path, content, mode):
         tmp.unlink(missing_ok=True)
 
 
-def verify_services(host, port, loopback, local_stun_port):
-    # Test the pinned certificate and the real handler without requiring NAT loopback.
-    context = ssl.create_default_context(cafile=str(CONFIG / "server.pem"))
-    expected = ssl.PEM_cert_to_DER_cert((CONFIG / "server.pem").read_text(encoding="ascii"))
+def verify_services(loopback, local_stun_port):
+    public = json.loads((CONFIG / "client.json").read_text(encoding="utf-8"))
     deadline = time.monotonic() + 8
     while True:
         try:
-            with socket.create_connection((loopback, port), timeout=1) as conn:
-                with context.wrap_socket(conn, server_hostname=host) as tls:
-                    if tls.getpeercert(binary_form=True) != expected:
-                        raise ValueError("The HTTPS service presented a different pinned certificate.")
-                    tls.sendall(b"GET /v2/exchange HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
-                    with http.client.HTTPResponse(tls) as response:
-                        response.begin()
-                        if response.status != 405:
-                            raise ValueError("Unexpected signaling service on the HTTPS port.")
+            check_signal.verify(public, loopback=loopback, timeout=1)
             if local_stun_port:
                 family = socket.AF_INET6 if ":" in loopback else socket.AF_INET
                 with socket.socket(family, socket.SOCK_DGRAM) as udp:
@@ -201,7 +193,7 @@ def install(host, https_port, stun, local_stun_port):
         subprocess.run(["systemctl", "daemon-reload"], check=True)
         subprocess.run(["systemctl", "enable", *services], check=True)
         subprocess.run(["systemctl", "restart", *services], check=True)
-        verify_services(host, https_port, "::1" if ":" in host else "127.0.0.1", local_stun_port)
+        verify_services("::1" if ":" in host else "127.0.0.1", local_stun_port)
         subprocess.run(["systemctl", "is-active", *services], check=True)
 
 
@@ -230,5 +222,5 @@ def main():
 if __name__ == "__main__":
     try:
         main()
-    except (OSError, ValueError, subprocess.CalledProcessError) as e:
+    except (OSError, http.client.HTTPException, ValueError, subprocess.CalledProcessError) as e:
         sys.exit(str(e))

@@ -149,7 +149,7 @@ def trial(args, case, folder, media=None):
             if not any("win_probe rejected" in line for line in lines) or client.wait(timeout=12):
                 raise AssertionError("client did not report missing QUIC support")
             host, events = rooms.enter_context(process(host_cmd))
-            if next(events) != "listening" or next(events) != "unavailable":
+            if next(events) != "listening" or next(events) != "coordinator_unsupported":
                 raise AssertionError("a legacy-only coordinator has no common carrier")
             for _ in range(20):
                 lookup = peer.signed("locate", "", secrets.token_hex(16))

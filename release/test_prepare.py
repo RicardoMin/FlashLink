@@ -31,6 +31,19 @@ class ReleaseTests(unittest.TestCase):
         self.first = prepare.assemble("v0.4.0", self.versions, None,
                                       {"windows": self.notes, "android": self.notes}, self.source, self.staging)
 
+    def test_unready_signal_prevents_staging_or_signing(self):
+        args = ["prepare.py", "--tag", "v1.4.0", "--windows-notes", str(self.notes)]
+        with patch("sys.argv", args), patch.dict("os.environ", FLASHLINK_UPDATE_SIGNING_KEY="unused"), \
+                patch("subprocess.run", side_effect=subprocess.CalledProcessError(1, "check")) as check, \
+                patch.object(prepare, "sign") as sign, patch.object(prepare, "urlopen") as fetch:
+            with self.assertRaises(subprocess.CalledProcessError):
+                prepare.main()
+            self.assertEqual(check.call_args.args[0][1:], [
+                prepare.ROOT / "tools/wan-probe/server/check_signal.py", prepare.HERE / "wan-service.json"])
+            self.assertTrue(check.call_args.kwargs["check"])
+            fetch.assert_not_called()
+            sign.assert_not_called()
+
     def test_android_only_preserves_windows(self):
         self.versions["android"] = {"version": "0.4.1", "build": 321}
         next_dir = self.root / "next"

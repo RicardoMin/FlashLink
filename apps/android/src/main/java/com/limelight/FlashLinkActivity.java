@@ -10,9 +10,11 @@ import io.flutter.embedding.android.FlutterActivity;
 import io.flutter.embedding.engine.FlutterEngine;
 import io.flutter.plugin.common.MethodChannel;
 
+import java.io.IOException;
 import java.lang.ref.WeakReference;
 import java.net.URI;
 import java.net.URISyntaxException;
+import java.security.GeneralSecurityException;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.Map;
@@ -214,6 +216,15 @@ public final class FlashLinkActivity extends FlutterActivity {
                 }
                 return;
             }
+            if (call.method.equals("inspectPairSignal")) {
+                String json = call.argument("signalProfile");
+                try {
+                    result.success(FlashLinkSignalStore.parse(json).origin.getAuthority());
+                } catch (IOException | GeneralSecurityException | IllegalArgumentException | IllegalStateException invalid) {
+                    result.error("invalid_signal", "请核对公开配置的 HTTPS 地址、STUN 地址和证书指纹。", null);
+                }
+                return;
+            }
             if (call.method.equals("launchPairCode")) {
                 if (attemptId != 0) {
                     result.error("busy", "A Moonlight session is already open.", null);
@@ -226,16 +237,19 @@ public final class FlashLinkActivity extends FlutterActivity {
                             || !FlashLinkSession.stagePairCode(attempt.longValue(), pairCode)) {
                         throw new IllegalArgumentException("配对码格式无效，请输入电脑端显示的 8 位配对码。");
                     }
+                    FlashLinkSignalStore.stagePairing(this, attempt.longValue(), call.argument("signalProfile"));
                     Intent intent = new Intent(this, FlashLinkSessionActivity.class);
                     intent.putExtra(PAIR_CODE_MODE, true);
                     pendingLaunch = result;
                     attemptId = attempt.longValue();
                     putRequest(intent, attemptId);
                     startActivityForResult(intent, PLAYER_REQUEST);
-                } catch (IllegalArgumentException | ActivityNotFoundException e) {
+                } catch (IOException | GeneralSecurityException | IllegalArgumentException |
+                         IllegalStateException | ActivityNotFoundException | SecurityException e) {
+                    if (attempt != null) FlashLinkSignalStore.takePairing(attempt.longValue());
                     pendingLaunch = null;
                     attemptId = 0;
-                    result.error("launch_failed", e.getMessage(), null);
+                    result.error("launch_failed", "无法开始跨网配对，请检查配对码和信令配置。", null);
                     return;
                 }
                 launcher = new WeakReference<>(this);
@@ -316,6 +330,7 @@ public final class FlashLinkActivity extends FlutterActivity {
             return;
         }
         long returnedAttempt = attemptId;
+        FlashLinkSignalStore.takePairing(returnedAttempt);
         MethodChannel.Result result = pendingLaunch;
         if (launcher.get() == this) launcher.clear();
         attemptId = 0;

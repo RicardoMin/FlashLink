@@ -2,7 +2,7 @@
 
 Windows 和 Android 控制端通过 QUIC 隧道跨网串流。协调端交换签名消息，STUN 帮助双方发现地址。官方服务器不承载媒体。只有启用自己的 TURN/UDP 后，客户端才会尝试经该服务转发加密的串流。
 
-建议先升级自建协调端，再升级两端。旧版服务若支持对应的 QUIC 信令仍可用于已配对连接。一次性跨网配对码另需 `pair-quic-v1`，Android 7.1 声道另需 `paired-quic-audio-v1`。只有旧桥的设备请先升级或使用局域网。已有的个人中继配置可以保留。
+请在自建协调端和所有设备上使用最新版本。一次性跨网配对码需要 `pair-quic-v1`，Android 7.1 声道需要 `paired-quic-audio-v1`。更新协调端时保留原来的证书、密钥和服务地址。
 
 ## Windows 电脑之间的跨网连接
 
@@ -56,7 +56,9 @@ Windows 和 Android 控制端通过 QUIC 隧道跨网串流。协调端交换签
      sudo python3 install-signal.py signal.example.org --external-stun stun:turn.example.org:3478
      ```
 
-4. 执行 `sudo cat /etc/flashlink-personal-signal/client.json`。通过可信渠道将这段 JSON 导入 Windows 主机的信令设置和 Android 对应电脑的高级连接设置。两端需要使用同一配置才能通过它找到彼此。保存后仍从原来的已配对设备卡发起连接。需要使用个人 TURN 转发画面时，在手机单独配置中继凭据，并勾选「启用个人中继」。
+4. 执行 `sudo cat /etc/flashlink-personal-signal/client.json`。通过可信渠道把这段公开配置导入 Windows 主机的信令设置。安卓首次配对时选择「使用跨网配对码 → 使用自建信令」，粘贴同一份配置，点「导入」并核对地址。已配对的安卓设备可在对应电脑的高级连接设置中切换信令。个人 TURN 的中继凭据需要另行配置。
+
+安装器会在本机检查证书、信令接口和 QUIC 能力。建议从外网再运行一次 `python3 check_signal.py client.json`，将最后一个参数换成公开配置的实际路径。此命令只读取服务能力，不创建配对或授权。若报告缺少能力，请更新正在运行的 `wan-coordinator` 并重启对应服务。还需确认外网能访问 STUN 的 UDP 端口。
 
 安装器生成与域名或 IP 匹配的三年期 TLS 证书，配置文件包含服务地址、公开证书及其指纹。私钥 `server.key` 留在 VPS。协调器和独立 STUN 服务使用 systemd 动态用户运行并开机自启。相同参数重复安装可更新程序并重启服务，保留原有证书。可在 VPS 上查看 `systemctl status flashlink-personal-signal`，使用独立 STUN 时也可查看 `systemctl status flashlink-personal-stun`。本机验收后，再用移动网络从原设备卡连接，检查云防火墙及实际可达性。
 

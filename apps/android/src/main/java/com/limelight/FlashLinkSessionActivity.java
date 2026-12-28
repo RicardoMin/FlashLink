@@ -861,18 +861,16 @@ public final class FlashLinkSessionActivity extends Activity {
                 if (oneTimeCode == null) {
                     throw new UserVisibleError("此配对码已使用或已失效，请返回设备列表重新输入新的跨网配对码。");
                 }
-                FlashLinkSignalProfile pairSignal;
-                try {
-                    pairSignal = FlashLinkSignalStore.active(this, "");
-                } catch (Exception invalid) {
-                    throw new UserVisibleError("无法读取跨网信令配置，请检查应用安装后重试。");
+                FlashLinkSignalStore.Pairing selection = FlashLinkSignalStore.takePairing(requestId);
+                if (selection == null) {
+                    throw new UserVisibleError("本次信令选择已失效，请返回设备列表重新选择服务器并输入配对码。");
                 }
                 stage = "使用配对码查找电脑";
                 setStage(id, stage);
                 FlashLinkWanRoute pairingRoute = newPairingRoute(identity);
                 attempt = pairingRoute;
                 FlashLinkWanRoute.LocatedPair located = pairingRoute.openPairing(
-                        oneTimeCode, pairSignal, message -> setProgressDetail(id, message));
+                        oneTimeCode, selection.profile, message -> setProgressDetail(id, message));
                 oneTimeCode = null;
                 digest = located.hostId;
                 resolvedHostId = digest;
@@ -946,7 +944,6 @@ public final class FlashLinkSessionActivity extends Activity {
                     if (!database.updateComputer(probed)) {
                         throw new UserVisibleError("无法保存配对凭证，请检查设备存储。");
                     }
-                    FlashLinkSession.commitPairing(requestId, id, digest, displayName);
                     saved = probed;
                 } else {
                     if (!beginAuthorization(id)) {
@@ -1000,9 +997,12 @@ public final class FlashLinkSessionActivity extends Activity {
                     if (!database.updateComputer(verified)) {
                         throw new UserVisibleError("无法保存配对凭证，请检查设备存储。");
                     }
-                    FlashLinkSession.commitPairing(requestId, id, digest, displayName);
                     saved = verified;
                 }
+                // Both paths have authenticated the host and saved its certificate.
+                // A cancelled or superseded attempt cannot change another device's settings.
+                if (stopped || !FlashLinkSession.commitPairing(requestId, id, digest, displayName)) return;
+                selection.saveFor(this, digest);
                 // Tear down the code-scoped transport before starting a fresh paired session.
                 closeWan();
                 attempt = null;

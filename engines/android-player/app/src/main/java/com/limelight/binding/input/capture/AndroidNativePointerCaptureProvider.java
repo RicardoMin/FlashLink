@@ -65,7 +65,10 @@ public class AndroidNativePointerCaptureProvider extends AndroidPointerIconCaptu
             // External devices are never skipped: a Bluetooth or USB keyboard with a
             // trackpad, or a mouse that also reports a touchscreen, is exactly the
             // device we need to capture.
-            if (device.supportsSource(InputDevice.SOURCE_TOUCHSCREEN) && !device.isExternal() &&
+            // Before Q there is no public isExternal(). Rely on the explicit
+            // pointer sources below on those releases, which predate the S Pen bug.
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q &&
+                    device.supportsSource(InputDevice.SOURCE_TOUCHSCREEN) && !device.isExternal() &&
                     !targetView.getContext().getPackageManager().hasSystemFeature("org.chromium.arc.device_management")) {
                 continue;
             }

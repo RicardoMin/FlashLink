@@ -37,6 +37,7 @@ pub enum Registration {
     Registering,
     Registered,
     CoordinatorUnavailable,
+    CoordinatorUnsupported,
     PairingDataUnavailable,
     ComponentUnavailable,
 }
@@ -310,6 +311,18 @@ fn presence(
         false,
         direct_ready && discovered?.direct,
     ))
+}
+
+// A plain poll withdraws a roster. When a local endpoint was ready, discovery
+// succeeded but the selected coordinator offered no matching transport.
+fn transport_issue(op: Operation, endpoint_ready: bool) -> Option<Registration> {
+    if op.supports_quic_ice() || op.supports_transport_v2() {
+        None
+    } else if endpoint_ready {
+        Some(Registration::CoordinatorUnsupported)
+    } else {
+        Some(Registration::ComponentUnavailable)
+    }
 }
 
 // Keep v2 advertised while the first client retrieves its signed answer, but
@@ -602,7 +615,7 @@ fn supervise<F: Fn(Status), P: Fn(Option<WanPairInfo>)>(
     let mut allowed = BTreeSet::new();
     let mut advertised = false;
     let mut poll_had_clients = false;
-    let mut transport_available = true;
+    let mut transport_error = None;
     let mut polling = false;
     let mut waiting: Option<OfferWait> = None;
     let mut next_poll = Instant::now();
@@ -756,7 +769,7 @@ fn supervise<F: Fn(Status), P: Fn(Option<WanPairInfo>)>(
                         match result {
                             Ok(caps) if caps.pair => pair.quic = true,
                             Ok(_) => pair.state = PairState::Failed(
-                                "信令服务尚不支持 QUIC 配对。请先在局域网配对，或更新信令服务。"
+                                "当前信令服务器不支持跨网配对。请在两端切换到同一台支持 QUIC 的信令服务器，或在同一局域网配对。"
                                     .into(),
                             ),
                             Err(_) => {
@@ -1061,8 +1074,8 @@ fn supervise<F: Fn(Status), P: Fn(Option<WanPairInfo>)>(
                 let mut data = base.to_string();
                 // A coordinator without a common carrier must not publish a
                 // usable host. An empty signed roster also retires stale rooms.
-                transport_available = op.supports_quic_ice() || op.supports_transport_v2();
-                if transport_available {
+                transport_error = transport_issue(op, direct_ready || use_ice);
+                if transport_error.is_none() {
                     for peer in &allowed {
                         data.push('\n');
                         data.push_str(peer);
@@ -1079,7 +1092,7 @@ fn supervise<F: Fn(Status), P: Fn(Option<WanPairInfo>)>(
                     .sign(op.as_str(), id.id(), "", "", &data)
                     .map_err(io::Error::other)?;
                 exchange(&server, &send, poll, None)?;
-                poll_had_clients = transport_available && !allowed.is_empty();
+                poll_had_clients = transport_error.is_none() && !allowed.is_empty();
                 // A slower ICE gather may miss the early check. Keep the
                 // ordinary poll unless that would reuse the same timestamp.
                 if now + Duration::from_secs(1) >= next_poll {
@@ -1135,8 +1148,8 @@ fn supervise<F: Fn(Status), P: Fn(Option<WanPairInfo>)>(
                 Registration::NeedsPairing
             } else if failed {
                 Registration::CoordinatorUnavailable
-            } else if !transport_available {
-                Registration::ComponentUnavailable
+            } else if let Some(issue) = transport_error {
+                issue
             } else if advertised {
                 Registration::Registered
             } else {
@@ -1263,6 +1276,34 @@ mod tests {
         seen.insert(next.clone(), Instant::now());
         assert!(!can_take_offer(&seen, &next, direct, true));
         assert!(!can_take_offer(&seen, &next, sdp, false));
+    }
+
+    #[test]
+    fn a_missing_carrier_is_attributed_to_the_correct_side_and_recovers() {
+        use Registration::*;
+        let missing = Some(PairedCapabilities::default());
+        for (direct, ice) in [(false, true), (true, false)] {
+            let op = presence(direct, ice, missing).unwrap();
+            assert_eq!(
+                transport_issue(op, direct || ice),
+                Some(CoordinatorUnsupported)
+            );
+            let restored = Some(PairedCapabilities {
+                direct,
+                ice,
+                ..Default::default()
+            });
+            let op = presence(direct, ice, restored).unwrap();
+            assert_eq!(transport_issue(op, direct || ice), None);
+        }
+        assert_eq!(
+            transport_issue(Operation::Poll, false),
+            Some(ComponentUnavailable)
+        );
+        assert_eq!(
+            serde_json::to_value(Status::new(CoordinatorUnsupported)).unwrap()["registration"],
+            "coordinator_unsupported"
+        );
     }
 
     #[test]

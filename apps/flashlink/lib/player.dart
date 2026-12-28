@@ -47,8 +47,9 @@ abstract interface class Player {
   Future<PairedDeviceCover?> refreshDeviceCover(NearbyDevice device);
   Future<void> launch(String host, String name, String deviceId, int attemptId,
       VoidCallback onOpened);
-  Future<void> launchPairCode(
-      String pairCode, int attemptId, VoidCallback onOpened);
+  Future<String?> inspectPairSignal(String profile);
+  Future<void> launchPairCode(String pairCode, int attemptId, VoidCallback onOpened,
+      {String? signalProfile});
   Future<void> openSettings();
   Future<void> openWanSettings(String deviceId);
 }
@@ -123,12 +124,19 @@ final class AndroidPlayer implements Player, PlayerUpdates {
   }
 
   @override
-  Future<void> launchPairCode(
-      String pairCode, int attemptId, VoidCallback onOpened) async {
+  Future<String?> inspectPairSignal(String profile) =>
+      channel.invokeMethod<String>('inspectPairSignal', {'signalProfile': profile});
+
+  @override
+  Future<void> launchPairCode(String pairCode, int attemptId, VoidCallback onOpened,
+      {String? signalProfile}) async {
     _listen(attemptId, onOpened);
     try {
-      await channel.invokeMethod<void>(
-          'launchPairCode', {'pairCode': pairCode, 'attemptId': attemptId});
+      await channel.invokeMethod<void>('launchPairCode', {
+        'pairCode': pairCode,
+        'attemptId': attemptId,
+        if (signalProfile != null) 'signalProfile': signalProfile,
+      });
     } finally {
       channel.setMethodCallHandler(null);
     }

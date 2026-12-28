@@ -6,6 +6,9 @@ on:
     branches: [main]
     paths:
       - '.github/workflows/windows-host.yml'
+      - 'release/versions.json'
+      - 'release/wan-service.json'
+      - 'tools/wan-probe/native/**'
       - 'crates/host-windows/build-engine.sh'
       - 'crates/host-windows/engine_manifest.py'
       - 'crates/host-windows/bundle.py'
@@ -13,8 +16,12 @@ on:
       - 'crates/host-windows/runtime_assets.py'
       - 'crates/host-windows/assets/desktop-apps.json'
       - 'crates/host-windows/assets/machine-stream.conf'
+      - 'crates/host-windows/assets/使用说明.txt'
       - 'crates/host-windows/src/bundle.rs'
       - 'crates/host-windows/src/stream_runtime.rs'
+      - 'crates/host-windows/src/wallpaper_windows.cpp'
+      - 'crates/host-windows/src/wallpaper/**'
+      - 'crates/host-windows/test_wallpaper_video.py'
       - 'crates/host-windows/test_bundle.py'
       - 'crates/host-windows/test_packaged_runtime.py'
       - 'crates/host-windows/test_packaged_ui.ps1'
@@ -59,6 +66,16 @@ jobs:
         run: flutter build windows --release
       - name: Run workspace tests on Windows
         run: cargo test --locked --workspace
+      - name: Check H.264 wallpaper previews on runners with Media Foundation
+        shell: pwsh
+        run: |
+          if (!(Test-Path "$env:SystemRoot/System32/mfreadwrite.dll")) {
+            Write-Warning "Media Foundation unavailable. Run test_wallpaper_video.py on a Windows desktop."
+            exit 0
+          }
+          python -m pip install --only-binary=:all: av==19.1.0
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          python crates/host-windows/test_wallpaper_video.py -v
       - name: Test Windows package assembly
         run: python -m unittest crates/host-windows/test_bundle.py
       - name: Test Windows update and rollback
@@ -77,6 +94,7 @@ jobs:
           path-type: inherit
           install: >-
             git curl mingw-w64-ucrt-x86_64-gcc mingw-w64-ucrt-x86_64-cmake
+            mingw-w64-ucrt-x86_64-binutils mingw-w64-ucrt-x86_64-libatomic
             mingw-w64-ucrt-x86_64-ninja mingw-w64-ucrt-x86_64-cppwinrt
             mingw-w64-ucrt-x86_64-python
             mingw-w64-ucrt-x86_64-nlohmann-json mingw-w64-ucrt-x86_64-libvpl

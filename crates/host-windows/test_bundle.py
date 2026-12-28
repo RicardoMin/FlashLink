@@ -162,12 +162,21 @@ class EngineBuild(unittest.TestCase):
     def test_package_versions_use_ucrt64_and_pacman_casing(self):
         listing = "gcc 0.1\n" + "".join(f"mingw-w64-ucrt-x86_64-{name} {version}\n"
                                         for name, version in self.tools.items()).replace("minhook", "MinHook")
+        missing_atomic = listing.replace("mingw-w64-ucrt-x86_64-libatomic 1.0-1\n", "")
         target = "x86_64-w64-mingw32\r\n"
         with mock.patch.object(os, "environ", {"MSYSTEM": "UCRT64"}), mock.patch.object(
-                subprocess, "check_output", side_effect=[target, listing, target, "gcc 0.1\n"]):
+                subprocess, "check_output", side_effect=[target, listing, target, missing_atomic]):
             self.assertEqual(engine_manifest.toolchain(), self.tools)
-            with self.assertRaisesRegex(ValueError, "Missing UCRT64"):
+            with self.assertRaisesRegex(ValueError, "Missing UCRT64 build packages: libatomic"):
                 engine_manifest.toolchain()
+
+    def test_both_windows_workflows_install_the_manifest_toolchain(self):
+        for name in ("host-engine.yml", "windows-host.yml"):
+            with self.subTest(workflow=name):
+                workflow = engine_manifest.ROOT / ".github/workflows" / name
+                packages = workflow.read_text(encoding="utf-8").lower().split()
+                for package in engine_manifest.PACKAGES:
+                    self.assertIn(f"mingw-w64-ucrt-x86_64-{package}", packages)
 
     def test_prepare_emits_only_the_id_and_invalidates_previous_record(self):
         with mock.patch.object(engine_manifest, "ROOT", self.root), mock.patch.object(

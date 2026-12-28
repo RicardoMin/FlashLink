@@ -44,6 +44,7 @@ class FakePlayer implements Player {
   final exit = Completer<void>();
   final launched = <Object>[];
   final launchedPairCodes = <Object>[];
+  String? launchedSignal;
   late VoidCallback opened;
   int scans = 0;
   String? lastAddress;
@@ -88,9 +89,14 @@ class FakePlayer implements Player {
   }
 
   @override
-  Future<void> launchPairCode(
-      String pairCode, int attemptId, VoidCallback onOpened) {
+  Future<String?> inspectPairSignal(String profile) async =>
+      profile == '{"url":"https://signal.example:8443"}' ? 'signal.example:8443' : null;
+
+  @override
+  Future<void> launchPairCode(String pairCode, int attemptId, VoidCallback onOpened,
+      {String? signalProfile}) {
     launchedPairCodes.addAll([pairCode, attemptId]);
+    launchedSignal = signalProfile;
     opened = onOpened;
     return exit.future;
   }
@@ -558,8 +564,111 @@ void main() {
     await tester.tap(find.widgetWithText(TextButton, '连接'));
     await tester.pump();
     expect(player.launchedPairCodes, ['ABCD2345', 7]);
+    expect(player.launchedSignal, isNull);
     player.exit.complete();
     await tester.pumpAndSettle();
     expect(tester.takeException(), isNull);
   });
+
+  testWidgets('self-hosted first pairing validates before reserving a seat',
+      (tester) async {
+    const profile = '{"url":"https://signal.example:8443"}';
+    final core = FakeCore();
+    final player = FakePlayer()..devices = [];
+    final controller = ConnectionController(() => core, player);
+    addTearDown(controller.dispose);
+    await tester.pumpWidget(FlashLinkApp(controller: controller));
+    await tester.pumpAndSettle();
+    Future<void> tap(String text) async {
+      await tester.tap(find.text(text));
+      await tester.pumpAndSettle();
+    }
+
+    await tap('使用跨网配对码');
+    await tester.enterText(find.byType(TextField), 'abcd-2345');
+    await tap('使用自建信令');
+    final messenger = tester.binding.defaultBinaryMessenger;
+    messenger.setMockMethodCallHandler(SystemChannels.platform, (call) async {
+      if (call.method == 'Clipboard.getData') {
+        throw PlatformException(code: 'clipboard_unavailable');
+      }
+      return null;
+    });
+    addTearDown(() => messenger.setMockMethodCallHandler(SystemChannels.platform, null));
+    await tap('粘贴');
+    expect(find.textContaining('无法读取剪贴板'), findsOneWidget);
+    expect(core.requested, isNull);
+    await tester.enterText(find.byType(TextField), '{}');
+    await tap('导入');
+    expect(find.textContaining('配置无效'), findsOneWidget);
+    expect(core.requested, isNull);
+    await tester.enterText(find.byType(TextField), profile);
+    await tap('导入');
+    expect(find.text('自建信令 · signal.example:8443'), findsOneWidget);
+    expect(find.text('abcd-2345'), findsOneWidget);
+    expect(core.requested, isNull);
+    await tap('取消');
+    await tap('使用跨网配对码');
+    expect(find.text('官方信令'), findsOneWidget);
+    expect(find.text('abcd-2345'), findsNothing);
+    await tap('使用自建信令');
+    await tester.enterText(find.byType(TextField), profile);
+    await tap('导入');
+    await tap('恢复官方信令');
+    expect(find.text('官方信令'), findsOneWidget);
+    await tap('使用自建信令');
+    await tester.enterText(find.byType(TextField), profile);
+    await tap('导入');
+    await tester.enterText(find.byType(TextField), 'abcd-2345');
+    await tap('连接');
+    expect(player.launchedPairCodes, ['ABCD2345', 7]);
+    expect(player.launchedSignal, profile);
+    expect(core.requested, 'wan-pair.invalid');
+    player.exit.complete();
+    await tester.pumpAndSettle();
+  });
+
+  for (final (size, keyboard, scale) in [
+    (const Size(640, 360), 202.0, 1.0),
+    (const Size(360, 640), 288.0, 1.5),
+  ]) {
+    testWidgets('pair code and IP stay visible above keyboard at $size × $scale',
+        (tester) async {
+      tester.view.devicePixelRatio = 1;
+      tester.view.physicalSize = size;
+      tester.platformDispatcher.textScaleFactorTestValue = scale;
+      addTearDown(tester.view.reset);
+      addTearDown(tester.platformDispatcher.clearTextScaleFactorTestValue);
+      final player = FakePlayer()..devices = [];
+      final controller = ConnectionController(FakeCore.new, player);
+      addTearDown(controller.dispose);
+      await tester.pumpWidget(FlashLinkApp(controller: controller));
+      await tester.pumpAndSettle();
+      for (final action in [find.text('使用跨网配对码'), find.byTooltip('输入电脑 IP')]) {
+        await tester.ensureVisible(action);
+        await tester.pumpAndSettle();
+        await tester.tap(action);
+        await tester.pumpAndSettle();
+        tester.view.viewInsets = FakeViewPadding(bottom: keyboard);
+        await tester.pumpAndSettle();
+        final field = find.byType(TextField);
+        final widget = tester.widget<TextField>(field);
+        expect(widget.autocorrect, isFalse);
+        expect(widget.enableSuggestions, isFalse);
+        await tester.enterText(field, '12345678');
+        await tester.pumpAndSettle();
+        for (final element in [field, find.widgetWithText(TextButton, '连接'),
+                               find.widgetWithText(TextButton, '取消')]) {
+          expect(tester.getTopLeft(element).dy, greaterThanOrEqualTo(0));
+          expect(tester.getBottomRight(element).dy, lessThanOrEqualTo(size.height - keyboard));
+          expect(element.hitTestable(), findsOneWidget);
+        }
+        await tester.tap(find.widgetWithText(TextButton, '取消'));
+        tester.view.resetViewInsets();
+        await tester.pumpAndSettle();
+        expect(tester.takeException(), isNull);
+      }
+      expect(player.launchedPairCodes, isEmpty);
+    });
+  }
 }
