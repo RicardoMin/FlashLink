@@ -13,15 +13,10 @@
         <item name="android:statusBarColor">@color/fl_paper</item>
         <item name="android:windowLightStatusBar">false</item>
         <item name="android:navigationBarColor">@color/fl_paper</item>
-        <item name="android:windowLightNavigationBar">false</item>
         <item name="android:textColorPrimary">@color/fl_ink</item>
         <item name="android:textColorSecondary">@color/fl_muted</item>
         <item name="android:alertDialogTheme">@style/FlashLinkSettingsDialogTheme</item>
         <item name="android:dialogTheme">@style/FlashLinkSettingsDialogTheme</item>
-    </style>
-
-    <style name="FlashLinkSettingsTheme" parent="FlashLinkSettingsBaseTheme">
-        <item name="android:windowLightNavigationBar">false</item>
     </style>
 
     <style name="FlashLinkSettingsDialogTheme" parent="android:Theme.Material.Dialog.Alert">

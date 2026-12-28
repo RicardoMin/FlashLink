@@ -32,6 +32,14 @@ def check_backup_rules(main):
 def check_android_player(build):
     main = build["PLAYER"] / "app/src/main"
     check_backup_rules(main)
+    android = "{http://schemas.android.com/apk/res/android}"
+    manifest = ET.parse(main / "AndroidManifest.xml")
+    if any(p.get(android + "name", "").startswith("com.android.providers.tv.permission.")
+           for p in manifest.findall("uses-permission")):
+        raise ValueError("The phone/tablet app must not request TV guide access")
+    if any(p.get(android + "name", "").endswith(".PosterContentProvider")
+           and p.get(android + "exported") == "true" for p in manifest.findall("application/provider")):
+        raise ValueError("The phone/tablet app must not export the TV poster provider")
     for source in (main, build["ANDROID"] / "src/main"):
         if any(source.rglob("libwan_bridge.so")):
             raise ValueError(f"Retired WAN executable in Android source set: {source}")

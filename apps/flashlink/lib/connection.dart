@@ -211,7 +211,16 @@ final class ConnectionController extends ChangeNotifier {
     return normalized.length == 8 ? normalized : null;
   }
 
-  Future<String?> connectPairCode(String rawCode) async {
+  Future<String?> inspectPairSignal(String profile) async {
+    if (_disposed || phase != SessionPhase.idle) return null;
+    try {
+      return await _player.inspectPairSignal(profile);
+    } on PlatformException {
+      return null;
+    }
+  }
+
+  Future<String?> connectPairCode(String rawCode, {String? signalProfile}) async {
     if (_disposed || _locating || phase != SessionPhase.idle) return null;
     final code = normalizePairCode(rawCode);
     if (code == null) {
@@ -236,7 +245,7 @@ final class ConnectionController extends ChangeNotifier {
           phase = core.phase;
           _refresh();
         }
-      });
+      }, signalProfile: signalProfile);
       core.event(attemptId, PlayerEvent.returned);
     } on PlatformException catch (error) {
       core.event(attemptId, PlayerEvent.launchFailed);

@@ -17,8 +17,8 @@ BUILD_FILES = (
     "crates/host-windows/build-engine.sh",
     "crates/host-windows/engine_manifest.py",
 )
-PACKAGES = ("binutils", "cmake", "cppwinrt", "gcc", "minhook", "ninja", "nlohmann-json",
-            "libvpl", "openssl", "opus", "pkgconf")
+PACKAGES = ("binutils", "cmake", "cppwinrt", "gcc", "libatomic", "libvpl", "minhook",
+            "ninja", "nlohmann-json", "openssl", "opus", "pkgconf")
 OPTIONS = {"target": "x86_64-w64-mingw32", "environment": "UCRT64", "generator": "Ninja",
            "configuration": "Release", "targets": ["sunshine", "sunshinesvc"], "strip": True}
 

@@ -26,6 +26,33 @@ public final class FlashLinkSignalSettingsTest extends Instrumentation {
             String official = FlashLinkSignalStore.active(app, host).origin.toString();
             String custom = new JSONObject(source).put("url", "https://private.example:9443")
                     .put("stun", "stun:private.example:4347").toString();
+            String paired = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+            // Staging and redeeming are local to the request, including when it
+            // is cancelled, rejected or a different Activity tries to take it.
+            FlashLinkSignalStore.stagePairing(app, 41, custom);
+            check(FlashLinkSignalStore.takePairing(42) == null);
+            check(FlashLinkSignalStore.takePairing(41).profile.origin.getPort() == 9443);
+            check(FlashLinkSignalStore.takePairing(41) == null);
+            check(FlashLinkSignalStore.saved(app, paired).isEmpty());
+            check(FlashLinkSignalStore.saved(app, "").isEmpty());
+            FlashLinkSignalStore.stagePairing(app, 42, custom);
+            try {
+                FlashLinkSignalStore.stagePairing(app, 42, "{}");
+                throw new AssertionError("invalid profile must not select official");
+            } catch (IllegalArgumentException ok) {}
+            check(FlashLinkSignalStore.takePairing(42) == null);
+            FlashLinkSignalStore.stagePairing(app, 43, custom);
+            FlashLinkSignalStore.Pairing choice = FlashLinkSignalStore.takePairing(43);
+            check(!FlashLinkSignalStore.custom(app, paired));
+            choice.saveFor(app, paired);
+            check(FlashLinkSignalStore.active(app, paired).origin.equals(choice.profile.origin));
+            check(FlashLinkSignalStore.active(app, host).origin.toString().equals(official));
+            FlashLinkSignalStore.stagePairing(app, 44, null);
+            FlashLinkSignalStore.Pairing restore = FlashLinkSignalStore.takePairing(44);
+            check(restore.profile.origin.toString().equals(official));
+            restore.saveFor(app, paired);
+            check(FlashLinkSignalStore.active(app, paired).origin.toString().equals(official));
+            check(FlashLinkSignalStore.saved(app, paired).equals(custom));
             FlashLinkSignalStore.save(app, host, custom, true);
             FlashLinkSignalProfile applied = FlashLinkSignalStore.active(app, host);
             check(applied.origin.toString().equals("https://private.example:9443") && applied.stun.equals("stun:private.example:4347"));

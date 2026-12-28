@@ -1,7 +1,19 @@
 # Don't obfuscate code
 -dontobfuscate
 
-# Our code
+# Rust constructs these results by class name and constructor descriptor in
+# crates/client/src/android_session.rs. Java has no matching "new" calls.
+-keep class com.limelight.FlashLinkSession$Snapshot {
+    <init>(java.lang.String, java.lang.String, java.lang.String, java.lang.String, long, int, long, boolean, boolean, boolean);
+}
+-keep class com.limelight.FlashLinkSession$DiscoveredHost {
+    <init>(java.lang.String, java.lang.String, java.lang.String, int);
+}
+-keep class com.limelight.FlashLinkSession$DesktopChoice {
+    <init>(int, int);
+}
+
+# Called by the Rust QUIC signer in crates/client/src/quic.rs.
 -keepclassmembers class com.limelight.FlashLinkQuicSigner {
     byte[] sign(byte[]);
 }

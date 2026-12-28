@@ -20,7 +20,7 @@ import zipfile
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent
 sys.path.insert(0, str(ROOT / "apps"))
-from android.build import RELEASE_CERT_SHA256
+from android.build import RELEASE_CERT_SHA256, check_jni_bindings
 
 RELEASES = "https://github.com/RicardoMin/FlashLink/releases"
 MANIFEST = "flashlink-update.json"
@@ -105,6 +105,7 @@ def apk_identity(apk, version, build):
     identity = f"package: name='io.github.ricardomin.flashlink' versionCode='{build}' versionName='{version}'"
     if not badging.startswith(identity.encode()) or b"native-code: 'arm64-v8a'" not in badging.splitlines():
         raise ValueError("APK package, version, build or architecture does not match the release")
+    check_jni_bindings(apk, Path(sdk))
 
 
 def file_digest(reader):
@@ -231,6 +232,9 @@ def main():
     private_key = os.environ.get("FLASHLINK_UPDATE_SIGNING_KEY")
     if not private_key:
         parser.error("Set FLASHLINK_UPDATE_SIGNING_KEY to the external PEM key")
+    # Check the public endpoint embedded in both clients before staging or signing.
+    subprocess.run([sys.executable, ROOT / "tools/wan-probe/server/check_signal.py",
+                    HERE / "wan-service.json"], check=True)
     public_key = HERE / "update-key.der"
     previous = None
     if not args.first:

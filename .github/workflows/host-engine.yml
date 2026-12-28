@@ -57,9 +57,10 @@ jobs:
           update: true
           path-type: inherit
           install: >-
-            git mingw-w64-ucrt-x86_64-python mingw-w64-ucrt-x86_64-gcc mingw-w64-ucrt-x86_64-cmake
-            mingw-w64-ucrt-x86_64-libatomic
+            git curl mingw-w64-ucrt-x86_64-gcc mingw-w64-ucrt-x86_64-cmake
+            mingw-w64-ucrt-x86_64-binutils mingw-w64-ucrt-x86_64-libatomic
             mingw-w64-ucrt-x86_64-ninja mingw-w64-ucrt-x86_64-cppwinrt
+            mingw-w64-ucrt-x86_64-python
             mingw-w64-ucrt-x86_64-nlohmann-json mingw-w64-ucrt-x86_64-libvpl
             mingw-w64-ucrt-x86_64-openssl mingw-w64-ucrt-x86_64-opus
             mingw-w64-ucrt-x86_64-MinHook mingw-w64-ucrt-x86_64-pkgconf

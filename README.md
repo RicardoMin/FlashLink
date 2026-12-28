@@ -2,7 +2,7 @@
   <img src="design/icon/flashlink-icon-1024.png" alt="FlashLink Logo" width="96" height="96" />
   <h1>FlashLink</h1>
   <p><strong>高画质、低延迟的开源远程连接工具 —— 局域网高清直连，出门也能远程畅玩</strong></p>
-  <p><em>用 Android 手机或平板连接 Windows 电脑 —— 清晰立绘、顺手触控，在家躺床上、出门用流量都能愉快推 Galgame。</em></p>
+  <p><em>用 Android 手机、平板或另一台 Windows 电脑连接 Windows 桌面，在家和出门都能继续玩 Galgame。</em></p>
 
   <p>
     <a href="https://github.com/RicardoMin/FlashLink/releases/latest">
@@ -38,11 +38,11 @@
 
 ## 🚀 下载与快速开始
 
-前往 [**GitHub Releases 最新版本**](https://github.com/RicardoMin/FlashLink/releases/latest) 下载：
+请在所有设备上安装 [**GitHub Releases 最新稳定版**](https://github.com/RicardoMin/FlashLink/releases/latest)。下文介绍 v1.4.0 的使用方式，正式包和发布状态以 Releases 页面为准。
 
 | 端侧 | 系统要求 | 安装包 |
 | :--- | :--- | :--- |
-| **Windows 被控端** | Windows 10 / 11 x64（桌面已解锁） | `FlashLink-Windows-x64.exe`（单文件）或 `FlashLink-Windows-x64.zip`（便携解压） |
+| **Windows 控制端和被控端** | Windows 10 / 11 x64（被控桌面已解锁） | 两种角色共用 `FlashLink-Windows-x64.exe`（单文件）或 `FlashLink-Windows-x64.zip`（便携解压） |
 | **Android 控制端** | Android 7.0+，arm64 | `FlashLink-Android-arm64.apk`（正式签名包） |
 | **自建服务器（可选）** | Linux x64（Ubuntu 22.04 / Debian 12+） | `FlashLink-Server-linux-x64.tar.gz` · [部署信令或个人中继](tools/wan-probe/README.md#自建信令服务器) |
 
@@ -50,9 +50,11 @@
 > Windows 端内置基于 Sunshine 二次开发的串流引擎和防窥驱动，Android 端内置基于 Moonlight Android 的 FlashLink 播放器。电脑已有 Sunshine 时可共存。
 
 1. **在电脑上**双击 `FlashLink-Windows-x64.exe`。看到[安装向导](docs/usage.md#安装-windows-主机)后，选择目录、快捷方式和开机自启选项，确认 Windows 管理员授权，完成后打开主机。便携版请完整解压 ZIP，运行 `FlashLink.exe`。等主机显示「已就绪」。
-2. **局域网首次配对**：同一局域网打开 Android 端，在「我的设备」选择电脑（搜不到可点 `+` 手动填 IPv4）。
-3. **确认授权即连**：核对两端完整确认码并在电脑点「允许连接」进入桌面，后续一点即连。
-4. **出门跨网连接**：保持家里的电脑开机联网并运行主机，出门切换移动数据或异地 Wi-Fi 后，直接点同一张已配对卡片即可 P2P 远程连接；按需可配置[自建信令或个人 TURN 中继](docs/usage.md#从外网连接已配对的电脑)。
+2. 在被控电脑的「本机被控」开启「允许其他设备连接本机」。首次配对任选一种方式。
+   - **同一局域网**内，在 Android「我的设备」或 Windows「远程桌面」选择附近的电脑，也可手动输入电脑的 IPv4 地址。
+   - **跨网配对**时，在被控电脑点「生成配对码」，在 Android「我的设备 → 使用跨网配对码」或 Windows「远程桌面 → 输入跨网配对码」输入 8 位一次性配对码，2 分钟内有效。两端默认使用官方信令。使用自建信令时请导入同一份 `client.json`，安卓可在配对时点「使用自建信令」。
+3. **核对授权**时，请确认两端显示的完整确认码一致，再在被控电脑点「允许连接」。
+4. **再次连接**时，保持被控电脑唤醒、桌面解锁且 FlashLink 正在运行，在控制端选择已配对的设备即可。需要中继时可配置[个人 TURN 服务](docs/usage.md#从外网连接已配对的电脑)。
 
 如果安装完成页提示「公用网络」，请核对被控电脑使用的网络。只在可信的家庭或办公网络上选择「设为专用网络」。仅用这台电脑控制其他设备时可直接跳过。详见[安装与网络检查](docs/usage.md#安装-windows-主机)。
 
@@ -86,8 +88,9 @@
 
 ### 🌐 局域网 + 跨网直连与隐私防窥
 
-* **局域网免云端直连**：自动发现 + 手动 IPv4 + 尝试上次地址；证书指纹与确认码双向校验，同型号多设备按独立 ID 管理，断网或画中画返回支持 15 秒自动重连。
-* **跨网 P2P 直连、自建信令与个人中继**：在家配对一次，出门直接点原电脑卡片连接。默认通过官方信令协助打洞直连，画面与操作端到端直传；支持导入 `client.json` 切换自建 VPS 信令，并可为单台电脑独立启停个人 TURN 中继（直连失败回退，或开启「始终使用此中继」）。[跨网使用说明](docs/usage.md#从外网连接已配对的电脑)
+* **局域网直连**支持自动发现、手动输入 IPv4 和尝试上次地址。同型号设备按独立身份管理。
+* **跨网连接**优先尝试 P2P 直连。官方信令协助双方找到彼此，不转发串流。可导入 `client.json` 切换自建信令，或单独启用个人 TURN 中继。详见[跨网使用说明](docs/usage.md#从外网连接已配对的电脑)。
+* **网络中断后**，Windows 和 Android 控制端对局域网或指定地址直连最多自动重连 15 秒，对跨网隧道（含直连、个人中继）最多自动重连 65 秒。安卓画中画需回到全屏继续，计时不会暂停。
 * 虚拟屏驱动就绪后，可在手机、平板或主机端**一键开启隐私防窥**，熄灭实体屏，支持多设备协同及断开/掉线自动锁屏恢复。[防窥说明](docs/usage.md#防窥模式)
 * **轻量驻留与签名更新**：Windows 关闭窗口驻留托盘；双端支持应用内签名校验自动检查更新（Windows 自动读取系统代理），局域网串流完全可离线使用。[检查更新](docs/usage.md#检查更新)
 
@@ -117,18 +120,28 @@
 
 | 平台 | 角色 | 状态 |
 | :--- | :--- | :---: |
-| **Windows 10 / 11 (x64)** | 被控端（Host） | ✅ 已支持 |
+| **Windows 10 / 11 (x64)** | 控制端和被控端 | ✅ 已支持 |
 | **Android 7.0+ (arm64)** | 手机 / 平板控制端（Client） | ✅ 已支持 |
 | **Linux (x64)** | 自建信令 / 中继服务端（可选） | ✅ 已支持 |
-| **iPadOS / iOS** | 手机 / 平板控制端（Client） | [局域网开发版，待真机验证](apps/ios/README.md) |
-| **Windows** | 控制端（Client） | 🗓️ 规划中 |
-| **macOS / Linux** | 被控端（Host） | 🗓️ 规划中 |
+| **Linux** | 被控端（Host） | 🗓️ 规划中 |
+
+[iOS / iPadOS 控制端](apps/ios/README.md)和 [macOS 被控端](crates/host-macos/README.md)处于开发验证阶段，未列入本次稳定版安装包。
 
 ***
 
 ## 🗺️ Roadmap
 
-### ✅ V1.2（当前版本）· 跨网 P2P 直连、自建信令与个人中继
+### V1.4 · 跨网配对与连接恢复
+
+* [x] Android 可通过一次性配对码首次跨网连接，配对前即可选择自建信令
+* [x] Windows 和 Android 的跨网隧道使用 QUIC，支持个人 TURN 中继与断线恢复
+
+### ✅ V1.3 · Windows 远程桌面与外设映射
+
+* [x] 同一 Windows 包支持控制与被控两种角色，提供安装、卸载和局域网检查向导
+* [x] 安卓支持蓝牙或 USB 键盘、鼠标与手柄映射，主机按需安装虚拟手柄驱动
+
+### ✅ V1.2 · 跨网 P2P 直连、自建信令与个人中继
 
 * [x] 局域网配对一次即可跨网连接：默认官方信令协助打洞 P2P 直连，画面与操作端到端加密直传
 * [x] 支持自建 Linux x64 信令服务器（双端导入 `client.json` 切换）与独立启停的个人 TURN 中继（直连失败回退 / 始终使用此中继）
@@ -140,13 +153,9 @@
 * [x] 直接触控、全屏触控板（灵敏度可调）、75% 内置 PC 键盘与自定义快捷按键浮层
 * [x] 多显示器切换、全桌面音频路由、一键防窥黑屏、壁纸封面与应用内签名更新
 
-### 🧪 开发中（尚未发布）
-
-* [x] 外设映射：控制端蓝牙 / USB 键盘、鼠标与手柄映射到 Windows，手柄支持震动回传，主机按需安装虚拟手柄驱动
-
 ### 🚧 后续规划
 
-* [ ] iPadOS / iOS 控制端、Windows 控制端、macOS / Linux 被控端
+* [ ] iPadOS / iOS 控制端及 macOS 被控端真机验证、Linux 被控端
 * [ ] 文件传输与剪贴板同步
 * [ ] 完整 HDR / 10-bit 优化与更多编码器实时调参
 

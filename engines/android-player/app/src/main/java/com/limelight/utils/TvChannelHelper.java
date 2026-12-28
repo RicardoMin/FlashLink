@@ -276,7 +276,12 @@ public class TvChannelHelper {
 
     @TargetApi(Build.VERSION_CODES.O)
     private boolean isAndroidTV() {
-        return context.getPackageManager().hasSystemFeature(PackageManager.FEATURE_LEANBACK);
+        // The phone/tablet package does not publish TV channels, even if sideloaded on a TV.
+        return context.getPackageManager().hasSystemFeature(PackageManager.FEATURE_LEANBACK)
+                && context.checkSelfPermission("com.android.providers.tv.permission.READ_EPG_DATA")
+                    == PackageManager.PERMISSION_GRANTED
+                && context.checkSelfPermission("com.android.providers.tv.permission.WRITE_EPG_DATA")
+                    == PackageManager.PERMISSION_GRANTED;
     }
 
     @TargetApi(Build.VERSION_CODES.O)

@@ -20,7 +20,7 @@
 打开 MSYS2 UCRT64 终端，更新系统并准备依赖。完整包名与原生构建步骤见 [CI](../../.github/workflows/host-engine.yml)。
 
 ```bash
-pacman -S --needed git mingw-w64-ucrt-x86_64-{gcc,cmake,ninja,cppwinrt,python,nlohmann-json,libvpl,openssl,opus,MinHook,pkgconf}
+pacman -S --needed git curl mingw-w64-ucrt-x86_64-{gcc,binutils,libatomic,cmake,ninja,cppwinrt,python,nlohmann-json,libvpl,openssl,opus,MinHook,pkgconf}
 bash crates/host-windows/build-engine.sh
 ```
 

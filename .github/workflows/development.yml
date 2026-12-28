@@ -124,6 +124,7 @@ jobs:
         with:
           persist-credentials: false
           sparse-checkout: |
+            .github/workflows
             crates
             engines/client-core
             engines/host

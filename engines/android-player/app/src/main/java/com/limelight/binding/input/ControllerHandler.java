@@ -910,17 +910,19 @@ public class ControllerHandler implements InputManager.InputDeviceListener, UsbD
         // created upon the first call to InputDevice.getSensorManager(), so we avoid calling this
         // on Android 12 unless we have a gamepad that could plausibly have motion sensors.
         // https://cs.android.com/android/_/android/platform/frameworks/base/+/8970010a5e9f3dc5c069f56b4147552accfcbbeb
-        if ((Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU ||
-                (Build.VERSION.SDK_INT == Build.VERSION_CODES.S &&
-                        (context.vendorId == 0x054c || context.vendorId == 0x057e))) && // Sony or Nintendo
-                prefConfig.gamepadMotionSensors) {
-            if (dev.getSensorManager().getDefaultSensor(Sensor.TYPE_ACCELEROMETER) != null || dev.getSensorManager().getDefaultSensor(Sensor.TYPE_GYROSCOPE) != null) {
-                context.sensorManager = dev.getSensorManager();
-            }
-        }
-
-        // Check if this device has a usable RGB LED and cache that result
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            boolean probeSensors = Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU ||
+                    (Build.VERSION.SDK_INT == Build.VERSION_CODES.S &&
+                            (context.vendorId == 0x054c || context.vendorId == 0x057e)); // Sony or Nintendo
+            if (prefConfig.gamepadMotionSensors && probeSensors) {
+                SensorManager sensors = dev.getSensorManager();
+                if (sensors.getDefaultSensor(Sensor.TYPE_ACCELEROMETER) != null ||
+                        sensors.getDefaultSensor(Sensor.TYPE_GYROSCOPE) != null) {
+                    context.sensorManager = sensors;
+                }
+            }
+
+            // Check if this device has a usable RGB LED and cache that result
             for (Light light : dev.getLightsManager().getLights()) {
                 if (light.hasRgbControl()) {
                     context.hasRgbLed = true;

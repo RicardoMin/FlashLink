@@ -151,13 +151,16 @@ static void sample_video(const wchar_t* path, Frame frame, void* context, Librar
     type->SetGUID(MF_MT_SUBTYPE, MFVideoFormat_RGB32);
     MFSetAttributeSize(type.Get(), MF_MT_FRAME_SIZE, width, height);
     if (FAILED(reader->SetCurrentMediaType(video, nullptr, type.Get()))) return;
-    ComPtr<IMFMediaType> negotiated;
-    UINT32 actual_w = 0, actual_h = 0;
-    GUID subtype{};
-    if (FAILED(reader->GetCurrentMediaType(video, &negotiated)) ||
-        FAILED(negotiated->GetGUID(MF_MT_SUBTYPE, &subtype)) || subtype != MFVideoFormat_RGB32 ||
-        FAILED(MFGetAttributeSize(negotiated.Get(), MF_MT_FRAME_SIZE, &actual_w, &actual_h)) ||
-        actual_w != width || actual_h != height) return;
+    auto matches_output = [&]() {
+        ComPtr<IMFMediaType> negotiated;
+        UINT32 actual_w = 0, actual_h = 0;
+        GUID subtype{};
+        return SUCCEEDED(reader->GetCurrentMediaType(video, &negotiated)) &&
+            SUCCEEDED(negotiated->GetGUID(MF_MT_SUBTYPE, &subtype)) && subtype == MFVideoFormat_RGB32 &&
+            SUCCEEDED(MFGetAttributeSize(negotiated.Get(), MF_MT_FRAME_SIZE, &actual_w, &actual_h)) &&
+            actual_w == width && actual_h == height;
+    };
+    if (!matches_output()) return;
     constexpr LONGLONG interval = 1250000; // 8 fps in 100 ns units
     LONGLONG next = -1;
     int emitted = 0;
@@ -168,8 +171,10 @@ static void sample_video(const wchar_t* path, Frame frame, void* context, Librar
         LONGLONG time = 0;
         ComPtr<IMFSample> sample;
         if (FAILED(reader->ReadSample(video, 0, nullptr, &flags, &time, &sample)) ||
-            (flags & (MF_SOURCE_READERF_ERROR | MF_SOURCE_READERF_ENDOFSTREAM |
-                      MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED))) break;
+            (flags & (MF_SOURCE_READERF_ERROR | MF_SOURCE_READERF_ENDOFSTREAM))) break;
+        // The H.264 decoder can renegotiate on the first valid sample. Keep
+        // that sample only if it still matches our fixed-size RGB32 buffer.
+        if ((flags & MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED) && !matches_output()) break;
         if (!sample || (emitted && time < next)) continue;
         ComPtr<IMFMediaBuffer> buffer;
         ComPtr<IMF2DBuffer> surface;

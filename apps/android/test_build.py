@@ -8,6 +8,7 @@ from pathlib import Path
 import tempfile
 import unittest
 from unittest import mock
+import zipfile
 
 SPEC = importlib.util.spec_from_file_location("android_build", Path(__file__).with_name("build.py"))
 build = importlib.util.module_from_spec(SPEC)
@@ -85,6 +86,33 @@ class PlayerInputs(unittest.TestCase):
         apk.namelist.return_value = libs + ["lib/x86_64/libapp.so"]
         with self.assertRaisesRegex(ValueError, "Unexpected ABI"):
             build.check_native_libraries(apk, "arm64-v8a")
+
+    def test_jni_targets_must_be_defined_with_exact_descriptors_in_optimized_dex(self):
+        apk = self.root / "app.apk"
+        with zipfile.ZipFile(apk, "w") as package:
+            package.writestr("classes.dex", b"fixture")
+            package.writestr("classes2.dex", b"fixture")
+            package.writestr("assets/classes.dex", b"not app code")
+
+        def method(owner, name, descriptor):
+            return (f"    #0     : (in Lcom/limelight/{owner};)\r\n"
+                    f"      name  : '{name}'\r\n      type  : '{descriptor}'\r\n").encode()
+
+        snapshot = method("FlashLinkSession$Snapshot", "<init>",
+                          "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;JIJZZZ)V")
+        others = (method("FlashLinkSession$DesktopChoice", "<init>", "(II)V")
+                  + method("FlashLinkQuicSigner", "sign", "([B)[B")
+                  + method("FlashLinkSession$DiscoveredHost", "<init>",
+                           "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;I)V"))
+        with mock.patch.object(build.subprocess, "check_output", side_effect=[others, snapshot]) as dump:
+            build.check_jni_bindings(apk, self.root)
+            self.assertEqual([call.args[0][-1] for call in dump.call_args_list], ["classes.dex", "classes2.dex"])
+        for stripped in (b"Class descriptor  : 'Lcom/limelight/FlashLinkSession$Snapshot;'",
+                         snapshot.replace(b"JIJZZZ", b"JIJZZ"), snapshot.replace(b"$Snapshot", b"$Other")):
+            with self.subTest(stripped=stripped), mock.patch.object(
+                    build.subprocess, "check_output", side_effect=[others, stripped]):
+                with self.assertRaisesRegex(ValueError, r"Snapshot\.<init>"):
+                    build.check_jni_bindings(apk, self.root)
 
     def test_prebuilt_inventory_and_corruption(self):
         lock = build.PLAYER / "prebuilt.json"

@@ -240,6 +240,7 @@ impl LeaseTracker {
         }
     }
 
+    #[cfg(test)]
     pub fn owner(&self) -> Option<LeaseOwner> {
         self.owner
     }

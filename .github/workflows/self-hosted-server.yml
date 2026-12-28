@@ -34,7 +34,7 @@ jobs:
         run: |
           dir=tools/wan-probe/server
           tar -czf FlashLink-Server-linux-x64.tar.gz LICENSE \
-            -C "$dir" install-signal.py coturn-stun.conf.sample \
+            -C "$dir" install-signal.py check_signal.py coturn-stun.conf.sample \
             install-personal-turn.sh configure-turn.sh coturn-relay.conf.sample \
             -C target/release wan-coordinator
       - name: Install and verify the packaged services on the runner
@@ -50,6 +50,7 @@ jobs:
             sudo systemd-analyze verify /etc/systemd/system/flashlink-personal-{signal,stun}.service
             exit 1
           }
+          sudo python3 check_signal.py /etc/flashlink-personal-signal/client.json
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
         with:
           name: FlashLink-Server-linux-x64

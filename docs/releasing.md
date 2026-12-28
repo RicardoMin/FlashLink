@@ -4,11 +4,23 @@ Windows 和 Android 都从 GitHub 最新稳定 Release 的 `flashlink-update.jso
 
 ## 准备安装包
 
-两端的产品版本都来自 `release/versions.json`。例如 Windows 的 `0.4.0`、构建号 `320` 会写成 EXE 的文件版本 `0.4.0.320`，Android 会把同样两个值写入 APK 的 `versionName` 和 `versionCode`。Rust crate 和 Flutter AAR 的版本供构建工具使用。
+两端的产品版本都来自 `release/versions.json`。v1.4.0 的 Windows EXE 文件版本为 `1.4.0.328`，Android APK 的 `versionName` 为 `1.4.0`，`versionCode` 为 `328`。Rust crate 和 Flutter AAR 的版本供构建工具使用。
+
+## 核对官方信令
+
+在仓库根目录执行以下只读检查。工具按客户端的 HTTPS 地址、证书和指纹访问 `/v2/capabilities`，核对协议、配对、直连、中继及多声道音频所需的能力。生成签名清单前会自动再检查一次。
+
+```powershell
+python tools/wan-probe/server/check_signal.py release/wan-service.json
+```
+
+若缺少能力，先将与发布源码匹配的 `wan-coordinator` 部署到官方服务器，保留原证书、密钥、端口和可回退的程序副本。重启信令后从外网复查，再单独验证 STUN 的 UDP 响应和两台设备的实际配对、串流与重连。
+
+## 构建和说明
 
 1. 在 [versions.json](../release/versions.json) 中提高本次更新平台的版本和构建号。选择比上一次稳定版更高的版本，建立对应的 `vX.Y.Z` 标签。比如 Android 单独发布 `0.4.1` 时，Windows 可继续保留 `0.4.0`。两端同时更新时，两端都使用新标签对应的版本。
 2. 按[构建说明](usage.md#从源码构建)生成本次更新的安装包并放入 `install/`。Windows 需要同时生成单文件 EXE 和便携 ZIP，Android 使用长期发布密钥签 APK。把配置、源码和对应的正式安装包一起合入准备发布的提交。
-3. 为每个更新的平台准备一份 UTF-8 纯文本说明，最多 4096 字节。这段文字将直接显示在该平台的更新弹窗中。以下示例将说明放在 `dist/notes/windows.txt`、`dist/notes/android.txt`。
+3. 为每个更新的平台准备一份 UTF-8 纯文本说明，最多 4096 字节。这段文字将直接显示在该平台的更新弹窗中。v1.4.0 的两份说明分别为 [Windows](../release/notes/v1.4.0/windows.txt) 和 [Android](../release/notes/v1.4.0/android.txt)。
 
 ## 在本地生成签名清单
 
@@ -16,16 +28,14 @@ Windows 和 Android 都从 GitHub 最新稳定 Release 的 `flashlink-update.jso
 
 ```powershell
 $env:FLASHLINK_UPDATE_SIGNING_KEY = "$env:LOCALAPPDATA\FlashLink-Signing\update-private.pem"
-python release/prepare.py --first --tag v0.4.0 --windows-notes dist/notes/windows.txt --android-notes dist/notes/android.txt
+python release/prepare.py --tag v1.4.0 --windows-notes release/notes/v1.4.0/windows.txt --android-notes release/notes/v1.4.0/android.txt
 ```
 
-`--first` 用于还没有任何稳定清单的首次发布，要求提供两端安装包。后续去掉此选项。下面的示例会单独发布 Android 0.4.1。
+运行前确认 `install/` 包含由本次源码生成的正式安装包。调试包和临时签名包仅用于验证。`--first` 只用于还没有任何稳定清单的首次发布，v1.4.0 不使用它。
 
-```powershell
-python release/prepare.py --tag v0.4.1 --android-notes dist/notes/android.txt
-```
+工具会下载并验签上一份清单，继承本次未发布的平台条目。若查询或验证失败，先检查网络和上一份 Release 的附件后重试。发布 Windows 时会核对 PE 版本、ZIP 内主程序及 EXE 内嵌引擎摘要。发布 Android 时会核对包名、正式签名、版本号及 arm64 架构，并通过 SDK Build Tools 36.0.0 的 `dexdump` 检查优化后 APK 的 JNI 方法。签名后的清单还会用客户端内置的公钥回验。所有检查通过后，本次应上传的文件会放进新的 `dist/releases/<标签>/` 目录。
 
-工具会下载并验签上一份清单，继承本次未发布的平台条目。若查询或验证失败，先检查网络和上一份 Release 的附件后重试。发布 Windows 时会核对 PE 版本、ZIP 内主程序及 EXE 内嵌引擎摘要；发布 Android 时会核对包名、正式签名、版本号及 arm64 架构。签名后的清单还会用客户端内置的公钥回验。所有检查通过后，本次应上传的文件会放进新的 `dist/releases/<标签>/` 目录。
+Android 验收请安装优化构建，实际进入一次局域网和跨网会话，验证主机发现、确认授权和桌面选择。调试包未开启 R8，无法覆盖优化后才出现的 JNI 错误。
 
 ## 发布草稿
 
@@ -36,7 +46,7 @@ python release/prepare.py --tag v0.4.1 --android-notes dist/notes/android.txt
 也可以使用已登录的 GitHub CLI。下例从对应的源码提交创建草稿，`dist/notes/release.md` 是本次 Release 的介绍。
 
 ```powershell
-$tag = "v0.4.0"
+$tag = "v1.4.0"
 $commit = git rev-parse HEAD
 $assets = (Get-ChildItem -File "dist/releases/$tag").FullName
 gh release create $tag --repo RicardoMin/FlashLink --target $commit --draft --title "FlashLink $tag" --notes-file dist/notes/release.md @assets

@@ -80,6 +80,7 @@ Snapshot sampleSnapshot({
   int? port = 47989,
   ConsentRequest? consent,
   SignalSettings? signaling,
+  WanInfo? wan,
   List<DeviceInfo>? devices,
   UpdateInfo update =
       const UpdateInfo(state: UpdateState.idle, text: '尚未检查更新。'),
@@ -117,6 +118,7 @@ Snapshot sampleSnapshot({
       port: port,
       consent: consent,
       signaling: signaling,
+      wan: wan,
       devices: devices,
       firewallAvailable: firewallAvailable,
       firewallBusy: firewallBusy,

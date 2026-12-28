@@ -1,8 +1,10 @@
+#[cfg(windows)]
+pub use flashlink_host_core::wallpaper::video_cover;
+#[cfg(all(windows, test))]
+use flashlink_host_core::wallpaper::MAX_POSTER;
 pub use flashlink_host_core::wallpaper::{
     load_image, solid_color_cover, Cover, CoverState, WallpaperProvider,
 };
-#[cfg(windows)]
-pub use flashlink_host_core::wallpaper::{video_cover, MAX_POSTER};
 use std::{
     fs,
     path::{Path, PathBuf},

@@ -57,13 +57,21 @@ class RuntimeAssets(unittest.TestCase):
                 bundle.build_wan_native(build)
 
     def test_host_links_the_packaged_ice_runtime_without_losing_existing_flags(self):
-        for key, separator in [("RUSTFLAGS", " "), ("CARGO_ENCODED_RUSTFLAGS", "\x1f")]:
-            for flags in ["", "-Cdebuginfo=1"]:
-                with self.subTest(key=key, flags=flags), mock.patch.dict(os.environ, {key: flags}, clear=True):
-                    env = bundle.host_rust_env("x86_64-pc-windows-msvc", bundle.ROOT)
-                    self.assertEqual(env["FLASHLINK_ICE_NATIVE_DIR"], str(bundle.ROOT.resolve()))
-                    self.assertEqual(env[key], (flags + separator if flags else "") + "-Ctarget-feature=+crt-static")
-                    self.assertEqual(os.environ[key], flags)
+        home = bundle.ROOT / "test builder"
+        for existing, expected in [
+                ({"RUSTFLAGS": ""}, []),
+                ({"RUSTFLAGS": "-Cdebuginfo=1 -Copt-level=3"}, ["-Cdebuginfo=1", "-Copt-level=3"]),
+                ({"RUSTFLAGS": "ignored", "CARGO_ENCODED_RUSTFLAGS": ""}, []),
+                ({"CARGO_ENCODED_RUSTFLAGS": "-Cdebuginfo=1\x1f-Llib path"}, ["-Cdebuginfo=1", "-Llib path"])]:
+            with self.subTest(env=existing), mock.patch.dict(os.environ, existing, clear=True), \
+                    mock.patch.object(Path, "home", return_value=home):
+                env = bundle.host_rust_env("x86_64-pc-windows-msvc", bundle.ROOT)
+                self.assertEqual(env["FLASHLINK_ICE_NATIVE_DIR"], str(bundle.ROOT.resolve()))
+                actual = env["CARGO_ENCODED_RUSTFLAGS"].split("\x1f")
+                self.assertEqual(actual[:len(expected) + 1], [*expected, "-Ctarget-feature=+crt-static"])
+                self.assertIn(f"--remap-path-prefix={home}=builder", actual)
+                self.assertIn(f"--remap-path-prefix={bundle.ROOT}=flashlink", actual)
+                self.assertEqual(dict(os.environ), existing)
 
     def setUp(self):
         binaries = {"sunshine.exe": b"engine", "sunshinesvc.exe": b"runner"}
@@ -162,12 +170,21 @@ class EngineBuild(unittest.TestCase):
     def test_package_versions_use_ucrt64_and_pacman_casing(self):
         listing = "gcc 0.1\n" + "".join(f"mingw-w64-ucrt-x86_64-{name} {version}\n"
                                         for name, version in self.tools.items()).replace("minhook", "MinHook")
+        missing_atomic = listing.replace("mingw-w64-ucrt-x86_64-libatomic 1.0-1\n", "")
         target = "x86_64-w64-mingw32\r\n"
         with mock.patch.object(os, "environ", {"MSYSTEM": "UCRT64"}), mock.patch.object(
-                subprocess, "check_output", side_effect=[target, listing, target, "gcc 0.1\n"]):
+                subprocess, "check_output", side_effect=[target, listing, target, missing_atomic]):
             self.assertEqual(engine_manifest.toolchain(), self.tools)
-            with self.assertRaisesRegex(ValueError, "Missing UCRT64"):
+            with self.assertRaisesRegex(ValueError, "Missing UCRT64 build packages: libatomic"):
                 engine_manifest.toolchain()
+
+    def test_both_windows_workflows_install_the_manifest_toolchain(self):
+        for name in ("host-engine.yml", "windows-host.yml"):
+            with self.subTest(workflow=name):
+                workflow = engine_manifest.ROOT / ".github/workflows" / name
+                packages = workflow.read_text(encoding="utf-8").lower().split()
+                for package in engine_manifest.PACKAGES:
+                    self.assertIn(f"mingw-w64-ucrt-x86_64-{package}", packages)
 
     def test_prepare_emits_only_the_id_and_invalidates_previous_record(self):
         with mock.patch.object(engine_manifest, "ROOT", self.root), mock.patch.object(

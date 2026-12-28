@@ -83,6 +83,10 @@ else()
         GIT_SHALLOW TRUE)
 endif()
 FetchContent_MakeAvailable(opus)
+if(CMAKE_C_COMPILER_ID STREQUAL "MSVC" AND MSVC_VERSION GREATER_EQUAL 1944)
+    target_compile_options(opus PRIVATE
+        "$<$<CONFIG:Release>:/experimental:deterministic;/pathmap:${opus_SOURCE_DIR}=opus>")
+endif()
 
 add_executable(flashlink-player WIN32
     main.cpp

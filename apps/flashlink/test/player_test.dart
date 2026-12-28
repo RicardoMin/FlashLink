@@ -116,6 +116,23 @@ void main() {
     expect(returned, isTrue);
   });
 
+  test('validates and forwards only the selected pairing profile', () async {
+    const profile = '{"url":"https://signal.example:8443"}';
+    final calls = <MethodCall>[];
+    messenger.setMockMethodCallHandler(channel, (call) async {
+      calls.add(call);
+      return call.method == 'inspectPairSignal' ? 'signal.example:8443' : null;
+    });
+    addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+    final player = AndroidPlayer(channel);
+    expect(await player.inspectPairSignal(profile), 'signal.example:8443');
+    await player.launchPairCode('ABCD2345', 12, () {}, signalProfile: profile);
+    expect(calls.first.arguments, {'signalProfile': profile});
+    expect(calls.last.arguments, {
+      'pairCode': 'ABCD2345', 'attemptId': 12, 'signalProfile': profile,
+    });
+  });
+
   test('forwards one-time WAN pair code launch and tracks opened callback',
       () async {
     final exit = Completer<void>();

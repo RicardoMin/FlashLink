@@ -8,6 +8,14 @@ endif()
 if(WIN32 AND MINGW AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(AMD64|x86_64)$")
     set(OPENSSL_USE_STATIC_LIBS TRUE)
     set(SUNSHINE_ICON_PATH "${CMAKE_SOURCE_DIR}/../../apps/flashlink_host/windows/runner/resources/app_icon.ico")
+    # Keep compiler locations useful without embedding the builder's checkout
+    # and dependency directories in the redistributed Windows engine.
+    cmake_path(GET CMAKE_CXX_COMPILER PARENT_PATH ucrt_bin)
+    cmake_path(GET ucrt_bin PARENT_PATH ucrt_root)
+    add_compile_options(
+        "$<$<AND:$<CONFIG:Release>,$<COMPILE_LANGUAGE:C,CXX>>:-ffile-prefix-map=${CMAKE_SOURCE_DIR}=engines/host>"
+        "$<$<AND:$<CONFIG:Release>,$<COMPILE_LANGUAGE:C,CXX>>:-ffile-prefix-map=${CMAKE_BINARY_DIR}=host-build>"
+        "$<$<AND:$<CONFIG:Release>,$<COMPILE_LANGUAGE:C,CXX>>:-ffile-prefix-map=${ucrt_root}/include=ucrt64/include>")
 elseif(APPLE)
     # Command-line engine, not the upstream macOS application bundle.
     enable_language(OBJC OBJCXX)

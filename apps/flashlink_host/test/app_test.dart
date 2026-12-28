@@ -88,6 +88,35 @@ void main() {
     await tester.pumpWidget(const SizedBox());
   });
 
+  testWidgets('distinguish missing server support from network and local errors',
+      (tester) async {
+    Snapshot status(String state, {String source = 'default'}) => sampleSnapshot(
+          signaling: SignalSettings.fromJson({
+            'source': source,
+            'url': 'https://signal.example:8443',
+          }),
+          wan: WanInfo.fromJson({'registration': state}),
+        );
+    final (_, bridge) =
+        await _pumpConnected(tester, status('coordinator_unsupported'));
+    await tester.tap(find.byKey(const ValueKey<String>('nav-settings')));
+    await tester.pumpAndSettle();
+    expect(find.textContaining('官方信令服务器未提供'), findsOneWidget);
+    expect(find.textContaining('重新安装'), findsNothing);
+    expect(find.textContaining('signal.example'), findsNothing);
+    for (final (state, message) in [
+      ('coordinator_unsupported', '自建信令服务器（https://signal.example:8443）未提供'),
+      ('coordinator_unavailable', '暂时无法联系自建信令服务器'),
+      ('component_unavailable', '无法启动跨网组件'),
+      ('registered', '已登记。'),
+    ]) {
+      bridge.emit(SnapshotMessage(snapshot: status(state, source: 'personal')));
+      await tester.pumpAndSettle();
+      expect(find.textContaining(message), findsOneWidget);
+    }
+    await tester.pumpWidget(const SizedBox());
+  });
+
   testWidgets('save a personal signaling profile and switch servers from Settings', (tester) async {
     const profile = '{"url":"https://signal.example:8443"}';
     Snapshot withSignal(String source, String url, [String? saved]) =>

@@ -661,7 +661,8 @@ fn child(
             ptr::null(),
         );
         if owner_draw && !handle.is_null() {
-            let previous = SetWindowLongPtrW(handle, GWLP_WNDPROC, button_wndproc as isize);
+            let previous =
+                SetWindowLongPtrW(handle, GWLP_WNDPROC, button_wndproc as *const () as isize);
             if previous != 0 && BUTTON_PROC.with(Cell::get).is_none() {
                 BUTTON_PROC.with(|slot| slot.set(std::mem::transmute::<isize, WNDPROC>(previous)));
             }

@@ -27,8 +27,10 @@ class _Player implements Player {
           int attemptId, VoidCallback onOpened) =>
       Future.value();
   @override
-  Future<void> launchPairCode(
-          String pairCode, int attemptId, VoidCallback onOpened) =>
+  Future<String?> inspectPairSignal(String profile) async => null;
+  @override
+  Future<void> launchPairCode(String pairCode, int attemptId, VoidCallback onOpened,
+          {String? signalProfile}) =>
       Future.value();
 }
 
