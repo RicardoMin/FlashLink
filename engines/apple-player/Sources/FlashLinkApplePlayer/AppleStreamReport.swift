@@ -15,6 +15,7 @@ struct AppleStreamReport {
     let rises: Int
     let reversals: Int
     var keyframeRequests = 0
+    var rebuildRequests = 0
     var degradedHandoffs = 0
     var lastRecoveryMs: Int64? = nil
     var display = AppleDisplayCapabilities()
@@ -28,7 +29,7 @@ struct AppleStreamReport {
         ]
         let elapsed = lastRecoveryMs.map(String.init) ?? "-"
         lines.append("recovery keyframe_requests=\(keyframeRequests) " +
-                     "degraded_handoffs=\(degradedHandoffs) last_recovery_ms=\(elapsed)")
+                     "degraded_handoffs=\(degradedHandoffs) last_recovery_ms=\(elapsed) rebuild_requests=\(rebuildRequests)")
         if let timeline {
             let hardware = timeline.usingHardwareDecoder.map { $0 ? "yes" : "no" } ?? "unknown"
             let actual = timeline.negotiatedCodec?.rawValue ?? "unknown"

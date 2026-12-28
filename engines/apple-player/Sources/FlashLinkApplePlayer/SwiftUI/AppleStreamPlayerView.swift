@@ -8,11 +8,11 @@ import SwiftUI
 import GameController
 import UIKit
 
-/// A pan recognizer normally also consumes finger drags and mouse clicks.
-/// Accept only non-touch scroll events, leaving both contact paths untouched.
-private final class PointerScrollFilter: NSObject, UIGestureRecognizerDelegate {
+/// With UIApplicationSupportsIndirectInputEvents, trackpad transforms and
+/// scrolls have no touches. Leave direct fingers and button drags alone.
+private final class PointerGestureFilter: NSObject, UIGestureRecognizerDelegate {
     func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldReceive event: UIEvent) -> Bool {
-        event.type == .scroll
+        event.type == (gestureRecognizer is UIPinchGestureRecognizer ? .transform : .scroll)
     }
 }
 
@@ -25,17 +25,35 @@ public final class DisplayLayerHostUIView: UIView {
     private let inputController: AppleInputController?
     private let gestureEngine: MobileTouchGestureEngine?
     private let pointer: ApplePointerAdapter?
-    private let pointerScrollFilter = PointerScrollFilter()
+    private let pointerGestureFilter = PointerGestureFilter()
+    private var lockedMouse: AppleLockedMouse?
+    private(set) var requestsPointerLock = false
+    private var reportedLock = false
+    var onPointerLockChanged: ((_ requested: Bool, _ locked: Bool) -> Void)?
+    var pointerHostVisible = false {
+        didSet { refreshPointerLock() }
+    }
     private let keyboardBridge: VirtualKeyboardBridge?
     private let hardwareKeyboard: AppleHardwareKeyboard?
     var onKeyboardToggle: (() -> Void)?
     var onOpenControls: (() -> Void)?
     var pointerSettings = ApplePointerSettings() {
-        didSet { pointer?.settings = pointerSettings }
+        didSet {
+            guard pointerSettings != oldValue else { return }
+            pointer?.settings = pointerSettings
+            refreshPointerLock()
+        }
     }
     var onTextInputEnded: (() -> Void)?
     var swapCommandAndControl = false {
         didSet { hardwareKeyboard?.swapCommandAndControl = swapCommandAndControl }
+    }
+    var prioritizeShortcuts = false {
+        didSet {
+            guard oldValue != prioritizeShortcuts else { return }
+            hardwareKeyboard?.reset()
+            if isFirstResponder { UIMenuSystem.main.setNeedsRebuild() }
+        }
     }
     // Only the mounted full-screen controller opts into first-responder status.
     var forwardHardwareKeyboard = false {
@@ -66,6 +84,7 @@ public final class DisplayLayerHostUIView: UIView {
             }
             isUserInteractionEnabled = allowsRemoteInput
             updateKeyboardFocus()
+            refreshPointerLock()
         }
     }
 
@@ -164,13 +183,65 @@ public final class DisplayLayerHostUIView: UIView {
     }
 
     private func keyModifiers(_ key: UIKey) -> RemoteKeyModifiers {
-        let flags = key.modifierFlags
-        var modifiers = AppleHardwareKeyboard.modifier(usage: Int(key.keyCode.rawValue))
+        let keyModifier = AppleHardwareKeyboard.modifier(usage: Int(key.keyCode.rawValue))
+        return keyModifier.union(keyModifiers(key.modifierFlags))
+    }
+
+    private func keyModifiers(_ flags: UIKeyModifierFlags) -> RemoteKeyModifiers {
+        var modifiers = RemoteKeyModifiers()
         if flags.contains(.shift) { modifiers.insert(.shift) }
         if flags.contains(.control) { modifiers.insert(.ctrl) }
         if flags.contains(.alternate) { modifiers.insert(.alt) }
         if flags.contains(.command) { modifiers.insert(.meta) }
         return modifiers
+    }
+
+    public override var keyCommands: [UIKeyCommand]? {
+        guard prioritizeShortcuts, canBecomeFirstResponder, isFirstResponder else { return super.keyCommands }
+        return priorityCommands
+    }
+
+    // Keep normal keys, holds and repeats on the physical presses path. Do
+    // not register shortcuts for system app switching or the local panel.
+    private lazy var priorityCommands = Self.makePriorityCommands()
+
+    static func makePriorityCommands() -> [UIKeyCommand] {
+        var commands: [UIKeyCommand] = []
+        func add(_ input: String, _ usage: Int, _ flags: UIKeyModifierFlags) {
+            let command = UIKeyCommand(
+                title: "", action: #selector(forwardCommand(_:)), input: input,
+                modifierFlags: flags, propertyList: usage
+            )
+            command.wantsPriorityOverSystemBehavior = true
+            command.allowsAutomaticMirroring = false
+            command.allowsAutomaticLocalization = false
+            commands.append(command)
+        }
+        for mod in [UIKeyModifierFlags.command, .control] {
+            for key in "acvxyzfsnwtrpol".utf8 {
+                add(String(UnicodeScalar(key)), Int(key - 97) + 4, mod)
+            }
+            add("z", 0x1D, [mod, .shift])
+        }
+        for mod in [UIKeyModifierFlags.control, .alternate] {
+            add("\t", 0x2B, mod)
+            add("\t", 0x2B, [mod, .shift])
+        }
+        for (arrow, usage) in [(UIKeyCommand.inputLeftArrow, 0x50), (UIKeyCommand.inputRightArrow, 0x4F),
+                               (UIKeyCommand.inputDownArrow, 0x51), (UIKeyCommand.inputUpArrow, 0x52)] {
+            add(arrow, usage, .shift)
+            for mod in [UIKeyModifierFlags.command, .control, .alternate] {
+                add(arrow, usage, mod)
+                add(arrow, usage, [mod, .shift])
+            }
+        }
+        return commands
+    }
+
+    @objc private func forwardCommand(_ command: UIKeyCommand) {
+        guard prioritizeShortcuts, canBecomeFirstResponder, isFirstResponder,
+              let usage = command.propertyList as? Int else { return }
+        hardwareKeyboard?.sendCommand(usage: usage, modifiers: keyModifiers(command.modifierFlags))
     }
 
     public override func pressesBegan(_ presses: Set<UIPress>, with event: UIPressesEvent?) {
@@ -244,10 +315,12 @@ public final class DisplayLayerHostUIView: UIView {
         // hardware input before a Pinyin candidate is created.
         hardwareKeyboard?.reset()
         keyboardField.isEnabled = true
+        refreshPointerLock()
         let shown = keyboardField.becomeFirstResponder()
         if !shown {
             keyboardField.isEnabled = false
             updateKeyboardFocus()
+            refreshPointerLock()
         }
         accessoryBar?.isUserInteractionEnabled = shown
         return shown
@@ -262,6 +335,7 @@ public final class DisplayLayerHostUIView: UIView {
         keyboardField?.text = ""
         keyboardBridge?.releaseLatchedModifiers()
         updateKeyboardFocus()
+        refreshPointerLock()
     }
 
     @discardableResult
@@ -283,6 +357,7 @@ public final class DisplayLayerHostUIView: UIView {
         gestureEngine?.cancelAllGestures()
         keyboardBridge?.releaseLatchedModifiers()
         inputController?.releaseAllInputs()
+        refreshPointerLock()
     }
 
     public override func willMove(toWindow newWindow: UIWindow?) {
@@ -290,6 +365,9 @@ public final class DisplayLayerHostUIView: UIView {
         if let window, window !== newWindow {
             NotificationCenter.default.removeObserver(self, name: .GCKeyboardDidDisconnect, object: nil)
             NotificationCenter.default.removeObserver(self, name: .GCMouseDidDisconnect, object: nil)
+            NotificationCenter.default.removeObserver(self, name: .GCMouseDidConnect, object: nil)
+            NotificationCenter.default.removeObserver(self, name: .GCMouseDidBecomeCurrent, object: nil)
+            NotificationCenter.default.removeObserver(self, name: UIPointerLockState.didChangeNotification, object: nil)
             NotificationCenter.default.removeObserver(self, name: UIWindow.didResignKeyNotification, object: window)
             NotificationCenter.default.removeObserver(self, name: UIWindow.didBecomeKeyNotification, object: window)
             NotificationCenter.default.removeObserver(self, name: UIScene.willDeactivateNotification, object: window.windowScene)
@@ -308,8 +386,10 @@ public final class DisplayLayerHostUIView: UIView {
         let center = NotificationCenter.default
         center.addObserver(self, selector: #selector(keyboardDisconnected),
                            name: .GCKeyboardDidDisconnect, object: nil)
-        center.addObserver(self, selector: #selector(mouseDisconnected),
-                           name: .GCMouseDidDisconnect, object: nil)
+        for name in [Notification.Name.GCMouseDidConnect, .GCMouseDidBecomeCurrent,
+                     .GCMouseDidDisconnect, UIPointerLockState.didChangeNotification] {
+            center.addObserver(self, selector: #selector(pointerEnvironmentChanged(_:)), name: name, object: nil)
+        }
         center.addObserver(self, selector: #selector(lostInputFocus(_:)),
                            name: UIWindow.didResignKeyNotification, object: window)
         center.addObserver(self, selector: #selector(regainedInputFocus(_:)),
@@ -321,12 +401,45 @@ public final class DisplayLayerHostUIView: UIView {
                                name: UIScene.didActivateNotification, object: scene)
         }
         updateKeyboardFocus()
+        refreshPointerLock()
     }
 
     // A physical disconnect may never generate pressesEnded/touchesEnded.
     // Keep the virtual keyboard and unrelated input sources intact.
     @objc private func keyboardDisconnected() { hardwareKeyboard?.reset() }
-    @objc private func mouseDisconnected() { pointer?.cancel() }
+    @objc private func pointerEnvironmentChanged(_ notification: Notification) {
+        if notification.name == .GCMouseDidDisconnect { pointer?.cancel() }
+        refreshPointerLock()
+    }
+
+    private var canRequestLock: Bool {
+        pointerSettings.lockPointer && pointerHostVisible && traitCollection.userInterfaceIdiom == .pad &&
+            keyboardField?.isEnabled != true && acceptsForegroundInput
+    }
+
+    func refreshPointerLock() {
+        guard let pointer else { return }
+        let mouse = canRequestLock ? (GCMouse.current ?? GCMouse.mice().first)?.mouseInput : nil
+        let requested = mouse != nil
+        if let mouse, window?.windowScene?.pointerLockState?.isLocked == true {
+            if lockedMouse?.owns(mouse) != true {
+                lockedMouse?.release()
+                lockedMouse = AppleLockedMouse(profile: mouse, pointer: pointer) { [weak self] in
+                    guard let self else { return false }
+                    return self.canRequestLock && self.touchPointerIds.isEmpty &&
+                        self.window?.windowScene?.pointerLockState?.isLocked == true
+                }
+            }
+        } else {
+            lockedMouse?.release()
+            lockedMouse = nil
+        }
+        let locked = pointer.isLocked
+        guard requested != requestsPointerLock || locked != reportedLock else { return }
+        requestsPointerLock = requested
+        reportedLock = locked
+        onPointerLockChanged?(requested, locked)
+    }
 
     @objc private func lostInputFocus(_ notification: Notification) {
         focusSuspended = true
@@ -337,6 +450,7 @@ public final class DisplayLayerHostUIView: UIView {
     @objc private func regainedInputFocus(_ notification: Notification) {
         focusSuspended = false
         updateKeyboardFocus()
+        refreshPointerLock()
     }
 
     public override func layoutSubviews() {
@@ -371,6 +485,7 @@ public final class DisplayLayerHostUIView: UIView {
             // simulated left drag and a physical button release each other.
             guard pointer?.isTracking != true else { continue }
             pointer?.endScroll()
+            pointer?.endPinch()
             pointer?.endHover()
             let pointerId = nextPointerId
             nextPointerId &+= 1
@@ -436,7 +551,7 @@ public final class DisplayLayerHostUIView: UIView {
     }
 
     private var acceptsPointerInput: Bool {
-        acceptsForegroundInput && touchPointerIds.isEmpty
+        acceptsForegroundInput && touchPointerIds.isEmpty && pointer?.isLocked != true
     }
 
     private func setupPointerInput() {
@@ -445,12 +560,34 @@ public final class DisplayLayerHostUIView: UIView {
         hover.cancelsTouchesInView = false
         addGestureRecognizer(hover)
 
+        let pinch = UIPinchGestureRecognizer(target: self, action: #selector(pointerPinched(_:)))
+        pinch.delegate = pointerGestureFilter
+        pinch.cancelsTouchesInView = false
+        addGestureRecognizer(pinch)
+
         for type in [UIScrollTypeMask.continuous, .discrete] {
             let pan = UIPanGestureRecognizer(target: self, action: #selector(pointerScrolled(_:)))
-            pan.delegate = pointerScrollFilter
+            pan.delegate = pointerGestureFilter
             pan.allowedScrollTypesMask = type
             pan.cancelsTouchesInView = false
             addGestureRecognizer(pan)
+        }
+    }
+
+    @objc private func pointerPinched(_ gesture: UIPinchGestureRecognizer) {
+        guard let pointer else { return }
+        guard acceptsPointerInput else { pointer.endPinch(); return }
+        switch gesture.state {
+        case .began, .changed, .ended:
+            let point = gesture.location(in: self)
+            if gesture.state == .began { pointer.beginPinch(at: point) }
+            if let next = pointer.pinch(to: point, factor: gesture.scale, maxScale: gestureConfiguration.maxZoomScale) {
+                handleViewportUpdate(next)
+            }
+            gesture.scale = 1
+            if gesture.state == .ended { pointer.endPinch() }
+        default:
+            pointer.endPinch()
         }
     }
 
@@ -468,11 +605,15 @@ public final class DisplayLayerHostUIView: UIView {
         case .began, .changed, .ended:
             // A scroll event has no UITouch. Use the gesture's location, never
             // location(ofTouch:in:), and consume each translation only once.
-            if gesture.state == .began { pointer.beginScroll(at: gesture.location(in: self)) }
+            let discrete = gesture.allowedScrollTypesMask == .discrete
+            if gesture.state == .began {
+                pointer.beginScroll(at: gesture.location(in: self), continuous: !discrete)
+            }
             let delta = gesture.translation(in: self)
             gesture.setTranslation(.zero, in: self)
-            pointer.scroll(by: delta, discrete: gesture.allowedScrollTypesMask == .discrete,
-                           configuration: gestureConfiguration)
+            if let next = pointer.scroll(by: delta, discrete: discrete, configuration: gestureConfiguration) {
+                handleViewportUpdate(next)
+            }
             if gesture.state == .ended { pointer.endScroll() }
         default:
             pointer.endScroll()
@@ -492,6 +633,7 @@ public final class DisplayLayerHostUIView: UIView {
                 self.keyboardField?.isEnabled = false
                 self.onTextInputEnded?()
                 self.updateKeyboardFocus()
+                self.refreshPointerLock()
             }
         }
         let bar = RemoteKeyboardAccessoryBar(

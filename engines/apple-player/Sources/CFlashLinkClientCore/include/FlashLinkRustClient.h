@@ -424,7 +424,10 @@ int32_t fl_client_session_snapshot(
  * before retrying), -20 relay setup, -21 signaling network failure.
  * -22 audio in use, -23 audio negotiation failed, -24 smart LAN unavailable,
  * -25 invalid fixed endpoint, -26 invalid GameStream endpoint,
- * -27 a capable computer did not confirm mute (do not offer a bypass).
+ * -27 a capable computer did not confirm mute (do not offer a bypass),
+ * -28 required QUIC host capability absent, -29 signaling rejected the
+ * request (401), -30 incompatible signaling capabilities, -31 rate limited.
+ * These four errors also apply to WAN pairing and never authorize a retry.
  * Launch and pair input max 65536 bytes. */
 int32_t fl_client_lan_identity(uint8_t *out, size_t capacity);
 typedef int32_t (*FlLanNotify)(void *context, int32_t kind, const uint8_t *data, size_t len);

@@ -63,7 +63,7 @@ final class AppleStreamHealthTests: XCTestCase {
     func testStalledVideoGetsTwoSpacedProbesPerFreezeWithNoIdleDesktopLoop() {
         var recovery = AppleVideoRecovery()
         func probe(_ ms: Int64, _ shown: UInt64, _ received: UInt64, waiting: Bool = false) -> Bool {
-            recovery.needsKeyframe(at: ms, presented: shown, received: received, waitingForFrame: waiting)
+            recovery.repair(at: ms, presented: shown, received: received, waitingForFrame: waiting) != nil
         }
         XCTAssertFalse(probe(0, 0, 0, waiting: true))
         XCTAssertFalse(probe(1_999, 0, 0, waiting: true))
@@ -79,6 +79,54 @@ final class AppleStreamHealthTests: XCTestCase {
         XCTAssertFalse(probe(103_000, 1, 6))
         XCTAssertTrue(probe(105_000, 1, 7))
         XCTAssertFalse(probe(200_000, 1, 10))
+    }
+
+    func testOnlyContinuousTrafficAfterTwoProbesCanRebuildOnceWithoutARefreshLoop() {
+        for scenario in ["active", "idle", "startup", "stutter", "suspended", "healthy"] {
+            var health = AppleVideoRecovery()
+            var actions: [Int] = []
+            var repairs: [Int] = []
+            for tick in 0...300 {
+                let now = tick * 500 + (scenario == "suspended" ? (tick / 8) * 2_000 : 0)
+                let shown = scenario == "healthy" ? tick : (scenario == "startup" ? 0 : 1)
+                let rx = scenario == "idle" ? 1 : (scenario == "stutter" ? tick / 3 : tick)
+                if let repair = health.repair(at: Int64(now), presented: UInt64(shown),
+                                              received: UInt64(rx), waitingForFrame: shown == 0) {
+                    actions.append(now)
+                    if repair == .rebuildAtKeyframe { repairs.append(now) }
+                }
+            }
+            XCTAssertEqual(repairs, scenario == "active" ? [8_000] : [], scenario)
+            if scenario == "active" { XCTAssertEqual(actions, [2_000, 5_000, 8_000]) }
+            if scenario == "idle" || scenario == "healthy" { XCTAssertTrue(actions.isEmpty, scenario) }
+        }
+    }
+
+    func testManualRefreshDefersButDoesNotConsumeAnAutomaticRepair() {
+        var health = AppleVideoRecovery()
+        var rebuilds: [Int] = []
+        for tick in 0...40 {
+            let now = tick * 500
+            if now == 7_500 { health.didRefreshManually(at: Int64(now)) }
+            if health.repair(at: Int64(now), presented: 10, received: UInt64(10 + tick),
+                             waitingForFrame: false) == .rebuildAtKeyframe {
+                rebuilds.append(now)
+            }
+        }
+        XCTAssertEqual(rebuilds, [9_500])
+    }
+
+    func testRepeatedFreezesRequireProgressAndCoolDownBetweenRebuilds() {
+        var health = AppleVideoRecovery()
+        var rebuilds: [Int] = []
+        for i in 0...180 {
+            let now = i * 500
+            if health.repair(at: Int64(now), presented: i < 25 ? 1 : 2, received: UInt64(i),
+                             waitingForFrame: false) == .rebuildAtKeyframe {
+                rebuilds.append(now)
+            }
+        }
+        XCTAssertEqual(rebuilds, [8_000, 68_000])
     }
 
     func testUnknownOrStaleRustSeatCannotReportWANFailure() {

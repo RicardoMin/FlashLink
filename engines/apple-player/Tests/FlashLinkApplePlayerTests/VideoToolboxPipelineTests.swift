@@ -27,6 +27,30 @@ private final class TestLockedBox<Value>: @unchecked Sendable {
 }
 
 final class VideoToolboxPipelineTests: XCTestCase {
+    func testVideoClockKeepsFrameCadenceAcrossMultipleRTPAndMillisecondWraps() {
+        var clock = VideoPresentationClock()
+        let origin = UInt64(UInt32.max) - 360
+        // Two days of 90 kHz timestamps, including a frame on each side
+        // of the first wrap. Integer milliseconds lose <1 ms per wrap.
+        for ms in [0, 8, 16] + Array(stride(from: 1_000, through: 172_800_000, by: 1_000)) {
+            let rtp = UInt32(truncatingIfNeeded: origin + UInt64(ms) * 90)
+            let pts = clock.next(rtp / 90)
+            guard pts.timescale == 1_000, abs(pts.value - Int64(ms)) <= 5 else {
+                return XCTFail("RTP time drifted at \(ms) ms: \(pts)")
+            }
+        }
+        clock = VideoPresentationClock()
+        XCTAssertEqual(clock.next(.max - 7).value, 0)
+        XCTAssertEqual(clock.next(1).value, 9)
+        XCTAssertEqual(clock.next(9).value, 17)
+    }
+
+    func testClockReanchorsAfterHostRestartOrSyntheticTimestampAtRTPZero() {
+        var clock = VideoPresentationClock()
+        let times: [UInt32] = [47_721_850, 11_800_000, 8, 16, 16, 8, 24]
+        XCTAssertEqual(times.map { clock.next($0).value }, [0, 1, 2, 10, 11, 12, 28])
+    }
+
     // Headless CI has no WindowServer-backed view. Simulate only the output readiness
     // signal; enqueue, Core Animation completion and generation checks remain real.
     private func simulatedVisiblePresenter() -> AVSampleBufferDisplayLayerPresenter {
@@ -102,6 +126,11 @@ final class VideoToolboxPipelineTests: XCTestCase {
         let c = try decode([first])
         XCTAssertGreaterThan(c.formatGeneration, b.formatGeneration)
         XCTAssertEqual(c.width, 640)
+        var repair = first
+        repair.rebuildDecoder = true
+        let repaired = try decode([repair])
+        XCTAssertGreaterThan(repaired.formatGeneration, c.formatGeneration)
+        XCTAssertEqual(try decode([first]).formatGeneration, repaired.formatGeneration)
         for frame in frames.withLock({ $0 }) {
             XCTAssertEqual(frame.sessionToken, 42)
             let timing = try XCTUnwrap(frame.frameTiming)

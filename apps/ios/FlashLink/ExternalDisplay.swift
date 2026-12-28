@@ -163,18 +163,17 @@ struct ExternalDisplayPanel: View {
     let presenter: AVSampleBufferDisplayLayerPresenter
     let playback: AppleLANPlayback
     let closeControls: () -> Void
+    let openDevices: (() -> Void)?
     @ObservedObject private var external = ExternalDisplay.shared
     @Environment(\.scenePhase) private var scenePhase
-    @Environment(\.supportsMultipleWindows) private var supportsMultipleWindows
-    @Environment(\.openWindow) private var openWindow
     @State private var outputFailed = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
-            if supportsMultipleWindows {
+            if let openDevices {
                 Button {
                     closeControls()
-                    openWindow(id: "devices")
+                    openDevices()
                 } label: {
                     Label("新建设备窗口", systemImage: "plus.rectangle.on.rectangle")
                         .frame(maxWidth: .infinity, minHeight: 32)
@@ -203,7 +202,7 @@ struct ExternalDisplayPanel: View {
                      "外屏会显示完整的远程桌面。本机保留操作面板。切到后台、断开或重连后需重新开启。系统镜像需另行关闭。")
                     .font(.footnote).foregroundStyle(.secondary)
             } else {
-                Text(supportsMultipleWindows
+                Text(openDevices != nil
                      ? "未检测到独立视频输出。使用 iPad 扩展桌面时，可将串流窗口移到外屏，再到画面设置适配窗口。"
                      : "未检测到独立视频输出。接入支持独立输出的显示器后，可在这里开启远程画面。")
                     .font(.footnote).foregroundStyle(.secondary)

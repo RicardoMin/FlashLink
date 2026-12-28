@@ -251,7 +251,9 @@ async fn probe(peer: Peer, mixed: bool) -> TunnelError {
     let here = wire::candidates(&description)
         .unwrap()
         .into_iter()
-        .find(|a| a.ip().to_string() != "203.0.113.5")
+        .filter(|a| a.ip().to_string() != "203.0.113.5")
+        // Match the IPv4 observer on dual-stack hosts whenever possible.
+        .min_by_key(SocketAddr::is_ipv6)
         .unwrap();
     let sink = UdpSocket::bind((here.ip(), 0)).unwrap();
     sink.set_read_timeout(Some(Duration::from_secs(4))).unwrap();

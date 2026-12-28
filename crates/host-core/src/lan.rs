@@ -609,10 +609,16 @@ impl SessionListener {
     }
 
     pub fn accept(&self) {
+        self.accept_pending();
+    }
+
+    fn accept_pending(&self) -> bool {
+        let mut accepted = false;
         while self.active.load(Ordering::Acquire) < 8 {
             let Ok((stream, _)) = self.listener.accept() else {
                 break;
             };
+            accepted = true;
             self.active.fetch_add(1, Ordering::AcqRel);
             let live = self.live.clone();
             let (tls, data, count, allow_pairing) = (
@@ -634,6 +640,7 @@ impl SessionListener {
                 self.active.fetch_sub(1, Ordering::AcqRel);
             }
         }
+        accepted
     }
 }
 

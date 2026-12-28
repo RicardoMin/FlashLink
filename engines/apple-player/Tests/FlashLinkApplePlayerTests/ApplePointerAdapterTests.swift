@@ -288,6 +288,121 @@ final class ApplePointerAdapterTests: XCTestCase {
         ])
     }
 
+    func testLockRequiresRelativeModeAndKeepsRawDeltasIndependentOfZoom() {
+        let (pointer, input, sink) = makePointer()
+        pointer.settings = ApplePointerSettings(lockPointer: true)
+        pointer.beginLock(alreadyPressed: [])
+        pointer.lockedMove(dx: 10, dy: 10)
+        XCTAssertFalse(pointer.isLocked)
+        _ = input.coordinateMapper.updateZoomTransform(.init(scale: 3))
+        pointer.settings = ApplePointerSettings(relative: true, sensitivity: 0.5, reverseScroll: true,
+                                                lockPointer: true)
+        pointer.beginLock(alreadyPressed: [])
+        XCTAssertTrue(pointer.isLocked)
+        pointer.lockedMove(dx: 1, dy: -1)
+        pointer.lockedMove(dx: .nan, dy: 90)
+        pointer.lockedMove(dx: 1, dy: 5)
+        pointer.lockedMove(dx: 2_000, dy: -6)
+        pointer.lockedScroll(x: -0.5, y: 1)
+        pointer.hover(at: center)
+        pointer.hover(at: CGPoint(x: 143, y: 77))
+        pointer.begin(first, buttons: [.right], at: center)
+        pointer.beginScroll(at: center)
+        pointer.scroll(by: center, discrete: true, configuration: .init())
+        pointer.cancel()
+        pointer.lockedMove(dx: 80, dy: -80)
+        pointer.lockedButton(.left, down: true)
+        XCTAssertEqual(sink.events, [.move(1, -2), .move(1_000, 3), .vertical(-120), .horizontal(60)])
+    }
+
+    func testLockIgnoresAlreadyDownAndRejectedButtonsAndUnwindsOnce() {
+        let (pointer, input, sink) = makePointer()
+        pointer.settings = ApplePointerSettings(relative: true, lockPointer: true)
+        pointer.beginLock(alreadyPressed: [.left])
+        pointer.lockedButton(.left, down: true)
+        pointer.lockedButton(.left, down: false)
+        sink.rejectDown = true
+        pointer.lockedButton(.middle, down: true)
+        sink.rejectDown = false
+        pointer.lockedButton(.middle, down: true)
+        pointer.lockedButton(.middle, down: false)
+        XCTAssertFalse(pointer.isTracking)
+        pointer.lockedButton(.left, down: true)
+        pointer.lockedButton(.x1, down: true)
+        pointer.lockedButton(.x1, down: true)
+        XCTAssertTrue(pointer.isTracking)
+        pointer.settings = ApplePointerSettings(relative: true)
+        pointer.cancel()
+        XCTAssertFalse(input.hasHeldInputs)
+        XCTAssertEqual(sink.events, [.button(.middle, true), .button(.left, true), .button(.x1, true),
+                                     .button(.x1, false), .button(.left, false)])
+    }
+
+    func testStaleLockCannotControlOrReleaseReplacementSession() {
+        let (pointer, input, sink) = makePointer()
+        pointer.settings = ApplePointerSettings(relative: true, lockPointer: true)
+        pointer.beginLock(alreadyPressed: [])
+        pointer.lockedButton(.right, down: true)
+        input.releaseAllInputs()
+        input.handleMouseButton(.right, pressed: true)
+        let before = sink.events
+        XCTAssertFalse(pointer.isLocked)
+        pointer.lockedButton(.right, down: false)
+        pointer.lockedButton(.left, down: true)
+        pointer.lockedMove(dx: 8, dy: 3)
+        pointer.lockedScroll(x: 0, y: 2)
+        pointer.cancel()
+        XCTAssertEqual(sink.events, before)
+        XCTAssertTrue(input.isMouseButtonPressed(.right))
+        input.releaseAllInputs()
+    }
+
+    func testIndirectPinchAnchorsAndContinuousPanClampsWithoutRemoteWheel() {
+        let (pointer, input, sink) = makePointer()
+        pointer.beginPinch(at: CGPoint(x: 70, y: 100))
+        let zoom = pointer.pinch(to: CGPoint(x: 90, y: 100), factor: 2, maxScale: 4)
+        XCTAssertEqual(zoom, .init(scale: 2, translation: CGPoint(x: -50, y: -50)))
+        pointer.hover(at: center)
+        pointer.endPinch()
+        pointer.beginScroll(at: center, continuous: true)
+        let pan = pointer.scroll(by: CGPoint(x: -700, y: 500), discrete: false, configuration: .init())
+        XCTAssertEqual(pan, .init(scale: 2, translation: CGPoint(x: -200, y: -50)))
+        pointer.hover(at: center)
+        pointer.endScroll()
+        XCTAssertTrue(sink.events.isEmpty)
+        pointer.beginScroll(at: center)
+        pointer.scroll(by: CGPoint(x: 0, y: -1), discrete: true, configuration: .init())
+        // Three quarters of the 0...199 host X range.
+        XCTAssertEqual(sink.events, [.position(149, 50), .vertical(-120)])
+        pointer.beginPinch(at: center)
+        XCTAssertEqual(pointer.pinch(to: center, factor: 0.2, maxScale: 4), .identity)
+        XCTAssertEqual(input.coordinateMapper.currentLayout.zoomTransform, .identity)
+    }
+
+    func testTrackpadGestureOptOutPreservesRemoteScrollAtAnyZoom() {
+        let (pointer, input, sink) = makePointer()
+        pointer.settings = ApplePointerSettings(relative: true, trackpadGestures: false)
+        _ = input.coordinateMapper.updateZoomTransform(.init(scale: 2))
+        pointer.beginPinch(at: center)
+        XCTAssertNil(pointer.pinch(to: center, factor: 2, maxScale: 4))
+        pointer.beginScroll(at: center, continuous: true)
+        pointer.scroll(by: CGPoint(x: 3, y: -4), discrete: false, configuration: .init(scrollUnitsPerPoint: 1))
+        XCTAssertEqual(sink.events, [.vertical(-4), .horizontal(-3)])
+        XCTAssertEqual(input.coordinateMapper.currentLayout.zoomTransform.scale, 2)
+    }
+
+    func testTrackpadPinchRejectsLetterboxAndCancelsOnFocusChange() {
+        let (pointer, input, sink) = makePointer()
+        pointer.beginPinch(at: .zero)
+        XCTAssertNil(pointer.pinch(to: center, factor: 2, maxScale: 4))
+        pointer.beginPinch(at: center)
+        input.releaseAllInputs()
+        XCTAssertNil(pointer.pinch(to: center, factor: 2, maxScale: 4))
+        pointer.cancel()
+        XCTAssertEqual(input.coordinateMapper.currentLayout.zoomTransform, .identity)
+        XCTAssertTrue(sink.events.isEmpty)
+    }
+
     #if canImport(UIKit)
     func testHostInstallsPointerWithoutEnablingFingerPan() async {
         await MainActor.run {
@@ -302,6 +417,9 @@ final class ApplePointerAdapterTests: XCTestCase {
             XCTAssertTrue(pans.contains { $0.allowedScrollTypesMask == .discrete })
             XCTAssertTrue(pans.contains { $0.allowedScrollTypesMask == .continuous })
             XCTAssertTrue(pans.allSatisfy { !$0.cancelsTouchesInView && $0.delegate != nil })
+            let pinch = recognizers.compactMap { $0 as? UIPinchGestureRecognizer }.first
+            XCTAssertNotNil(pinch?.delegate)
+            XCTAssertEqual(pinch?.cancelsTouchesInView, false)
             let hover = recognizers.compactMap { $0 as? UIHoverGestureRecognizer }.first
             XCTAssertEqual(hover?.allowedTouchTypes, [NSNumber(value: UITouch.TouchType.indirectPointer.rawValue)])
             input.handleMouseButton(.left, pressed: true)

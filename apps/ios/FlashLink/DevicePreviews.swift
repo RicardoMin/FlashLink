@@ -75,7 +75,7 @@ private struct NearbyFixture: View {
                     hosts: [desktop, notebook], saved: [AppleDiscoveredHost(
                         id: desktop.id, name: desktop.name, address: "192.168.1.6", port: desktop.port
                     )],
-                    searching: false, retry: {}, cancel: {}, select: { _ in }
+                    searching: false, retry: {}, cancel: {}, manual: {}, select: { _ in }
                 )
             }
             .navigationTitle("添加电脑")

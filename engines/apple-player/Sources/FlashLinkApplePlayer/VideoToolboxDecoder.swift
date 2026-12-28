@@ -5,6 +5,30 @@ import CoreVideo
 import Foundation
 import VideoToolbox
 
+/// RtpVideoQueue divides the 32-bit, 90 kHz timestamp by 90 *before*
+/// handing it to Swift. A stream can cross that boundary every 13h15m.
+/// Hosts without PTS use a separate 32-bit millisecond uptime counter.
+struct VideoPresentationClock {
+    private static let rtpPeriod = Int64(UInt32.max) / 90 + 1
+    private var previous: UInt32?
+    private var elapsed: Int64 = 0
+
+    mutating func next(_ milliseconds: UInt32) -> CMTime {
+        defer { previous = milliseconds }
+        if let previous {
+            var step = Int64(milliseconds &- previous)
+            if milliseconds < previous, previous < Self.rtpPeriod {
+                step = Self.rtpPeriod - Int64(previous) + Int64(milliseconds)
+            }
+            // A host clock reset, duplicate or synthetic PTS at RTP zero
+            // must not move the live decoder timeline forward by days.
+            // Re-anchor at this sample, then resume using source intervals.
+            elapsed += (1...60_000).contains(step) ? step : 1
+        }
+        return CMTime(value: elapsed, timescale: 1_000)
+    }
+}
+
 /// Decoded video frame produced by VideoToolbox and handed off to a presenter.
 public struct DecodedVideoFrame: @unchecked Sendable {
     public let pixelBuffer: CVPixelBuffer
@@ -155,8 +179,7 @@ public final class VideoToolboxDecoder: AppleVideoDecoding, @unchecked Sendable 
     private var parameterSignature: ParameterSetSignature?
     private var currentDimensions = CMVideoDimensions(width: 0, height: 0)
     private var usingHardwareDecoder: Bool?
-    private var basePresentationTimeMs: UInt32?
-    private var lastRelativePresentationTimeMs: Int64 = -1
+    private var presentationClock = VideoPresentationClock()
 
     private let maxFirstFrameErrors = 3
     private let maxRuntimeConsecutiveErrors = 10
@@ -178,8 +201,7 @@ public final class VideoToolboxDecoder: AppleVideoDecoding, @unchecked Sendable 
             invalidateSessionLockedOnQueue()
             self.codec = codec
             self.currentDimensions = CMVideoDimensions(width: Int32(initialWidth), height: Int32(initialHeight))
-            self.basePresentationTimeMs = nil
-            self.lastRelativePresentationTimeMs = -1
+            self.presentationClock = VideoPresentationClock()
             self.parameterSignature = nil
             self.usingHardwareDecoder = nil
 
@@ -243,7 +265,8 @@ public final class VideoToolboxDecoder: AppleVideoDecoding, @unchecked Sendable 
 
             if parsed.hasParameterSets {
                 let signature = ParameterSetSignature(vps: parsed.vps, sps: parsed.sps, pps: parsed.pps)
-                if signature != parameterSignature || decompressionSession == nil {
+                let repair = unit.rebuildDecoder && unit.isKeyFrame && parsed.containsKeyFrameSlice
+                if signature != parameterSignature || decompressionSession == nil || repair {
                     let rebuildStatus = rebuildSessionOnQueue(from: parsed, signature: signature)
                     if rebuildStatus != noErr {
                         reportDecodeFailure(
@@ -265,7 +288,7 @@ public final class VideoToolboxDecoder: AppleVideoDecoding, @unchecked Sendable 
                 return .ok
             }
 
-            let pts = convertPresentationTimestampOnQueue(unit.presentationTimeMs)
+            let pts = presentationClock.next(unit.presentationTimeMs)
             guard let sampleBuffer = createOwnedSampleBuffer(
                 slices: parsed.sliceNALUs,
                 formatDescription: formatDescription,
@@ -345,8 +368,7 @@ public final class VideoToolboxDecoder: AppleVideoDecoding, @unchecked Sendable 
         decodeQueue.sync {
             invalidateSessionLockedOnQueue()
             parameterSignature = nil
-            basePresentationTimeMs = nil
-            lastRelativePresentationTimeMs = -1
+            presentationClock = VideoPresentationClock()
         }
     }
 
@@ -575,24 +597,6 @@ public final class VideoToolboxDecoder: AppleVideoDecoding, @unchecked Sendable 
         }
 
         return readyBuffer
-    }
-
-    /// Converts 32-bit wrapping presentationTimeMs from Limelight into a monotonic CMTime.
-    private func convertPresentationTimestampOnQueue(_ rawPtsMs: UInt32) -> CMTime {
-        let base: UInt32
-        if let existing = basePresentationTimeMs {
-            base = existing
-        } else {
-            basePresentationTimeMs = rawPtsMs
-            base = rawPtsMs
-        }
-
-        var relativeMs = Int64(rawPtsMs &- base)
-        if relativeMs <= lastRelativePresentationTimeMs {
-            relativeMs = lastRelativePresentationTimeMs + 1
-        }
-        lastRelativePresentationTimeMs = relativeMs
-        return CMTime(value: relativeMs, timescale: 1000)
     }
 
     private func recordDecodeErrorAndCheckFatal() -> Bool {

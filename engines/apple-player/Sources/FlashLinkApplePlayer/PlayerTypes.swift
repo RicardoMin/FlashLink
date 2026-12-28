@@ -366,6 +366,8 @@ public struct EncodedVideoUnit: Sendable {
     public let colorspace: UInt8
     public let annexBData: Data
     var arrival: AppleFrameArrival?
+    /// Set only by the local stall detector for a fresh IDR in the same session.
+    var rebuildDecoder = false
 
     public init(
         frameNumber: Int32,

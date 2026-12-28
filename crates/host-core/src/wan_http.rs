@@ -342,7 +342,9 @@ impl Coordinator {
         transport_v2_capability(self.request(None))
     }
 
-    pub(crate) fn paired_capabilities(&self) -> io::Result<PairedCapabilities> {
+    /// Read only the pinned service's protocol capabilities, without device
+    /// registration, credentials, a pairing code or a media connection.
+    pub fn paired_capabilities(&self) -> io::Result<PairedCapabilities> {
         paired_capabilities(self.request(None))
     }
 

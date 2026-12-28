@@ -2,6 +2,9 @@
 
 @testable import FlashLinkApplePlayer
 import XCTest
+#if canImport(UIKit)
+import UIKit
+#endif
 
 final class AppleHardwareKeyboardTests: XCTestCase {
     private enum Event: Equatable {
@@ -62,6 +65,67 @@ final class AppleHardwareKeyboardTests: XCTestCase {
         }
         XCTAssertFalse(AppleHardwareKeyboard.opensControls(usage: 0x28, modifiers: [.ctrl, .shift]))
     }
+
+    @MainActor
+    func testPriorityCommandBalancesSyntheticModifiersAndRespectsPhysicalHolds() async {
+        let (keys, input, sink) = keyboard()
+        keys.swapCommandAndControl = true
+        keys.sendCommand(usage: 0x06, modifiers: .meta) // Command+C
+        XCTAssertEqual(sink.events, [
+            .down(0xA2, .ctrl), .down(0x43, .ctrl), .up(0x43, .ctrl), .up(0xA2, [])
+        ])
+        sink.events.removeAll()
+        keys.press(id: first, usage: 0xE6)
+        keys.sendCommand(usage: 0x2B, modifiers: .alt)
+        XCTAssertEqual(sink.events, [.down(0xA5, .alt), .down(9, .alt), .up(9, .alt)])
+        XCTAssertTrue(input.hasHeldInputs)
+        keys.release(id: first)
+        XCTAssertEqual(sink.events.last, .up(0xA5, []))
+        XCTAssertFalse(input.hasHeldInputs)
+    }
+
+    @MainActor
+    func testCommandDoesNotDuplicateOrStealAHeldKeyOrReplayARejectedChord() async {
+        let (keys, input, sink) = keyboard()
+        keys.press(id: first, usage: 0x06)
+        keys.sendCommand(usage: 0x06, modifiers: .ctrl)
+        keys.release(id: first)
+        XCTAssertEqual(sink.events, [.down(0x43, []), .up(0x43, [])])
+        sink.events.removeAll()
+        sink.rejectDown = 0xA0
+        keys.sendCommand(usage: 0x50, modifiers: [.ctrl, .shift])
+        XCTAssertEqual(sink.events, [.down(0xA2, .ctrl), .up(0xA2, [])])
+        XCTAssertFalse(input.hasHeldInputs)
+        input.setInputEnabled(false)
+        keys.sendCommand(usage: 0x06, modifiers: .ctrl)
+        XCTAssertEqual(sink.events.count, 2)
+    }
+
+    #if canImport(UIKit)
+    @MainActor
+    func testPriorityCommandsCoverCommonChordsAndLeaveSystemAndPanelShortcutsAlone() async throws {
+        let commands = DisplayLayerHostUIView.makePriorityCommands()
+        var seen = Set<String>()
+        for command in commands {
+            let key = try XCTUnwrap(command.input)
+            let code = try XCTUnwrap(command.propertyList as? Int)
+            XCTAssertNotNil(AppleHardwareKeyboard.virtualKey(usage: code))
+            XCTAssertTrue(command.wantsPriorityOverSystemBehavior)
+            XCTAssertFalse(command.allowsAutomaticMirroring)
+            XCTAssertTrue(seen.insert("\(key)-\(command.modifierFlags.rawValue)").inserted)
+        }
+        func contains(_ key: String, _ modifiers: UIKeyModifierFlags) -> Bool {
+            commands.contains { $0.input == key && $0.modifierFlags == modifiers }
+        }
+        XCTAssertTrue(contains("v", .command))
+        XCTAssertTrue(contains("z", [.control, .shift]))
+        XCTAssertTrue(contains("\t", .alternate))
+        XCTAssertTrue(contains(UIKeyCommand.inputRightArrow, [.control, .shift]))
+        XCTAssertFalse(contains("\t", .command))
+        XCTAssertFalse(contains(".", [.control, .shift]))
+        XCTAssertFalse(contains("w", []))
+    }
+    #endif
 
     @MainActor
     func testPhysicalPositionsAndUnsupportedUsages() async {

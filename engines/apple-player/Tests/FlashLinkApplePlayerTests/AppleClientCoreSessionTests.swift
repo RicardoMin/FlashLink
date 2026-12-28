@@ -114,6 +114,8 @@ final class AppleClientCoreSessionTests: XCTestCase {
     private final class MockDecoder: AppleVideoDecoding, @unchecked Sendable {
         let lock = NSLock()
         var callbacks: VideoDecoderCallbacks?
+        private var repairs: [Int32] = []
+        var repairFrames: [Int32] { lock.withLock { repairs } }
         var submitHandler: (@Sendable (EncodedVideoUnit, VideoDecoderCallbacks?) -> DecodeSubmissionResult)?
 
         func configure(
@@ -131,6 +133,7 @@ final class AppleClientCoreSessionTests: XCTestCase {
 
         func submit(_ unit: EncodedVideoUnit) -> DecodeSubmissionResult {
             lock.lock()
+            if unit.rebuildDecoder { repairs.append(unit.frameNumber) }
             let cb = callbacks
             let handler = submitHandler
             lock.unlock()
@@ -1132,6 +1135,49 @@ final class AppleClientCoreSessionTests: XCTestCase {
         XCTAssertTrue(playback.desktopReady)
         XCTAssertTrue(playback.diagnosticReport.contains("degraded_handoffs=1"))
         XCTAssertEqual(playback.recoveredConnections, 1)
+        playback.stop()
+        await awaitPhase(.idle, on: playback)
+    }
+
+    @MainActor
+    func testLongVideoStallRebuildsOnceOnFreshKeyframeAndCancelsWhenDisplayCatchesUp() async throws {
+        let f = LANFixture()
+        let playback = AppleLANPlayback(player: f.player, clock: f.clock)
+        try playback.start(f.launch())
+        await awaitPhase(.waitingForFrame, on: playback)
+        try f.submit(1)
+        f.presenter.triggerPresent()
+        await awaitPhase(.playing, on: playback)
+        playback.checkPlaybackHealth()
+        for n in 2...17 {
+            f.clock.advance(ms: 500)
+            try f.submit(Int32(n))
+            playback.checkPlaybackHealth()
+        }
+        for _ in 0..<200 where f.backend.keyframes < 3 { try await Task.sleep(nanoseconds: 1_000_000) }
+        XCTAssertEqual(f.backend.keyframes, 3)
+        XCTAssertTrue(playback.diagnosticReport.contains("rebuild_requests=1"))
+        let (token, callbacks) = try f.connection()
+        _ = callbacks.onSubmitDecodeUnit(token, EncodedVideoUnit(
+            frameNumber: 18, isKeyFrame: false, presentationTimeMs: 100, annexBData: Data([0])
+        ))
+        try f.submit(19)
+        try f.submit(20)
+        XCTAssertEqual(f.decoder.repairFrames, [19])
+        f.presenter.triggerPresent()
+        let current = try XCTUnwrap(f.player.currentTimeline)
+        XCTAssertTrue(f.player.requestVideoRefresh(attempt: current.attemptId,
+                                                  presented: current.presentedFrames, rebuild: true))
+        for _ in 0..<200 where f.backend.keyframes < 4 { try await Task.sleep(nanoseconds: 1_000_000) }
+        XCTAssertEqual(f.backend.keyframes, 4)
+        _ = callbacks.onSubmitDecodeUnit(token, EncodedVideoUnit(
+            frameNumber: 21, isKeyFrame: false, presentationTimeMs: 200, annexBData: Data([0])
+        ))
+        f.presenter.triggerPresent()
+        try f.submit(22)
+        XCTAssertEqual(f.decoder.repairFrames, [19])
+        XCTAssertTrue(playback.desktopReady)
+        XCTAssertEqual(playback.recoveredConnections, 0)
         playback.stop()
         await awaitPhase(.idle, on: playback)
     }
