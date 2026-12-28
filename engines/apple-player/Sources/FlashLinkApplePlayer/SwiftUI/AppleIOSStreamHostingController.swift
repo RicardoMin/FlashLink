@@ -324,6 +324,7 @@ public final class AppleStreamPlayerViewController: UIViewController {
     }
 
     public var onKeyboardVisibilityChanged: (@MainActor (Bool, CGFloat) -> Void)?
+    public var onPointerLockChanged: ((_ requested: Bool, _ locked: Bool) -> Void)?
 
     private var activeConstraints: [NSLayoutConstraint] = []
     private var previousIdleTimerDisabled: Bool?
@@ -348,6 +349,10 @@ public final class AppleStreamPlayerViewController: UIViewController {
             onViewportTransformChanged: onViewportTransformChanged
         )
         super.init(nibName: nil, bundle: nil)
+        displayHostView.onPointerLockChanged = { [weak self] requested, locked in
+            self?.setNeedsUpdateOfPrefersPointerLocked()
+            self?.onPointerLockChanged?(requested, locked)
+        }
         displayHostView.onKeyboardToggle = { [weak self] in
             guard let self, self.streamVisible, self.displayHostView.allowsRemoteInput else { return }
             let visible = !self.displayHostView.isOnScreenKeyboardActive
@@ -368,6 +373,7 @@ public final class AppleStreamPlayerViewController: UIViewController {
     }
 
     public override var prefersStatusBarHidden: Bool { true }
+    public override var prefersPointerLocked: Bool { displayHostView.requestsPointerLock }
 
     public override var prefersHomeIndicatorAutoHidden: Bool {
         configuration.autoHideHomeIndicator
@@ -413,6 +419,7 @@ public final class AppleStreamPlayerViewController: UIViewController {
         displayHostView.pointerSettings = configuration.pointerSettings
         displayHostView.forwardHardwareKeyboard = configuration.forwardHardwareKeyboard
         displayHostView.prioritizeShortcuts = configuration.prioritizeShortcuts
+        displayHostView.pointerHostVisible = true
         updateIdleTimer()
         setNeedsUpdateOfHomeIndicatorAutoHidden()
         setNeedsUpdateOfScreenEdgesDeferringSystemGestures()
@@ -426,6 +433,7 @@ public final class AppleStreamPlayerViewController: UIViewController {
     public override func viewWillDisappear(_ animated: Bool) {
         super.viewWillDisappear(animated)
         streamVisible = false
+        displayHostView.pointerHostVisible = false
         displayHostView.forwardHardwareKeyboard = false
         pendingKeyboardShow = false
         displayHostView.hideOnScreenKeyboard()
@@ -539,6 +547,7 @@ public struct AppleIOSStreamContainerView: UIViewControllerRepresentable {
     public let onViewportTransformChanged: ((VideoViewportTransform) -> Void)?
     public let onKeyboardHeightChanged: ((CGFloat) -> Void)?
     public let onOpenControls: (() -> Void)?
+    public let onPointerLockChanged: ((_ requested: Bool, _ locked: Bool) -> Void)?
     public let allowsRemoteInput: Bool
 
     public init(
@@ -552,6 +561,7 @@ public struct AppleIOSStreamContainerView: UIViewControllerRepresentable {
         onViewportTransformChanged: ((VideoViewportTransform) -> Void)? = nil,
         onKeyboardHeightChanged: ((CGFloat) -> Void)? = nil,
         onOpenControls: (() -> Void)? = nil,
+        onPointerLockChanged: ((_ requested: Bool, _ locked: Bool) -> Void)? = nil,
         allowsRemoteInput: Bool = true
     ) {
         self.presenter = presenter
@@ -564,6 +574,7 @@ public struct AppleIOSStreamContainerView: UIViewControllerRepresentable {
         self.onViewportTransformChanged = onViewportTransformChanged
         self.onKeyboardHeightChanged = onKeyboardHeightChanged
         self.onOpenControls = onOpenControls
+        self.onPointerLockChanged = onPointerLockChanged
         self.allowsRemoteInput = allowsRemoteInput
     }
 
@@ -597,6 +608,7 @@ public struct AppleIOSStreamContainerView: UIViewControllerRepresentable {
             onViewportTransformChanged: onViewportTransformChanged
         )
         controller.displayHostView.onOpenControls = onOpenControls
+        controller.onPointerLockChanged = onPointerLockChanged
         controller.setRemoteInputAllowed(allowsRemoteInput)
         let keyboardBinding = $isKeyboardPresented
         let coordinator = context.coordinator
@@ -612,7 +624,8 @@ public struct AppleIOSStreamContainerView: UIViewControllerRepresentable {
 
     public func updateUIViewController(_ uiViewController: AppleStreamPlayerViewController, context: Context) {
         uiViewController.displayHostView.onOpenControls = onOpenControls
-        uiViewController.setRemoteInputAllowed(allowsRemoteInput)
+        uiViewController.onPointerLockChanged = onPointerLockChanged
+        if !allowsRemoteInput { uiViewController.setRemoteInputAllowed(false) }
         context.coordinator.onKeyboardHeightChanged = onKeyboardHeightChanged
         var updatedConfig = configuration
         updatedConfig.initialInteractionMode = interactionMode
@@ -622,6 +635,7 @@ public struct AppleIOSStreamContainerView: UIViewControllerRepresentable {
         if uiViewController.displayHostView.interactionMode != interactionMode {
             uiViewController.setInteractionMode(interactionMode)
         }
+        if allowsRemoteInput { uiViewController.setRemoteInputAllowed(true) }
         let showKeyboard = allowsRemoteInput && isKeyboardPresented
         // Act only on a new request. UIKit may already have dismissed the
         // field while its async end-editing callback is waiting to run.
@@ -633,6 +647,7 @@ public struct AppleIOSStreamContainerView: UIViewControllerRepresentable {
             context.coordinator.lastZoomResetTrigger = zoomResetTrigger
             uiViewController.resetZoom()
         }
+        uiViewController.displayHostView.refreshPointerLock()
     }
 }
 #endif

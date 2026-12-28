@@ -231,19 +231,28 @@ private struct ConnectionView: View {
                 retryVideo = nil
             }
         } message: { Text(launchError ?? "") }
+        .background {
+            if UIDevice.current.userInterfaceIdiom == .pad {
+                IPadStreamPresentation(playback: playback, presenter: presenter, phase: scenePhase,
+                                       isPresented: playback.phase != .idle, onDismiss: streamDismissed)
+                    .allowsHitTesting(false)
+            }
+        }
         .fullScreenCover(isPresented: Binding(
-            get: { playback.phase != .idle },
+            get: { UIDevice.current.userInterfaceIdiom != .pad && playback.phase != .idle },
             set: { if !$0 { playback.stop() } }
-        ), onDismiss: {
-            guard scenePhase == .active, let retry = playback.h264Retry,
-                  selection == retry.host.id else { return }
-            retryVideo = Join(host: retry.host, pairing: false, wan: retry.wan, compatibilityVideo: true)
-            launchError = "本机未能解码电脑发来的 HEVC 画面。可改用 H.264 重新连接，已保存的画面偏好不变。"
-        }) {
+        ), onDismiss: streamDismissed) {
             StreamView(playback: playback, presenter: presenter)
                 .interactiveDismissDisabled()
         }
         .onChange(of: scenePhase, perform: sceneChanged)
+    }
+
+    private func streamDismissed() {
+        guard scenePhase == .active, let retry = playback.h264Retry,
+              selection == retry.host.id else { return }
+        retryVideo = Join(host: retry.host, pairing: false, wan: retry.wan, compatibilityVideo: true)
+        launchError = "本机未能解码电脑发来的 HEVC 画面。可改用 H.264 重新连接，已保存的画面偏好不变。"
     }
 
     private func recordAddress(_ selected: AppleDiscoveredHost) {

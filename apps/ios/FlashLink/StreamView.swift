@@ -10,6 +10,8 @@ import UniformTypeIdentifiers
 struct StreamView: View {
     @ObservedObject var playback: AppleLANPlayback
     let presenter: AVSampleBufferDisplayLayerPresenter
+    private let openDevices: (() -> Void)?
+    private let requestPointerLock: ((Bool) -> Void)?
 
     @ObservedObject private var external = ExternalDisplay.shared
     @ObservedObject private var desktop: AppleLANDesktopControls
@@ -26,9 +28,12 @@ struct StreamView: View {
     @Environment(\.displayScale) private var displayScale
     @State private var confirmExit = false
 
-    init(playback: AppleLANPlayback, presenter: AVSampleBufferDisplayLayerPresenter) {
+    init(playback: AppleLANPlayback, presenter: AVSampleBufferDisplayLayerPresenter,
+         openDevices: (() -> Void)? = nil, requestPointerLock: ((Bool) -> Void)? = nil) {
         self.playback = playback
         self.presenter = presenter
+        self.openDevices = openDevices
+        self.requestPointerLock = requestPointerLock
         desktop = playback.desktopControls
         sound = playback.desktopControls.audio
         video = playback.desktopControls.video
@@ -48,6 +53,10 @@ struct StreamView: View {
     @AppStorage("flashlink.mobile.mouse.relative") private var relativeMouse = false
     @AppStorage("flashlink.mobile.mouse.speed") private var mouseSpeed = 1.0
     @AppStorage("flashlink.mobile.mouse.reverseScroll") private var reverseScroll = false
+    @AppStorage("flashlink.mobile.mouse.trackpadGestures") private var trackpadGestures = true
+    // A new stream must never capture the pointer just because the previous one did.
+    @State private var lockPointer = false
+    @State private var pointerLocked = false
     @State private var controlsOpen = false
     @State private var refreshRequested: Date?
     @AppStorage("flashlink.mobile.streamHUD") private var showHUD = false
@@ -74,7 +83,9 @@ struct StreamView: View {
     }
 
     private var mouseSettings: ApplePointerSettings {
-        ApplePointerSettings(relative: relativeMouse, sensitivity: CGFloat(mouseSpeed), reverseScroll: reverseScroll)
+        ApplePointerSettings(relative: relativeMouse, sensitivity: CGFloat(mouseSpeed), reverseScroll: reverseScroll,
+                             lockPointer: lockPointer && !pcKeyboard && !keyboardVisible,
+                             trackpadGestures: trackpadGestures)
     }
 
     private var speedTenths: Int { max(3, min(60, speed)) }
@@ -101,6 +112,10 @@ struct StreamView: View {
                 zoomResetTrigger: resetTrigger,
                 onKeyboardHeightChanged: { keyboardHeight = $0 },
                 onOpenControls: controlsShortcut ? { openControls() } : nil,
+                onPointerLockChanged: { requested, locked in
+                    requestPointerLock?(requested)
+                    DispatchQueue.main.async { pointerLocked = locked }
+                },
                 allowsRemoteInput: allowsInput
             )
             .background {
@@ -161,7 +176,10 @@ struct StreamView: View {
         .onChange(of: volume) { playback.player.setAudioVolume(Float($0)) }
         .onChange(of: mode) { _ in updateCursor() }
         .onChange(of: directCursor) { _ in updateCursor() }
-        .onChange(of: relativeMouse) { _ in updateCursor() }
+        .onChange(of: relativeMouse) { enabled in
+            if !enabled { lockPointer = false }
+            updateCursor()
+        }
         .onDisappear {
             external.stop(ifSource: presenter)
             pad.disconnect()
@@ -257,6 +275,17 @@ struct StreamView: View {
                 StreamStatusHUD(window: window)
             }
             if external.sharing { stopExternalOutput }
+            if allowsInput && mouseSettings.lockPointer {
+                Button { lockPointer = false } label: {
+                    Label(pointerLocked ? "指针已锁定 · 点按解锁" : "窗口内移动 · 取消锁定请求",
+                          systemImage: pointerLocked ? "lock.fill" : "lock.open")
+                        .font(.caption.bold()).padding(.horizontal, 12).padding(.vertical, 8)
+                        .foregroundStyle(.white).background(.black.opacity(0.72), in: Capsule())
+                        .frame(minHeight: 44).contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityIdentifier("input.unlock")
+            }
             if let warning = desktop.warning {
                 Button { openControls(showDesktop: true) } label: {
                     Label(warning, systemImage: "exclamationmark.triangle.fill")
@@ -386,15 +415,18 @@ struct StreamView: View {
                 if page == .quality {
                     qualityPanel
                 } else if page == .desktop {
-                    ExternalDisplayPanel(presenter: presenter, playback: playback, closeControls: closeControls)
-                    Divider()
-                    DesktopControlsPanel(
-                        privacy: desktop.privacy, connected: desktop.hasHeartbeat,
-                        canToggle: desktop.canTogglePrivacy, warning: desktop.warning,
-                        displays: desktop.displays, switching: desktop.switchingDisplay,
-                        notice: desktop.displayNotice, changePrivacy: desktop.setPrivacy,
-                        acknowledge: desktop.acknowledgePrivacyOff, select: desktop.selectDisplay
-                    )
+                    VStack(spacing: 8) {
+                        ExternalDisplayPanel(presenter: presenter, playback: playback, closeControls: closeControls,
+                                             openDevices: openDevices)
+                        Divider()
+                        DesktopControlsPanel(
+                            privacy: desktop.privacy, connected: desktop.hasHeartbeat,
+                            canToggle: desktop.canTogglePrivacy, warning: desktop.warning,
+                            displays: desktop.displays, switching: desktop.switchingDisplay,
+                            notice: desktop.displayNotice, changePrivacy: desktop.setPrivacy,
+                            acknowledge: desktop.acknowledgePrivacyOff, select: desktop.selectDisplay
+                        )
+                    }
                 } else if page == .gamepad {
                     GamepadPanel(mode: $padMode, scale: $padScale, opacity: $padOpacity, deadZone: $deadZone,
                                  physical: $physicalPad, haptics: $overlayHaptics, arrange: {
@@ -588,8 +620,14 @@ struct StreamView: View {
             Toggle("相对移动", isOn: $relativeMouse)
                 .accessibilityIdentifier("input.relative")
             if relativeMouse {
-                Text("按移动距离控制电脑光标。系统指针仍可离开窗口，移回画面后从当前位置继续。")
+                Text("按移动距离控制电脑光标。指针离开窗口后，移回画面即可继续。")
                     .font(.footnote).foregroundStyle(.secondary)
+                if requestPointerLock != nil {
+                    Toggle("本次串流锁定鼠标指针", isOn: $lockPointer)
+                        .accessibilityIdentifier("input.lock")
+                    Text("连接鼠标后全屏使用。关闭面板后向 iPadOS 请求锁定，获准后鼠标可连续移动。点按顶部按钮解锁，打开面板或切换窗口时暂停锁定。")
+                        .font(.footnote).foregroundStyle(.secondary)
+                }
                 HStack {
                     Text("鼠标速度")
                     Spacer()
@@ -605,6 +643,12 @@ struct StreamView: View {
             }
             Toggle("反转滚动方向", isOn: $reverseScroll)
                 .accessibilityIdentifier("input.reverseScroll")
+            if UIDevice.current.userInterfaceIdiom == .pad {
+                Toggle("触控板缩放与平移", isOn: $trackpadGestures)
+                    .accessibilityIdentifier("input.trackpadGestures")
+                Text("指针未锁定时，双指捏合缩放画面，放大后双指滑动平移画面。关闭后双指滑动始终滚动电脑内容。")
+                    .font(.footnote).foregroundStyle(.secondary)
+            }
         }
     }
 
@@ -646,6 +690,8 @@ struct StreamView: View {
             .disabled(sent || video.resizing || desktop.switchingDisplay != nil || desktop.changingPrivacy)
             .accessibilityHint("画面卡住时，向电脑请求新的完整画面")
             LabeledContent("本次自动重连", value: "\(playback.recoveredConnections) 次")
+            LabeledContent("关键帧请求 / 解码重建请求",
+                           value: "\(playback.keyframeRequests) / \(playback.rebuildRequests)")
             LabeledContent("连接方式", value: playback.isWAN && !playback.isFixed && !playback.isNativeAddress ? path + " · QUIC" : path)
             let display = playback.displayCapabilities
             if display.maximumFPS > 0 {
@@ -699,6 +745,7 @@ struct StreamView: View {
     }
 
     private func suspendInput() {
+        lockPointer = false
         pcKeyboard = false
         arranging = false
         arrangingPad = false
