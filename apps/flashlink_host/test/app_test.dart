@@ -172,6 +172,7 @@ void main() {
 
   for (final (name, viewport, pixels) in [
     ('16:9 desktop', const Size(1166, 783), const Size(1920, 1080)),
+    ('16:10 desktop', const Size(1166, 783), const Size(1920, 1200)),
     ('ultrawide', const Size(1400, 760), const Size(2560, 1080)),
     ('portrait', const Size(1400, 900), const Size(900, 1600)),
     ('small window', const Size(640, 610), const Size(1280, 800)),
@@ -193,15 +194,26 @@ void main() {
 
       final image = tester.widget<RawImage>(art);
       final bounds = tester.getRect(art);
-      expect(image.fit, BoxFit.contain);
+      final header =
+          tester.getRect(find.byKey(const ValueKey('wallpaper-header')));
+      expect(image.fit, BoxFit.fitHeight);
       expect(bounds.size.aspectRatio, closeTo(pixels.aspectRatio, .001));
-      expect(bounds.height, lessThanOrEqualTo(360));
+      expect(bounds.height, lessThanOrEqualTo(288));
+      expect(bounds.right, closeTo(header.right, .01));
+      expect(bounds.top, closeTo(header.top, .01));
+      if (name != 'small window') {
+        expect(bounds.bottom, closeTo(header.bottom, .01));
+      }
+      final mask = tester.widget<ShaderMask>(
+          find.ancestor(of: art, matching: find.byType(ShaderMask)).first);
+      expect(mask.blendMode, BlendMode.dstIn);
       expect(bounds.overlaps(tester.getRect(find.text('刷新状态'))), isFalse);
       expect(bounds.overlaps(tester.getRect(find.text('等待设备连接'))), isFalse);
       expect(tester.takeException(), isNull);
-      if (name == '16:9 desktop') {
+      if (viewport == const Size(1166, 783)) {
         // A text-height strip in the same window used to be only 158 px tall.
         expect(bounds.height, greaterThan(240));
+        expect(bounds.height, lessThan(260));
         expect(tester.getRect(find.text('生成配对码')).bottom,
             lessThan(viewport.height));
       }
