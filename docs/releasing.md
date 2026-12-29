@@ -16,7 +16,7 @@ Windows 和 Android 都从 GitHub 最新稳定 Release 的 `flashlink-update.jso
 
 ## 准备安装包
 
-两端的产品版本都来自 `release/versions.json`。v1.4.0 的 Windows EXE 文件版本为 `1.4.0.330`，Android APK 的 `versionName` 为 `1.4.0`，`versionCode` 为 `329`。Rust crate 和 Flutter AAR 的版本供构建工具使用。
+两端的产品版本都来自 `release/versions.json`。v1.4.0 的 Windows EXE 文件版本为 `1.4.0.331`，Android APK 的 `versionName` 为 `1.4.0`，`versionCode` 为 `329`。Rust crate 和 Flutter AAR 的版本供构建工具使用。
 
 ## 核对官方信令
 
@@ -51,10 +51,10 @@ Android 验收请安装优化构建，实际进入一次局域网和跨网会话
 
 ## 为最新稳定版单独更新 Windows
 
-首次发布稳定版用上面的常规流程。若原标签必须保留且 GitHub 允许修改附件，仅递增 Windows 构建号，重建两个 Windows 包并更新弹窗说明。下面是 v1.4.0 从 Windows 329 更新到 330 时的命令，沿用上文的签名环境变量。
+首次发布稳定版用上面的常规流程。若原标签必须保留且 GitHub 允许修改附件，仅递增 Windows 构建号，重建两个 Windows 包并更新弹窗说明。下面是 v1.4.0 从 Windows 330 更新到 331 时的命令，沿用上文的签名环境变量。
 
 ```powershell
-python release/prepare.py --tag v1.4.0 --reissue-windows --windows-notes release/notes/v1.4.0/windows.txt --output dist/releases/v1.4.0-win330
+python release/prepare.py --tag v1.4.0 --reissue-windows --windows-notes release/notes/v1.4.0/windows.txt --output dist/releases/v1.4.0-win331
 ```
 
 工具会核对最新稳定标签、旧清单签名、Windows 版本和构建号，并原样继承 Android 条目。保留旧附件以备回退。先替换 EXE 与 ZIP，最后替换签名清单。如旧清单仍在缓存中，客户端下载会因哈希不匹配而失败，可稍后重新检查更新。发布后从公开链接重新下载，核对签名和文件摘要。保留原标签时，修复源码见对应的补丁提交。

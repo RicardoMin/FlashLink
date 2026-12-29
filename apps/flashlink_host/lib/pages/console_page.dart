@@ -162,6 +162,7 @@ class _EngineCardState extends State<_EngineCard> {
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
         DecoratedBox(
+          key: const ValueKey('wallpaper-header'),
           decoration: BoxDecoration(
             gradient: LinearGradient(stops: const [
               0,
@@ -177,10 +178,9 @@ class _EngineCardState extends State<_EngineCard> {
             final width = constraints.maxWidth;
             final stacked =
                 width < 560 || MediaQuery.textScalerOf(context).scale(14) > 19;
-            final artWidth =
-                stacked ? (width - 32).clamp(0.0, width) : width * .57;
-            final maxHeight = (MediaQuery.sizeOf(context).height * .37)
-                .clamp(172.0, stacked ? 210.0 : 360.0);
+            final artWidth = stacked ? width : width * .57;
+            final maxHeight = (MediaQuery.sizeOf(context).height * .32)
+                .clamp(160.0, stacked ? 180.0 : 288.0);
             controller.wallpaper.resize(showWallpaper
                 ? artWidth * MediaQuery.devicePixelRatioOf(context)
                 : 0);
@@ -285,60 +285,71 @@ class _EngineCardState extends State<_EngineCard> {
                   Size(image.width.toDouble(), image.height.toDouble()),
                   Size(artWidth, maxHeight),
                 ).destination;
-                final art = RawImage(
-                  key: const ValueKey('primary-wallpaper'),
-                  image: image,
-                  width: size.width,
-                  height: size.height,
-                  fit: BoxFit.contain,
+                // Fade the actual pixels into the theme, even when height
+                // limits the width of a landscape or portrait wallpaper.
+                final art = ShaderMask(
+                  blendMode: BlendMode.dstIn,
+                  shaderCallback: const LinearGradient(
+                    colors: [
+                      Color(0x00000000),
+                      Color(0x24000000),
+                      Color(0xdb000000),
+                      Color(0xff000000),
+                    ],
+                    stops: [0, .09, .32, .43],
+                  ).createShader,
+                  child: RawImage(
+                    key: const ValueKey('primary-wallpaper'),
+                    image: image,
+                    width: size.width,
+                    height: size.height,
+                    fit: BoxFit.fitHeight,
+                  ),
                 );
                 if (stacked) {
                   return Column(
                     crossAxisAlignment: CrossAxisAlignment.stretch,
                     children: [
-                      Padding(
-                        padding: const EdgeInsets.fromLTRB(16, 16, 16, 0),
-                        child: Center(
-                            child: ClipRRect(
-                                borderRadius: BorderRadius.circular(10),
-                                child: art)),
+                      Align(
+                        alignment: Alignment.topRight,
+                        child: ShaderMask(
+                          blendMode: BlendMode.dstIn,
+                          shaderCallback: const LinearGradient(
+                            begin: Alignment.topCenter,
+                            end: Alignment.bottomCenter,
+                            colors: [Colors.black, Colors.transparent],
+                            stops: [.70, 1],
+                          ).createShader,
+                          child: art,
+                        ),
                       ),
                       child!,
                     ],
                   );
                 }
-                // Blend only the leading edge. Keep the image centre and
-                // both vertical extremes free of text and the theme tint.
-                final fillWidth = size.width >= artWidth - 1;
-                return Row(children: [
-                  Expanded(child: child!),
-                  SizedBox(
-                    width: artWidth,
-                    child: Center(
-                      heightFactor: 1,
-                      child: fillWidth
-                          ? DecoratedBox(
-                              position: DecorationPosition.foreground,
-                              decoration: BoxDecoration(
-                                gradient: LinearGradient(colors: [
-                                  palette.pinkSoft,
-                                  palette.pinkSoft.withValues(alpha: 0),
-                                ], stops: const [
-                                  0,
-                                  .18
-                                ]),
-                              ),
-                              child: art,
-                            )
-                          : Padding(
-                              padding: const EdgeInsets.symmetric(vertical: 10),
-                              child: ClipRRect(
-                                  borderRadius: BorderRadius.circular(10),
-                                  child: art),
-                            ),
+                return Stack(
+                  alignment: Alignment.centerLeft,
+                  children: [
+                    Positioned(
+                      top: 0,
+                      bottom: 0,
+                      right: 0,
+                      width: size.width,
+                      child: art,
                     ),
-                  ),
-                ]);
+                    ConstrainedBox(
+                      constraints: BoxConstraints(minHeight: size.height),
+                      child: Padding(
+                        padding: EdgeInsets.only(right: size.width),
+                        child: Align(
+                          alignment: Alignment.centerLeft,
+                          heightFactor: 1,
+                          child: child!,
+                        ),
+                      ),
+                    ),
+                  ],
+                );
               },
             );
           }),
