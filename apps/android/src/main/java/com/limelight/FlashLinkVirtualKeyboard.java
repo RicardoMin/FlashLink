@@ -17,6 +17,7 @@ import android.view.MotionEvent;
 import android.view.View;
 import android.view.ViewConfiguration;
 import android.view.WindowInsets;
+import android.widget.CheckBox;
 import android.widget.FrameLayout;
 import android.widget.ImageView;
 import android.widget.LinearLayout;
@@ -32,6 +33,7 @@ final class FlashLinkVirtualKeyboard extends FrameLayout {
     private static final String PREFS = "flashlink_virtual_keyboard";
     private static final String KEY_OPACITY = "opacity";
     private static final String KEY_SCALE = "scale";
+    private static final String KEY_ONE_HANDED = "one_handed";
     private static final String KEY_POS_X = "pos_x";
     private static final String KEY_POS_Y = "pos_y";
     private static final String KEY_DOCK_RIGHT = "dock_right";
@@ -61,6 +63,7 @@ final class FlashLinkVirtualKeyboard extends FrameLayout {
     private final TextView opacityValue;
     private final SeekBar scaleBar;
     private final TextView scaleValue;
+    private final CheckBox oneHanded;
     private final FlashLinkVirtualKeyboardView keyGrid;
 
     private final LinearLayout dockHandle;
@@ -164,7 +167,7 @@ final class FlashLinkVirtualKeyboard extends FrameLayout {
         dragBar.addView(barRight, new LinearLayout.LayoutParams(0, LayoutParams.MATCH_PARENT, 1f));
         card.addView(dragBar, new LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, dp(26)));
 
-        // Inline live settings drawer (opacity + scale + reset).
+        // Inline settings drawer.
         settingsPanel = new LinearLayout(context);
         settingsPanel.setOrientation(LinearLayout.VERTICAL);
         settingsPanel.setPadding(dp(10), dp(6), dp(10), dp(6));
@@ -186,7 +189,20 @@ final class FlashLinkVirtualKeyboard extends FrameLayout {
         settingsActions.setGravity(Gravity.END | Gravity.CENTER_VERTICAL);
         settingsActions.setPadding(0, dp(4), 0, 0);
 
-        TextView resetBtn = actionPill("重置默认", palette.muted, this::resetAppearance);
+        oneHanded = new CheckBox(context);
+        oneHanded.setText("单手组合键");
+        oneHanded.setTextSize(12);
+        oneHanded.setTextColor(palette.ink);
+        oneHanded.setButtonTintList(ColorStateList.valueOf(palette.accent));
+        oneHanded.setChecked(preferences.getBoolean(KEY_ONE_HANDED, false));
+        state.setOneHanded(oneHanded.isChecked());
+        oneHanded.setOnCheckedChangeListener((button, checked) -> {
+            state.setOneHanded(checked);
+            preferences.edit().putBoolean(KEY_ONE_HANDED, checked).apply();
+        });
+        settingsActions.addView(oneHanded, new LinearLayout.LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f));
+
+        TextView resetBtn = actionPill("重置默认", palette.muted, this::resetSettings);
         LinearLayout.LayoutParams resetParams = new LinearLayout.LayoutParams(LayoutParams.WRAP_CONTENT, dp(30));
         resetParams.setMarginEnd(dp(8));
         settingsActions.addView(resetBtn, resetParams);
@@ -344,7 +360,8 @@ final class FlashLinkVirtualKeyboard extends FrameLayout {
         requestLayout();
     }
 
-    private void resetAppearance() {
+    private void resetSettings() {
+        oneHanded.setChecked(false);
         opacity = FlashLinkVirtualKeyboardGeometry.DEFAULT_OPACITY;
         scale = FlashLinkVirtualKeyboardGeometry.DEFAULT_SCALE;
         posXFraction = FlashLinkVirtualKeyboardGeometry.DEFAULT_POS_X;

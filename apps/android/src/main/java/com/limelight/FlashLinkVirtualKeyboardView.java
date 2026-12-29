@@ -357,9 +357,8 @@ final class FlashLinkVirtualKeyboardView extends ViewGroup {
                 return true;
             }
             case MotionEvent.ACTION_CANCEL: {
-                for (int i = 0; i < event.getPointerCount(); i++) {
-                    state.pointerCancel(event.getPointerId(i));
-                }
+                // The entire gesture was lost, including any latched chord.
+                state.releaseAll();
                 return true;
             }
             case MotionEvent.ACTION_MOVE:

@@ -238,7 +238,7 @@
       <rect x="166" y="160" width="528" height="120" rx="12" fill="#FFFFFF" fill-opacity="0.97" stroke="#D5DCEB" stroke-width="1.2" />
       <!-- Drag Top Bar -->
       <rect x="398" y="167" width="64" height="4" rx="2" fill="#D5DCEB" />
-      <text x="180" y="176" fill="#6D7282" font-size="9">75% 内置 PC 键盘 · 单击组合 / 双击锁定</text>
+      <text x="180" y="176" fill="#6D7282" font-size="9">75% 内置 PC 键盘 · 按住组合 / 松手释放</text>
       <text x="680" y="176" fill="#3B7DD8" font-size="9" font-weight="600" text-anchor="end">缩放 · 透明度 · 边缘收起</text>
 
       <!-- Row 1: Function / Number row -->
