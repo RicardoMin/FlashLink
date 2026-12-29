@@ -99,20 +99,71 @@ class ReleaseTests(unittest.TestCase):
             with patch.dict(self.versions["android"], change), self.assertRaisesRegex(ValueError, "--android-notes"):
                 reissue()
 
-    def test_reissue_rejects_bootstrap_and_android_flags_before_fetching(self):
-        args = ["prepare.py", "--tag", "v0.4.0", "--reissue-windows"]
-        windows = ["--windows-notes", str(self.notes)]
-        for extra in ([], windows + ["--first"], windows + ["--android-notes", str(self.notes)]):
-            with self.subTest(extra=extra), patch("sys.argv", args + extra), patch("sys.stderr"), \
-                    patch("subprocess.run") as check, patch.object(prepare, "urlopen") as fetch:
-                with self.assertRaises(SystemExit) as error:
-                    prepare.main()
-                self.assertEqual(error.exception.code, 2)
-                check.assert_not_called()
-                fetch.assert_not_called()
+    def test_android_reissue_only_stages_checked_apk_and_preserves_windows(self):
+        self.versions["android"]["build"] = 321
+        staging = self.root / "reissue"
+        staging.mkdir()
+        notes = {"windows": None, "android": self.notes}
+        args = ("v0.4.0", self.versions, self.first, notes, self.source, staging)
+        with self.assertRaisesRegex(ValueError, "tag must be newer"):
+            prepare.assemble(*args)
+        self.notes.write_text("Android 修复", encoding="utf-8")
+        prepare.apk_identity.reset_mock()
+        prepare.windows_identity.reset_mock()
+        updated = prepare.assemble(*args, reissue_android=True)
+        self.assertEqual(updated["windows"], self.first["windows"])
+        self.assertEqual(updated["android"]["build"], 321)
+        self.assertEqual(updated["android"]["notes"], "Android 修复")
+        apk = staging / prepare.NAMES["android"]["apk"]
+        self.assertEqual(list(staging.iterdir()), [apk])
+        prepare.apk_identity.assert_called_once_with(apk, "0.4.0", 321)
+        prepare.windows_identity.assert_not_called()
+
+    def test_android_reissue_rejects_changed_windows_tag_or_non_increasing_build(self):
+        def reissue(tag="v0.4.0", previous=self.first, windows=None, android=self.notes, **options):
+            return prepare.assemble(tag, self.versions, previous, {"windows": windows, "android": android},
+                                    self.source, self.staging, reissue_android=True, **options)
+
+        for build in (319, 320):
+            self.versions["android"]["build"] = build
+            with self.assertRaisesRegex(ValueError, "build number must increase"):
+                reissue()
+        self.versions["android"]["build"] = 321
+        with self.assertRaisesRegex(ValueError, "Only one platform"):
+            reissue(reissue_windows=True)
+        for options in ({"previous": None}, {"android": None}, {"windows": self.notes}):
+            with self.subTest(options=options), self.assertRaisesRegex(ValueError, "Android notes only"):
+                reissue(**options)
+        for tag in ("v0.3.9", "v0.4.1"):
+            with self.assertRaisesRegex(ValueError, "latest stable tag"):
+                reissue(tag)
+        with patch.dict(self.first["windows"], version="0.4.1"), self.assertRaisesRegex(ValueError, "latest stable tag"):
+            reissue()
+        for change in ({"build": 321}, {"version": "0.4.1"}):
+            with patch.dict(self.versions["windows"], change), self.assertRaisesRegex(ValueError, "--windows-notes"):
+                reissue()
+
+    def test_reissue_rejects_bootstrap_and_other_platform_flags_before_fetching(self):
+        for target, other in (("windows", "android"), ("android", "windows")):
+            args = ["prepare.py", "--tag", "v0.4.0", f"--reissue-{target}"]
+            notes = [f"--{target}-notes", str(self.notes)]
+            wrong = [f"--{other}-notes", str(self.notes)]
+            for extra in ([], wrong, notes + ["--first"], notes + wrong, notes + [f"--reissue-{other}"]):
+                with self.subTest(target=target, extra=extra), patch("sys.argv", args + extra), patch("sys.stderr"), \
+                        patch("subprocess.run") as check, patch.object(prepare, "urlopen") as fetch:
+                    with self.assertRaises(SystemExit) as error:
+                        prepare.main()
+                    self.assertEqual(error.exception.code, 2)
+                    check.assert_not_called()
+                    fetch.assert_not_called()
 
     def test_reissue_requires_verified_manifest_and_actual_latest_tag(self):
-        args = ["prepare.py", "--tag", "v0.4.0", "--reissue-windows", "--windows-notes", str(self.notes)]
+        for target in ("windows", "android"):
+            with self.subTest(target=target):
+                self.check_reissue_manifest(target)
+
+    def check_reissue_manifest(self, target):
+        args = ["prepare.py", "--tag", "v0.4.0", f"--reissue-{target}", f"--{target}-notes", str(self.notes)]
         with patch("sys.argv", args), patch.dict("os.environ", FLASHLINK_UPDATE_SIGNING_KEY="unused"), \
                 patch("subprocess.run"), patch.object(prepare, "verify") as verify, \
                 patch.object(prepare, "sign") as sign, patch.object(prepare, "urlopen") as fetch:

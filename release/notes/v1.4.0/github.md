@@ -21,6 +21,7 @@
 
 ### Android
 
+- 虚拟键盘的 Ctrl、Shift、Alt、Win 和 Fn 默认按住生效，松手释放。键盘设置中可开启「单手组合键」，恢复轻点组合、双击锁定。
 - 「我的设备」简化了设备卡片，地址移至详情。已配对电脑即使在局域网显示离线，仍可点卡片尝试跨网连接。
 - 手动查找 IP 时可以取消，减少重复连接、定时刷新造成的列表闪动和封面加载开销。
 - 改善高刷新率设备的帧节奏、触控板点击响应、短时音频积压和弱网下的码率恢复。保留原有横屏串流操控面板。
@@ -39,6 +40,6 @@
 | Android 7.0 及以上 arm64 | [FlashLink-Android-arm64.apk](https://github.com/RicardoMin/FlashLink/releases/download/v1.4.0/FlashLink-Android-arm64.apk) |
 | Linux x64 自建服务端（可选） | [FlashLink-Server-linux-x64.tar.gz](https://github.com/RicardoMin/FlashLink/releases/download/v1.4.0/FlashLink-Server-linux-x64.tar.gz) |
 
-Windows 构建 331 恢复了「本机被控」页的无边渐变壁纸，收紧页头高度，保留壁纸上下画面。已安装 Windows 构建 329 或 330 的用户可以在应用内检查更新。Android 保持构建 329。`flashlink-update.json` 供应用内检查更新使用，无需手动下载。
+Windows 构建 331 恢复了「本机被控」页的无边渐变壁纸，收紧页头高度，保留壁纸上下画面。Android 构建 332 更新了虚拟键盘的组合键操作。两端都可在应用内检查更新。`flashlink-update.json` 无需手动下载。
 
 [使用说明](https://github.com/RicardoMin/FlashLink/blob/v1.4.0/docs/usage.md) · [自建服务器](https://github.com/RicardoMin/FlashLink/blob/v1.4.0/tools/wan-probe/README.md) · [与 v1.3.0 比较](https://github.com/RicardoMin/FlashLink/compare/v1.3.0...v1.4.0)

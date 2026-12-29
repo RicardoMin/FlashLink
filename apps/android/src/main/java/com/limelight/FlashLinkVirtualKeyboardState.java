@@ -10,9 +10,10 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 
-/** Tracks physical touches and one-shot/locked modifiers independently of Android views. */
+/** Modifiers follow the fingers. Only the optional one-handed mode latches taps. */
 final class FlashLinkVirtualKeyboardState {
     static final long DOUBLE_TAP_MS = 400L;
+    static final long HOLD_MS = 400L;
     enum LatchState { OFF, STICKY, LOCKED }
 
     interface Output {
@@ -32,6 +33,7 @@ final class FlashLinkVirtualKeyboardState {
         int fingers;
         boolean usedWhileHeld;
         boolean hostDown;
+        long pressedAtMs;
         long stickyAtMs;
         Touch oneShotOwner;
 
@@ -63,6 +65,7 @@ final class FlashLinkVirtualKeyboardState {
     private final Map<Integer, Touch> touches = new HashMap<>();
     private final Map<Integer, Integer> pressedKeys = new HashMap<>();
     private Modifier fn;
+    private boolean oneHanded;
 
     FlashLinkVirtualKeyboardState(Output output, Clock clock) {
         this.output = output;
@@ -75,6 +78,12 @@ final class FlashLinkVirtualKeyboardState {
                 if (key.action == Action.FN) fn = modifier;
             }
         }
+    }
+
+    void setOneHanded(boolean enabled) {
+        if (enabled == oneHanded) return;
+        releaseAll();
+        oneHanded = enabled;
     }
 
     void pointerDown(int pointerId, int keyIndex) {
@@ -91,15 +100,21 @@ final class FlashLinkVirtualKeyboardState {
             if (modifier.fingers++ == 0) {
                 modifier.oneShotOwner = null;
                 modifier.usedWhileHeld = false;
-                if (modifier.latch == LatchState.OFF) {
+                modifier.pressedAtMs = clock.now();
+                if (!oneHanded) {
+                    modifier.tapTarget = LatchState.OFF;
+                } else if (modifier.latch == LatchState.OFF) {
                     modifier.tapTarget = LatchState.STICKY;
                 } else if (modifier.latch == LatchState.STICKY &&
-                        clock.now() - modifier.stickyAtMs <= DOUBLE_TAP_MS) {
+                        modifier.pressedAtMs - modifier.stickyAtMs <= DOUBLE_TAP_MS) {
                     modifier.tapTarget = LatchState.LOCKED;
                 } else {
                     modifier.tapTarget = LatchState.OFF;
                 }
                 syncHost(modifier);
+            } else {
+                // A second finger on the same key is never a single tap.
+                modifier.usedWhileHeld = true;
             }
         } else if (key.action != Action.DOCK) {
             // Windows has one global modifier state. Finish any previous one-shot chord
@@ -139,10 +154,15 @@ final class FlashLinkVirtualKeyboardState {
         Modifier modifier = touch.modifier;
         if (modifier != null) {
             if (--modifier.fingers == 0) {
-                if (!canceled && !modifier.usedWhileHeld) {
+                // Never defer DOWN/UP to detect a hold. Only a short, clean
+                // tap in one-handed mode can arm the next chord.
+                if (!canceled && !modifier.usedWhileHeld && touch.keyIndex == releaseKeyIndex) {
+                    if (clock.now() - modifier.pressedAtMs >= HOLD_MS) {
+                        modifier.tapTarget = LatchState.OFF;
+                    }
                     modifier.latch = modifier.tapTarget;
                     if (modifier.latch == LatchState.STICKY) modifier.stickyAtMs = clock.now();
-                } else if (modifier.usedWhileHeld && modifier.latch == LatchState.STICKY) {
+                } else if (modifier.latch == LatchState.STICKY) {
                     modifier.latch = LatchState.OFF;
                 }
                 syncHost(modifier);

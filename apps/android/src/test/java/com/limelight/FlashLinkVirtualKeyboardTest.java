@@ -135,8 +135,90 @@ public final class FlashLinkVirtualKeyboardTest {
         f.expect("0x43 down m=2", "0x43 up m=2", "0xA2 up m=0");
     }
 
+    private static void modifiersFollowFingersByDefault() {
+        Fixture f = new Fixture();
+        int ctrl = findKey("Ctrl"), c = findKey("C"), shift = findKey("Shift");
+        for (Key key : FlashLinkVirtualKeyboardLayout.KEYS) {
+            if (key.action != Action.MODIFIER && key.action != Action.FN) continue;
+            for (int i = 0; i < 2; i++) {
+                f.tap(7, key.index);
+                if (key.action == Action.FN) {
+                    f.expect();
+                } else {
+                    f.expect(String.format("0x%02X down m=%d", key.vk, key.modifierMask),
+                            String.format("0x%02X up m=0", key.vk));
+                }
+                if (!f.state.activeModifierSummary().isEmpty() ||
+                        f.state.modifierLatch(key.index) != LatchState.OFF) {
+                    throw new AssertionError("Unexpected latch: " + key.label);
+                }
+            }
+        }
+        f.tap(1, ctrl);
+        f.tap(1, c);
+        f.expect("0xA2 down m=2", "0xA2 up m=0", "0x43 down m=0", "0x43 up m=0");
+
+        // A standalone hold sends DOWN immediately. No timeout or subsequent key is required.
+        f.state.pointerDown(3, ctrl);
+        f.expect("0xA2 down m=2");
+        f.clock += 60000;
+        if (!f.state.holdsVirtualKey(0xA2) || !"Ctrl".equals(f.state.activeModifierSummary())) {
+            throw new AssertionError("Ctrl was released during a hold");
+        }
+        f.state.pointerUp(3, -1);
+        f.expect("0xA2 up m=0");
+
+        // Shared fingers on Ctrl, a second modifier, and a letter held across modifier release.
+        f.state.pointerDown(0, ctrl);
+        f.state.pointerDown(2, ctrl);
+        f.state.pointerCancel(0);
+        f.state.pointerDown(1, shift);
+        f.tap(3, c);
+        f.state.pointerDown(3, c);
+        f.state.pointerUp(2, ctrl);
+        f.state.pointerCancel(1);
+        f.state.pointerUp(3, c);
+        f.expect("0xA2 down m=2", "0xA0 down m=3", "0x43 down m=3", "0x43 up m=3",
+                "0x43 down m=3", "0xA2 up m=1", "0xA0 up m=0", "0x43 up m=0");
+
+        int fn = findKey("Fn"), left = findKey("←");
+        f.tap(0, fn);
+        f.tap(0, left);
+        f.state.pointerDown(0, fn);
+        f.state.pointerDown(1, left);
+        f.state.pointerUp(0, fn);
+        f.state.pointerUp(1, left);
+        f.expect("0x25 down m=0", "0x25 up m=0", "0x24 down m=0", "0x24 up m=0");
+    }
+
+    private static void changingModesReleasesKeys() {
+        Fixture f = new Fixture();
+        int ctrl = findKey("Ctrl"), a = findKey("A");
+        f.state.pointerDown(1, ctrl);
+        f.state.pointerDown(2, a);
+        f.state.setOneHanded(true);
+        f.state.pointerUp(1, ctrl);
+        f.state.pointerUp(2, a);
+        f.expect("0xA2 down m=2", "0x41 down m=2", "0x41 up m=2", "0xA2 up m=0");
+
+        // A hold or release outside the original key must not become a sticky tap.
+        f.state.pointerDown(1, ctrl);
+        f.clock += FlashLinkVirtualKeyboardState.HOLD_MS;
+        f.state.pointerUp(1, ctrl);
+        f.state.pointerDown(1, ctrl);
+        f.state.pointerUp(1, a);
+        f.expect("0xA2 down m=2", "0xA2 up m=0", "0xA2 down m=2", "0xA2 up m=0");
+        f.tap(1, ctrl);
+        f.tap(1, ctrl);
+        f.expect("0xA2 down m=2");
+        f.state.setOneHanded(false);
+        f.tap(1, a);
+        f.expect("0xA2 up m=0", "0x41 down m=0", "0x41 up m=0");
+    }
+
     private static void stickyCombos() {
         Fixture f = new Fixture();
+        f.state.setOneHanded(true);
         int ctrl = findKey("Ctrl");
         int alt = findKey("Alt", 0);
         int win = findKey("Win");
@@ -191,6 +273,7 @@ public final class FlashLinkVirtualKeyboardTest {
 
     private static void doubleTapLock() {
         Fixture f = new Fixture();
+        f.state.setOneHanded(true);
         int alt = findKey("Alt", 0);
         int tab = findKey("Tab");
 
@@ -247,6 +330,7 @@ public final class FlashLinkVirtualKeyboardTest {
 
     private static void fnLayer() {
         Fixture f = new Fixture();
+        f.state.setOneHanded(true);
         int fn = findKey("Fn");
         int home = findKey("Home");
         int del = findKey("Del");
@@ -294,6 +378,7 @@ public final class FlashLinkVirtualKeyboardTest {
 
     private static void hostKeyRepeatAndRollover() {
         Fixture f = new Fixture();
+        f.state.setOneHanded(true);
         int ctrl = findKey("Ctrl");
         int back = findKey("Backspace");
         f.tap(1, ctrl);
@@ -375,6 +460,7 @@ public final class FlashLinkVirtualKeyboardTest {
 
     private static void dockAndReleaseAll() {
         Fixture f = new Fixture();
+        f.state.setOneHanded(true);
         int ctrl = findKey("Ctrl");
         int shift = findKey("Shift", 0);
         int left = findKey("←");
@@ -459,6 +545,8 @@ public final class FlashLinkVirtualKeyboardTest {
     public static void main(String[] args) {
         verifyLayout();
         shortcutWithLockedModifier();
+        modifiersFollowFingersByDefault();
+        changingModesReleasesKeys();
         stickyCombos();
         doubleTapLock();
         twoHandedChordingAndDualShift();
