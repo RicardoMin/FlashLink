@@ -2,9 +2,24 @@
 
 import CFlashLinkClientCore
 import CoreGraphics
-import FlashLinkApplePlayer
+@testable import FlashLinkApplePlayer
 import Foundation
 import XCTest
+
+/// A test clock for the duration of mouse clicks synthesized from completed taps.
+final class TapReleaseClock {
+    private var callbacks: [@Sendable () -> Void] = []
+
+    func schedule(_ delay: Int, _ release: @escaping @Sendable () -> Void) {
+        XCTAssertEqual(delay, 50)
+        callbacks.append(release)
+    }
+
+    func fire(file: StaticString = #filePath, line: UInt = #line) {
+        guard !callbacks.isEmpty else { return XCTFail("No tap was scheduled", file: file, line: line) }
+        callbacks.removeFirst()()
+    }
+}
 
 final class MobileInteractionTests: XCTestCase {
     private enum RecordedEvent: Equatable, Sendable {
@@ -181,7 +196,8 @@ final class MobileInteractionTests: XCTestCase {
             containerSize: CGSize(width: 800, height: 600),
             videoSize: CGSize(width: 1920, height: 1080)
         ))
-        let input = AppleInputController(coordinateMapper: mapper, forwarder: forwarder)
+        let clock = TapReleaseClock()
+        let input = AppleInputController(coordinateMapper: mapper, forwarder: forwarder, scheduleRelease: clock.schedule)
         input.setInputEnabled(true)
         let feedback = MockFeedback()
         let engine = MobileTouchGestureEngine(inputController: input, interactionMode: .directTouch)
@@ -197,10 +213,13 @@ final class MobileInteractionTests: XCTestCase {
         XCTAssertNotNil(engine.pendingLongPressDeadline)
         engine.touchEnded(id: 2, at: CGPoint(x: 402, y: 301), timestamp: 2.08)
         XCTAssertNil(engine.pendingLongPressDeadline)
+        XCTAssertTrue(input.hasHeldInputs)
+        XCTAssertEqual(forwarder.snapshot().count, 2)
+        clock.fire()
+        XCTAssertFalse(input.hasHeldInputs)
         XCTAssertEqual(forwarder.snapshot(), [
             .mousePos(x: 960, y: 540, refW: 1920, refH: 1080),
             .mouseButton(pressed: true, button: .left),
-            .mousePos(x: 960, y: 540, refW: 1920, refH: 1080),
             .mouseButton(pressed: false, button: .left),
         ])
 
@@ -210,10 +229,11 @@ final class MobileInteractionTests: XCTestCase {
         engine.checkLongPress(at: 3.5)
         XCTAssertEqual(feedback.longPressCount, 1)
         engine.touchEnded(id: 3, at: CGPoint(x: 400, y: 300), timestamp: 3.7)
+        XCTAssertTrue(input.isMouseButtonPressed(.right))
+        clock.fire()
         XCTAssertEqual(forwarder.snapshot(), [
             .mousePos(x: 960, y: 540, refW: 1920, refH: 1080),
             .mouseButton(pressed: true, button: .right),
-            .mousePos(x: 960, y: 540, refW: 1920, refH: 1080),
             .mouseButton(pressed: false, button: .right),
         ])
 
@@ -329,7 +349,8 @@ final class MobileInteractionTests: XCTestCase {
             containerSize: CGSize(width: 800, height: 600),
             videoSize: CGSize(width: 800, height: 450)
         ))
-        let input = AppleInputController(coordinateMapper: mapper, forwarder: forwarder)
+        let clock = TapReleaseClock()
+        let input = AppleInputController(coordinateMapper: mapper, forwarder: forwarder, scheduleRelease: clock.schedule)
         input.setInputEnabled(true)
         var config = MobileGestureConfiguration()
         config.trackpadSensitivity = 1.0
@@ -356,7 +377,9 @@ final class MobileInteractionTests: XCTestCase {
         forwarder.clear()
         engine.touchBegan(id: 2, at: CGPoint(x: 200, y: 200), timestamp: 2.0)
         engine.touchEnded(id: 2, at: CGPoint(x: 200, y: 200), timestamp: 2.05)
+        XCTAssertTrue(input.isMouseButtonPressed(.left))
         engine.touchBegan(id: 3, at: CGPoint(x: 202, y: 200), timestamp: 2.15)
+        clock.fire() // An old timer cannot release the second press.
         XCTAssertTrue(input.hasHeldInputs)
         engine.touchMoved(id: 3, to: CGPoint(x: 222, y: 210), timestamp: 2.20)
         engine.touchEnded(id: 3, at: CGPoint(x: 222, y: 210), timestamp: 2.25)
@@ -388,6 +411,8 @@ final class MobileInteractionTests: XCTestCase {
         engine.touchBegan(id: 6, at: CGPoint(x: 340, y: 300), timestamp: 4.02)
         engine.touchEnded(id: 5, at: CGPoint(x: 300, y: 300), timestamp: 4.08)
         engine.touchEnded(id: 6, at: CGPoint(x: 340, y: 300), timestamp: 4.10)
+        XCTAssertTrue(input.isMouseButtonPressed(.right))
+        clock.fire()
         XCTAssertEqual(forwarder.snapshot(), [
             .mouseButton(pressed: true, button: .right),
             .mouseButton(pressed: false, button: .right),
