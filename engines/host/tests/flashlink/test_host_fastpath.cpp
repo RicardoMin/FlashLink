@@ -4,12 +4,15 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <functional>
 #include <limits>
 #include <memory>
+#include <string>
 #include <thread>
 #include <vector>
 
 #include "input_batch.h"
+#include "mouse_left_button.h"
 #include "thread_safe.h"
 
 using namespace std::chrono_literals;
@@ -123,6 +126,81 @@ static void test_concurrent_wake_no_missed_wakeup() {
   CHECK(received.load() == kRounds);
 }
 
+static void test_left_button_ordering() {
+  auto a = std::make_shared<int>(1);
+  auto b = std::make_shared<int>(2);
+  std::string events;
+  input::mouse_left_button_t left {[&](bool release) { events += release ? 'U' : 'D'; }};
+  std::vector<std::function<void()>> timers;
+  auto schedule = [&](auto finish, auto delay) {
+    CHECK(delay == 10ms);
+    timers.emplace_back(finish);
+  };
+
+  // Two taps before the worker can run its first timer must be two clicks.
+  left.press(a);
+  left.release(a, true, schedule);
+  left.press(a);
+  left.release(a, true, schedule);
+  CHECK(events == "DUD" && timers.size() == 2);
+  timers[0]();
+  CHECK(events == "DUD" && left.pending_for(a));
+  timers[1]();
+  CHECK(events == "DUDU");
+
+  // Flush a pending UP before moving the shared cursor, never during a drag.
+  events.clear();
+  left.press(a);
+  left.flush();
+  CHECK(events == "D");
+  left.release(a, true, schedule);
+  left.flush();
+  events += 'M';
+  timers.at(2)();
+  CHECK(events == "DUM");
+
+  // The same viewer can issue a right click before the delayed left UP.
+  events.clear();
+  left.press(a);
+  left.release(a, true, schedule);
+  CHECK(left.pending_for(a) && !left.pending_for(b) && events == "D");
+  events += 'R';
+  timers.at(3)();
+  CHECK(events == "DRU");
+
+  // Reset, backend refresh, and stale timers cannot strand or steal a press.
+  events.clear();
+  left.press(a);
+  left.release(a, true, schedule);
+  left.reset(a);
+  CHECK(events == "DU");
+  left.press(b);
+  left.reset(a);
+  left.release(a, false, schedule);
+  timers.at(4)();
+  CHECK(events == "DUD");
+  left.release(b, true, schedule);
+  left.reset();
+  CHECK(events == "DUDU");
+  left.press(a);
+  timers.at(5)();
+  CHECK(events == "DUDUD");
+  left.release(a, false, schedule);  // Relative input has no grace period.
+  CHECK(events == "DUDUDU" && timers.size() == 6);
+
+  // One viewer leaves while the next already has an UP pending.
+  events.clear();
+  left.press(a);
+  left.release(a, true, schedule);
+  left.press(b);
+  left.release(b, true, schedule);
+  left.reset(a);
+  timers.at(6)();
+  CHECK(events == "DUD" && left.pending_for(b));
+  timers.at(7)();
+  CHECK(events == "DUDU");
+}
+
 static void test_scroll_batching() {
   // A full tick must reach the OS before the partial reverse step.
   CHECK(!input::batch_scroll(120, -30));
@@ -158,6 +236,7 @@ int main() {
   test_event_instant_wakeup();
   test_wake_guard_lifetime();
   test_concurrent_wake_no_missed_wakeup();
+  test_left_button_ordering();
   test_scroll_batching();
   test_signed_16bit_overflow_contract();
   std::printf("host-fastpath tests passed\n");

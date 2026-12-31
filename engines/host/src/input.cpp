@@ -34,6 +34,7 @@ extern "C" {
 #include "input.h"
 #include "input_batch.h"
 #include "logging.h"
+#include "mouse_left_button.h"
 #include "platform/common.h"
 #include "platform/live_video.h"
 #ifdef _WIN32
@@ -53,17 +54,6 @@ using namespace std::literals;
 namespace input {
 
   constexpr auto MAX_GAMEPADS = std::min((std::size_t) platf::MAX_GAMEPADS, sizeof(std::int16_t) * 8);  ///< Maximum gamepads representable by the active gamepad mask.
-/**
- * @def DISABLE_LEFT_BUTTON_DELAY
- * @brief Macro for DISABLE LEFT BUTTON DELAY.
- */
-#define DISABLE_LEFT_BUTTON_DELAY ((thread_pool_util::ThreadPool::task_id_t) 0x01)
-/**
- * @def ENABLE_LEFT_BUTTON_DELAY
- * @brief Macro for ENABLE LEFT BUTTON DELAY.
- */
-#define ENABLE_LEFT_BUTTON_DELAY nullptr
-
   constexpr auto VKEY_SHIFT = 0x10;  ///< Windows virtual-key code for shift.
   constexpr auto VKEY_LSHIFT = 0xA0;  ///< Windows virtual-key code for lshift.
   constexpr auto VKEY_RSHIFT = 0xA1;  ///< Windows virtual-key code for rshift.
@@ -176,6 +166,10 @@ namespace input {
   static std::atomic<uint64_t> latest_input_action {};
 
   static platf::input_t platf_input;
+  static mouse_left_button_t left_button {[](bool release) {
+    mouse_press[BUTTON_LEFT] = !release;
+    platf::button_mouse(platf_input, BUTTON_LEFT, release);
+  }};
 #ifdef SUNSHINE_TESTS
   /**
    * @brief Recorder that unit tests install in place of the platform keyboard.
@@ -286,7 +280,6 @@ namespace input {
         client_context {platf::allocate_client_input_context(platf_input)},
         touch_port_event {std::move(touch_port_event)},
         feedback_queue {std::move(feedback_queue)},
-        mouse_left_button_timeout {},
         touch_port {{0, 0, 0, 0, 0, 0}, 0, 0, 0.0f, 0.0f, 1.0f, 1.0f, 0, 0},
         accumulated_vscroll_delta {},
         accumulated_hscroll_delta {} {
@@ -311,7 +304,7 @@ namespace input {
     std::bitset<BUTTON_X2 + 1> client_mouse_buttons;  ///< Includes downs withheld during a display switch.
     thread_pool_util::ThreadPool::task_id_t deferred_move_task {};
 
-    thread_pool_util::ThreadPool::task_id_t mouse_left_button_timeout;  ///< Mouse left button timeout.
+    bool absolute_mouse {true};  ///< Only absolute input uses Moonlight's right-click grace period.
 
     input::touch_port_t touch_port;  ///< Touch coordinate bounds for the current stream.
     bool absolute_move_dropped {};  ///< Suppress an unpositioned tap until the next pointer move.
@@ -416,6 +409,8 @@ namespace input {
    */
   void rebind_input(const std::shared_ptr<input_t> &input, const safe::mail_t &mail) {
     ++latest_input_action;
+    left_button.reset(input);
+    input->absolute_mouse = true;
     input->touch_port = {};
     input->absolute_move_dropped = false;
     input->client_mouse_buttons.reset();
@@ -750,12 +745,13 @@ namespace input {
   }
 
   void passthrough(std::shared_ptr<input_t> &input, PNV_REL_MOUSE_MOVE_PACKET packet) {
+    left_button.flush();
     if (!config::input.mouse || !position_pointer(*input)) {
       return;
     }
 
     input->absolute_move_dropped = false;
-    input->mouse_left_button_timeout = DISABLE_LEFT_BUTTON_DELAY;
+    input->absolute_mouse = false;
     platf::move_mouse(platf_input, util::endian::big(packet->deltaX), util::endian::big(packet->deltaY));
   }
 
@@ -854,9 +850,8 @@ namespace input {
       return false;
     }
 
-    if (input->mouse_left_button_timeout == DISABLE_LEFT_BUTTON_DELAY) {
-      input->mouse_left_button_timeout = ENABLE_LEFT_BUTTON_DELAY;
-    }
+    left_button.flush();
+    input->absolute_mouse = true;
 
     float x = util::endian::big(packet->x);
     float y = util::endian::big(packet->y);
@@ -942,8 +937,24 @@ namespace input {
     if (button > 0 && button < input->client_mouse_buttons.size()) {
       input->client_mouse_buttons.set(button, !release);
     }
+    // Moonlight may turn an absolute left tap into a right click. Only
+    // a right press from that viewer may overtake the delayed left UP.
+    const bool right_click = button == BUTTON_RIGHT && !release && left_button.pending_for(input);
+    if (!release && !right_click) {
+      left_button.flush();
+    }
     // A button-up still has to release a drag started on the previous display.
     if (!release && (input->absolute_move_dropped || !position_pointer(*input))) {
+      return;
+    }
+    if (button == BUTTON_LEFT) {
+      if (release) {
+        left_button.release(input, input->absolute_mouse, [](auto finish, auto delay) {
+          task_pool.pushDelayed(std::move(finish), delay);
+        });
+      } else {
+        left_button.press(input);
+      }
       return;
     }
     if (button > 0 && button < mouse_press.size()) {
@@ -954,41 +965,7 @@ namespace input {
 
       mouse_press[button] = !release;
     }
-    /**
-     * When Moonlight sends mouse input through absolute coordinates,
-     * it's possible that BUTTON_RIGHT is pressed down immediately after releasing BUTTON_LEFT.
-     * As a result, Sunshine will left-click on hyperlinks in the browser before right-clicking
-     *
-     * This can be solved by delaying BUTTON_LEFT, however, any delay on input is undesirable during gaming
-     * As a compromise, Sunshine will only put delays on BUTTON_LEFT when
-     * absolute mouse coordinates have been sent.
-     *
-     * Try to make sure BUTTON_RIGHT gets called before BUTTON_LEFT is released.
-     *
-     * input->mouse_left_button_timeout can only be nullptr
-     * when the last mouse coordinates were absolute
-     */
-    if (button == BUTTON_LEFT && release && !input->mouse_left_button_timeout) {
-      auto f = [=]() {
-        auto left_released = mouse_press[BUTTON_LEFT];
-        if (left_released) {
-          // Already released left button
-          return;
-        }
-        platf::button_mouse(platf_input, BUTTON_LEFT, release);
-
-        mouse_press[BUTTON_LEFT] = false;
-        input->mouse_left_button_timeout = nullptr;
-      };
-
-      input->mouse_left_button_timeout = task_pool.pushDelayed(std::move(f), 10ms).task_id;
-
-      return;
-    }
-    if (
-      button == BUTTON_RIGHT && !release &&
-      input->mouse_left_button_timeout > DISABLE_LEFT_BUTTON_DELAY
-    ) {
+    if (right_click) {
       platf::button_mouse(platf_input, BUTTON_RIGHT, false);
       platf::button_mouse(platf_input, BUTTON_RIGHT, true);
 
@@ -1283,6 +1260,7 @@ namespace input {
    * @param packet The scroll packet.
    */
   void passthrough(std::shared_ptr<input_t> &input, PNV_SCROLL_PACKET packet) {
+    left_button.flush();
     if (!config::input.mouse || input->absolute_move_dropped || !position_pointer(*input)) {
       return;
     }
@@ -1306,6 +1284,7 @@ namespace input {
    * @param packet The scroll packet.
    */
   void passthrough(std::shared_ptr<input_t> &input, PSS_HSCROLL_PACKET packet) {
+    left_button.flush();
     if (!config::input.mouse || input->absolute_move_dropped || !position_pointer(*input)) {
       return;
     }
@@ -2229,9 +2208,10 @@ namespace input {
   /**
    * @brief Release every pressed mouse button tracked by Sunshine.
    */
-  void reset_mouse_buttons() {
+  void reset_mouse_buttons(const std::shared_ptr<input_t> &input = {}) {
+    left_button.reset(input);
     for (int button = 0; button < mouse_press.size(); ++button) {
-      if (mouse_press[button]) {
+      if (button != BUTTON_LEFT && mouse_press[button]) {
         platf::button_mouse(platf_input, button, true);
         mouse_press[button] = false;
       }
@@ -2284,7 +2264,7 @@ namespace input {
    */
   void reset_input_state(const std::shared_ptr<input_t> &input) {
     input->client_mouse_buttons.reset();
-    reset_mouse_buttons();
+    reset_mouse_buttons(input);
     reset_keyboard_keys();
     reset_gamepads(input);
   }
@@ -2295,7 +2275,6 @@ namespace input {
   void reset(std::shared_ptr<input_t> &input) {
     ++latest_input_action;
     task_pool.cancel(key_press_repeat_id);
-    task_pool.cancel(input->mouse_left_button_timeout);
 
     // Ensure input is synchronous, by using the task_pool
     task_pool.push(reset_input_state, input);
@@ -2418,6 +2397,7 @@ namespace input {
 
     // Workaround to ensure new frames will be captured when a client connects
     task_pool.pushDelayed([]() {
+      left_button.flush();
       platf::move_mouse(platf_input, 1, 1);
       platf::move_mouse(platf_input, -1, -1);
     },
