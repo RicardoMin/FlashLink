@@ -45,6 +45,7 @@ struct StreamView: View {
     @Environment(\.scenePhase) private var scenePhase
     @AppStorage("flashlink.mobile.pointerMode") private var mode = ApplePointerInteractionMode.directTouch
     @AppStorage("flashlink.mobile.directCursor") private var directCursor = true
+    @AppStorage("flashlink.mobile.mouseDrag") private var mouseDrag = false
     @AppStorage("flashlink.mobile.trackpadSensitivityTenths") private var speed = 10
     @AppStorage("flashlink.mobile.hardwareKeyboard") private var forwardHardwareKeyboard = true
     @AppStorage("flashlink.mobile.priorityShortcuts") private var prioritizeShortcuts = true
@@ -79,7 +80,7 @@ struct StreamView: View {
 
     private var allowsInput: Bool {
         playback.desktopReady && scenePhase == .active && !controlsOpen && !arranging && !arrangingPad && !desktop.isLeaving
-            && desktop.switchingDisplay == nil && !desktop.changingPrivacy && !video.resizing
+            && desktop.switchingDisplay == nil && !desktop.changingPrivacy && !video.resizing && !desktop.desktopRestricted
     }
 
     private var mouseSettings: ApplePointerSettings {
@@ -145,6 +146,8 @@ struct StreamView: View {
                     .tint(.white).foregroundStyle(.white)
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                     .background(Color.black.ignoresSafeArea())
+            } else if desktop.desktopRestricted {
+                restrictedDesktop
             } else if controlsOpen {
                 Color.black.opacity(0.35).ignoresSafeArea()
                     .onTapGesture { closeControls() }
@@ -171,11 +174,13 @@ struct StreamView: View {
         })
         .onAppear {
             updateCursor()
+            updateTouchMode()
             playback.player.setAudioVolume(Float(volume))
         }
         .onChange(of: volume) { playback.player.setAudioVolume(Float($0)) }
         .onChange(of: mode) { _ in updateCursor() }
         .onChange(of: directCursor) { _ in updateCursor() }
+        .onChange(of: mouseDrag) { _ in updateTouchMode() }
         .onChange(of: relativeMouse) { enabled in
             if !enabled { lockPointer = false }
             updateCursor()
@@ -224,6 +229,41 @@ struct StreamView: View {
         .onChange(of: desktop.isLeaving) { leaving in
             if leaving { external.stop(ifSource: presenter) }
         }
+        .onChange(of: desktop.desktopRestricted) { restricted in
+            if restricted {
+                suspendInput()
+            } else if playback.desktopReady && scenePhase == .active && !desktop.isLeaving {
+                _ = playback.refreshVideo()
+            }
+        }
+    }
+
+    // Keep the stream and its heartbeat alive while the host cannot show
+    // its input desktop. Never forward a tap against the last visible frame.
+    private var restrictedDesktop: some View {
+        ScrollView {
+            VStack(spacing: 12) {
+                Label("Windows 已切换桌面", systemImage: "lock.shield")
+                    .font(.headline)
+                Text("远程输入已暂停。如果电脑上出现管理员授权提示（UAC），请在电脑上确认或取消。返回原桌面后会自动恢复。")
+                    .font(.callout)
+                if let warning = desktop.warning { Text(warning).font(.footnote.bold()) }
+                if external.sharing { stopExternalOutput }
+                exitButton
+            }
+            .multilineTextAlignment(.center)
+            .padding()
+            .frame(maxWidth: 430)
+            .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 18))
+            .padding()
+            .frame(maxWidth: .infinity)
+        }
+        .background(Color.black.opacity(0.8).ignoresSafeArea())
+        .accessibilityIdentifier("stream.restrictedDesktop")
+    }
+
+    private func updateTouchMode() {
+        playback.player.inputController.touchInputMode = mouseDrag ? .directMouse : .nativeMultiTouchWithFallback
     }
 
     private func updateCursor() {
@@ -566,6 +606,12 @@ struct StreamView: View {
                 Text("触控板").tag(ApplePointerInteractionMode.trackpad)
             }
             .pickerStyle(.segmented)
+            if mode == .directTouch {
+                Toggle("用鼠标左键模拟滑动", isOn: $mouseDrag)
+                    .accessibilityIdentifier("input.mouseDrag")
+                Text("游戏不响应手指滑动时开启。轻点始终发送鼠标左键，长按发送右键。")
+                    .font(.footnote).foregroundStyle(.secondary)
+            }
             if mode == .trackpad {
                 trackpadSpeed
             } else if relativeMouse {

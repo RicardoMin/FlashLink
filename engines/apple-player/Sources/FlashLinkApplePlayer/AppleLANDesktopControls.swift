@@ -31,6 +31,10 @@ public final class AppleLANDesktopControls: ObservableObject {
     }
     @Published public private(set) var isLeaving = false
     @Published public private(set) var hasHeartbeat = false
+    /// The current host reports a restricted desktop. This is independent of
+    /// privacy mode and does not identify which Windows prompt is visible.
+    public var desktopRestricted: Bool { restrictedTarget != nil }
+    @Published private var restrictedTarget: LANControlTarget?
     @Published public private(set) var changingPrivacy = false
     @Published private var expected = false
 
@@ -91,6 +95,9 @@ public final class AppleLANDesktopControls: ObservableObject {
     func activate(_ next: LANControlTarget, sendVideo: @escaping AppleLANVideoControls.Send = { _, _, _ in false }) {
         guard target != next else { return }
         suspend()
+        // Covering the stream (e.g. Control Center) suspends the heartbeat
+        // without starting a new attempt. Only READY may unlock that attempt.
+        if let restrictedTarget, restrictedTarget != next { self.restrictedTarget = nil }
         target = next
         audio.resume()
         shortcutCapture.bind(next, send: send)
@@ -130,6 +137,7 @@ public final class AppleLANDesktopControls: ObservableObject {
 
     func end() {
         suspend()
+        restrictedTarget = nil
         audio.end()
         expected = false
         wasPrivate = false
@@ -197,6 +205,8 @@ public final class AppleLANDesktopControls: ObservableObject {
                 let reply = try? await send(beat, target)
                 guard !Task.isCancelled, self?.target == target else { return }
                 self?.audio.received(reply, for: beat)
+                // Committing an audio preference may synchronously end the attempt.
+                guard !Task.isCancelled, self?.target == target else { return }
                 self?.receivedHeartbeat(reply)
                 if reply == .legacy { return }
                 // A change during a TLS exchange follows the reply immediately.
@@ -210,7 +220,15 @@ public final class AppleLANDesktopControls: ObservableObject {
     }
 
     private func receivedHeartbeat(_ reply: LANControlReply?) {
-        let alive = reply == .heartbeat || reply == .audioInUse
+        // An uninterrupted lease can span both entry to and exit from a
+        // restricted desktop. A missed or old-format reply cannot clear it.
+        let alive: Bool
+        if case let .live(status, restricted) = reply {
+            if let restricted, restricted != desktopRestricted { restrictedTarget = restricted ? target : nil }
+            alive = status == .ok || status == .inUse
+        } else {
+            alive = false
+        }
         guard alive != hasHeartbeat else { return }
         hasHeartbeat = alive
         guard !isLeaving, !changingPrivacy else { return }

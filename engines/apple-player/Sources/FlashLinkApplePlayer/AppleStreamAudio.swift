@@ -159,7 +159,7 @@ public final class AppleStreamAudio: ObservableObject {
         let applying = pending == choice
         if applying { pending = nil }
         switch reply {
-        case .heartbeat:
+        case .live(.ok, _):
             if applying {
                 preference = choice
                 player?.setAudioMuted(silentHere)
@@ -168,7 +168,7 @@ public final class AppleStreamAudio: ObservableObject {
             // A subsequent heartbeat for the old route does not mean
             // the user's rejected change was accepted.
             if !rejectedChange, notice != nil { notice = nil }
-        case .audioInUse:
+        case .live(.inUse, _):
             if applying { rejectedChange = true }
             notice = "其他观看者正在控制电脑声音，未应用这次更改。"
         default:

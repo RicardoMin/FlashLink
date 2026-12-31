@@ -44,6 +44,34 @@ final class AppleLANControlTransportTests: XCTestCase {
         try Transport.decode(Data(json.utf8), for: action)
     }
 
+    func testRestrictedDesktopIsScopedToLiveRepliesAndIndependentOfAudioStatus() throws {
+        let sample = AppleAudioSample(.init(), level: 0.5)
+        let restricted = #"{"status":"ok","desktop_restricted":true}"#
+        let busy = #"{"status":"in_use","desktop_restricted":false}"#
+        XCTAssertEqual(try reply(busy, .audio(.live, sample)), .live(.inUse, desktopRestricted: false))
+        XCTAssertThrowsError(try reply(busy, .heartbeat))
+        for action in [LANControlAction.heartbeat, .audio(.live, sample)] {
+            XCTAssertEqual(try reply(restricted, action), .live(.ok, desktopRestricted: true))
+            XCTAssertEqual(try reply(#"{"status":"denied","desktop_restricted":true}"#, action),
+                           .live(.denied, desktopRestricted: true))
+            XCTAssertEqual(try reply(#"{"status":"ok"}"#, action), .heartbeat)
+            XCTAssertEqual(try reply(#"{"status":"legacy"}"#, action), .legacy)
+            for invalid in [
+                #"{"status":"legacy","desktop_restricted":true}"#,
+                #"{"status":"ok","desktop_restricted":"false"}"#,
+                #"{"status":"ok","desktop_restricted":1}"#,
+                #"{"status":"ok","desktop_restricted":true,"vk":32}"#,
+                #"{"status":"ok","desktop_restricted":false,"reason":"busy"}"#
+            ] {
+                XCTAssertThrowsError(try reply(invalid, action))
+            }
+        }
+        for action in [LANControlAction.audio(.end, sample), .audio(.handoff, sample), .list, .query] {
+            XCTAssertThrowsError(try reply(restricted, action))
+        }
+        XCTAssertThrowsError(try reply(#"{"status":"on","desktop_restricted":true}"#, .query))
+    }
+
     func testPrimaryPixelsAndVirtualDriverHintsAreDistinctFromResizeConfirmation() throws {
         let primary = #"{"status":"ok","desktop":{"size":{"width":65535,"height":1},"isVirtual":false,"modes":[]}}"#
         XCTAssertEqual(try reply(primary, .desktop), .desktop(AppleLANDesktop(

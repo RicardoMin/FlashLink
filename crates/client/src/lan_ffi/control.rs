@@ -79,6 +79,14 @@ enum Reply {
     Virtual(u16, u16),
 }
 
+// A peer may be replaced on reconnect. Negotiate once per playing attempt,
+// sharing the result between the plain heartbeat and live audio reports.
+#[derive(Clone, Copy, PartialEq)]
+pub(super) enum HeartbeatVersion {
+    Desktop,
+    Legacy,
+}
+
 impl Input {
     fn command(&self) -> Result<(Reply, String), i32> {
         let action = self.action.as_str();
@@ -228,6 +236,34 @@ fn desktop(line: &str, expected: Option<(u16, u16)>) -> Result<Value, i32> {
     Ok(json!({"status":"ok", "desktop":{
         "size":{"width":width, "height":height}, "isVirtual":is_virtual, "modes":modes
     }}))
+}
+
+// Only a bare NO means an old host declined v3 before applying the report.
+// A prefixed NO still reports the desktop and must never replay the command.
+fn read_heartbeat(kind: Reply, stream: impl Read) -> Result<Option<Value>, i32> {
+    let mut reader = BufReader::new(stream);
+    let header = line(&mut reader)?;
+    if !reader.buffer().is_empty() {
+        return Err(PROTOCOL);
+    }
+    if header == "NO" {
+        return Ok(None);
+    }
+    let (desktop, reply) = header.split_once(' ').ok_or(PROTOCOL)?;
+    let restricted = match desktop {
+        "READY" => false,
+        "RESTRICTED" => true,
+        _ => return Err(PROTOCOL),
+    };
+    let status = match reply {
+        "OK" => "ok",
+        "NO" => "denied",
+        "AUDIO_ROUTE_IN_USE" if matches!(kind, Reply::Audio) => "in_use",
+        _ => return Err(PROTOCOL),
+    };
+    Ok(Some(
+        json!({"status":status, "desktop_restricted":restricted}),
+    ))
 }
 
 fn read_reply(kind: Reply, stream: impl Read) -> Result<Value, i32> {
@@ -388,10 +424,13 @@ fn control(
         client_id: saved.client_id,
     };
     let check = || playing(request, attempt, &input.address, &peer, ip);
+    let mut report_desktop = false;
     let destination = if home {
         (ip.ok_or(INVALID)?, peer.port - 8).into()
     } else {
         let (address, pending) = check()?;
+        report_desktop = matches!(input.action.as_str(), "heartbeat" | "live")
+            && pending.heartbeat.get() != Some(&HeartbeatVersion::Legacy);
         if let Some(sample) = input.sample {
             command = pending
                 .audio
@@ -401,25 +440,51 @@ fn control(
         }
         address
     };
-    let tls = pinned(
-        client
-            .tls_config_pinned(saved.certificate, true)
-            .map_err(|_| IDENTITY)?,
-    )?;
+    let tls = client
+        .tls_config_pinned(saved.certificate, true)
+        .map_err(|_| IDENTITY)?;
     let retired = || cancelled() || (!home && check().is_err());
-    if retired() {
-        return Err(CANCELLED);
-    }
-    let response = exchange(destination, tls, kind, &command, &retired).and_then(|conn| {
-        if let Some(known) = input.known {
-            return known.read(conn);
+    let send = |wire: &str| {
+        if retired() {
+            return Err(CANCELLED);
         }
-        let value = read_reply(kind, conn)?;
+        exchange(destination, pinned(tls.clone())?, kind, wire, &retired)
+    };
+    let response = (|| {
+        if let Some(known) = input.known {
+            return known.read(send(&command)?);
+        }
+        let value = if report_desktop {
+            // Preserve the audio lease ID, sequence and payload on fallback.
+            // Prepare, renewal, cancel, handoff and end always use v2.
+            let suffix = command
+                .strip_prefix("FLASHLINK_STREAM/1")
+                .or_else(|| command.strip_prefix("FLASHLINK_STREAM/2"))
+                .ok_or(INVALID)?;
+            let answer = read_heartbeat(kind, send(&format!("FLASHLINK_STREAM/3{suffix}"))?)?;
+            if retired() {
+                return Err(CANCELLED);
+            }
+            let version = if answer.is_some() {
+                HeartbeatVersion::Desktop
+            } else {
+                HeartbeatVersion::Legacy
+            };
+            if *check()?.1.heartbeat.get_or_init(|| version) != version {
+                return Err(PROTOCOL);
+            }
+            match answer {
+                Some(value) => value,
+                None => read_reply(kind, send(&command)?)?,
+            }
+        } else {
+            read_reply(kind, send(&command)?)?
+        };
         if input.sample.is_some() && value["status"] == "ok" {
             check()?.1.audio.get().ok_or(CANCELLED)?.confirmed();
         }
         serde_json::to_vec(&value).map_err(|_| PROTOCOL)
-    });
+    })();
     if retired() {
         return Err(CANCELLED);
     }
@@ -589,6 +654,44 @@ mod tests {
                 Err(PROTOCOL)
             );
         }
+    }
+
+    #[test]
+    fn desktop_heartbeat_requires_an_exact_state_and_result() {
+        let read = |line: &str| read_heartbeat(Reply::Audio, line.as_bytes());
+        assert_eq!(read("NO\n"), Ok(None));
+        for (line, status, restricted) in [
+            ("RESTRICTED OK\n", "ok", true),
+            ("READY OK\n", "ok", false),
+            ("RESTRICTED NO\n", "denied", true),
+            ("READY AUDIO_ROUTE_IN_USE\n", "in_use", false),
+        ] {
+            let expected = Ok(Some(
+                json!({"status":status,"desktop_restricted":restricted}),
+            ));
+            assert_eq!(read(line), expected);
+            if status != "in_use" {
+                assert_eq!(read_heartbeat(Reply::Heartbeat, line.as_bytes()), expected);
+            }
+            assert_eq!(read_reply(Reply::Audio, line.as_bytes()), Err(PROTOCOL));
+        }
+        for line in [
+            "OK\n",
+            "MAYBE OK\n",
+            "RESTRICTED\n",
+            "READY  OK\n",
+            "READY OK\r\n",
+            "RESTRICTED INVALID\n",
+            "NO\nREADY OK\n",
+            "NO",
+            "READY OK\nNO\n",
+        ] {
+            assert_eq!(read(line), Err(PROTOCOL), "{line:?}");
+        }
+        assert_eq!(
+            read_heartbeat(Reply::Heartbeat, &b"READY AUDIO_ROUTE_IN_USE\n"[..]),
+            Err(PROTOCOL)
+        );
     }
 
     #[test]

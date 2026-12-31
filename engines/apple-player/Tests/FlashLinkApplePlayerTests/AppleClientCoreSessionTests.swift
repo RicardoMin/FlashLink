@@ -1507,6 +1507,56 @@ final class AppleClientCoreSessionTests: XCTestCase {
     }
 
     @MainActor
+    func testManagedAudioReportsDesktopAccessWithoutAcknowledgingRejectedChanges() async {
+        let f = LANFixture()
+        var reply = LANControlReply.live(.ok, desktopRestricted: false)
+        var changes: [AppleAudioPreference] = []
+        let controls = AppleLANDesktopControls { action, _ in
+            switch action {
+            case .audio(.live, _): return reply
+            case .query: return .off
+            default: XCTFail("Unexpected control action"); return .legacy
+            }
+        }
+        defer { controls.end() }
+        controls.audio.configure(.init(), capability: 2, player: f.player) { changes.append($0) }
+        controls.activate(.init(host: recoveryHost, request: 7, attempt: 2))
+        for _ in 0..<1000 {
+            if controls.hasHeartbeat { break }
+            await Task.yield()
+        }
+        XCTAssertTrue(controls.hasHeartbeat)
+        XCTAssertFalse(controls.desktopRestricted)
+        let choice = AppleAudioPreference(route: .host)
+
+        @MainActor func apply(_ next: LANControlReply) async {
+            reply = next
+            controls.audio.apply(choice)
+            for _ in 0..<1000 {
+                if controls.audio.pending == nil { break }
+                await Task.yield()
+            }
+            XCTAssertNil(controls.audio.pending)
+        }
+        await apply(.live(.inUse, desktopRestricted: true))
+        XCTAssertTrue(controls.desktopRestricted)
+        XCTAssertTrue(controls.hasHeartbeat)
+        XCTAssertNotNil(controls.audio.notice)
+        XCTAssertFalse(f.player.isAudioMuted)
+        await apply(.live(.denied, desktopRestricted: false))
+        XCTAssertFalse(controls.desktopRestricted)
+        XCTAssertFalse(controls.hasHeartbeat)
+        XCTAssertNotNil(controls.audio.notice)
+        XCTAssertTrue(changes.isEmpty)
+        await apply(.live(.ok, desktopRestricted: true))
+        XCTAssertTrue(controls.desktopRestricted)
+        XCTAssertTrue(controls.hasHeartbeat)
+        XCTAssertNil(controls.audio.notice)
+        XCTAssertTrue(f.player.isAudioMuted)
+        XCTAssertEqual(changes, [choice])
+    }
+
+    @MainActor
     func testManagedAudioWaitsForAckUsesLastAcceptedPolicyAndEndsBeforeRelease() async throws {
         let f = LANFixture()
         let live = expectation(description: "live")

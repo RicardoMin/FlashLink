@@ -329,6 +329,34 @@ fn exercise_controls(
             );
         });
     }
+    // A late NO must not trigger a second connection or pin this generation
+    // to the old protocol after the caller has cancelled its heartbeat.
+    thread::scope(|scope| {
+        let pending = scope.spawn(heartbeat);
+        let mut held = receive("FLASHLINK_STREAM/3\n");
+        cancel.store(true, Ordering::Release);
+        let _ = held.write_all(b"NO\n");
+        assert_eq!(pending.join().unwrap(), Err(CANCELLED));
+    });
+    cancel.store(false, Ordering::Release);
+    assert!(matches!(listener.accept(), Err(e) if e.kind() == ErrorKind::WouldBlock));
+
+    // A malformed desktop reply is not permission to retry an older wire
+    // format. Only a bare NO can select v1 for this play attempt.
+    thread::scope(|scope| {
+        scope.spawn(|| {
+            receive("FLASHLINK_STREAM/3\n").write_all(b"OK\n").unwrap();
+        });
+        assert_eq!(heartbeat(), Err(PROTOCOL));
+    });
+    assert!(matches!(listener.accept(), Err(e) if e.kind() == ErrorKind::WouldBlock));
+    thread::scope(|scope| {
+        scope.spawn(|| {
+            receive("FLASHLINK_STREAM/3\n").write_all(b"NO\n").unwrap();
+            receive("FLASHLINK_STREAM/1\n").write_all(b"OK\n").unwrap();
+        });
+        assert_eq!(heartbeat(), Ok(json!({"status":"ok"})));
+    });
     for (action, line, reply, result) in [
         (
             "heartbeat",
@@ -931,13 +959,20 @@ fn lan_pairing_denial_and_verified_desktop_launch_or_resume() {
                     &format!("<gamesession>1</gamesession><sessionUrl0>{url}</sessionUrl0>"),
                 );
                 assert!(query.contains("localAudioPlayMode=1"));
+                for (sequence, response) in [
+                    (2, "RESTRICTED OK\n"),
+                    (3, "RESTRICTED NO\n"),
+                    (4, "READY OK\n"),
+                    (5, "NO\n"),
+                ] {
+                    assert_eq!(
+                        sidecar(response),
+                        format!("FLASHLINK_STREAM/3 {id} {sequence} live controller mute 32 0\n")
+                    );
+                }
                 assert_eq!(
                     sidecar("OK\n"),
-                    format!("FLASHLINK_STREAM/2 {id} 2 live controller mute 32 0\n")
-                );
-                assert_eq!(
-                    sidecar("OK\n"),
-                    format!("FLASHLINK_STREAM/2 {id} 3 end controller mute 32 0\n")
+                    format!("FLASHLINK_STREAM/2 {id} 6 end controller mute 32 0\n")
                 );
             });
             if let Some(code) = rejected {
@@ -961,13 +996,24 @@ fn lan_pairing_denial_and_verified_desktop_launch_or_resume() {
             assert_eq!(open_direct(req, attempt, 1_900), ACCEPTED);
             assert_eq!(fl_client_session_event(req, attempt, 2, 1_950, 0), ACCEPTED);
             command["sample"] = modern["audio"].clone();
-            for action in ["live", "end"] {
-                command["action"] = json!(action);
+            command["action"] = json!("live");
+            for expected in [
+                Ok(json!({"status":"ok","desktop_restricted":true})),
+                Ok(json!({"status":"denied","desktop_restricted":true})),
+                Ok(json!({"status":"ok","desktop_restricted":false})),
+                // Do not downgrade after confirming a v3 peer.
+                Err(PROTOCOL),
+            ] {
                 assert_eq!(
                     invoke_control(req, attempt, &identity, &command, &record, &cancelled),
-                    Ok(json!({"status":"ok"}))
+                    expected
                 );
             }
+            command["action"] = json!("end");
+            assert_eq!(
+                invoke_control(req, attempt, &identity, &command, &record, &cancelled),
+                Ok(json!({"status":"ok"}))
+            );
             command["action"] = json!("live");
             assert_eq!(
                 invoke_control(req, attempt, &identity, &command, &record, &cancelled),
@@ -1021,6 +1067,12 @@ fn lan_pairing_denial_and_verified_desktop_launch_or_resume() {
                     &format!("<gamesession>1</gamesession><sessionUrl0>{url}</sessionUrl0>"),
                 );
                 assert_eq!(sidecar("PRIVACY/1 OFF\n"), "FLASHLINK_PRIVACY/1 query\n");
+                // This older endpoint supports v2 audio, but not v3 desktop
+                // reporting. Retry the exact lease and sequence once.
+                let probe = sidecar("NO\n");
+                let fields = probe.strip_prefix("FLASHLINK_STREAM/3 ").unwrap();
+                assert!(fields.ends_with(" 2 live both sync 50 0\n"));
+                assert_eq!(sidecar("OK\n"), format!("FLASHLINK_STREAM/2 {fields}"));
             });
             let verified = wan::native::verify(&pending, &client, &saved, address)
                 .unwrap()
@@ -1048,6 +1100,12 @@ fn lan_pairing_denial_and_verified_desktop_launch_or_resume() {
             assert_eq!(
                 invoke_control(req, attempt, &identity, &query, &record, &cancelled),
                 Ok(json!({"status":"off"}))
+            );
+            let live = json!({"address":"","port":47989,"id":input["id"],
+                "action":"live","sample":input["audio"]});
+            assert_eq!(
+                invoke_control(req, attempt, &identity, &live, &record, &cancelled),
+                Ok(json!({"status":"ok"}))
             );
             assert_eq!(fl_client_session_event(req, attempt, 5, 15, 0), ACCEPTED);
             assert_eq!(fl_client_session_finished(req, attempt, 25, 0, 0), STOP);

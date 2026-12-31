@@ -116,7 +116,7 @@ Windows 主进程提供系统托盘、逐设备撤销和报告导出。EXE 和�
 
 Windows 安装包自带 FlashLink Stream Runtime。用户首次批准安装后，主机会随启动请求系统服务在当前已解锁的本机控制台会话运行 DXGI 串流引擎。主机退出、会话锁定或登出时，服务结束引擎。系统引擎使用受保护的配置及配对记录，只有本机管理员能批准新增设备。主机通过本机 TLS 管理接口处理声音、显示器和防窥所需的会话状态。
 
-普通串流期间，Android 使用双向 TLS 发送 `FLASHLINK_STREAM/3` 心跳。已解锁会话切到其他输入桌面时，普通主机会在回复中附上 `RESTRICTED`。系统引擎可以直接捕获安全桌面。兼容旧主机时，Android 按原序号重发 v1 或 v2 心跳。[Windows 桌面状态](https://learn.microsoft.com/windows/win32/api/winuser/nf-winuser-getuserobjectinformationw) · [串流中的权限提示](usage.md#windows-弹出管理员授权时)
+普通串流期间，Android、iOS 和 iPadOS 使用双向 TLS 发送 `FLASHLINK_STREAM/3` 心跳。已解锁会话切到其他输入桌面时，普通主机会在回复中附上 `RESTRICTED`。系统引擎可以直接捕获安全桌面。iOS 和 iPadOS 在同一次串流尝试中保留受限状态，直至收到 `READY`。普通心跳和带声音设置的心跳共用协议版本，只有旧主机单独回复 `NO` 时才回退到 v1 或 v2，重发时沿用原序号。[Windows 桌面状态](https://learn.microsoft.com/windows/win32/api/winuser/nf-winuser-getuserobjectinformationw) · [串流中的权限提示](usage.md#windows-弹出管理员授权时)
 
 Android 通过同一条双向 TLS 控制通道查询和切换防窥。Windows 主机用客户端证书同时核对已启用的配对记录及 Sunshine 当前运行的串流。Sunshine 在 launch/resume 的 TLS 连接上取得客户端证书。多个控制端共享同一个显示守护进程，只有守护进程核实当前仅有 MttVDD 虚拟输出后才回报「已开启」。最后一台设备主动退出时按其选择恢复显示。所有会话失去心跳约 5 秒后进入 15 秒宽限期，超时后守护进程结束串流并等待 Windows 确认锁定，再释放虚拟显示器并恢复实体屏。已授权串流期间的持续显示故障仍使用原布局回退，并向用户报告防窥已退出。[显示拓扑](../crates/host-windows/src/privacy_display.rs) · [隐私守护进程](../crates/host-windows/src/privacy.rs) · [会话控制](../crates/host-windows/src/service_privacy.rs)
 

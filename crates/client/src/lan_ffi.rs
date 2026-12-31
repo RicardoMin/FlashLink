@@ -347,6 +347,7 @@ pub(super) struct PendingLaunch {
     worker: Request,
     peer: OnceLock<Peer>,
     audio: OnceLock<control::audio::Lease>,
+    heartbeat: OnceLock<control::HeartbeatVersion>,
     native: OnceLock<std::net::SocketAddr>,
     #[cfg(feature = "apple-wan")]
     bridge: OnceLock<wan::Open>,
@@ -360,6 +361,7 @@ impl PendingLaunch {
             worker: Request::default(),
             peer: OnceLock::new(),
             audio: OnceLock::new(),
+            heartbeat: OnceLock::new(),
             native: OnceLock::new(),
             #[cfg(feature = "apple-wan")]
             bridge: OnceLock::new(),
