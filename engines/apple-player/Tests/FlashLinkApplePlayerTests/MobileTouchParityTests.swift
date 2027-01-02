@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
 import CoreGraphics
-import FlashLinkApplePlayer
+@testable import FlashLinkApplePlayer
 import Foundation
 import XCTest
 
@@ -17,6 +17,7 @@ final class MobileTouchParityTests: XCTestCase {
     }
 
     private final class Recorder: StreamingInputForwarding, MobileGestureFeedbackDelegate, @unchecked Sendable {
+        let clock = TapReleaseClock()
         var events: [Event] = []
         var rejectDown = false
         var dx = 0, dy = 0
@@ -57,7 +58,8 @@ final class MobileTouchParityTests: XCTestCase {
         let mapper = VideoCoordinateMapper(layout: VideoViewportLayout(
             containerSize: CGSize(width: 1280, height: 720), videoSize: CGSize(width: 1920, height: 1080)
         ))
-        let input = AppleInputController(coordinateMapper: mapper, forwarder: recorder)
+        let input = AppleInputController(coordinateMapper: mapper, forwarder: recorder,
+                                         scheduleRelease: recorder.clock.schedule)
         input.setInputEnabled(true)
         let engine = MobileTouchGestureEngine(inputController: input, interactionMode: mode,
                                               configuration: MobileGestureConfiguration(tapSlopPoints: 8))
@@ -257,13 +259,15 @@ final class MobileTouchParityTests: XCTestCase {
             engine.checkLongPress(at: 1.5)
             engine.checkLongPress(at: 1.51)
             engine.touchEnded(id: 9, at: first, timestamp: 1.52)
+            if mode == .directTouch { output.clock.fire() }
             let expected: [Event] = mode == .trackpad
                 ? [.button(.left, true), .haptic, .button(.left, false)]
-                : [.button(.right, true), .button(.right, false), .haptic]
+                : [.button(.right, true), .haptic, .button(.right, false)]
             XCTAssertEqual(output.events, expected)
             output.events.removeAll()
             engine.touchBegan(id: 9, at: first, timestamp: 2)
             engine.touchEnded(id: 9, at: first, timestamp: 2.5)
+            if mode == .directTouch { output.clock.fire() }
             XCTAssertEqual(output.events, expected)
         }
     }
@@ -292,6 +296,23 @@ final class MobileTouchParityTests: XCTestCase {
             .button(.left, true), .move(10, 0), .move(1, 0), .button(.left, false)
         ])
         XCTAssertFalse(engine.inputController.hasHeldInputs)
+    }
+
+    func testTrackpadDoubleTapIgnoresJitterButPreservesIntentionalDrag() {
+        for drag in [false, true] {
+            let (engine, output) = makeEngine()
+            engine.touchBegan(id: 9, at: first, timestamp: 0)
+            engine.touchEnded(id: 9, at: first, timestamp: 0.05)
+            output.clock.fire()
+            engine.touchBegan(id: 3, at: first, timestamp: 0.15)
+            engine.touchMoved(id: 3, to: CGPoint(x: 54, y: 131), timestamp: 0.18)
+            engine.touchEnded(id: 3, at: CGPoint(x: drag ? 70 : 55, y: 130), timestamp: 0.22)
+            var expected: [Event] = [.button(.left, true), .button(.left, false), .button(.left, true)]
+            if drag { expected.append(.move(20, 0)) }
+            expected.append(.button(.left, false))
+            XCTAssertEqual(output.events, expected)
+            XCTAssertFalse(engine.inputController.hasHeldInputs)
+        }
     }
 
     func testTrackpadTapWindowsAndFinalMotionDoNotGeneratePhantomClicks() {

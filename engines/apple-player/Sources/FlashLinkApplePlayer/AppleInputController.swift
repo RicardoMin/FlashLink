@@ -202,6 +202,11 @@ public final class AppleInputController: @unchecked Sendable {
 
     // Active pressed state tracked for deterministic release on focus loss or teardown.
     private var pressedMouseButtons: Set<RemoteMouseButton> = []
+    // Only a synthesized tap owns a timer. A drag or an external mouse can
+    // take over the same button before that timer fires.
+    private var pendingTap: RemoteMouseButton?
+    private var pointerGeneration: UInt64 = 0
+    private let scheduleRelease: (Int, @escaping @Sendable () -> Void) -> Void
     private var pressedKeys: [Int16: UInt64] = [:]
     private var keySequence: UInt64 = 0
     private enum Release {
@@ -217,12 +222,25 @@ public final class AppleInputController: @unchecked Sendable {
     private var activeMouseSimulatedTouchPointer: UInt32?
     private var activeGamepads: [Int16: (mask: Int16, state: RemoteGamepadState)] = [:]
 
-    public init(
+    public convenience init(
         coordinateMapper: VideoCoordinateMapper = VideoCoordinateMapper(),
         forwarder: StreamingInputForwarding = ClientCoreInputForwarder()
     ) {
+        self.init(coordinateMapper: coordinateMapper, forwarder: forwarder) { milliseconds, release in
+            DispatchQueue.global(qos: .userInitiated).asyncAfter(
+                deadline: .now() + .milliseconds(milliseconds), execute: release
+            )
+        }
+    }
+
+    init(
+        coordinateMapper: VideoCoordinateMapper,
+        forwarder: StreamingInputForwarding,
+        scheduleRelease: @escaping (Int, @escaping @Sendable () -> Void) -> Void
+    ) {
         self.coordinateMapper = coordinateMapper
         self.forwarder = forwarder
+        self.scheduleRelease = scheduleRelease
     }
 
     public var touchInputMode: TouchInputMode {
@@ -297,7 +315,7 @@ public final class AppleInputController: @unchecked Sendable {
         ignoreLetterboxStarts: Bool = true
     ) -> MappedVideoPoint? {
         withSerializedInput {
-            guard acceptingInput, readyForPressLocked(),
+            guard beginPointerActionLocked(),
                   let mapped = coordinateMapper.mapPoint(localPoint, clampToVideoBounds: !ignoreLetterboxStarts) else {
                 return nil
             }
@@ -417,6 +435,7 @@ public final class AppleInputController: @unchecked Sendable {
             guard let mapped = coordinateMapper.mapPoint(localPoint, clampToVideoBounds: clampToVideoBounds) else {
                 return nil
             }
+            guard beginPointerActionLocked() else { return nil }
             forwarder.sendMousePosition(
                 x: mapped.referenceX,
                 y: mapped.referenceY,
@@ -434,6 +453,7 @@ public final class AppleInputController: @unchecked Sendable {
             let dx = Int16(clamping: Int(mapped.dx.rounded()))
             let dy = Int16(clamping: Int(mapped.dy.rounded()))
             if dx != 0 || dy != 0 {
+                guard beginPointerActionLocked() else { return }
                 forwarder.sendMouseMove(deltaX: dx, deltaY: dy)
             }
         }
@@ -443,9 +463,71 @@ public final class AppleInputController: @unchecked Sendable {
     /// that track fractional sub-pixel remainders across touch samples).
     public func handleRawRelativeMouseMove(deltaX: Int16, deltaY: Int16) {
         withSerializedInput {
-            guard acceptingInput, deltaX != 0 || deltaY != 0 else { return }
+            guard deltaX != 0 || deltaY != 0, beginPointerActionLocked() else { return }
             forwarder.sendMouseMove(deltaX: deltaX, deltaY: deltaY)
         }
+    }
+
+    private func finishTapLocked() {
+        guard let button = pendingTap else { return }
+        pendingTap = nil
+        if pressedMouseButtons.remove(button) != nil {
+            sendReleaseLocked(.mouse(button))
+        }
+    }
+
+    func finishTap() {
+        withSerializedInput { finishTapLocked() }
+    }
+
+    private func beginPointerActionLocked() -> Bool {
+        guard acceptingInput else { return false }
+        pointerGeneration &+= 1
+        finishTapLocked()
+        // A queued button-up must precede movement, or a click becomes a drag.
+        return readyForPressLocked() && !deferredReleasePending
+    }
+
+    func isLatestPointerAction(_ generation: UInt64) -> Bool {
+        serialLock.withLock { acceptingInput && pointerGeneration == generation }
+    }
+
+    private func pressMouseLocked(_ button: RemoteMouseButton, at point: CGPoint?) -> Bool {
+        guard beginPointerActionLocked(), !pressedMouseButtons.contains(button) else { return false }
+        if let point {
+            guard let mapped = coordinateMapper.mapPoint(point, clampToVideoBounds: false),
+                  forwarder.sendMousePosition(
+                    x: mapped.referenceX, y: mapped.referenceY,
+                    referenceWidth: mapped.referenceWidth, referenceHeight: mapped.referenceHeight
+                  ) == 0, acceptingInput, !deferredReleasePending else { return false }
+        }
+        guard forwarder.sendMouseButton(pressed: true, button: button) == 0 else { return false }
+        pressedMouseButtons.insert(button)
+        return acceptingInput && !deferredReleasePending
+    }
+
+    /// Keep the button down across game input polls, as on Android. Only
+    /// the release is delayed; never send a second position while held.
+    @discardableResult
+    func tapMouseButton(_ button: RemoteMouseButton, at point: CGPoint? = nil) -> UInt64? {
+        withSerializedInput {
+            guard pressMouseLocked(button, at: point) else { return nil }
+            pendingTap = button
+            let generation = pointerGeneration
+            scheduleRelease(50) { [weak self] in
+                guard let self else { return }
+                self.withSerializedInput {
+                    guard generation == self.pointerGeneration else { return }
+                    self.finishTapLocked()
+                }
+            }
+            return generation
+        }
+    }
+
+    @discardableResult
+    func pressMouseButton(_ button: RemoteMouseButton, at point: CGPoint? = nil) -> Bool {
+        withSerializedInput { pressMouseLocked(button, at: point) }
     }
 
     /// Forwards mouse press/release. Positioned presses falling inside letterbox/pillarbox black bars
@@ -456,18 +538,9 @@ public final class AppleInputController: @unchecked Sendable {
             guard acceptingInput else { return }
 
             if pressed {
-                guard readyForPressLocked() else { return }
-                if let localPoint {
-                    guard let mapped = coordinateMapper.mapPoint(localPoint, clampToVideoBounds: false),
-                          forwarder.sendMousePosition(
-                            x: mapped.referenceX, y: mapped.referenceY,
-                            referenceWidth: mapped.referenceWidth, referenceHeight: mapped.referenceHeight
-                          ) == 0, acceptingInput else { return }
-                }
-                if forwarder.sendMouseButton(pressed: true, button: button) == 0 {
-                    pressedMouseButtons.insert(button)
-                }
+                _ = pressMouseLocked(button, at: localPoint)
             } else {
+                if pendingTap == button { pendingTap = nil }
                 let wasPressed = pressedMouseButtons.remove(button) != nil
                 if let localPoint {
                     guard wasPressed else { return }
@@ -485,7 +558,7 @@ public final class AppleInputController: @unchecked Sendable {
 
     public func handleScroll(vertical: Int16, horizontal: Int16 = 0) {
         withSerializedInput {
-            guard acceptingInput else { return }
+            guard vertical != 0 || horizontal != 0, beginPointerActionLocked() else { return }
             if vertical != 0 {
                 forwarder.sendHighResScroll(vertical: vertical)
             }
@@ -691,6 +764,8 @@ public final class AppleInputController: @unchecked Sendable {
     }
 
     private func performReleaseAllInputsLocked() {
+        pointerGeneration &+= 1
+        pendingTap = nil
         let buttonsToRelease = Array(pressedMouseButtons).sorted { $0.rawValue < $1.rawValue }
         let keysToRelease = pressedKeys.keys.sorted()
         let hadNativeTouches = !activeNativeTouchPointers.isEmpty

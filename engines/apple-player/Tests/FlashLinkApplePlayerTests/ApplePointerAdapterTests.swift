@@ -59,14 +59,129 @@ final class ApplePointerAdapterTests: XCTestCase {
     private let second = ObjectIdentifier(ApplePointerAdapterTests.self)
     private let center = CGPoint(x: 100, y: 100)
 
-    private func makePointer() -> (ApplePointerAdapter, AppleInputController, Sink) {
+    private func makePointer(clock: TapReleaseClock = TapReleaseClock()) -> (ApplePointerAdapter, AppleInputController, Sink) {
         let sink = Sink()
         let mapper = VideoCoordinateMapper(layout: VideoViewportLayout(
             containerSize: CGSize(width: 200, height: 200), videoSize: CGSize(width: 200, height: 100)
         ))
-        let input = AppleInputController(coordinateMapper: mapper, forwarder: sink)
+        let input = AppleInputController(coordinateMapper: mapper, forwarder: sink, scheduleRelease: clock.schedule)
         input.setInputEnabled(true)
         return (ApplePointerAdapter(input: input), input, sink)
+    }
+
+    func testDesktopDoubleClickAbsorbsFingerJitterButNotANewTarget() {
+        let clock = TapReleaseClock()
+        let (_, input, sink) = makePointer(clock: clock)
+        input.coordinateMapper.updateVideoSize(CGSize(width: 2000, height: 1000))
+        let engine = MobileTouchGestureEngine(inputController: input)
+        func tap(_ point: CGPoint, _ time: Double) {
+            engine.touchBegan(id: 1, at: point, timestamp: time)
+            engine.touchEnded(id: 1, at: point, timestamp: time + 0.04)
+        }
+        tap(center, 0)
+        XCTAssertEqual(sink.events, [.position(1000, 500), .button(.left, true)])
+        clock.fire()
+        tap(CGPoint(x: 105, y: 103), 0.2)
+        clock.fire()
+        let click: [Event] = [.position(1000, 500), .button(.left, true), .button(.left, false)]
+        XCTAssertEqual(sink.events, click + click)
+        sink.events = []
+        tap(CGPoint(x: 105, y: 103), 0.35)
+        clock.fire()
+        tap(CGPoint(x: 130, y: 103), 0.5)
+        clock.fire()
+        tap(CGPoint(x: 136, y: 103), 1)
+        clock.fire()
+        // Map the inclusive pixel range 0...1999 and 0...999.
+        XCTAssertEqual(sink.events.filter { if case .position = $0 { return true }; return false },
+                       [.position(1049, 529), .position(1299, 529), .position(1359, 529)])
+        XCTAssertFalse(input.hasHeldInputs)
+    }
+
+    func testDoubleClickDoesNotSpanFocusChangesViewportSwitchesOrOtherInput() {
+        for interruption in 0...5 {
+            let clock = TapReleaseClock()
+            let (pointer, input, sink) = makePointer(clock: clock)
+            let engine = MobileTouchGestureEngine(inputController: input)
+            engine.touchBegan(id: 1, at: center, timestamp: 0)
+            engine.touchEnded(id: 1, at: center, timestamp: 0.06)
+            switch interruption {
+            case 0: input.releaseAllInputs()
+            case 1: input.coordinateMapper.updateVideoSize(CGSize(width: 400, height: 200))
+            case 2: pointer.hover(at: center)
+            case 3:
+                engine.interactionMode = .trackpad
+                engine.interactionMode = .directTouch
+            case 4:
+                engine.touchBegan(id: 2, at: center, timestamp: 0.08)
+                engine.touchCancelled(id: 2, at: center, timestamp: 0.1)
+            default:
+                engine.touchBegan(id: 2, at: center, timestamp: 0.08)
+                engine.touchBegan(id: 3, at: center, timestamp: 0.09)
+                engine.touchEnded(id: 2, at: center, timestamp: 0.1)
+                engine.touchEnded(id: 3, at: center, timestamp: 0.11)
+            }
+            let point = CGPoint(x: 106, y: 100)
+            engine.touchBegan(id: 4, at: point, timestamp: 0.16)
+            engine.touchEnded(id: 4, at: point, timestamp: 0.22)
+            clock.fire()
+            XCTAssertTrue(input.isMouseButtonPressed(.left))
+            clock.fire()
+            XCTAssertEqual(Array(sink.events.suffix(3)), [
+                interruption == 1 ? .position(211, 100) : .position(105, 50),
+                .button(.left, true), .button(.left, false)
+            ])
+            XCTAssertFalse(input.hasHeldInputs)
+        }
+    }
+
+    func testExternalMouseCanClaimButtonDuringTapAndStaleTimerCannotReleaseIt() {
+        for locked in [false, true] {
+            let clock = TapReleaseClock()
+            let (pointer, input, sink) = makePointer(clock: clock)
+            let engine = MobileTouchGestureEngine(inputController: input)
+            engine.touchBegan(id: 1, at: center, timestamp: 0)
+            engine.touchEnded(id: 1, at: center, timestamp: 0.05)
+            if locked {
+                pointer.settings = .init(relative: true, lockPointer: true)
+                pointer.beginLock(alreadyPressed: [])
+                pointer.lockedButton(.left, down: true)
+            } else {
+                pointer.begin(first, buttons: [.left], at: center)
+            }
+            clock.fire()
+            engine.cancelAllGestures()
+            XCTAssertTrue(input.isMouseButtonPressed(.left))
+            pointer.cancel()
+            XCTAssertEqual(sink.events.filter { if case .button = $0 { return true }; return false }, [
+                .button(.left, true), .button(.left, false), .button(.left, true), .button(.left, false)
+            ])
+            XCTAssertFalse(input.hasHeldInputs)
+        }
+    }
+
+    func testFailedTapNeverClaimsAnExistingButtonOrAnchorsAnotherClick() {
+        let clock = TapReleaseClock()
+        let (_, input, sink) = makePointer(clock: clock)
+        let engine = MobileTouchGestureEngine(inputController: input)
+        sink.rejectDown = true
+        engine.touchBegan(id: 1, at: center, timestamp: 0)
+        engine.touchEnded(id: 1, at: center, timestamp: 0.04)
+        XCTAssertFalse(input.hasHeldInputs)
+        sink.rejectDown = false
+        let point = CGPoint(x: 105, y: 100)
+        engine.touchBegan(id: 2, at: point, timestamp: 0.15)
+        engine.touchEnded(id: 2, at: point, timestamp: 0.18)
+        clock.fire()
+        XCTAssertEqual(Array(sink.events.suffix(3)), [.position(104, 50), .button(.left, true), .button(.left, false)])
+        input.handleMouseButton(.left, pressed: true)
+        sink.events = []
+        engine.touchBegan(id: 3, at: center, timestamp: 0.3)
+        engine.touchEnded(id: 3, at: center, timestamp: 0.35)
+        engine.cancelAllGestures()
+        XCTAssertTrue(sink.events.isEmpty)
+        XCTAssertTrue(input.isMouseButtonPressed(.left))
+        input.releaseAllInputs()
     }
 
     func testRelativeMovementAccumulatesFractionsAndDoesNotJumpOnReentryOrEpochChange() {

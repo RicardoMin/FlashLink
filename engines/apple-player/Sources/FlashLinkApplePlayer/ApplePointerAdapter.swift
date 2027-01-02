@@ -116,9 +116,8 @@ final class ApplePointerAdapter {
     func lockedButton(_ button: RemoteMouseButton, down: Bool) {
         input.performIfCurrent(lockEpoch) {
             if down {
-                guard buttons.insert(button).inserted, !input.isMouseButtonPressed(button) else { return }
-                input.handleMouseButton(button, pressed: true)
-                if input.isMouseButtonPressed(button) { held.append(button) }
+                guard buttons.insert(button).inserted, input.pressMouseButton(button) else { return }
+                held.append(button)
             } else {
                 buttons.remove(button)
                 guard let index = held.firstIndex(of: button) else { return }
@@ -182,9 +181,7 @@ final class ApplePointerAdapter {
         guard point.x.isFinite, point.y.isFinite else { return }
         if settings.relative && !accepts(point) { return }
         for button in RemoteMouseButton.allCases where pressed.contains(button) {
-            guard !input.isMouseButtonPressed(button) else { continue }
-            input.handleMouseButton(button, pressed: true, at: settings.relative ? nil : point)
-            if input.isMouseButtonPressed(button) { held.append(button) }
+            if input.pressMouseButton(button, at: settings.relative ? nil : point) { held.append(button) }
         }
     }
 

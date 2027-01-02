@@ -655,6 +655,40 @@ final class AppleLANVideoControlsTests: XCTestCase {
     }
 
     @MainActor
+    func testFullScreenGameRefitsViewportOnEachPresentedSizeChangeWithoutEditingSettings() throws {
+        let peer = Peer()
+        defer { peer.finish() }
+        let video = peer.controls
+        let revision = video.viewportRevision
+        try peer.open()
+        video.setFrameRate(30)
+        try peer.reply(peer.last(.frameRate))
+        XCTAssertEqual(video.streamFPS, 30)
+        video.setPanelVisible(false)
+        video.receive(.presented(peer.wide))
+        video.receive(.presented(Size(width: 0, height: 0)))
+        XCTAssertEqual(video.viewportRevision, revision)
+
+        let settings = video.preferred
+        let count = peer.commands.count
+        video.receive(.presented(peer.tablet))
+        video.receive(.presented(peer.tablet))
+        XCTAssertEqual(video.viewportRevision, revision + 1)
+        XCTAssertEqual(video.presented, peer.tablet)
+        XCTAssertEqual(video.resolution, peer.wide)
+        video.receive(.presented(peer.wide))
+        XCTAssertEqual(video.viewportRevision, revision + 2)
+        XCTAssertEqual(video.preferred, settings)
+        XCTAssertEqual(peer.commands.count, count)
+
+        video.suspend()
+        video.receive(.presented(peer.tablet))
+        peer.activate()
+        video.receive(.presented(peer.tablet))
+        XCTAssertEqual(video.viewportRevision, revision + 2)
+    }
+
+    @MainActor
     func testResolutionRequiresBothReplyAndPresentationInEitherOrder() async throws {
         for replyFirst in [true, false] {
             let peer = Peer()
@@ -667,13 +701,15 @@ final class AppleLANVideoControlsTests: XCTestCase {
             XCTAssertEqual(edit.value, peer.tablet.packed)
             if replyFirst { peer.reply(edit) } else { video.receive(.presented(peer.tablet)) }
             XCTAssertTrue(video.isBusy)
+            XCTAssertEqual(video.viewportRevision, revision)
             video.setBitrate(30_000)
             XCTAssertEqual(peer.commands.filter { $0.value != 0 }.count, 1)
             if replyFirst { video.receive(.presented(peer.tablet)) } else { peer.reply(edit) }
             XCTAssertEqual(video.resolution, peer.tablet)
             XCTAssertEqual(video.presented, peer.tablet)
             XCTAssertFalse(video.isBusy)
-            XCTAssertGreaterThan(video.viewportRevision, revision)
+            video.receive(.presented(peer.tablet))
+            XCTAssertEqual(video.viewportRevision, revision + 1)
             XCTAssertTrue(peer.actions.isEmpty)
         }
     }
@@ -684,6 +720,7 @@ final class AppleLANVideoControlsTests: XCTestCase {
         defer { peer.finish() }
         let video = peer.controls
         try peer.open()
+        let revision = video.viewportRevision
         video.setResolution(peer.tablet)
         let first = try peer.last(.resolution)
         peer.reply(first)
@@ -695,9 +732,11 @@ final class AppleLANVideoControlsTests: XCTestCase {
         XCTAssertTrue(video.isBusy)
         video.receive(.presented(peer.tablet))
         XCTAssertTrue(video.isBusy)
+        XCTAssertEqual(video.viewportRevision, revision)
         video.resizeTimeout()
         video.resizeTimeout()
         XCTAssertFalse(video.isBusy)
+        XCTAssertEqual(video.viewportRevision, revision + 1)
         XCTAssertNil(video.resolution)
         XCTAssertNotNil(video.notice)
         XCTAssertEqual(peer.commands.filter { $0.value != 0 }.count, 2)

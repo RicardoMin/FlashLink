@@ -47,11 +47,19 @@ public struct AppleLANDisplay: Identifiable, Equatable, Sendable, Decodable {
 }
 
 enum LANControlReply: Equatable, Sendable {
-    case heartbeat, off, preparing, on, unavailable(String), leaving
+    enum LiveStatus: String, Sendable {
+        case ok, denied
+        case inUse = "in_use"
+    }
+
+    // Older hosts acknowledge the lease without reporting desktop access.
+    static let heartbeat = Self.live(.ok, desktopRestricted: nil)
+    static let audioInUse = Self.live(.inUse, desktopRestricted: nil)
+    case live(LiveStatus, desktopRestricted: Bool?)
+    case off, preparing, on, unavailable(String), leaving
     case displays(current: String?, items: [AppleLANDisplay])
     case privateDisplay, legacy
     case desktop(AppleLANDesktop)
-    case audioInUse
     case shortcut(ShortcutReply)
     case cover(CoverReply)
 }
@@ -204,6 +212,7 @@ enum AppleLANControlTransport {
             let current: String?
             let displays: [AppleLANDisplay]?
             let desktop: AppleLANDesktop?
+            let desktop_restricted: Bool?
             let vk: UInt8?
             let modifiers: UInt8?
         }
@@ -211,6 +220,18 @@ enum AppleLANControlTransport {
         if case .cover(let known) = action { return .cover(try CoverReply(data, known: known)) }
         guard data.count <= capacity, let response = try? JSONDecoder().decode(Response.self, from: data) else {
             throw LANFailure.protocolError
+        }
+        if let restricted = response.desktop_restricted {
+            guard let status = LANControlReply.LiveStatus(rawValue: response.status),
+                  response.reason == nil, response.current == nil, response.displays == nil,
+                  response.desktop == nil, response.vk == nil, response.modifiers == nil else {
+                throw LANFailure.protocolError
+            }
+            switch action {
+            case .heartbeat where status != .inUse, .audio(.live, _):
+                return .live(status, desktopRestricted: restricted)
+            default: throw LANFailure.protocolError
+            }
         }
         if case .shortcut = action, response.status != "legacy" {
             guard response.desktop == nil, response.displays == nil, response.reason == nil, response.current == nil

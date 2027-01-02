@@ -516,7 +516,14 @@ public final class AppleLANVideoControls: ObservableObject {
         switch feedback {
         case .presented(let size):
             guard size.isValidMode else { return }
-            if presented != size { presented = size }
+            if presented != size {
+                // A full-screen game can change the video geometry without a SET.
+                // Refit the zoomed layer and its touch map together. Explicit edits
+                // still wait for both the frame and the encoder reply in confirmSize.
+                let refit = presented != nil && edit?.kind != .resolution
+                presented = size
+                if refit { viewportRevision &+= 1 }
+            }
             if edit?.kind == .resolution {
                 edit?.frame = size
                 confirmSize()
@@ -591,6 +598,8 @@ public final class AppleLANVideoControls: ObservableObject {
         guard let edit, edit.kind == .resolution else { return }
         if let pending = requests[.resolution] { _ = take(.resolution, id: pending.id) }
         if edit.restoring {
+            // Input resumes even if the host stayed at an unconfirmed new size.
+            if let presented, presented.packed != edit.previous { viewportRevision &+= 1 }
             values[.resolution] = nil
             finish("画面分辨率未确认，请刷新或重新连接。")
             return

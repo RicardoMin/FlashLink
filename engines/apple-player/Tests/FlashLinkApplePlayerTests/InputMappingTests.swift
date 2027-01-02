@@ -2,7 +2,7 @@
 
 import CFlashLinkClientCore
 import CoreGraphics
-import FlashLinkApplePlayer
+@testable import FlashLinkApplePlayer
 import Foundation
 import XCTest
 
@@ -580,6 +580,64 @@ final class InputMappingTests: XCTestCase {
         let input = AppleInputController(coordinateMapper: mapper, forwarder: forwarder)
         input.setInputEnabled(true)
         return (forwarder, input, MobileTouchGestureEngine(inputController: input))
+    }
+
+    func testTapOutlastsAThirtyHzGamePollAndReleasesWithoutFurtherInput() {
+        let (forwarder, input, engine) = mobileTouchFixture()
+        let center = CGPoint(x: 400, y: 300)
+        engine.touchBegan(id: 1, at: center, timestamp: 0)
+        let started = DispatchTime.now().uptimeNanoseconds
+        engine.touchEnded(id: 1, at: center, timestamp: 0.05)
+        XCTAssertEqual(forwarder.releaseAccepted.wait(timeout: .now() + 1), .success)
+        XCTAssertGreaterThanOrEqual(DispatchTime.now().uptimeNanoseconds - started, 40_000_000)
+        XCTAssertFalse(input.hasHeldInputs)
+        XCTAssertEqual(forwarder.snapshot(), [
+            .mousePos(x: 960, y: 540, refW: 1920, refH: 1080),
+            .mouseButton(pressed: true, button: .left), .mouseButton(pressed: false, button: .left)
+        ])
+    }
+
+    func testTimerRetriesOnlyReleaseWhenQueueIsFull() {
+        let (forwarder, original, _) = mobileTouchFixture()
+        let clock = TapReleaseClock()
+        let input = AppleInputController(coordinateMapper: original.coordinateMapper,
+                                         forwarder: forwarder, scheduleRelease: clock.schedule)
+        input.setInputEnabled(true)
+        let engine = MobileTouchGestureEngine(inputController: input, interactionMode: .trackpad)
+        let point = CGPoint(x: 200, y: 200)
+        engine.touchBegan(id: 1, at: point, timestamp: 0)
+        engine.touchEnded(id: 1, at: point, timestamp: 0.06)
+        forwarder.setQueueFull(true)
+        clock.fire()
+        XCTAssertTrue(input.hasHeldInputs)
+        XCTAssertNil(input.handlePointerMoved(to: point))
+        input.handleRawRelativeMouseMove(deltaX: 1, deltaY: 2)
+        input.handleScroll(vertical: 30, horizontal: 0)
+        XCTAssertEqual(forwarder.snapshot(), [.mouseButton(pressed: true, button: .left)])
+        forwarder.setQueueFull(false)
+        input.handleRawRelativeMouseMove(deltaX: 3, deltaY: 4)
+        XCTAssertEqual(forwarder.releaseAccepted.wait(timeout: .now() + 1), .success)
+        XCTAssertEqual(forwarder.snapshot(), [
+            .mouseButton(pressed: true, button: .left), .mouseButton(pressed: false, button: .left),
+            .mouseMove(dx: 3, dy: 4)
+        ])
+        XCTAssertFalse(input.hasHeldInputs)
+    }
+
+    func testGameMouseDragOverridesNativeContactsButStillReleasesWhenCancelled() {
+        let (forwarder, input, engine) = mobileTouchFixture()
+        input.touchInputMode = .directMouse
+        let center = CGPoint(x: 400, y: 300)
+        engine.touchBegan(id: 1, at: center, timestamp: 0)
+        engine.touchMoved(id: 1, to: CGPoint(x: 600, y: 300), timestamp: 0.05)
+        engine.touchCancelled(id: 1, at: center, timestamp: 0.08)
+        XCTAssertEqual(forwarder.snapshot(), [
+            .mousePos(x: 960, y: 540, refW: 1920, refH: 1080),
+            .mouseButton(pressed: true, button: .left),
+            .mousePos(x: 1439, y: 540, refW: 1920, refH: 1080),
+            .mouseButton(pressed: false, button: .left)
+        ])
+        XCTAssertFalse(input.hasHeldInputs)
     }
 
     func testMobileSlideDefersNativeDownAndUsesTheFinalSample() {

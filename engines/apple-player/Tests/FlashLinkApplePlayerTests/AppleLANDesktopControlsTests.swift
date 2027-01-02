@@ -10,6 +10,7 @@ final class AppleLANDesktopControlsTests: XCTestCase {
     private final class Host {
         let items = [AppleLANDisplay(id: "A", name: "Monitor"), AppleLANDisplay(id: "B", name: "Monitor")]
         var privacy: LANControlReply = .off
+        var heartbeat: LANControlReply? = .heartbeat
         var current: String? = "A"
         var hold: LANControlAction?
         private(set) var calls: [(action: LANControlAction, target: LANControlTarget)] = []
@@ -28,7 +29,9 @@ final class AppleLANDesktopControlsTests: XCTestCase {
                 return reply
             }
             switch action {
-            case .heartbeat: return .heartbeat
+            case .heartbeat:
+                guard let reply = self.heartbeat else { throw LANFailure.network }
+                return reply
             case .audio, .cover, .shortcut: return .legacy
             case .query: return self.privacy
             case .on: return .preparing
@@ -81,6 +84,91 @@ final class AppleLANDesktopControlsTests: XCTestCase {
         controls.setPanelVisible(true)
         await waitFor { controls.displays == .ready(current: "A", items: host.items) }
         XCTAssertTrue(controls.canTogglePrivacy)
+    }
+
+    @MainActor
+    func testRestrictionTracksTheCurrentDesktopWithoutDependingOnLeaseTransitions() async {
+        let host = Host()
+        defer { host.finish() }
+        let controls = host.controls
+        host.activate()
+        await waitFor { controls.hasHeartbeat && controls.privacy == .off }
+        XCTAssertFalse(controls.desktopRestricted)
+
+        // Wake the same heartbeat loop as an audio preference change, without
+        // sleeping for a network poll or restarting the control session.
+        @MainActor func pulse(_ reply: LANControlReply?) async {
+            let count = host.calls.filter { $0.action == .heartbeat }.count
+            host.heartbeat = reply
+            controls.audio.wake?()
+            await waitFor { host.calls.filter { $0.action == .heartbeat }.count > count }
+        }
+        await pulse(.live(.ok, desktopRestricted: true))
+        XCTAssertTrue(controls.desktopRestricted)
+        XCTAssertTrue(controls.hasHeartbeat)
+        XCTAssertEqual(controls.privacy, .off)
+        await pulse(nil)
+        XCTAssertFalse(controls.hasHeartbeat)
+        XCTAssertTrue(controls.desktopRestricted)
+        await pulse(.heartbeat)
+        XCTAssertTrue(controls.hasHeartbeat)
+        XCTAssertTrue(controls.desktopRestricted)
+        await pulse(.live(.ok, desktopRestricted: false))
+        XCTAssertFalse(controls.desktopRestricted)
+        XCTAssertTrue(controls.hasHeartbeat)
+        await pulse(.live(.denied, desktopRestricted: true))
+        XCTAssertTrue(controls.desktopRestricted)
+        XCTAssertFalse(controls.hasHeartbeat)
+        await pulse(.live(.ok, desktopRestricted: true))
+        XCTAssertTrue(controls.hasHeartbeat)
+        controls.suspend()
+        XCTAssertTrue(controls.desktopRestricted)
+        host.heartbeat = .heartbeat
+        host.activate(attempt: 2)
+        await waitFor { controls.hasHeartbeat }
+        XCTAssertFalse(controls.desktopRestricted)
+    }
+
+    @MainActor
+    func testInactiveSceneCannotUnlockRestrictedDesktopOnResume() async {
+        let host = Host()
+        defer { host.finish() }
+        let controls = host.controls
+        host.heartbeat = .live(.ok, desktopRestricted: true)
+        host.activate()
+        await waitFor { controls.desktopRestricted }
+        controls.suspend()
+        host.hold = .heartbeat
+        host.activate()
+        XCTAssertTrue(controls.desktopRestricted)
+        await waitFor { host.waiting }
+        host.release(.heartbeat)
+        await waitFor { controls.hasHeartbeat }
+        XCTAssertTrue(controls.desktopRestricted)
+        host.heartbeat = .live(.ok, desktopRestricted: false)
+        controls.audio.wake?()
+        await waitFor { !controls.desktopRestricted }
+        host.heartbeat = .live(.ok, desktopRestricted: true)
+        controls.audio.wake?()
+        await waitFor { controls.desktopRestricted }
+        controls.end()
+        XCTAssertFalse(controls.desktopRestricted)
+    }
+
+    @MainActor
+    func testOldHeartbeatCannotClearNewAttemptsRestrictedDesktop() async {
+        let host = Host()
+        defer { host.finish() }
+        let controls = host.controls
+        host.hold = .heartbeat
+        host.activate()
+        await waitFor { host.waiting }
+        host.heartbeat = .live(.ok, desktopRestricted: true)
+        host.activate(attempt: 2)
+        await waitFor { controls.hasHeartbeat && controls.desktopRestricted }
+        host.release(.live(.ok, desktopRestricted: false))
+        await waitFor { host.returned }
+        XCTAssertTrue(controls.desktopRestricted)
     }
 
     @MainActor
